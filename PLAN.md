@@ -8,6 +8,16 @@ The initial supported engineering envelope is a Motchi-owned Windows 11 x64 host
 
 The exact canonical argument is recorded in [ADR-007](docs/architecture/decisions/ADR-007-startup.md). Its trust boundary does not change as a result of foundation progress. Native historical startup and the verifier-backed Java harness supplied different research lanes. Explicit owner approval and independent review of a supported product startup are hard prerequisites for game adapter engineering and external distribution. The canonical footprint includes zero additional installed client components or processes. Keep the standalone shell, helper and executable scoped to development/QA, with no assumption that production can require them. Design provisioning semantics independent of process transport. OD-12 governs final fresh-download versus verified-cache policy.
 
+**Native integration research · 2026-11-29.** Reference B Session 02G answered the outstanding native integration questions within one research profile and an unapproved research harness. Verified in that scope:
+
+- A's audited D3D12/DComp renderer runs inside the Minecraft 26.3 process.
+- Game camera, viewport and frame data can be read on the render thread.
+- World-to-screen alignment holds in windowed, resized and borderless modes.
+- Stop before window destruction, idle-confirmed GPU release, restart and world reload all work, with normal exit.
+- Indicative frame-time cost is small.
+
+Not verified: exclusive-fullscreen alignment of moving content, in-game device-loss recovery, and projection including view bobbing. These and the lifecycle rules (no module unload while threads or callbacks are active, non-reentrant host events) are carried into existing work packages GFX-02, HOST-01/02 and HOST-03 and into ADR-002/003/004. **Verified native provisioning and canonical Stage 0 remain unresolved.** Native provisioning proceeds only through the product's S05/S06 path and a future OD-01-approved ADR-004 amendment, never by extending B's research bootstrap. No phase, session or gate changes. [Findings](docs/research/NATIVE_GAME_INTEGRATION_FINDINGS.md)
+
 ```mermaid
 flowchart LR
   F["P0 S00 · contracts + build"] --> UI["P1 S01–S04 · native runtime"]
@@ -48,7 +58,7 @@ Stable, Beta and Dev are signed release assignments of one codebase. Eligible re
 | P5 | NOT_RUN | Composed signed standalone flow with channel matrix and clean shutdown |
 | P6 | NOT_RUN for standalone, BLOCKED for approved game | Recorded resource and tail analysis with acknowledged owner budgets |
 | P7 | NOT_RUN for isolated evidence | Reproducible isolated candidate, promotion/recovery and independent findings |
-| P8 | BLOCKED | Approved startup, production prerequisites, exact-artifact game validation and explicit distribution decision |
+| P8 | BLOCKED | Approved startup, production prerequisites, exact-artifact game validation and explicit distribution decision. B 02G research answered the renderer/game coexistence questions within one profile; approval is still absent |
 
 Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session prompts](docs/sessions/SESSION_INDEX.md) for file-level ownership. Each work package has a single primary owner. A gate is evidence-bound to artifact hash, scope and capabilities. A phase can end with independent work complete and an explicit blocked outcome. Do not report an unrun acceptance as complete.
 
@@ -70,11 +80,11 @@ Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session pr
 | UI-01 · S01 | Capture A geometry and matched visual/animation baselines. Migrate theme, widgets, ClickGUI, cached layers and draw API usage per matrix. Layout and golden tests cover each control, exact constants and clipping. |
 | UI-02 · S01 | Prove focus and moving/animated hit testing, tooltips, search, scrolling and nested groups. Both DPI and accent reflow/invalidation assertions, selection, keybind and preview/commit retained. Q02, Q05. |
 | GFX-01 · S02 | Migrate A D3D12/DComp, shaders, atlas and draw list. Verify batch count, timestamp bounds and no waits/allocations after warmup on controlled fixed geometry. Preserve normal capture visibility. |
-| GFX-02 · S02 | Instance-owned overlay, scheduling, fence/device handling, DPI/focus/resize, bounded failure/quiescence and isolated test instrumentation. Prove one resource owner and no destruction of live GPU resources. Q04, Q15 standalone. |
+| GFX-02 · S02 | Instance-owned overlay, scheduling, fence/device handling, DPI/focus/resize, bounded failure/quiescence and isolated test instrumentation. Prove one resource owner and no destruction of live GPU resources. The overlay window ignores external `WM_CLOSE` and is never the process main window. Device-loss, fence-timeout and OOM recovery are qualified here and repeated in game under HOST-03. Q04, Q15 standalone. |
 | MOD-01 · S03 | Migrate native settings, module/notifications and harmless demo catalog. Port B FPS behavior using optional host samples. Verify no bogus overlay FPS display, test invalid sample and update cadence. |
 | MOD-02 · S03 | Migrate A config/presets with native IDs, stable schemas, trusted paths, atomic writes and backup/import. Import only copies user opted into. Future schema preserved read-only, config isolated from trust state. Q06. |
 | HOST-01 · S04 | Compose signed-artifact target as a standalone native executable with Runtime V1, safe focus/input owner, normal Windows visibility and testable runtime readiness/shutdown. Use A router behavior and B late-close intent. |
-| HOST-02 · S04 | Test races, duplicate starts, capture/cursor failure, queue overflow, key up pairing and UI teardown. Exercise optional timing/input facts via synthetic host. Record profiles and integration evidence. Q01, Q03–Q05. |
+| HOST-02 · S04 | Test races, duplicate starts, capture/cursor failure, queue overflow, key up pairing and UI teardown. Test nested (re-entrant) host frame events and confirm no module or runtime code is released while its threads or callbacks can run. Exercise optional timing/input facts via synthetic host. Record profiles and integration evidence. Q01, Q03–Q05. |
 
 ## P2 · Trust, release policy and provisioning
 
@@ -141,7 +151,7 @@ Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session pr
 
 | Work package | Deliverables, source and acceptance |
 | --- | --- |
-| HOST-03 · S13 | On approved interface only, build version-specific capability profile and approved adapter. Q14 on Windows 11 x64/stock JDK25/Minecraft 26.3 disposable Prism, phases/trust, idle accounting RUN-NEW-2, visual/resize/fullscreen, initialization fault, capture, shutdown and mixed DPI. Profile rejects unsupported scope. Run Q15 approved game budgets and repeat final-artifact lifecycle. |
+| HOST-03 · S13 | On approved interface only, build version-specific capability profile and approved adapter. Q14 on Windows 11 x64/stock JDK25/Minecraft 26.3 disposable Prism, phases/trust, idle accounting RUN-NEW-2, visual/resize/fullscreen, initialization fault, capture, shutdown and mixed DPI. Profile rejects unsupported scope. Run Q15 approved game budgets and repeat final-artifact lifecycle. Carry the B 02G requirements: non-reentrant frame and surface delivery during world load, save and disconnect; stop before the host window is destroyed; no module unload while active; in-game device-loss recovery; exclusive fullscreen scored separately with frame-accurate capture; full presented projection (bobbing, hurt tilt, nausea) for any world-aligned content; per-lane AFK and focus settings; verified native provisioning of the module through the P2 path under the ADR-004 amendment. |
 | PROD-01 · S14 | Re-review final artifacts after any relevant code/host/infra change. Hygiene, approved first-execution trust and update boundary consistent with the canonical footprint or explicitly authorized changes, provenance, production key custody/rotation, approved independent production CT/domain, privacy, monitoring, restore, compatibility and performance proofs. Make explicit owner decision record; retain earlier canonical/research gate states separately. |
 
 ## Recording progress

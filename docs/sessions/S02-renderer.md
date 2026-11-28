@@ -8,7 +8,7 @@ You are responsible for **GFX-01, GFX-02** in the Motchi product workspace. Trea
 | Capability | Strong C++/graphics model, high to very high reasoning |
 | Allowed edits | `client/runtime/gfx/`, `client/runtime/overlay/`, `tests/unit/gfx/`, `tests/integration/gfx/`, `tests/visual/gfx/`, and `docs/handoffs/S02.md` |
 | Common reading | [Agent rules](../../AGENTS.md), [PLAN](../../PLAN.md), [architecture](../architecture/ARCHITECTURE.md), [open decisions](../OPEN_DECISIONS.md), [test strategy](../quality/TEST_STRATEGY.md), [Git workflow](../development/GIT_WORKFLOW.md), [release workflow](../development/RELEASE_WORKFLOW.md) |
-| Session reading | ADR-002/003 and native rendering migration rows. A `native/src/gfx/`, `native/src/overlay/`, `native/harness/`, `docs/BENCHMARKS.md`. B `GlRenderContext.java` and final GL fault limits. |
+| Session reading | ADR-002/003 and native rendering migration rows. A `native/src/gfx/`, `native/src/overlay/`, `native/harness/`, `docs/BENCHMARKS.md`. B `GlRenderContext.java` and final GL fault limits. [Native game integration findings](../research/NATIVE_GAME_INTEGRATION_FINDINGS.md) items 1–4 and 10: real-process teardown trace and the `OverlayWindow` WM_CLOSE defect. |
 | Shared interfaces | Use fixed public Runtime V1, draw-list and model/UI interfaces. Overlay alone owns the D3D render loop and resource lifetime. |
 
 ## Scope and expected changes
@@ -17,7 +17,7 @@ Retain D3D12/DirectComposition and text pipeline. Adapt target viewport and owne
 
 ## Tests to run
 
-Test frame coalescing, inactive waits, batch count, glyph/default fallback generations, DPI, busy retry, fence/device/OOM and window recovery in a disposable desktop. Capture resource teardown and compare to A.
+Test frame coalescing, inactive waits, batch count, glyph/default fallback generations, DPI, busy retry, fence/device/OOM and window recovery in a disposable desktop. Include external `WM_CLOSE` to the overlay window and main-window selection. Capture resource teardown and compare it to A and to the B 02G real-process trace: stop, idle wait, release on the owning thread, window destruction, join.
 
 ## Acceptance
 

@@ -1,6 +1,6 @@
 # ADR-007 · Product startup UX and unresolved trusted entry
 
-**Status** · Foundation permitted. Canonical Stage 0/G2 BLOCKED / NO-GO, reference G3/G4 BLOCKED and production NO-GO. The original client footprint and startup requirement can change only with explicit owner approval.
+**Status** · Foundation permitted. Canonical Stage 0/G2 BLOCKED / NO-GO, reference G3/G4 BLOCKED and production NO-GO. The original client footprint and startup requirement can change only with explicit owner approval. Note of 2026-11-29: B Session 02G reached the game only through an explicit, hash-pinned research `-javaagent` in isolated QA instances. That mechanism is not a candidate entry point, and it leaves Stage 0, OD-01 and verified native provisioning unresolved. [Findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md)
 
 The canonical requirement remains exactly:
 

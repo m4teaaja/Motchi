@@ -14,3 +14,11 @@ The isolated developer or QA environment starts with a reviewed, authenticated s
 Provider and transport failures cannot unlock cached bytes. Keep reusable executable caching disabled by default. OD-12 determines final transfer, persistence and cleanup policy. OD-01/08 must approve any production trust-state location and installation/update arrangement. Neither an installed pair nor a persistent local artifact store is a canonical assumption. [Owner decisions](../../OPEN_DECISIONS.md)
 
 A's bootstrap illustrates exact-file checks, secure file replacement and conservative unload. B's verifier illustrates independent pins, HTTPS identity, exact signature/digest, bounded responses and execution ordering. Java class loading and native JVM-attached loading both create host-context parity and lifecycle costs without an approved boundary. An invocable provisioning helper owns no rendering, module behavior or game interaction. An in-process integration remains conditional on review of a supported host contract. [Architecture](../ARCHITECTURE.md) · [Threat model](../../security/THREAT_MODEL.md)
+
+**Amendment · 2026-11-29 (verified native provisioning stays unresolved).** B Session 02G loaded its research DLL only through a SHA-256-pinned development javaagent. It did not provision the DLL. Its evaluation of B's signed native bootstrap found four gaps: no runtime descriptor, no contract for game hooks or adapter classes, `FreeLibrary` immediately after `shutdown()`, and no signed manifest entry. The product does not close these by extending B's bootstrap. Verified native provisioning is addressed only through this ADR's path:
+
+- S05 TUF release policy.
+- S06 verification, exact-byte staging and file-identity binding.
+- For any future in-process module on an approved host, a further amendment under OD-01. It must bind the verified bytes and identity to the load itself, restrict dependency search to the module directory and System32, negotiate Runtime V1 before allocation, and honor the no-unload-while-active rule of [ADR-003](ADR-003-runtime.md).
+
+Until OD-01 is decided, verified native provisioning for the game host is unresolved, and canonical Stage 0 stays BLOCKED / NO-GO. [Findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md)

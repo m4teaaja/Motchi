@@ -68,6 +68,8 @@ A includes `build.zip`, `build/release/` and `native/build/release/` with roughl
 
 Native baseline images/geometry and exact toolchain must be qualified before modifying the renderer. P0 records rights and immutable source imports. P2 qualifies TUF and Windows launch file identity. P3 closes service P1 findings. Cold runs, final-artifact lifecycle, compatible host evidence, stronger performance and independent distribution acceptance require future qualifying runs. [Migration matrix](../architecture/COMPONENT_MIGRATION.md) · [Open decisions](../OPEN_DECISIONS.md)
 
+**Addendum · 2026-11-29.** B Session 02G compiled the A rendering files listed above, with byte-identical fingerprints, into a research DLL. It then ran that DLL inside a live Minecraft 26.3 process through an unapproved research harness. This produced real-process GPU retirement evidence, fullscreen-mode data and an A `OverlayWindow` close defect. Session 02G's files are uncommitted additions outside the B inventory above and remain subject to OD-06. [Native game integration findings](NATIVE_GAME_INTEGRATION_FINDINGS.md)
+
 ## File-level inspection inventory
 
 Rows record structural reads with line count, abbreviated SHA-256 and selected local dependencies. A row identifies the supplied bytes and their structure. Semantic findings and representative test evidence are recorded above.
