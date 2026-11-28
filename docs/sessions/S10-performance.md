@@ -8,7 +8,7 @@ You are responsible for **PERF-01, PERF-02** in the Motchi product workspace. Tr
 | Capability | Strong performance model, high reasoning |
 | Allowed edits | `tests/performance/`, `docs/quality/runs/performance/`, and `docs/handoffs/S10.md` |
 | Common reading | [Agent rules](../../AGENTS.md), [PLAN](../../PLAN.md), [architecture](../architecture/ARCHITECTURE.md), [open decisions](../OPEN_DECISIONS.md), [test strategy](../quality/TEST_STRATEGY.md), [Git workflow](../development/GIT_WORKFLOW.md), [release workflow](../development/RELEASE_WORKFLOW.md) |
-| Session reading | Performance budgets and Q15, A `docs/BENCHMARKS.md` plus native harness, B `docs/poc/{PERFORMANCE_BENCHMARK,RELIABILITY_REPORT}.md`, original evidence and S09 handoff. |
+| Session reading | Performance budgets and Q15, A `docs/BENCHMARKS.md` plus native harness, B `docs/poc/{PERFORMANCE_BENCHMARK,RELIABILITY_REPORT}.md`, original evidence and S09 handoff. [Native game integration findings](../research/NATIVE_GAME_INTEGRATION_FINDINGS.md) items 8–9: indicative in-game renderer cost and the 26.3 AFK/focus throttling that invalidates unattended runs. |
 | Shared interfaces | Preserve release-equivalent runtime and known external observation points. No instrumented code in shipping graphs. |
 
 ## Scope and expected changes
