@@ -68,7 +68,7 @@ jobs:
       - name: Build
         shell: pwsh
         run: cmake --build --preset windows-msvc-ci
-      - name: CTest (contract, PE hardening, rejected fixture)
+      - name: CTest (contract, unit, WARP GPU, PE hardening, rejected fixture; gpu-hw excluded by preset)
         shell: pwsh
         run: ctest --preset windows-msvc-ci --output-junit "${{ github.workspace }}/out/ctest-windows-msvc-ci.xml"
       - name: Packaging graph (CMake file API) with rejected fixtures
