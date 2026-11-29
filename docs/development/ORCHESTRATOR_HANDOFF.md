@@ -63,8 +63,8 @@ Collected from consumer sign-off. Apply them in one steward amendment with golde
 | --- | --- | --- | --- |
 | S00 | developer · Opus 5.5 (one rate-limit interruption, resumed) | `feature/FND-01-02-foundation` `d51fc38` | Accepted. Lead rerun PASS (Debug/Release CTest 11/11, `go test` all packages, selftest 26/26). CI run 46221578782 green, 9/9 jobs. Merged into integration. |
 | S03 | developer · Sonnet 5.5 | `feature/MOD-01-02-model-config` `75ee465` | Accepted after a lead portability fix. Lead rerun PASS (CTest 22/22 ×2). CI run 46225831200 green. Merged into integration. |
-| S02 | developer · Opus 5.5 | `feature/GFX-01-02-renderer` | in progress |
+| S02 | developer · Opus 5.5 (two rate-limit interruptions, resumed), review and fixes by Codex `gpt-6.2-sol` medium | `feature/GFX-01-02-renderer` `19aa559` | Accepted after CI found a hosted-WARP SEGFAULT. Codex read-only review returned REWORK (3 P0, 3 P1, 1 P2); two P0 confirmed by the lead and fixed by Codex, one accepted as residual risk R-S02-1. Lead found one more gap (unguarded `retired_` overwrite), fixed by Codex. Lead rerun PASS (CTest 96/96 ×2), CI run 46271499904 green. Merged into integration. |
 
 ## Next action
 
-Wait for the S02 handoff, review it, then launch S01 (Sonnet 5.5). Edit tracked docs with file tools only, because PowerShell `Get-Content`/`Set-Content` round-trips corrupt UTF-8.
+Launch S01 (UI-01, UI-02) through Codex (`gpt-6.2-sol`, medium, `workspace-write`, no commit rights) in worktree `feature/UI-01-02-clickgui` from the integration head. Lead reviews the diff, reruns verification, commits, pushes and checks CI on the exact SHA. Edit tracked docs with file tools only, because PowerShell `Get-Content`/`Set-Content` round-trips corrupt UTF-8.

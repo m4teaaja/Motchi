@@ -7,9 +7,10 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | Field | Value |
 | --- | --- |
 | Integration branch | `integration/autonomous-dev` (worktree `Motchi-worktrees/integration`) |
-| Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 merges |
-| Current session | S02 · GFX-01, GFX-02 (order per LD-06: S03 → S02 → S01 → S04) |
-| Active developer | Opus 5.5 (S02) |
+| Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 merges |
+| Current session | S01 · UI-01, UI-02 (order per LD-06: S03 → S02 → S01 → S04) |
+| Lead | Claude Sonnet 5.5 (owner instruction 2026-11-29) |
+| Active agent | none between sessions. Codex first (`gpt-6.2-sol`, medium), Astra models forbidden, Claude Sonnet 5.5 subagent only as fallback ([policy](ORCHESTRATOR_HANDOFF.md#operating-rules)) |
 | Active researcher | none |
 | Main branch | `ceef719`, unchanged; merging to `main` needs owner approval |
 
@@ -19,8 +20,8 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | --- | --- | --- | --- |
 | S00 | FND-01, FND-02 | ACCEPTED (P0 PARTIAL until consumer sign-off and owner merge) | `feature/FND-01-02-foundation` `d51fc38`; [handoff](../handoffs/S00.md) |
 | S03 | MOD-01, MOD-02 | ACCEPTED (real-game FPS profile BLOCKED, OD-01) | `feature/MOD-01-02-model-config` `75ee465`; [handoff](../handoffs/S03.md) |
-| S02 | GFX-01, GFX-02 | IN_PROGRESS | `feature/GFX-01-02-renderer` |
-| S01 | UI-01, UI-02 | NOT_RUN | after S02 (LD-06) |
+| S02 | GFX-01, GFX-02 | ACCEPTED (in-game, mixed-DPI, multi-monitor lanes NOT_RUN/BLOCKED) | `feature/GFX-01-02-renderer` `19aa559`; [handoff](../handoffs/S02.md) |
+| S01 | UI-01, UI-02 | NEXT (Codex) | `feature/UI-01-02-clickgui` |
 | S04 | HOST-01, HOST-02 | NOT_RUN | waits on S01–S03 |
 | S05 | REL-01, REL-02 | NOT_RUN | S00 done |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
@@ -40,8 +41,9 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | Canonical Stage 0 / G2, canonical G4 | BLOCKED / NO-GO (unchanged) |
 | Reference G3/G4 | BLOCKED (unchanged) |
 | Production distribution | NO-GO (unchanged) |
-| Failed acceptance criteria | none open. S03 CI run 46225395316 failed (clang/libstdc++ incomplete type in `json::Value`); fixed in `75ee465`, rerun green |
-| Open P0/P1/P2 findings | F-01 (service attempt charging, S07) open from planning; 02G `OverlayWindow` WM_CLOSE defect carried to S02 |
+| Failed acceptance criteria | none open. S03 CI run 46225395316 failed (clang/libstdc++ incomplete type in `json::Value`); fixed in `75ee465`, rerun green. S02 CI runs #9 and #10 (46245878421) failed (hosted WARP SEGFAULT and timing); fixed in `dd09403`/`52a81fe`, rerun 46271499904 green |
+| Open P0/P1/P2 findings | F-01 (service attempt charging, S07) open from planning. 02G `OverlayWindow` WM_CLOSE defect closed in S02 (tests `external-wm-close`, `main-window-selection`). S02 residual risk R-S02-1: a removed D3D12 device cannot confirm completion, so its objects are freed after a bounded grace (`removedDeviceRetireMs`); S10 stress-tests it and S13 re-decides for a game host |
+| S02 known limitations | Mixed DPI, real `WM_DPICHANGED`, monitor/adapter change, multi-monitor/hybrid GPU, compositor restart and OOM on the hardware lane NOT_RUN (S04/S10); `gpu-hw` lane is a local/self-hosted gate, excluded explicitly on hosted CI; retirement-overlap guard has no direct test (unreachable by design); `queue_signal.cpp` is an intentional link seam (BLD-02 allowlist) |
 | S00 known limitations | CMake graph check cannot see interface-library edges (include check covers them); only controller side of pipe protocol pinned (S06 adds provider side); STRICT toolchain-mismatch rejection NOT_RUN |
 | S03 known limitations | Config root ACL left to the host; worker destructor joins a stuck job (S04 must quarantine on stop timeout); model/config libraries built on the MSVC lane only; long/UNC roots NOT_RUN |
 | Contract errata queue | CE-01 … CE-04 in the [orchestrator handoff](ORCHESTRATOR_HANDOFF.md#contract-errata-queue-runtime-v10-wording-no-abi-change) |
@@ -56,11 +58,17 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S03 lead rerun, clean `out/`, `75ee465` | same commands plus `foundationcheck deps` and `paths` | PASS · CTest 22/22 ×2, selftest 26/26, deps/paths 454 inputs 0 violations |
 | S03 CI, `ec5cad2` | [run 46225395316](https://github.com/m4teaaja/Motchi/actions/runs/46225395316) | FAIL · `c-header-linux (clang)` compile error in `json.h` |
 | S03 CI, `75ee465` | [run 46225831200](https://github.com/m4teaaja/Motchi/actions/runs/46225831200) | PASS · 9/9 jobs, `ci-gate` green |
+| S02 CI, `0a8ccfc` (run #9) and `38f1b72` (run #10) | run #10: [46245878421](https://github.com/m4teaaja/Motchi/actions/runs/46245878421) | FAIL · run #10 hosted WARP: `warp.bounded-device-recovery` SEGFAULT, `warp.resize-while-gpu-busy` timing (61/63). Run #9 also failed; its log was not inspected (that head lacked the `gpu-hw` preset exclusion the developer had warned about, added in `38f1b72`) |
+| S02 independent review (Codex `gpt-6.2-sol`, read-only), `38f1b72..88911fd` | order and verdict in the S02 handoff | REWORK · 3 P0 (2 confirmed and fixed, 1 accepted residual risk), 3 P1, 1 P2 |
+| S02 lead rerun, clean `out/`, uncommitted tree = `19aa559` | Debug + Release incl. `gpu-hw` and `gpu-warp`, `go test`, `foundationcheck selftest|deps|paths` | PASS · CTest 96/96 ×2, selftest 26/26, deps/paths 529 inputs 0 violations |
+| S02 CI, `19aa559` | [run 46271499904](https://github.com/m4teaaja/Motchi/actions/runs/46271499904) | PASS · 9/9 jobs, `ci-gate` green, the two failing tests pass on the hosted runner (single run; flakiness to be tracked in S10/S11) |
 
 ## Recent commits
 
 | SHA | Branch | Summary |
 | --- | --- | --- |
+| `d15cf64` | integration/autonomous-dev | Merge S02 at `19aa559` |
+| `19aa559` | feature/GFX-01-02-renderer | S02 handoff (fix commits `dd09403` code, `52a81fe` tests) |
 | S03 merge | integration/autonomous-dev | Merge S03 at `75ee465` |
 | `75ee465` | feature/MOD-01-02-model-config | Lead fix: `json::Value` constructors after `Member` |
 | `ec5cad2` | feature/MOD-01-02-model-config | S03 head (6 commits from `17f2c50`) |
@@ -83,4 +91,4 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 
 ## Next action
 
-Review the S02 handoff, then launch S01 (Sonnet 5.5).
+Launch S01 (UI-01, UI-02) through Codex in its own worktree from the integration head, then review, verify, commit, push and check CI on the exact SHA.
