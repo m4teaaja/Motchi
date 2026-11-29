@@ -1,0 +1,24 @@
+# S02 overlay stop with a blocked GPU (warp)
+     0.000 ms  thread=render  thread-started         detail=0
+     9.255 ms  thread=render  device-created         detail=0
+     9.255 ms  thread=render  ready                  detail=0
+   138.428 ms  thread=host    stop-requested         detail=1
+   138.428 ms  thread=host    admission-closed       detail=0
+   138.444 ms  thread=render  render-loop-exited     detail=0
+   138.444 ms  thread=render  content-detached       detail=0
+   138.790 ms  thread=render  window-hidden          detail=0
+   138.790 ms  thread=render  gpu-idle-wait-begin    detail=0
+  2138.613 ms  thread=render  gpu-idle-wait-end      detail=1
+  2138.613 ms  thread=render  gpu-release-deferred   detail=1
+  5189.050 ms  thread=render  gpu-released           detail=1
+  5190.673 ms  thread=render  window-destroyed       detail=0
+  5190.789 ms  thread=render  thread-exit            detail=0
+  5194.403 ms  thread=host    joined                 detail=0
+wakeups=6 renders=2 presents=2 frameRequests=1 coalescedRequests=0 staleRequests=0
+surfaceGenerations=1 busySkips=0 gpuStallWarnings=0 surfaceCreates=1 surfaceResizes=0
+surfaceReleases=0 surfaceRecreations=0 deviceCreates=1 deviceLosses=0
+deviceRecoveryAttempts=0 deviceRecoveryFailures=0 outOfMemory=0 renderErrors=0
+providerErrors=0 providerPasses=0 staleEntriesSkipped=0 sinkDrops=0 hides=0
+closeRequestsIgnored=0 showsSuppressed=0 gpuBlockingWaits=0 gpuWaitTimeouts=0
+quarantineWaits=55 lastDrawCalls=1 lastInstances=18 state=6 disabled=0 adapterSoftware=1
+adapterDrivesTargetMonitor=0 surfaceCapacity=256x128
