@@ -77,6 +77,8 @@ enum class TraceKind : uint32_t {
     WindowDestroyed,
     ThreadExit,
     Joined,               // observed by pollStop on the dispatch thread
+    RemovedDeviceRetired,
+    RetiredGpuReleased,
 };
 const char* toString(TraceKind kind);
 
@@ -120,6 +122,7 @@ struct OverlayCounters {
     uint64_t gpuWaitTimeouts = 0;
     uint64_t quarantineWaits = 0;    // 50 ms rounds waited for stuck GPU work during stop
     uint64_t removedDeviceRetirements = 0;  // removed-device stacks kept for the grace period before release
+    uint64_t gpuRetirementOverlaps = 0;     // overlapping retirements that disabled the overlay
     uint32_t lastDrawCalls = 0;
     uint32_t lastInstances = 0;
     double lastGpuMs = 0;

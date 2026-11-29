@@ -5,11 +5,15 @@
 // Copyright (c) 2026 The Motchi authors. MIT License; see NOTICE-A.md in this library.
 #include "motchi/gfx/gpu_device.h"
 
+#include <algorithm>
 #include <cwchar>
 
 #include "motchi/core/log.h"
 
 namespace motchi::gfx {
+
+// Defined separately so the integration executable can link its own queue signal implementation.
+HRESULT signalQueue(ID3D12CommandQueue& queue, ID3D12Fence& fence, uint64_t value);
 
 const char* toString(WaitResult r) {
     switch (r) {
@@ -128,7 +132,6 @@ bool GpuDevice::create(bool debugLayer, HWND window, AdapterPolicy policy) {
         destroy();
         return false;
     }
-    nextFence_ = 1;
     stats_ = {};
     return true;
 }
@@ -146,38 +149,60 @@ void GpuDevice::destroy() {
     adapterName_.fill(L'\0');
     adapterSoftware_ = false;
     drivesMonitor_ = false;
+    nextFence_ = 1;
+    recoveryFence_ = 0;
+    signalFailed_ = false;
 }
 
 bool GpuDevice::signal(uint64_t& value) {
     if (!queue_ || !fence_) return false;
     const uint64_t v = nextFence_;
-    if (FAILED(queue_->Signal(fence_.Get(), v))) return false;
+    if (v == UINT64_MAX || FAILED(signalQueue(*queue_.Get(), *fence_.Get(), v))) {
+        signalFailed_ = true;
+        return false;
+    }
+    if (signalFailed_) recoveryFence_ = v;  // even older waits must prove this marker has drained
+    signalFailed_ = false;
     ++nextFence_;
     ++stats_.signals;
     value = v;
     return true;
 }
 
-bool GpuDevice::isComplete(uint64_t value) const { return fence_ && !lost() && fence_->GetCompletedValue() >= value; }
+WaitResult GpuDevice::checkFence(uint64_t value) const {
+    if (!fence_) return WaitResult::Failed;
+    const uint64_t completed = fence_->GetCompletedValue();
+    if (completed == UINT64_MAX) return WaitResult::DeviceRemoved;
+    if (signalFailed_) return WaitResult::Failed;
+    return completed >= std::max(value, recoveryFence_) ? WaitResult::Completed : WaitResult::Timeout;
+}
 
-uint64_t GpuDevice::completedValue() const { return fence_ ? fence_->GetCompletedValue() : 0; }
+bool GpuDevice::isComplete(uint64_t value) const { return checkFence(value) == WaitResult::Completed; }
+
+uint64_t GpuDevice::completedValue() const {
+    const uint64_t completed = fence_ ? fence_->GetCompletedValue() : 0;
+    return completed == UINT64_MAX || signalFailed_ || completed < recoveryFence_ ? 0 : completed;
+}
 
 WaitResult GpuDevice::waitFor(uint64_t value, DWORD timeoutMs, HANDLE cancel) {
     ++stats_.waits;
     if (!fence_ || !fenceEvent_) return WaitResult::Failed;
-    if (lost()) return WaitResult::DeviceRemoved;  // the fence reads UINT64_MAX: not a completion
-    if (fence_->GetCompletedValue() >= value) return WaitResult::Completed;
+    if (const WaitResult w = checkFence(value); w != WaitResult::Timeout) return w;
+    if (timeoutMs == 0 && !cancel) {
+        ++stats_.timeouts;
+        return WaitResult::Timeout;
+    }
     ++stats_.blockingWaits;
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    const uint64_t target = std::max(value, recoveryFence_);
     for (;;) {
-        if (FAILED(fence_->SetEventOnCompletion(value, fenceEvent_.get())))
+        if (FAILED(fence_->SetEventOnCompletion(target, fenceEvent_.get())))
             return lost() ? WaitResult::DeviceRemoved : WaitResult::Failed;
         const ULONGLONG now = GetTickCount64();
         const DWORD left = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
         HANDLE handles[2] = {fenceEvent_.get(), cancel};
         const DWORD w = WaitForMultipleObjects(cancel ? 2 : 1, handles, FALSE, left);
-        if (lost()) return WaitResult::DeviceRemoved;
-        if (fence_->GetCompletedValue() >= value) return WaitResult::Completed;
+        if (const WaitResult result = checkFence(value); result != WaitResult::Timeout) return result;
         if (w == WAIT_OBJECT_0) continue;  // stale signal from an earlier registration: wait again
         if (w == WAIT_OBJECT_0 + 1) {
             ++stats_.cancellations;
@@ -194,12 +219,14 @@ WaitResult GpuDevice::waitFor(uint64_t value, DWORD timeoutMs, HANDLE cancel) {
 WaitResult GpuDevice::waitIdle(DWORD timeoutMs, HANDLE cancel) {
     if (!fence_) return WaitResult::Completed;  // nothing was ever submitted
     if (lost()) return WaitResult::DeviceRemoved;
-    uint64_t v = 0;
-    if (!signal(v)) return lost() ? WaitResult::DeviceRemoved : WaitResult::Failed;
-    return waitFor(v, timeoutMs, cancel);
+    uint64_t value = 0;
+    if (!signal(value)) return lost() ? WaitResult::DeviceRemoved : WaitResult::Failed;
+    return waitFor(value, timeoutMs, cancel);
 }
 
-bool GpuDevice::lost() const { return device_ && device_->GetDeviceRemovedReason() != S_OK; }
+bool GpuDevice::lost() const {
+    return (fence_ && fence_->GetCompletedValue() == UINT64_MAX) || removedReason() != S_OK;
+}
 
 HRESULT GpuDevice::removedReason() const { return device_ ? device_->GetDeviceRemovedReason() : S_OK; }
 

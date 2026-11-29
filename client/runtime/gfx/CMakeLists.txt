@@ -12,6 +12,7 @@ motchi_add_shipping_library(motchi_runtime_gfx STATIC
         src/composition_surface.cpp
         src/draw_list.cpp
         src/gpu_device.cpp
+        src/queue_signal.cpp
         src/renderer.cpp
         src/text_system.cpp
         "${MOTCHI_GFX_UI_VS}"

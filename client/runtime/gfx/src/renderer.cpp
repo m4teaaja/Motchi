@@ -425,6 +425,8 @@ Renderer::Status Renderer::endFrame(GpuDevice& gpu, CompositionSurface& surface,
     // The submitted work references this frame's allocator, instance buffer and staging memory:
     // record the fence that guards them before anything else can fail.
     uint64_t fence = 0;
+    // A rejected signal leaves the submitted frame untracked. Take the stack out of service;
+    // GpuDevice requires a new idle marker before it can report completion.
     if (!gpu.signal(fence)) return Status::DeviceLost;
     f.fence = fence;
     f.timestampsPending = queryHeap_ != nullptr;

@@ -21,8 +21,7 @@ class Log;
 
 namespace motchi::gfx {
 
-// Outcome of waiting for GPU work. Only `Completed` (and `DeviceRemoved`, where the runtime has
-// stopped all GPU work) allow the caller to reuse or release the resources the work referenced.
+// Only Completed proves GPU work finished. DeviceRemoved requires the caller's retirement policy.
 enum class WaitResult { Completed, Timeout, Cancelled, DeviceRemoved, Failed };
 const char* toString(WaitResult r);
 
@@ -69,7 +68,8 @@ public:
     [[nodiscard]] bool adapterDrivesWindowMonitor() const { return drivesMonitor_; }
     [[nodiscard]] const GpuDeviceStats& stats() const { return stats_; }
 
-    // Enqueues a fence signal; false if the queue rejected it (device removed).
+    // Enqueues a fence signal. A rejection invalidates completion checks until a later signal
+    // covers the queue, or the device is removed.
     [[nodiscard]] bool signal(uint64_t& value);
     // Waits until the fence reaches `value`, at most `timeoutMs`; `cancel` (optional, manual-reset
     // event) aborts the wait. Never reports Completed unless the GPU really finished.
@@ -77,6 +77,7 @@ public:
     [[nodiscard]] WaitResult waitIdle(DWORD timeoutMs, HANDLE cancel = nullptr);
     [[nodiscard]] bool isComplete(uint64_t value) const;
     [[nodiscard]] uint64_t lastSubmitted() const { return nextFence_ - 1; }
+    // Zero when completion is unavailable (including device removal).
     [[nodiscard]] uint64_t completedValue() const;
 
     // True once the device was removed/reset (driver update, TDR, RemoveDevice()).
@@ -94,6 +95,7 @@ public:
     [[nodiscard]] HANDLE budgetEvent() const { return budgetCookie_ ? budgetEvent_.get() : nullptr; }
 
 private:
+    [[nodiscard]] WaitResult checkFence(uint64_t value) const;
     ComPtr<IDXGIFactory4> factory_;
     ComPtr<IDXGIAdapter3> adapter_;
     ComPtr<ID3D12Device> device_;
@@ -104,6 +106,8 @@ private:
     UniqueHandle budgetEvent_;
     DWORD budgetCookie_ = 0;
     uint64_t nextFence_ = 1;
+    uint64_t recoveryFence_ = 0;
+    bool signalFailed_ = false;
     log::Log* log_ = nullptr;
     std::array<wchar_t, 128> adapterName_{};
     bool adapterSoftware_ = false;

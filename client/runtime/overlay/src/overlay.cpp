@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cmath>
 #include <new>
 
@@ -48,6 +49,18 @@ struct GpuStack {
     gfx::GpuDevice device;
     gfx::CompositionSurface surface;
     gfx::Renderer renderer;
+
+    // Once this stack leaves service, reuse the retirement fence across waits. A failed signal
+    // leaves it unset: an earlier frame fence cannot cover an unfenced submission.
+    WaitResult waitForRetirement(DWORD timeoutMs) {
+        if (retirementFence == 0) {
+            if (device.lost()) return WaitResult::DeviceRemoved;
+            if (!device.signal(retirementFence)) return device.lost() ? WaitResult::DeviceRemoved : WaitResult::Failed;
+        }
+        return device.waitFor(retirementFence, timeoutMs);
+    }
+
+    uint64_t retirementFence = 0;
 };
 
 }  // namespace
@@ -73,6 +86,8 @@ const char* toString(TraceKind kind) {
         case TraceKind::WindowDestroyed: return "window-destroyed";
         case TraceKind::ThreadExit: return "thread-exit";
         case TraceKind::Joined: return "joined";
+        case TraceKind::RemovedDeviceRetired: return "removed-device-retired";
+        case TraceKind::RetiredGpuReleased: return "retired-gpu-released";
     }
     return "?";
 }
@@ -169,6 +184,8 @@ private:
     bool createGpu();
     bool releaseGpu(DWORD timeoutMs);
     void tryRetire();
+    void startRemovedGrace();
+    void releaseRetired();
     [[nodiscard]] double retireDeadline() const;
     void loseDevice(double now, const char* reason);
     void retryGpu(double now);
@@ -177,7 +194,7 @@ private:
     void releaseSurface(double now, const char* reason);
     void onBudget(double now);
     void armTimer(double at);
-    WaitResult waitPumping(gfx::GpuDevice& device, uint64_t value, DWORD timeoutMs);
+    WaitResult waitRetirementPumping(GpuStack& stack, DWORD timeoutMs);
     void warn(motchi_rt_status code, const char* what, HRESULT hr = S_OK);
 
     Overlay::Core& core_;
@@ -186,6 +203,7 @@ private:
     std::unique_ptr<GpuStack> gpu_;
     std::unique_ptr<GpuStack> retired_;  // left service without confirmed completion; freed once complete
     bool retiredRemoved_ = false;        // retired_ belongs to a removed device: freed after the grace period
+    bool retirementOverlap_ = false;    // retain both stacks until ordered teardown
     double retiredAt_ = 0;
     FrameScheduler scheduler_;
     RecoveryPolicy policy_;
@@ -215,7 +233,7 @@ motchi_rt_status Render::initialize() {
         return IsWindow(core_.options.target) ? MOTCHI_RT_E_INTERNAL : MOTCHI_RT_E_SURFACE_MISMATCH;
     core_.hwnd.store(window_.hwnd());
     if (core_.stopRequested.load()) return MOTCHI_RT_E_STOPPING;
-    if (!createGpu()) return MOTCHI_RT_E_DEVICE_UNAVAILABLE;
+    if (!createGpu()) return core_.stopRequested.load() ? MOTCHI_RT_E_STOPPING : MOTCHI_RT_E_DEVICE_UNAVAILABLE;
     gpuReady_ = true;
     if (core_.stopRequested.load()) return MOTCHI_RT_E_STOPPING;
     try {
@@ -280,7 +298,7 @@ void Render::loop() {
 
 void Render::tick() {
     const double now = Clock::seconds();
-    if (retired_) tryRetire();
+    if (retired_ && !retirementOverlap_) tryRetire();
     if (core_.surfaceDirty.exchange(false, std::memory_order_acq_rel)) applySurface(now);
     if (core_.frameRequested.exchange(false, std::memory_order_acq_rel)) scheduler_.request();
     scheduler_.setInterval(core_.frameInterval.load());
@@ -306,7 +324,7 @@ void Render::tick() {
         if (now >= at) releaseSurface(now, "inactive");
         else consider(at);
     }
-    if (retired_) consider(retiredRemoved_ ? retireDeadline() : now + 0.05);
+    if (retired_ && !retirementOverlap_) consider(retiredRemoved_ ? retireDeadline() : now + 0.05);
     if (disabled_) {
         scheduler_.reset();
         window_.setTracking(false);
@@ -586,6 +604,10 @@ void Render::onRenderStatus(Status status, double now) {
 }
 
 bool Render::createGpu() {
+    // Initialization starts empty, and retryGpu releases the previous retired stack before creating a replacement.
+    assert(!gpu_ && !retired_);
+    if (gpu_ || retired_) return false;
+    if (core_.stopRequested.load(std::memory_order_acquire)) return false;
     std::unique_ptr<GpuStack> g(new (std::nothrow) GpuStack());
     if (!g) return false;
     g->device.setLog(&core_.log);
@@ -596,6 +618,7 @@ bool Render::createGpu() {
         core_.log.error(MOTCHI_RT_STAGE_INITIALIZE, MOTCHI_RT_E_DEVICE_UNAVAILABLE, "GPU initialisation failed");
         return false;  // nothing was submitted: destroying `g` here is safe
     }
+    if (core_.stopRequested.load(std::memory_order_acquire)) return false;  // unpublished, no GPU work
     gpu_ = std::move(g);
     const bool sw = gpu_->device.adapterIsSoftware(), drives = gpu_->device.adapterDrivesWindowMonitor();
     core_.bump([sw, drives](OverlayCounters& c) {
@@ -614,34 +637,40 @@ bool Render::releaseGpu(DWORD timeoutMs) {
     if (!gpu_) return true;
     gpu_->device.watchBudget(false);
     if (core_.options.gpuObserver) core_.options.gpuObserver->deviceReleasing();
-    const WaitResult w = gpu_->device.lost() ? WaitResult::DeviceRemoved : gpu_->device.waitIdle(timeoutMs);
+    const WaitResult w = gpu_->waitForRetirement(timeoutMs);
     if (w == WaitResult::Completed) {
         gpu_.reset();
         return true;
     }
-    if (w == WaitResult::DeviceRemoved) {
-        // A removed device's fence reads UINT64_MAX at once, but work submitted before the removal can still be
-        // executing or being torn down (observed with WARP: freeing the objects then is a use-after-free inside
-        // the driver's worker threads). Retire the objects for a bounded grace period instead of freeing them now.
-        core_.bump([](OverlayCounters& c) { ++c.removedDeviceRetirements; });
-        if (!retired_) {
-            retired_ = std::move(gpu_);
-            retiredRemoved_ = true;
-            retiredAt_ = Clock::seconds();
-            return false;
-        }
-    } else {
+    if (retired_) {
+        // Preserve both owners. Teardown separately confirms retirement for each stack.
+        retirementOverlap_ = true;
+        core_.bump([](OverlayCounters& c) { ++c.gpuRetirementOverlaps; });
+        warn(MOTCHI_RT_E_INTERNAL, "GPU retirement overlap; both stacks retained for teardown");
+        disable(Clock::seconds(), "GPU retirement overlap", MOTCHI_RT_E_INTERNAL);
+        return false;
+    }
+    retired_ = std::move(gpu_);
+    if (w == WaitResult::DeviceRemoved)
+        startRemovedGrace();
+    else
         warn(MOTCHI_RT_E_DEADLINE_EXCEEDED, "GPU did not finish; its objects are kept alive until it does");
-    }
-    if (!retired_) {
-        retired_ = std::move(gpu_);
-        retiredRemoved_ = false;
-    } else {
-        // Two stacks in flight at once: keep both alive (never free unconfirmed work) and stop recovering.
-        (void)gpu_.release();
-        disabled_ = true;
-    }
     return false;
+}
+
+void Render::startRemovedGrace() {
+    // The removal sentinel can arrive while the driver still uses the submitted resources.
+    core_.trace(TraceKind::RemovedDeviceRetired);
+    retiredAt_ = Clock::seconds();
+    retiredRemoved_ = true;
+    core_.bump([](OverlayCounters& c) { ++c.removedDeviceRetirements; });
+}
+
+void Render::releaseRetired() {
+    if (!retired_) return;
+    retired_.reset();
+    retiredRemoved_ = false;
+    core_.trace(TraceKind::RetiredGpuReleased);
 }
 
 double Render::retireDeadline() const {
@@ -650,18 +679,13 @@ double Render::retireDeadline() const {
 
 void Render::tryRetire() {
     if (!retired_) return;
-    gfx::GpuDevice& d = retired_->device;
     if (retiredRemoved_) {
-        if (Clock::seconds() >= retireDeadline()) retired_.reset();
+        if (Clock::seconds() >= retireDeadline()) releaseRetired();
         return;
     }
-    if (d.lost()) {
-        // Work that timed out and then saw its device removed: the same grace applies from now.
-        retiredRemoved_ = true;
-        retiredAt_ = Clock::seconds();
-        return;
-    }
-    if (d.isComplete(d.lastSubmitted())) retired_.reset();
+    const WaitResult w = retired_->waitForRetirement(0);
+    if (w == WaitResult::DeviceRemoved) startRemovedGrace();
+    else if (w == WaitResult::Completed) releaseRetired();
 }
 
 void Render::loseDevice(double now, const char* reason) {
@@ -678,6 +702,7 @@ void Render::loseDevice(double now, const char* reason) {
     hiddenAt_ = 0;
     releaseGpu(core_.options.teardownWaitMs);
     gpuReady_ = false;
+    if (disabled_) return;
     const RecoveryPolicy::Decision d = policy_.onDeviceLost(now);
     if (d.action == RecoveryPolicy::Action::Disable) {
         disable(now, "GPU device lost repeatedly; recovery budget exhausted", MOTCHI_RT_E_DEVICE_UNAVAILABLE);
@@ -692,6 +717,7 @@ void Render::loseDevice(double now, const char* reason) {
 }
 
 void Render::retryGpu(double now) {
+    if (core_.stopRequested.load(std::memory_order_acquire)) return;
     if (retired_) {
         tryRetire();
         if (retired_) {  // still retiring: recreate once it is released (not counted as an attempt)
@@ -709,6 +735,7 @@ void Render::retryGpu(double now) {
         scheduler_.request();
         return;
     }
+    if (core_.stopRequested.load(std::memory_order_acquire)) return;
     core_.bump([](OverlayCounters& c) { ++c.deviceRecoveryFailures; });
     const RecoveryPolicy::Decision d = policy_.onRecreateFailed(now);
     if (d.action == RecoveryPolicy::Action::Disable) {
@@ -720,7 +747,7 @@ void Render::retryGpu(double now) {
 }
 
 void Render::disable(double /*now*/, const char* reason, motchi_rt_status code) {
-    if (disabled_ && !gpu_) return;
+    if (disabled_ && (!gpu_ || retirementOverlap_)) return;
     const bool first = !disabled_;
     disabled_ = true;
     if (first) {
@@ -732,7 +759,7 @@ void Render::disable(double /*now*/, const char* reason, motchi_rt_status code) 
     scheduler_.reset();
     hiddenAt_ = 0;
     gpuRetryAt_ = 0;
-    releaseGpu(core_.options.teardownWaitMs);
+    if (!retirementOverlap_) releaseGpu(core_.options.teardownWaitMs);
     gpuReady_ = false;
     uint32_t s = core_.state.load();
     while ((s == MOTCHI_RT_STATE_READY || s == MOTCHI_RT_STATE_INITIALIZING) &&
@@ -757,8 +784,10 @@ void Render::releaseSurface(double now, const char* reason) {
     hiddenAt_ = 0;
     if (!gpu_ || !gpu_->surface.valid()) return;
     switch (gpu_->device.waitIdle(kIdleWaitMs, core_.stopEvent.get())) {
-        case WaitResult::Completed:
-        case WaitResult::DeviceRemoved: break;
+        case WaitResult::Completed: break;
+        case WaitResult::DeviceRemoved:
+            loseDevice(now, "device removed while releasing the swap chain");
+            return;
         default:
             hiddenAt_ = now - core_.options.surfaceRetainSeconds + 1.0;  // still in use: try again in a second
             return;
@@ -793,12 +822,17 @@ void Render::armTimer(double at) {
     SetWaitableTimer(core_.timer.get(), &due, 0, nullptr, nullptr, FALSE);
 }
 
-WaitResult Render::waitPumping(gfx::GpuDevice& device, uint64_t value, DWORD timeoutMs) {
+WaitResult Render::waitRetirementPumping(GpuStack& stack, DWORD timeoutMs) {
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
         const ULONGLONG now = GetTickCount64();
         const DWORD left = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
-        const WaitResult w = device.waitFor(value, std::min(left, kPumpSliceMs));
+        const WaitResult w = stack.waitForRetirement(std::min(left, kPumpSliceMs));
+        if (w == WaitResult::Failed) {
+            // A rejected signal or a fence-wait error gives no proof about in-flight work.
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, std::min(left, kPumpSliceMs), QS_ALLINPUT);
+            pumpMessages();
+        }
         if (w != WaitResult::Timeout) return w;
         pumpMessages();  // a host thread sending to the owned window must never wait on a stuck GPU
         if (left <= kPumpSliceMs && timeoutMs != INFINITE) return WaitResult::Timeout;
@@ -827,19 +861,13 @@ void Render::teardown() {
     WaitResult w = WaitResult::Completed;
     if (gpu_) {
         gpu_->device.watchBudget(false);
-        if (core_.options.gpuObserver) core_.options.gpuObserver->deviceReleasing();
-        if (gpu_->device.lost()) {
-            w = WaitResult::DeviceRemoved;
-        } else {
-            uint64_t v = 0;
-            if (!gpu_->device.signal(v)) v = gpu_->device.lastSubmitted();
-            w = waitPumping(gpu_->device, v, core_.options.teardownWaitMs);
-        }
+        if (!retirementOverlap_ && core_.options.gpuObserver) core_.options.gpuObserver->deviceReleasing();
+        w = waitRetirementPumping(*gpu_, core_.options.teardownWaitMs);
     }
     WaitResult wr = WaitResult::Completed;
     if (retired_) {
-        gfx::GpuDevice& d = retired_->device;
-        wr = d.lost() ? WaitResult::DeviceRemoved : waitPumping(d, d.lastSubmitted(), core_.options.teardownWaitMs);
+        wr = retiredRemoved_ ? WaitResult::DeviceRemoved
+                             : waitRetirementPumping(*retired_, core_.options.teardownWaitMs);
     }
     const WaitResult reported = !released(w) ? w : wr;
     core_.trace(TraceKind::GpuIdleWaitEnd, static_cast<int32_t>(reported));
@@ -850,15 +878,11 @@ void Render::teardown() {
         // Never free in-use GPU resources: wait for completion or device removal, in bounded slices.
         while (!released(w)) {
             core_.bump([](OverlayCounters& c) { ++c.quarantineWaits; });
-            w = gpu_->device.lost() ? WaitResult::DeviceRemoved
-                                    : waitPumping(gpu_->device, gpu_->device.lastSubmitted(), kPumpSliceMs);
-            if (w == WaitResult::Failed && gpu_->device.isComplete(gpu_->device.lastSubmitted())) w = WaitResult::Completed;
+            w = waitRetirementPumping(*gpu_, kPumpSliceMs);
         }
         while (!released(wr)) {
             core_.bump([](OverlayCounters& c) { ++c.quarantineWaits; });
-            gfx::GpuDevice& d = retired_->device;
-            wr = d.lost() ? WaitResult::DeviceRemoved : waitPumping(d, d.lastSubmitted(), kPumpSliceMs);
-            if (wr == WaitResult::Failed && d.isComplete(d.lastSubmitted())) wr = WaitResult::Completed;
+            wr = waitRetirementPumping(*retired_, kPumpSliceMs);
         }
     }
     // Removed devices are freed only after the retirement grace (bounded by removedDeviceRetireMs), as in
@@ -866,8 +890,10 @@ void Render::teardown() {
     double graceUntil = 0;
     const double grace = static_cast<double>(core_.options.removedDeviceRetireMs) / 1000.0;
     if (gpu_ && w == WaitResult::DeviceRemoved) graceUntil = Clock::seconds() + grace;
-    if (retired_ && (retiredRemoved_ || wr == WaitResult::DeviceRemoved))
-        graceUntil = std::max(graceUntil, retiredRemoved_ ? retireDeadline() : Clock::seconds() + grace);
+    if (retired_ && wr == WaitResult::DeviceRemoved) {
+        if (!retiredRemoved_) startRemovedGrace();
+        graceUntil = std::max(graceUntil, retireDeadline());
+    }
     for (double t = Clock::seconds(); t < graceUntil; t = Clock::seconds()) {
         const DWORD ms = static_cast<DWORD>(std::min(50.0, (graceUntil - t) * 1000.0)) + 1;
         MsgWaitForMultipleObjects(0, nullptr, FALSE, ms, QS_ALLINPUT);
@@ -875,7 +901,7 @@ void Render::teardown() {
     }
     const bool hadGpu = gpu_ || retired_;
     gpu_.reset();  // renderer, swap chain + composition target, device: released on the owning thread
-    retired_.reset();
+    releaseRetired();
     gpuReady_ = false;
     core_.trace(TraceKind::GpuReleased, hadGpu ? 1 : 0);
     {
