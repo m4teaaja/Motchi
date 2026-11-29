@@ -3,7 +3,9 @@
 // Copyright (c) 2026 The Motchi authors. MIT License.
 #include "motchi/config/schema.h"
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 #include "motchi/model/ids.h"
 
@@ -15,13 +17,21 @@ bool isDeviceNameUpper(std::string_view up) {
     return up.size() == 4 && (up.substr(0, 3) == "COM" || up.substr(0, 3) == "LPT") && up[3] >= '1' && up[3] <= '9';
 }
 
+// Members in key order, so equal data always serialises to equal bytes (import de-duplication).
+std::vector<const json::Member*> sortedMembers(const json::Value& object) {
+    std::vector<const json::Member*> out;
+    for (const auto& m : object.members()) out.push_back(&m);
+    std::sort(out.begin(), out.end(), [](const json::Member* a, const json::Member* b) { return a->key < b->key; });
+    return out;
+}
+
 json::Value sanitizeTree(const json::Value& v, int depth) {
     if (depth > 16) return json::Value{};
     if (v.isObject()) {
         json::Value out = json::Value::object();
-        for (const auto& m : v.members()) {
-            if (app::isReservedId(m.key)) continue;  // credential-like member names never travel through config
-            out.set(m.key, sanitizeTree(m.value, depth + 1));
+        for (const json::Member* m : sortedMembers(v)) {
+            if (app::isReservedId(m->key)) continue;  // credential-like member names never travel through config
+            out.set(m->key, sanitizeTree(m->value, depth + 1));
         }
         return out;
     }
@@ -82,25 +92,25 @@ json::Value sanitizeModules(const json::Value& modules, size_t* dropped) {
     size_t drop = 0;
     json::Value out = json::Value::object();
     size_t kept = 0;
-    for (const auto& m : modules.members()) {
-        if (!app::isValidId(m.key) || !m.value.isObject() || kept >= kMaxImportModules) {
+    for (const json::Member* m : sortedMembers(modules)) {
+        if (!app::isValidId(m->key) || !m->value.isObject() || kept >= kMaxImportModules) {
             ++drop;
             continue;
         }
         json::Value rec = json::Value::object();
-        if (const json::Value* e = m.value.find("enabled"); e && e->isBool()) rec.set("enabled", e->asBool());
-        if (const json::Value* s = m.value.find("settings"); s && s->isObject()) {
+        if (const json::Value* e = m->value.find("enabled"); e && e->isBool()) rec.set("enabled", e->asBool());
+        if (const json::Value* s = m->value.find("settings"); s && s->isObject()) {
             json::Value settings = json::Value::object();
-            for (const auto& sm : s->members()) {
-                if (!app::isValidId(sm.key)) {
+            for (const json::Member* sm : sortedMembers(*s)) {
+                if (!app::isValidId(sm->key)) {
                     ++drop;
                     continue;
                 }
-                settings.set(sm.key, sanitizeTree(sm.value, 0));
+                settings.set(sm->key, sanitizeTree(sm->value, 0));
             }
             rec.set("settings", std::move(settings));
         }
-        out.set(m.key, std::move(rec));
+        out.set(m->key, std::move(rec));
         ++kept;
     }
     if (dropped) *dropped = drop;

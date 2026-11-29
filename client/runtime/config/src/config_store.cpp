@@ -84,6 +84,7 @@ struct ConfigStore::Impl {
     std::atomic<StoreStatus> status{StoreStatus::Ok};
     std::atomic<int> futureVersion{0};
     std::atomic<bool> futureFromBackup{false};
+    std::atomic<bool> migrated{false};  // the future-schema file on disk was copied aside and may be replaced
 
     std::mutex ioMutex;  // every disk mutation: worker jobs, writeNow(), import, migrate
     uint64_t lastWrittenSeq = 0;  // guarded by ioMutex
@@ -159,6 +160,7 @@ struct ConfigStore::Impl {
     void setFuture(int version, bool fromBackup) {
         futureVersion.store(version, std::memory_order_release);
         futureFromBackup.store(fromBackup, std::memory_order_release);
+        if (version > 0) migrated.store(false, std::memory_order_release);
     }
 
     LoadedConfig read() {
@@ -219,12 +221,16 @@ struct ConfigStore::Impl {
         if (rs.ok()) {
             const config::ParsedFile pf = config::parseVersioned(current);
             if (pf.status == config::FileStatus::Ok) {
-                if (pf.version > kSchemaVersion) {  // replaced by a newer build behind our back: protect it
-                    setFuture(pf.version, false);
-                    status = StoreStatus::FutureSchema;
-                    return false;
+                if (pf.version > kSchemaVersion) {
+                    if (!migrated.load(std::memory_order_acquire)) {  // a newer build wrote it behind our back: protect it
+                        setFuture(pf.version, false);
+                        status = StoreStatus::FutureSchema;
+                        return false;
+                    }
+                    // Migrated: an exact copy exists, so the future file is replaced and not rotated into the backup.
+                } else {
+                    backupArg = &bak;
                 }
-                backupArg = &bak;
             } else {
                 (void)fs->rename(target, root.configBroken(), true);  // an invalid file never replaces the good backup
             }
@@ -235,6 +241,7 @@ struct ConfigStore::Impl {
         }
         const IoStatus w = config::writeFileAtomic(*fs, target, data, backupArg, wopts);
         status = w.ok() ? StoreStatus::Ok : StoreStatus::IoError;
+        if (w.ok()) migrated.store(false, std::memory_order_release);
         return w.ok();
     }
 
@@ -374,6 +381,7 @@ struct ConfigStore::Impl {
             }
             futureVersion.store(0, std::memory_order_release);
             futureFromBackup.store(false, std::memory_order_release);
+            migrated.store(true, std::memory_order_release);
             status = StoreStatus::Ok;
             return true;
         }
