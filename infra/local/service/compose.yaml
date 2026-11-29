@@ -1,0 +1,26 @@
+services:
+  postgres:
+    image: ${MOTCHI_LOCAL_POSTGRES_IMAGE:?set a digest-pinned PostgreSQL image}
+    environment:
+      POSTGRES_DB: motchi_service
+      POSTGRES_USER: motchi_service
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    ports:
+      - "127.0.0.1:${MOTCHI_LOCAL_DB_PORT:-55432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U motchi_service -d motchi_service"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    restart: "no"
+    volumes:
+      - motchi_service_db:/var/lib/postgresql/data
+
+secrets:
+  db_password:
+    file: ${MOTCHI_LOCAL_DB_PASSWORD_FILE:?set a disposable password file outside the repository}
+
+volumes:
+  motchi_service_db:

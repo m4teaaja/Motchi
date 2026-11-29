@@ -1,0 +1,178 @@
+package service
+
+import (
+	"sync"
+	"time"
+)
+
+type Clock interface{ Now() time.Time }
+type wallClock struct{}
+
+func (wallClock) Now() time.Time { return time.Now() }
+
+type AdmissionConfig struct {
+	Window                                              time.Duration
+	PerAlias, PerAccount, PerSource, Shared, MaxBuckets int
+}
+type bucket struct {
+	start      time.Time
+	count      int
+	generation uint64
+}
+type Admission struct {
+	mu                         sync.Mutex
+	cfg                        AdmissionConfig
+	clock                      Clock
+	aliases, accounts, sources map[string]bucket
+	shared                     bucket
+	generation                 uint64
+}
+
+func NewAdmission(cfg AdmissionConfig, clock Clock) *Admission {
+	if cfg.Window <= 0 {
+		cfg.Window = time.Minute
+	}
+	if cfg.PerAlias <= 0 {
+		cfg.PerAlias = 5
+	}
+	if cfg.PerAccount <= 0 {
+		cfg.PerAccount = 8
+	}
+	if cfg.PerSource <= 0 {
+		cfg.PerSource = 20
+	}
+	if cfg.Shared <= 0 {
+		cfg.Shared = 100
+	}
+	if cfg.MaxBuckets <= 0 {
+		cfg.MaxBuckets = 4096
+	}
+	if clock == nil {
+		clock = wallClock{}
+	}
+	return &Admission{cfg: cfg, clock: clock, aliases: map[string]bucket{}, accounts: map[string]bucket{}, sources: map[string]bucket{}}
+}
+
+type reservationState uint8
+
+const (
+	reserved reservationState = iota
+	started
+	refunded
+)
+
+type Reservation struct {
+	a                      *Admission
+	alias, account, source string
+	aliasGen, accountGen, sourceGen, sharedGen uint64
+	state reservationState
+}
+
+func (a *Admission) Reserve(alias, account, source string) (*Reservation, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.clock.Now()
+	if alias == "" || account == "" || source == "" {
+		return nil, false
+	}
+	ab := a.current(a.aliases[alias], now)
+	cb := a.current(a.accounts[account], now)
+	sb := a.current(a.sources[source], now)
+	sh := a.current(a.shared, now)
+	// Validate every dimension before changing any counter: rejected traffic cannot
+	// consume shared credits (F-01) or another identity's capacity.
+	if ab.count >= a.cfg.PerAlias || cb.count >= a.cfg.PerAccount || sb.count >= a.cfg.PerSource || sh.count >= a.cfg.Shared {
+		return nil, false
+	}
+	if a.bucketsFull(alias, account, source) {
+		for _, buckets := range []map[string]bucket{a.aliases, a.accounts, a.sources} {
+			for key, b := range buckets {
+				if a.expired(b, now) {
+					delete(buckets, key)
+				}
+			}
+		}
+		if a.bucketsFull(alias, account, source) {
+			return nil, false
+		}
+	}
+	for _, b := range []*bucket{&ab, &cb, &sb, &sh} {
+		if b.generation == 0 {
+			a.generation++
+			b.generation = a.generation
+		}
+		b.count++
+	}
+	a.aliases[alias] = ab
+	a.accounts[account] = cb
+	a.sources[source] = sb
+	a.shared = sh
+	return &Reservation{a: a, alias: alias, account: account, source: source,
+		aliasGen: ab.generation, accountGen: cb.generation, sourceGen: sb.generation, sharedGen: sh.generation}, true
+}
+func (a *Admission) bucketsFull(alias, account, source string) bool {
+	newKeys := 0
+	if _, ok := a.aliases[alias]; !ok {
+		newKeys++
+	}
+	if _, ok := a.accounts[account]; !ok {
+		newKeys++
+	}
+	if _, ok := a.sources[source]; !ok {
+		newKeys++
+	}
+	return len(a.aliases)+len(a.accounts)+len(a.sources)+newKeys > a.cfg.MaxBuckets
+}
+func (a *Admission) current(b bucket, now time.Time) bucket {
+	if b.generation == 0 || a.expired(b, now) {
+		return bucket{start: now}
+	}
+	return b
+}
+func (a *Admission) expired(b bucket, now time.Time) bool {
+	return now.Sub(b.start) >= a.cfg.Window || now.Before(b.start)
+}
+func (r *Reservation) Start() bool {
+	if r == nil {
+		return false
+	}
+	r.a.mu.Lock()
+	defer r.a.mu.Unlock()
+	if r.state != reserved {
+		return false
+	}
+	r.state = started
+	return true
+}
+func (r *Reservation) RefundUnstarted() bool {
+	if r == nil {
+		return false
+	}
+	a := r.a
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.state != reserved {
+		return false
+	}
+	r.state = refunded
+	refund(a.aliases, r.alias, r.aliasGen)
+	refund(a.accounts, r.account, r.accountGen)
+	refund(a.sources, r.source, r.sourceGen)
+	if a.shared.generation == r.sharedGen {
+		a.shared.count--
+	}
+	return true
+}
+
+func refund(buckets map[string]bucket, key string, generation uint64) {
+	b := buckets[key]
+	if b.generation != generation {
+		return
+	}
+	b.count--
+	if b.count == 0 {
+		delete(buckets, key)
+	} else {
+		buckets[key] = b
+	}
+}
