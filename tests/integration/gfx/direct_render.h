@@ -140,6 +140,9 @@ struct DirectStack {
     bool release() {
         const gfx::WaitResult w = device.lost() ? gfx::WaitResult::DeviceRemoved : device.waitIdle(5000);
         if (w != gfx::WaitResult::Completed && w != gfx::WaitResult::DeviceRemoved) return false;
+        // Same rule as the overlay (OverlayOptions::removedDeviceRetireMs): a removed device's completed fence does
+        // not prove its earlier work stopped, so its objects are kept for the grace period first.
+        if (w == gfx::WaitResult::DeviceRemoved) Sleep(1000);
         renderer.destroy();
         surface.destroy();
         device.destroy();

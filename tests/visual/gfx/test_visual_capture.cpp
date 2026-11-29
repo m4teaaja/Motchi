@@ -150,5 +150,6 @@ TEST_CASE("fixed-geometry-capture") {
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     parseArgs(argc, argv);
+    installCrashReporterForArgs();
     return runAll(argc, argv);
 }

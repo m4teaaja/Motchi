@@ -26,6 +26,8 @@ using overlay::TraceKind;
 
 namespace {
 
+std::string countersText(const OverlayCounters& k);
+
 struct Fixture {
     explicit Fixture(int w = 960, int h = 540) : host(w, h) {}
     HostWindow host;
@@ -47,6 +49,8 @@ struct Fixture {
         options.diagnostic = &DiagnosticCapture::fn;
         options.diagnosticContext = &diag;
         options.gpuObserver = &gpu;
+        // Diagnosis aid: MOTCHI_TEST_D3D12_DEBUG=1 enables the D3D12 debug layer (if installed) for the run.
+        options.debugLayer = std::getenv("MOTCHI_TEST_D3D12_DEBUG") != nullptr;
         if (Overlay::create(options, ov) != MOTCHI_RT_OK) return false;
         if (ov->start(1) != MOTCHI_RT_PENDING) return false;
         return waitUntil([&] { return ready.calls.load() == 1; }, 15000) && ready.status.load() == MOTCHI_RT_OK;
@@ -74,8 +78,20 @@ struct Fixture {
         return r;
     }
     ~Fixture() {
+        if (failures() != failuresAtStart) {
+            dumpDiagnostics();
+            if (std::getenv("MOTCHI_TEST_THREAD_STACKS")) dumpOtherThreadStacks();
+        }
         if (ov && !ov->destroyPermitted()) stop();
     }
+    // On a failed case: the overlay's diagnostics and counters go to stderr (test evidence for triage).
+    void dumpDiagnostics() {
+        std::lock_guard l(diag.mutex);
+        std::fprintf(stderr, "--- overlay diagnostics (%zu) ---\n", diag.lines.size());
+        for (const auto& line : diag.lines) std::fprintf(stderr, "  %s\n", line.c_str());
+        if (ov) std::fprintf(stderr, "%s", countersText(ov->counters()).c_str());
+    }
+    const int failuresAtStart = failures();
 };
 
 RECT windowRect(HWND h) {
@@ -127,7 +143,7 @@ std::string countersText(const OverlayCounters& k) {
                   "providerErrors=%llu providerPasses=%llu staleEntriesSkipped=%llu sinkDrops=%llu hides=%llu\n"
                   "closeRequestsIgnored=%llu showsSuppressed=%llu gpuBlockingWaits=%llu gpuWaitTimeouts=%llu\n"
                   "quarantineWaits=%llu lastDrawCalls=%u lastInstances=%u state=%u disabled=%d adapterSoftware=%d\n"
-                  "adapterDrivesTargetMonitor=%d surfaceCapacity=%ux%u\n",
+                  "adapterDrivesTargetMonitor=%d surfaceCapacity=%ux%u removedDeviceRetirements=%llu\n",
                   (unsigned long long)k.wakeups, (unsigned long long)k.renders, (unsigned long long)k.presents,
                   (unsigned long long)k.frameRequests, (unsigned long long)k.coalescedRequests,
                   (unsigned long long)k.staleRequests, (unsigned long long)k.surfaceGenerations,
@@ -143,7 +159,8 @@ std::string countersText(const OverlayCounters& k) {
                   (unsigned long long)k.showsSuppressed, (unsigned long long)k.gpuBlockingWaits,
                   (unsigned long long)k.gpuWaitTimeouts, (unsigned long long)k.quarantineWaits, k.lastDrawCalls,
                   k.lastInstances, k.state, k.disabled ? 1 : 0, k.adapterSoftware ? 1 : 0,
-                  k.adapterDrivesTargetMonitor ? 1 : 0, k.surfaceCapacityWidth, k.surfaceCapacityHeight);
+                  k.adapterDrivesTargetMonitor ? 1 : 0, k.surfaceCapacityWidth, k.surfaceCapacityHeight,
+                  (unsigned long long)k.removedDeviceRetirements);
     return b;
 }
 
@@ -457,6 +474,7 @@ TEST_CASE("device-removed-while-idle") {
     CHECK(waitUntil([&] { return f.c().deviceLosses == 1; }, 5000));  // removed event, no frame needed
     CHECK(waitUntil([&] { return f.c().deviceCreates == 2; }, 10000));
     CHECK(f.waitPresents(2, 10000));  // the recovered device repaints the last content
+    CHECK(f.c().removedDeviceRetirements == 1);  // the removed device's objects were retired, not freed at once
     CHECK(f.c().renders > renders);
 }
 
@@ -492,22 +510,28 @@ TEST_CASE("busy-fence-timeout") {
 }
 
 TEST_CASE("resize-while-gpu-busy") {
-    Fixture f(640, 360);
+    Fixture f(320, 180);
     f.content.setMode(TestContent::Mode::FullViewport);
     REQUIRE(f.start());
     REQUIRE(f.publish() == MOTCHI_RT_OK);
     REQUIRE(f.waitPresents(1));
+    const uint32_t before = f.c().surfaceCapacityWidth;
     QueueBlocker blocker;
     REQUIRE(blocker.block(f.gpu.device().Get(), f.gpu.queue().Get()));
-    f.host.resizeClient(1280, 720);
+    // Grow within the display: the window manager caps windows at the screen size (hosted runners use small
+    // displays), so the target is the size the host actually publishes, which must exceed the buffers.
+    f.host.resizeClient(960, 540);
+    const uint32_t target = f.host.surface(0, true).client_width;
+    REQUIRE(target > before);
     const uint64_t p = f.c().presents;
     REQUIRE(f.publish() == MOTCHI_RT_OK);
     sleepMs(1500);  // buffer growth needs an idle GPU: it must wait, not reallocate
-    CHECK(f.c().surfaceCapacityWidth < 1280);
+    CHECK(f.c().surfaceCapacityWidth == before);
     CHECK(f.c().busySkips >= 1);
+    CHECK(f.c().presents == p);
     blocker.release();
     CHECK(f.waitPresents(p + 1, 5000));
-    CHECK(waitUntil([&] { return f.c().surfaceCapacityWidth >= 1280; }, 3000));
+    CHECK(f.c().surfaceCapacityWidth >= target);  // the presented frame used grown buffers
 }
 
 TEST_CASE("bounded-device-recovery") {
@@ -837,5 +861,6 @@ TEST_CASE("input-queue-attachment-observation") {
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     parseArgs(argc, argv);
+    installCrashReporterForArgs();
     return runAll(argc, argv);
 }

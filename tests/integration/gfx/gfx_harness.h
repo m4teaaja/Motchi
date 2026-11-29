@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "../../unit/gfx/gfx_test.h"
+#include "crash_report.h"
 #include "motchi/gfx/gpu_device.h"
 #include "motchi/overlay/content.h"
 #include "motchi/overlay/overlay.h"
@@ -56,6 +57,13 @@ inline std::string outPath(const std::string& file) {
     for (size_t i = 3; i <= args().outDir.size(); ++i)
         if (i == args().outDir.size() || args().outDir[i] == '\\') CreateDirectoryA(args().outDir.substr(0, i).c_str(), nullptr);
     return args().outDir + "\\" + file;
+}
+
+// Test-only crash diagnosis: stack to stderr, minidump into the evidence directory (build tree).
+inline void installCrashReporterForArgs() {
+    std::string dir = outPath("x");
+    if (!dir.empty()) dir.resize(dir.size() - 2);
+    installCrashReporter(dir);
 }
 
 // A hardware lane without a hardware adapter is a missing prerequisite (BLOCKED), never a pass.
