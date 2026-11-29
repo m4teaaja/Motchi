@@ -15,7 +15,7 @@ using config::FileStat;
 using config::IoCode;
 using config::IoStatus;
 
-constexpr size_t kMaxPendingCallbacks = 32;
+constexpr size_t kMaxPendingCallbacks = 64;
 constexpr size_t kMaxListed = 1024;
 constexpr int kMaxFutureCopies = 8;
 
@@ -485,7 +485,6 @@ bool ConfigStore::writeNow(const json::Value& snap) const {
 void ConfigStore::saveAsync(json::Value snap, std::function<void(bool)> onDone) const {
     auto impl = impl_;
     auto data = std::make_shared<const json::Value>(std::move(snap));
-    std::vector<std::function<void(bool)>> overflow;
     bool needJob = false;
     {
         std::lock_guard lk(impl->pendingMutex);
@@ -493,20 +492,13 @@ void ConfigStore::saveAsync(json::Value snap, std::function<void(bool)> onDone) 
         impl->pending = std::move(data);
         impl->pendingSeq = impl->seqCounter.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (onDone) {
-            if (impl->pendingCallbacks.size() >= kMaxPendingCallbacks) {
-                // Bounded: the oldest waiter is told its snapshot was superseded without a confirmed write.
-                overflow.push_back(std::move(impl->pendingCallbacks.front()));
-                impl->pendingCallbacks.erase(impl->pendingCallbacks.begin());
-            }
+            // Bounded: behind one stuck write only the newest waiters are kept. They all learn the result of the same write,
+            // so the discarded older callbacks would have heard nothing different.
+            if (impl->pendingCallbacks.size() >= kMaxPendingCallbacks) impl->pendingCallbacks.erase(impl->pendingCallbacks.begin());
             impl->pendingCallbacks.push_back(std::move(onDone));
         }
         needJob = !impl->jobQueued;
         if (needJob) impl->jobQueued = true;
-    }
-    if (!overflow.empty()) {
-        impl->deliver([overflow = std::move(overflow)] {
-            for (const auto& cb : overflow) cb(false);
-        });
     }
     if (!needJob) return;
     impl->dispatch([impl] { impl->runPendingSave(); }, [impl] {

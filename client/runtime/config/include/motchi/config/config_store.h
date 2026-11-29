@@ -114,7 +114,9 @@ public:
     // ---- save ---------------------------------------------------------------------------------------------
     // Immutable snapshot of everything config.json contains.
     [[nodiscard]] static json::Value snapshot(const ModuleRegistry& registry, const GuiState& gui);
-    // Queues the snapshot for writing (latest wins). `onDone(ok)` runs on the owner thread.
+    // Queues the snapshot for writing (latest wins). `onDone(ok)` runs on the owner thread with the result of the write
+    // that covers this snapshot (the newest pending one, or the same write if this was superseded). At most 64
+    // callbacks wait behind one write; older ones are discarded. After the worker stops it reports false.
     void saveAsync(json::Value snapshot, std::function<void(bool)> onDone = nullptr) const;
     // Synchronous write on the calling thread (tests and shutdown flush).
     [[nodiscard]] bool writeNow(const json::Value& snapshot) const;
