@@ -16,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-#include "gfx_test.h"
+#include "../../unit/gfx/gfx_test.h"
 #include "motchi/gfx/gpu_device.h"
 #include "motchi/overlay/content.h"
 #include "motchi/overlay/overlay.h"

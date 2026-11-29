@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <vector>
 
-#include "alloc_counter.h"
+#include "../../unit/gfx/alloc_counter.h"
 #include "direct_render.h"
 
 using namespace motchi;

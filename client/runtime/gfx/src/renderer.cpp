@@ -8,9 +8,11 @@
 #include <algorithm>
 #include <cstring>
 
-#include "g_uiPS.h"
-#include "g_uiVS.h"
 #include "motchi/core/log.h"
+// Shader bytecode generated at build time by cmake/MotchiShaders.cmake (FXC from the locked SDK) into this
+// target's binary directory; included as generated headers, not repository files.
+#include <g_uiPS.h>
+#include <g_uiVS.h>
 
 namespace motchi::gfx {
 namespace {

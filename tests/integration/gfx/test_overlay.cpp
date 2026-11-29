@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "alloc_counter.h"
+#include "../../unit/gfx/alloc_counter.h"
 #include "gfx_harness.h"
 
 using namespace motchi;

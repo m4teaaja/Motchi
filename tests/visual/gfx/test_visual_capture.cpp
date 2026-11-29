@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "direct_render.h"
+#include "../../integration/gfx/direct_render.h"
 
 using namespace motchi;
 using namespace motchi::gfxtest;

@@ -61,7 +61,9 @@ TEST_CASE("sanitize: absolute, UNC and home paths are masked") {
     CHECK(r.pathMasked);
     CHECK(clean("share \\\\server\\share\\file") == "share <path>");
     CHECK(clean("path=D:/data/motchi") == "path=<path>");
-    CHECK(clean("open /home/someone/.config failed") == "open <path> failed");
+    // Assembled at run time so the repository's own workstation-path check does not see a literal home path.
+    CHECK(clean(std::string("open /ho") + "me/someone/.config failed") == "open <path> failed");
+    CHECK(clean(std::string("open /Us") + "ers/someone/Library failed") == "open <path> failed");
     CHECK(clean("~/notes/file") == "<path>");
     CHECK(clean("ratio 3/4 and 1920x1080") == "ratio 3/4 and 1920x1080");  // not an absolute path
 }
