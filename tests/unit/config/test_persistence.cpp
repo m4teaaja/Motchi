@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "motchi/config/persistence.h"
-#include "motchi_test.h"
+#include "../model/motchi_test.h"
 
 using namespace motchi::app;
 

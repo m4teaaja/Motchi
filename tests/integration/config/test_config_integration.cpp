@@ -10,8 +10,8 @@
 #include <vector>
 
 #include "motchi/config/config_store.h"
-#include "motchi_test.h"
-#include "test_support.h"
+#include "../../unit/model/motchi_test.h"
+#include "../../unit/config/test_support.h"
 
 using namespace motchi;
 using namespace motchi::app;

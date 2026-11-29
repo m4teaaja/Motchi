@@ -3,7 +3,7 @@
 
 #include "motchi/config/schema.h"
 #include "motchi/config/scoped_root.h"
-#include "motchi_test.h"
+#include "../model/motchi_test.h"
 #include "test_support.h"
 
 using namespace motchi;
@@ -27,10 +27,10 @@ TEST_CASE("preset names: Windows device names would open a device, not a file") 
 }
 
 TEST_CASE("scoped root: accepts a normalised absolute local drive path") {
-    CHECK(ScopedRoot::make("C:\\Users\\me\\AppData\\Roaming\\Motchi\\config").has_value());
+    CHECK(ScopedRoot::make("C:\\data\\me\\AppData\\Roaming\\Motchi\\config").has_value());
     CHECK(ScopedRoot::make("D:\\a").has_value());
-    CHECK(ScopedRoot::make("C:\\Users\\me\\Motchi\\").has_value());   // one trailing separator is harmless
-    CHECK(ScopedRoot::make("C:/Users/me/Motchi").has_value());       // forward slashes are normalised
+    CHECK(ScopedRoot::make("C:\\data\\me\\Motchi\\").has_value());   // one trailing separator is harmless
+    CHECK(ScopedRoot::make("C:/data/me/Motchi").has_value());       // forward slashes are normalised
     auto r = ScopedRoot::make("C:\\x\\cfg");
     CHECK(r && r->root().wstring() == L"C:\\x\\cfg");
     CHECK(r->configFile().wstring() == L"C:\\x\\cfg\\config.json");
@@ -88,21 +88,21 @@ TEST_CASE("scoped root: rejects everything that could leave or alias the scope")
 TEST_CASE("scoped root: refuses directories that belong to another data domain") {
     for (const char* d : {"trust", "Trust-State", "TUF", "keys", "credentials", "SECRETS", "tokens", "startup", "session",
                           "provisioning"})
-        CHECK(!ScopedRoot::make(std::string("C:\\Users\\me\\Motchi\\") + d).has_value());
-    CHECK(ScopedRoot::make("C:\\Users\\me\\Motchi\\config").has_value());
-    CHECK(ScopedRoot::make("C:\\Users\\me\\Motchi\\settings").has_value());
-    CHECK(ScopedRoot::make("C:\\Users\\trust\\Motchi").has_value());  // only the final component names the domain
+        CHECK(!ScopedRoot::make(std::string("C:\\data\\me\\Motchi\\") + d).has_value());
+    CHECK(ScopedRoot::make("C:\\data\\me\\Motchi\\config").has_value());
+    CHECK(ScopedRoot::make("C:\\data\\me\\Motchi\\settings").has_value());
+    CHECK(ScopedRoot::make("C:\\data\\trust\\Motchi").has_value());  // only the final component names the domain
 }
 
 TEST_CASE("scoped root: contains() is lexical and case-insensitive") {
-    auto r = ScopedRoot::make("C:\\Users\\me\\cfg");
-    CHECK(r->contains("C:\\Users\\me\\cfg"));
-    CHECK(r->contains("c:\\users\\ME\\CFG\\config.json"));
-    CHECK(r->contains("C:\\Users\\me\\cfg\\presets\\a.json"));
-    CHECK(!r->contains("C:\\Users\\me\\cfg2\\config.json"));
-    CHECK(!r->contains("C:\\Users\\me"));
-    CHECK(!r->contains("C:\\Users\\me\\cfg\\..\\other\\x"));
-    CHECK(!r->contains("D:\\Users\\me\\cfg"));
+    auto r = ScopedRoot::make("C:\\data\\me\\cfg");
+    CHECK(r->contains("C:\\data\\me\\cfg"));
+    CHECK(r->contains("c:\\DATA\\ME\\CFG\\config.json"));
+    CHECK(r->contains("C:\\data\\me\\cfg\\presets\\a.json"));
+    CHECK(!r->contains("C:\\data\\me\\cfg2\\config.json"));
+    CHECK(!r->contains("C:\\data\\me"));
+    CHECK(!r->contains("C:\\data\\me\\cfg\\..\\other\\x"));
+    CHECK(!r->contains("D:\\data\\me\\cfg"));
 }
 
 MOTCHI_TEST_MAIN()

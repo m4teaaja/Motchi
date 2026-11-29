@@ -38,7 +38,8 @@ struct FpsHudModel {
 // Registers the module (Render category, HUD, enabled by default). Called by registerModules().
 Module& registerFpsDisplay(ModuleRegistry& registry);
 
-// Binds the registered module to a sampler. Thread affinity: hud() reads settings and so runs on the model
+// Binds the registered module to a sampler. The registry must outlive the FpsDisplay (it holds a reference to the
+// module). Thread affinity: hud() reads settings and so runs on the model
 // owner thread; sampler() may be fed from the host dispatch thread and read from any thread.
 class FpsDisplay {
 public:

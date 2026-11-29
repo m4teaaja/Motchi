@@ -68,6 +68,7 @@ public:
     bool flush(uint32_t timeoutMs);
     // Closes admission, runs everything already accepted, then ends the thread. True only if all of that
     // finished within the timeout. Idempotent; a later call may wait further for a worker that was late.
+    // flush() and stop() must not be called from a job running on this worker (they would wait for themselves).
     bool stop(uint32_t timeoutMs);
 
     [[nodiscard]] bool accepting() const;

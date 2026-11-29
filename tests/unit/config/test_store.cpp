@@ -6,7 +6,7 @@
 #include <string>
 
 #include "motchi/config/config_store.h"
-#include "motchi_test.h"
+#include "../model/motchi_test.h"
 #include "test_support.h"
 
 using namespace motchi;
