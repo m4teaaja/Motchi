@@ -4,6 +4,8 @@ motchi_add_shipping_library(motchi_runtime_core STATIC
     SOURCES
         src/color.cpp
         src/json.cpp
+        src/log.cpp
+        src/thread.cpp
         src/utf8.cpp
         src/runtime_status.cpp
 )
