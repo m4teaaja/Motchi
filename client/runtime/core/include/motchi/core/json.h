@@ -21,18 +21,21 @@ public:
     using Array = std::vector<Value>;
     using Object = std::vector<Member>;
 
-    Value() = default;
-    Value(std::nullptr_t) {}
-    Value(bool b) : v_(b) {}
-    Value(double d) : v_(d) {}
-    Value(int i) : v_(static_cast<double>(i)) {}
-    Value(std::string s) : v_(std::move(s)) {}
-    Value(const char* s) : v_(std::string(s)) {}
-    Value(Array a) : v_(std::move(a)) {}
-    Value(Object o) : v_(std::move(o)) {}
+    // Constructors are defined below, after Member is complete. Defining them here would instantiate the
+    // variant's destructor (and so ~vector<Member>) while Member is still incomplete, which libstdc++
+    // rejects under clang.
+    Value() noexcept;
+    Value(std::nullptr_t) noexcept;
+    Value(bool b) noexcept;
+    Value(double d) noexcept;
+    Value(int i) noexcept;
+    Value(std::string s);
+    Value(const char* s);
+    Value(Array a);
+    Value(Object o);
 
-    static Value object() { return Value(Object{}); }
-    static Value array() { return Value(Array{}); }
+    static Value object();
+    static Value array();
 
     [[nodiscard]] Type type() const noexcept { return static_cast<Type>(v_.index()); }
     [[nodiscard]] bool isNull() const noexcept { return type() == Type::Null; }
@@ -62,6 +65,18 @@ struct Member {
     std::string key;
     Value value;
 };
+
+inline Value::Value() noexcept = default;
+inline Value::Value(std::nullptr_t) noexcept {}
+inline Value::Value(bool b) noexcept : v_(b) {}
+inline Value::Value(double d) noexcept : v_(d) {}
+inline Value::Value(int i) noexcept : v_(static_cast<double>(i)) {}
+inline Value::Value(std::string s) : v_(std::move(s)) {}
+inline Value::Value(const char* s) : v_(std::string(s)) {}
+inline Value::Value(Array a) : v_(std::move(a)) {}
+inline Value::Value(Object o) : v_(std::move(o)) {}
+inline Value Value::object() { return Value(Object{}); }
+inline Value Value::array() { return Value(Array{}); }
 
 struct ParseLimits {
     size_t maxBytes = 4u << 20;
