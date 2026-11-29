@@ -1,0 +1,207 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <span>
+
+#include "motchi/platform/win32.h"
+#include "motchi/startup_v1.h"
+
+namespace motchi::startup {
+
+enum class View : uint8_t { Dormant, Authenticating, SelectBuild, Progress, Starting, Error, Cancelling, Terminal };
+enum class Stage : uint8_t { None, VerifyMetadata, Download, VerifyArtifact };
+enum class EventResult : uint8_t { Applied, Late, Invalid };
+enum class HostOutcome : uint8_t { Pending, MotchiReady, ContinueWithoutMotchi, AbortMinecraftStartup };
+enum class Operation : uint8_t { Authentication, Provisioning };
+inline constexpr uint64_t kOverallStartupDeadlineMs = 120'000;
+inline constexpr uint64_t kCleanupDeadlineMs = 2'000;
+using MonotonicClock = uint64_t (*)() noexcept;
+[[nodiscard]] uint64_t startupMonotonicMs() noexcept;
+
+struct Progress final {
+    Stage stage = Stage::None;
+    uint64_t done = 0;
+    uint64_t total = 0;
+};
+
+struct Error final {
+    uint16_t code = MOTCHI_STARTUP_ERR_INTERNAL;
+    bool retryable = false;
+    Stage stage = Stage::None;
+};
+
+// Shared by the controller and adapter workers. The adapter owns and retains its worker state
+// through quiescence, including when the UI detaches or its cleanup deadline expires.
+class Cancellation final {
+public:
+    // A request retires the attempt and its provider connection. The adapter sends CANCEL for
+    // outstanding work and completes connection cleanup before acknowledging.
+    [[nodiscard]] uint32_t requestedGeneration() const noexcept { return requested_.load(); }
+    // Report only after provider cleanup and, when applicable, retirement of an owned launch.
+    [[nodiscard]] bool acknowledge(uint32_t generation) noexcept;
+
+private:
+    friend class StartupController;
+    std::atomic<uint32_t> requested_{0};
+    std::atomic<uint32_t> acknowledged_{0};
+};
+
+using HandoffNonce = std::array<uint8_t, 16>;
+struct VerifiedHandoff final {
+    uint32_t profile = 0;
+    uint8_t channel = 0;
+    uint64_t size = 0;
+    std::array<uint8_t, 32> digest{};
+    HandoffNonce nonce{};
+    // Adapter stamps receipt using the same monotonic clock, before enqueueing.
+    uint64_t receivedMs = 0;
+    uint32_t validForMs = 0;
+};
+
+class VerifiedLaunchAdapter {
+public:
+    virtual ~VerifiedLaunchAdapter() = default;
+    // Enqueue once, return promptly. Before executing, recheck the deadline, cancellation, and
+    // identity/digest at the locally derived staging location. Only a matching runtime ACK can
+    // produce readiness. The adapter owns launch and retirement, including its worker lifetimes.
+    [[nodiscard]] virtual bool enqueueVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff,
+                                                     uint64_t expiresMs) noexcept = 0;
+};
+
+// Provider owns OAuth/device-session handling, including opening the system browser with its
+// provider-generated URL. It must never expose tokens to the controller or UI.
+class Provider {
+public:
+    virtual ~Provider() = default;
+    // Check the device-bound server session and current Discord roles. If no valid session exists,
+    // begin Discord browser authentication. Return promptly; report the result through the queue.
+    [[nodiscard]] virtual bool beginAuthentication(uint32_t generation) noexcept = 0;
+    // Recheck current server authorization and freshly download/verify the selected build every run.
+    [[nodiscard]] virtual bool selectBuild(uint32_t generation, uint8_t channel) noexcept = 0;
+};
+
+enum class EventKind : uint8_t { Authenticated, Progress, ArtifactVerified, Failed, RuntimeResult };
+class StartupController;
+struct ProviderEvent final {
+    EventKind kind = EventKind::Failed;
+    uint32_t generation = 0;
+    std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels{};
+    uint8_t channelCount = 0;
+    bool deviceSession = false;
+    Progress progress{};
+    Error error{};
+    VerifiedHandoff handoff{};
+    HandoffNonce nonce{};
+    bool runtimeReady = false;
+};
+
+// Fixed-capacity cross-thread mailbox. Producers carry sanitized contract events only.
+class StartupEventQueue final {
+public:
+    static constexpr size_t kCapacity = 16;
+    [[nodiscard]] bool attach(HWND window) noexcept;
+    void detach() noexcept;
+    [[nodiscard]] bool post(const ProviderEvent& event) noexcept;
+    [[nodiscard]] bool postRuntimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept;
+    [[nodiscard]] size_t drain(StartupController& controller) noexcept;
+
+private:
+    struct Entry final {
+        ProviderEvent first;
+        Progress latest;
+        bool coalesced = false;
+    };
+    [[nodiscard]] bool enqueue(const ProviderEvent& event, bool fromRuntime = false) noexcept;
+    std::mutex mutex_;
+    std::array<Entry, kCapacity> queue_{};
+    size_t count_ = 0;
+    bool fault_ = false;
+    bool wakePending_ = false;
+    HWND window_ = nullptr;
+};
+
+// UI-thread-owned controller. Never waits for the provider. `jvmWaiting()` exposes the suspended
+// host condition; the 120-second overall deadline ends in AbortMinecraftStartup, never auto-continue.
+class StartupController final {
+public:
+    explicit StartupController(Provider& provider, MonotonicClock clock = startupMonotonicMs,
+                               VerifiedLaunchAdapter* launch = nullptr)
+        : provider_(provider), clock_(clock), launch_(launch) {}
+    ~StartupController();
+    // Host arms this at suspension and checks hostOutcome on its own deadline scheduler.
+    // Both functions are thread-safe. All other state and transitions belong to the UI thread.
+    uint64_t armHostDeadline() noexcept;
+    [[nodiscard]] HostOutcome hostOutcome() noexcept;
+    [[nodiscard]] bool begin() noexcept;
+    [[nodiscard]] bool selectBuild(uint8_t channel) noexcept;
+    [[nodiscard]] bool retry() noexcept;
+    [[nodiscard]] bool continueWithoutMotchi() noexcept;
+    [[nodiscard]] bool exit() noexcept;
+    [[nodiscard]] EventResult poll() noexcept;
+
+    [[nodiscard]] EventResult authenticated(uint32_t generation, std::span<const uint8_t> channels,
+                                            bool deviceSession) noexcept;
+    [[nodiscard]] EventResult progress(uint32_t generation, Progress value) noexcept;
+    [[nodiscard]] EventResult artifactVerified(uint32_t generation, const VerifiedHandoff& handoff) noexcept;
+    [[nodiscard]] EventResult runtimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept;
+    [[nodiscard]] EventResult failed(uint32_t generation, Error error) noexcept;
+
+    [[nodiscard]] View view() const noexcept { return view_; }
+    [[nodiscard]] uint32_t generation() const noexcept { return generation_; }
+    [[nodiscard]] uint8_t selectedChannel() const noexcept { return selected_; }
+    [[nodiscard]] std::span<const uint8_t> channels() const noexcept { return {channels_.data(), channelCount_}; }
+    [[nodiscard]] Progress currentProgress() const noexcept { return progress_; }
+    [[nodiscard]] Error currentError() const noexcept { return error_; }
+    [[nodiscard]] Operation failedOperation() const noexcept { return failedOperation_; }
+    [[nodiscard]] bool usedDeviceSession() const noexcept { return deviceSession_; }
+    [[nodiscard]] HostOutcome outcome() const noexcept { return outcome_; }
+    [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_ == HostOutcome::Pending; }
+    [[nodiscard]] uint64_t remainingMs() const noexcept;
+    [[nodiscard]] bool awaitingCleanup() const noexcept { return cleanupGeneration_ != 0; }
+    // Give adapters their own reference before beginning startup.
+    [[nodiscard]] std::shared_ptr<Cancellation> cancellation() const noexcept { return cancellation_; }
+    void protocolViolation() noexcept;
+
+private:
+    [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
+    [[nodiscard]] EventResult classify(uint32_t generation) noexcept;
+    [[nodiscard]] bool startAuthentication() noexcept;
+    [[nodiscard]] bool startProvisioning(uint8_t channel) noexcept;
+    void failLocally() noexcept;
+    void terminal(HostOutcome outcome) noexcept;
+    [[nodiscard]] bool beforeDeadline() noexcept;
+    void requestCleanup(bool retireConnection = false) noexcept;
+    void pollCleanup() noexcept;
+
+    Provider& provider_;
+    const MonotonicClock clock_;
+    const std::shared_ptr<Cancellation> cancellation_ = std::make_shared<Cancellation>();
+    VerifiedLaunchAdapter* const launch_;
+    std::atomic<uint64_t> deadlineMs_{0};
+    std::atomic<HostOutcome> hostOutcome_{HostOutcome::Pending};
+    View view_ = View::Dormant;
+    Operation operation_ = Operation::Authentication;
+    Operation failedOperation_ = Operation::Authentication;
+    HostOutcome outcome_ = HostOutcome::Pending;
+    uint32_t generation_ = 0;
+    uint8_t selected_ = 0;
+    std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels_{};
+    uint8_t channelCount_ = 0;
+    Progress progress_{};
+    Error error_{};
+    bool deviceSession_ = false;
+    bool generationTerminal_ = false;
+    bool operationActive_ = false;
+    bool sessionOpen_ = false;
+    uint32_t cleanupGeneration_ = 0;
+    uint64_t cleanupStartedMs_ = 0;
+    std::array<HandoffNonce, 64> usedNonces_{};
+    size_t usedNonceCount_ = 0;
+};
+
+}  // namespace motchi::startup

@@ -1,0 +1,414 @@
+#include "motchi/startup/controller.h"
+
+#include <algorithm>
+
+namespace motchi::startup {
+namespace {
+constexpr UINT kProviderEventMessage = WM_APP + 0x282;
+
+bool validError(Error error) noexcept {
+    if (error.stage != Stage::None && error.stage != Stage::VerifyMetadata && error.stage != Stage::Download &&
+        error.stage != Stage::VerifyArtifact) return false;
+    switch (error.code) {
+        case MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION: case MOTCHI_STARTUP_ERR_VERSION_UNSUPPORTED:
+        case MOTCHI_STARTUP_ERR_INVALID_INPUT: case MOTCHI_STARTUP_ERR_AUTHENTICATION_FAILED:
+        case MOTCHI_STARTUP_ERR_SESSION_EXPIRED: case MOTCHI_STARTUP_ERR_NOT_ENTITLED:
+        case MOTCHI_STARTUP_ERR_ENTITLEMENT_WITHDRAWN: case MOTCHI_STARTUP_ERR_NETWORK_UNREACHABLE:
+        case MOTCHI_STARTUP_ERR_TLS_IDENTITY: case MOTCHI_STARTUP_ERR_NETWORK_TIMEOUT:
+        case MOTCHI_STARTUP_ERR_REDIRECT_REFUSED: case MOTCHI_STARTUP_ERR_RESPONSE_TOO_LARGE:
+        case MOTCHI_STARTUP_ERR_TRUNCATED_RESPONSE: case MOTCHI_STARTUP_ERR_RATE_LIMITED:
+        case MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE: case MOTCHI_STARTUP_ERR_UNEXPECTED_STATUS:
+        case MOTCHI_STARTUP_ERR_METADATA_INVALID: case MOTCHI_STARTUP_ERR_METADATA_EXPIRED:
+        case MOTCHI_STARTUP_ERR_ROLLBACK_DETECTED: case MOTCHI_STARTUP_ERR_NO_COMPATIBLE_TARGET:
+        case MOTCHI_STARTUP_ERR_ARTIFACT_SIZE_MISMATCH: case MOTCHI_STARTUP_ERR_ARTIFACT_DIGEST_MISMATCH:
+        case MOTCHI_STARTUP_ERR_STAGING_FAILED: case MOTCHI_STARTUP_ERR_ALREADY_RUNNING:
+        case MOTCHI_STARTUP_ERR_START_FAILED: case MOTCHI_STARTUP_ERR_READINESS_TIMEOUT:
+        case MOTCHI_STARTUP_ERR_INTERNAL: return true;
+        default: return false;
+    }
+}
+
+bool retryable(uint16_t code) noexcept {
+    switch (code) {
+        case MOTCHI_STARTUP_ERR_AUTHENTICATION_FAILED: case MOTCHI_STARTUP_ERR_SESSION_EXPIRED:
+        case MOTCHI_STARTUP_ERR_NETWORK_UNREACHABLE: case MOTCHI_STARTUP_ERR_NETWORK_TIMEOUT:
+        case MOTCHI_STARTUP_ERR_TRUNCATED_RESPONSE: case MOTCHI_STARTUP_ERR_RATE_LIMITED:
+        case MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE: case MOTCHI_STARTUP_ERR_ARTIFACT_SIZE_MISMATCH:
+        case MOTCHI_STARTUP_ERR_ARTIFACT_DIGEST_MISMATCH: case MOTCHI_STARTUP_ERR_STAGING_FAILED:
+        case MOTCHI_STARTUP_ERR_START_FAILED: case MOTCHI_STARTUP_ERR_READINESS_TIMEOUT: return true;
+        default: return false;
+    }
+}
+}  // namespace
+
+uint64_t startupMonotonicMs() noexcept {
+    return GetTickCount64();
+}
+
+bool StartupEventQueue::attach(HWND window) noexcept {
+    if (!IsWindow(window)) return false;
+    std::lock_guard lock(mutex_);
+    if (window_ && window_ != window) return false;
+    window_ = window;
+    return true;
+}
+
+bool Cancellation::acknowledge(uint32_t generation) noexcept {
+    if (generation == 0 || requested_.load() != generation) return false;
+    auto previous = acknowledged_.load();
+    while (previous < generation) {
+        if (acknowledged_.compare_exchange_weak(previous, generation)) return true;
+    }
+    return false;
+}
+
+void StartupEventQueue::detach() noexcept {
+    std::lock_guard lock(mutex_);
+    window_ = nullptr;
+    count_ = 0;
+    fault_ = false;
+    wakePending_ = false;
+}
+
+bool StartupEventQueue::post(const ProviderEvent& event) noexcept {
+    return enqueue(event);
+}
+
+bool StartupEventQueue::postRuntimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept {
+    ProviderEvent event;
+    event.kind = EventKind::RuntimeResult;
+    event.generation = generation;
+    event.nonce = nonce;
+    event.runtimeReady = ready;
+    return enqueue(event, true);
+}
+
+bool StartupEventQueue::enqueue(const ProviderEvent& event, bool fromRuntime) noexcept {
+    std::lock_guard lock(mutex_);
+    if (!window_ || fault_) return false;
+    const bool malformed = event.generation == 0 ||
+        (fromRuntime ? event.kind != EventKind::RuntimeResult : event.kind > EventKind::Failed) ||
+        (event.kind == EventKind::Authenticated && event.channelCount > MOTCHI_STARTUP_MAX_CHANNELS);
+    const auto& incoming = event.progress;
+    auto* last = count_ == 0 ? nullptr : &queue_[count_ - 1];
+    const bool coalesce = last && event.kind == EventKind::Progress && last->first.kind == EventKind::Progress &&
+        last->first.generation == event.generation && last->latest.stage == incoming.stage &&
+        (last->latest.total == 0 || last->latest.done <= last->latest.total) &&
+        incoming.done >= last->latest.done && (incoming.total == 0 || incoming.done <= incoming.total) &&
+        (last->latest.total == 0 || incoming.total == last->latest.total);
+
+    if (malformed || (!coalesce && count_ == kCapacity)) fault_ = true;
+    else if (coalesce) {
+        last->latest = incoming;
+        last->coalesced = true;
+    } else queue_[count_++] = {event, incoming, false};
+
+    if (!wakePending_) wakePending_ = PostMessageW(window_, kProviderEventMessage, 0, 0) != FALSE;
+    // The periodic timer also drains the mailbox if posting a wake message fails.
+    return !fault_;
+}
+
+size_t StartupEventQueue::drain(StartupController& controller) noexcept {
+    std::array<Entry, kCapacity> batch;
+    size_t count = 0;
+    bool fault = false;
+    {
+        std::lock_guard lock(mutex_);
+        count = count_;
+        std::copy_n(queue_.begin(), count, batch.begin());
+        fault = fault_;
+        count_ = 0;
+        fault_ = false;
+        wakePending_ = false;
+    }
+    (void)controller.poll();
+    if (fault) {
+        controller.protocolViolation();
+        return count;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& entry = batch[i];
+        const auto& event = entry.first;
+        EventResult result = EventResult::Invalid;
+        switch (event.kind) {
+            case EventKind::Authenticated:
+                result = controller.authenticated(event.generation,
+                    std::span<const uint8_t>(event.channels.data(), event.channelCount), event.deviceSession);
+                break;
+            case EventKind::Progress:
+                result = controller.progress(event.generation, event.progress);
+                // Validate the first queued sample against the previous dispatch as well.
+                if (result == EventResult::Applied && entry.coalesced)
+                    result = controller.progress(event.generation, entry.latest);
+                break;
+            case EventKind::ArtifactVerified: result = controller.artifactVerified(event.generation, event.handoff); break;
+            case EventKind::RuntimeResult: result = controller.runtimeResult(event.generation, event.nonce, event.runtimeReady); break;
+            case EventKind::Failed: result = controller.failed(event.generation, event.error); break;
+        }
+        if (result == EventResult::Invalid) {
+            controller.protocolViolation();
+            break;
+        }
+    }
+    return count;
+}
+StartupController::~StartupController() {
+    (void)exit();
+}
+
+bool StartupController::nextGeneration(bool keepSelection) noexcept {
+    if (outcome_ != HostOutcome::Pending || generation_ == UINT32_MAX) return false;
+    ++generation_;
+    progress_ = {};
+    error_ = {};
+    generationTerminal_ = false;
+    operationActive_ = false;
+    if (!keepSelection) selected_ = 0;
+    return true;
+}
+
+EventResult StartupController::classify(uint32_t generation) noexcept {
+    if (!beforeDeadline()) return EventResult::Late;
+    if (generation == 0 || generation > generation_) return EventResult::Invalid;
+    if (generation < generation_ || generationTerminal_) return EventResult::Late;
+    return EventResult::Applied;
+}
+
+uint64_t StartupController::armHostDeadline() noexcept {
+    const auto now = clock_();
+    const auto deadline = now > UINT64_MAX - kOverallStartupDeadlineMs ? UINT64_MAX :
+        now + kOverallStartupDeadlineMs;
+    uint64_t unarmed = 0;
+    return deadlineMs_.compare_exchange_strong(unarmed, deadline) ? deadline : unarmed;
+}
+
+HostOutcome StartupController::hostOutcome() noexcept {
+    const auto deadline = deadlineMs_.load();
+    if (deadline != 0 && clock_() >= deadline) {
+        auto pending = HostOutcome::Pending;
+        (void)hostOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
+    }
+    return hostOutcome_.load();
+}
+
+bool StartupController::beforeDeadline() noexcept {
+    if (outcome_ != HostOutcome::Pending) return false;
+    if (hostOutcome() == HostOutcome::Pending) return true;
+    terminal(HostOutcome::AbortMinecraftStartup);
+    return false;
+}
+
+bool StartupController::begin() noexcept {
+    if (view_ != View::Dormant) return false;
+    (void)armHostDeadline();
+    if (!beforeDeadline()) return false;
+    channelCount_ = 0;
+    selected_ = 0;
+    return startAuthentication();
+}
+
+bool StartupController::startAuthentication() noexcept {
+    if (!nextGeneration()) return false;
+    operation_ = Operation::Authentication;
+    channelCount_ = 0;
+    deviceSession_ = false;
+    view_ = View::Authenticating;
+    if (provider_.beginAuthentication(generation_)) { operationActive_ = true; return true; }
+    failLocally();
+    return false;
+}
+
+bool StartupController::startProvisioning(uint8_t channel) noexcept {
+    if (!nextGeneration(true)) return false;
+    operation_ = Operation::Provisioning;
+    selected_ = channel;
+    view_ = View::Progress;
+    if (provider_.selectBuild(generation_, channel)) { operationActive_ = true; return true; }
+    failLocally();
+    return false;
+}
+
+bool StartupController::selectBuild(uint8_t channel) noexcept {
+    if (!beforeDeadline()) return false;
+    const auto end = channels_.begin() + channelCount_;
+    if (view_ != View::SelectBuild || std::find(channels_.begin(), end, channel) == end) return false;
+    return startProvisioning(channel);
+}
+
+bool StartupController::retry() noexcept {
+    if (!beforeDeadline() || view_ != View::Error) return false;
+    return failedOperation_ == Operation::Authentication ? startAuthentication() : startProvisioning(selected_);
+}
+
+bool StartupController::continueWithoutMotchi() noexcept {
+    if (!beforeDeadline() || view_ != View::Error) return false;
+    terminal(HostOutcome::ContinueWithoutMotchi);
+    return outcome_ == HostOutcome::ContinueWithoutMotchi;
+}
+
+bool StartupController::exit() noexcept {
+    if (outcome_ != HostOutcome::Pending) return false;
+    terminal(HostOutcome::AbortMinecraftStartup);
+    return true;
+}
+
+void StartupController::terminal(HostOutcome value) noexcept {
+    requestCleanup();
+    auto pending = hostOutcome();
+    if (pending == HostOutcome::Pending) (void)hostOutcome_.compare_exchange_strong(pending, value);
+    outcome_ = hostOutcome_.load();
+    view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
+}
+
+void StartupController::requestCleanup(bool retireConnection) noexcept {
+    generationTerminal_ = true;
+    if (awaitingCleanup() || generation_ == 0 || (!retireConnection && !operationActive_ && !sessionOpen_)) return;
+    operationActive_ = false;
+    sessionOpen_ = false;
+    cleanupGeneration_ = generation_;
+    cleanupStartedMs_ = clock_();
+    cancellation_->requested_.store(generation_);
+}
+
+void StartupController::pollCleanup() noexcept {
+    if (!awaitingCleanup()) return;
+    const bool acknowledged = cancellation_->acknowledged_.load() == cleanupGeneration_;
+    if (!acknowledged && clock_() - cleanupStartedMs_ < kCleanupDeadlineMs) return;
+    cleanupGeneration_ = 0;
+    if (!acknowledged && outcome_ == HostOutcome::Pending) {
+        terminal(HostOutcome::AbortMinecraftStartup);
+        return;
+    }
+    view_ = outcome_ == HostOutcome::Pending ? View::Error : View::Terminal;
+}
+
+void StartupController::protocolViolation() noexcept {
+    if (!beforeDeadline() || view_ == View::Cancelling) return;
+    requestCleanup(true);
+    error_ = {MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION, false, Stage::None};
+    failedOperation_ = Operation::Authentication;
+    view_ = awaitingCleanup() ? View::Cancelling : View::Error;
+}
+
+void StartupController::failLocally() noexcept {
+    error_ = {MOTCHI_STARTUP_ERR_INTERNAL, false, Stage::None};
+    failedOperation_ = operation_;
+    view_ = View::Error;
+    generationTerminal_ = true;
+}
+
+EventResult StartupController::poll() noexcept {
+    pollCleanup();
+    if (outcome_ != HostOutcome::Pending) return EventResult::Late;
+    if (beforeDeadline() && view_ == View::Dormant) return EventResult::Invalid;
+    return EventResult::Applied;
+}
+
+uint64_t StartupController::remainingMs() const noexcept {
+    const auto deadline = deadlineMs_.load();
+    const auto now = clock_();
+    if (outcome_ != HostOutcome::Pending || now >= deadline) return 0;
+    return deadline - now;
+}
+
+EventResult StartupController::authenticated(uint32_t generation, std::span<const uint8_t> channels,
+                                               bool deviceSession) noexcept {
+    if (const auto result = classify(generation); result != EventResult::Applied) return result;
+    if (view_ != View::Authenticating || channels.size() > channels_.size()) return EventResult::Invalid;
+    uint8_t previous = 0;
+    for (const uint8_t channel : channels) {
+        if (channel < MOTCHI_STARTUP_CHANNEL_STABLE || channel > MOTCHI_STARTUP_CHANNEL_DEV || channel <= previous)
+            return EventResult::Invalid;
+        previous = channel;
+    }
+    operationActive_ = false;
+    sessionOpen_ = true;
+    if (channels.empty()) {
+        error_ = {MOTCHI_STARTUP_ERR_NOT_ENTITLED, false, Stage::None};
+        failedOperation_ = Operation::Authentication;
+        view_ = View::Error;
+        generationTerminal_ = true;
+        return EventResult::Applied;
+    }
+    std::copy(channels.begin(), channels.end(), channels_.begin());
+    channelCount_ = static_cast<uint8_t>(channels.size());
+    deviceSession_ = deviceSession;
+    view_ = View::SelectBuild;
+    generationTerminal_ = true;
+    return EventResult::Applied;
+}
+
+EventResult StartupController::progress(uint32_t generation, Progress value) noexcept {
+    if (const auto result = classify(generation); result != EventResult::Applied) return result;
+    if (view_ != View::Progress || (value.stage != Stage::VerifyMetadata && value.stage != Stage::Download &&
+        value.stage != Stage::VerifyArtifact) || (value.total != 0 && value.done > value.total)) return EventResult::Invalid;
+    const auto stageValue = static_cast<uint8_t>(value.stage);
+    const auto oldStageValue = static_cast<uint8_t>(progress_.stage);
+    if ((progress_.stage == Stage::None && value.stage != Stage::VerifyMetadata) ||
+        (progress_.stage != Stage::None && stageValue > oldStageValue + 1) || stageValue < oldStageValue ||
+        (value.stage == progress_.stage &&
+         (value.done < progress_.done || (progress_.total != 0 && value.total != progress_.total))))
+        return EventResult::Invalid;
+    progress_ = value;
+    return EventResult::Applied;
+}
+
+EventResult StartupController::artifactVerified(uint32_t generation, const VerifiedHandoff& handoff) noexcept {
+    if (const auto result = classify(generation); result != EventResult::Applied) return result;
+    const auto now = clock_();
+    const auto nonceEnd = usedNonces_.begin() + usedNonceCount_;
+    if (view_ != View::Progress || progress_.stage != Stage::VerifyArtifact) return EventResult::Invalid;
+    if (handoff.profile != 1 || handoff.channel != selected_ || handoff.size == 0 ||
+        handoff.size > 134'217'728 || handoff.digest == decltype(handoff.digest){} ||
+        handoff.nonce == HandoffNonce{} || handoff.validForMs == 0 || handoff.validForMs > 60'000 ||
+        handoff.receivedMs > now || now - handoff.receivedMs >= handoff.validForMs ||
+        usedNonceCount_ == usedNonces_.size() ||
+        std::find(usedNonces_.begin(), nonceEnd, handoff.nonce) != nonceEnd) return EventResult::Invalid;
+    if (!beforeDeadline()) return EventResult::Late;
+    const auto validityLeft = handoff.validForMs - (now - handoff.receivedMs);
+    const auto expires = now + std::min(validityLeft, deadlineMs_.load() - now);
+    usedNonces_[usedNonceCount_++] = handoff.nonce;
+    if (!launch_ || !launch_->enqueueVerifiedLaunch(generation, handoff, expires)) {
+        requestCleanup();
+        error_ = {MOTCHI_STARTUP_ERR_START_FAILED, true, Stage::None};
+        failedOperation_ = Operation::Authentication;
+        view_ = View::Cancelling;
+        return EventResult::Applied;
+    }
+    view_ = View::Starting;
+    return EventResult::Applied;
+}
+
+EventResult StartupController::runtimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept {
+    if (const auto result = classify(generation); result != EventResult::Applied) return result;
+    if (view_ != View::Starting || nonce != usedNonces_[usedNonceCount_ - 1]) return EventResult::Invalid;
+    if (!ready) {
+        requestCleanup();
+        error_ = {MOTCHI_STARTUP_ERR_START_FAILED, true, Stage::None};
+        failedOperation_ = Operation::Authentication;
+        view_ = View::Cancelling;
+        return EventResult::Applied;
+    }
+    auto pending = hostOutcome();
+    if (pending == HostOutcome::Pending &&
+        hostOutcome_.compare_exchange_strong(pending, HostOutcome::MotchiReady)) {
+        operationActive_ = false;
+        sessionOpen_ = false;
+    }
+    terminal(HostOutcome::MotchiReady);
+    return EventResult::Applied;
+}
+
+EventResult StartupController::failed(uint32_t generation, Error error) noexcept {
+    if (const auto result = classify(generation); result != EventResult::Applied) return result;
+    if ((view_ != View::Authenticating && view_ != View::Progress) ||
+        !validError(error) || error.retryable != retryable(error.code)) return EventResult::Invalid;
+    error_ = error;
+    operationActive_ = false;
+    failedOperation_ = operation_;
+    view_ = View::Error;
+    generationTerminal_ = true;
+    return EventResult::Applied;
+}
+
+}  // namespace motchi::startup

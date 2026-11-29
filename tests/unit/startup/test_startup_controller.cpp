@@ -1,0 +1,458 @@
+#include <array>
+#include <algorithm>
+#include <thread>
+#include <vector>
+
+#include "motchi/startup/controller.h"
+#include "../model/motchi_test.h"
+
+using namespace motchi::startup;
+
+namespace {
+uint64_t now = 0;
+uint64_t fakeClock() noexcept { return now; }
+
+struct FakeProvider final : Provider, VerifiedLaunchAdapter {
+    size_t launches = 0;
+    uint64_t launchDeadline = 0;
+    StartupEventQueue* replenish = nullptr;
+    bool queuedAck = false;
+    bool enqueueVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff,
+                               uint64_t expiration) noexcept override {
+        ++launches;
+        launchDeadline = expiration;
+        if (replenish) queuedAck = replenish->postRuntimeResult(generation, handoff.nonce, true);
+        return true;
+    }
+    std::array<uint32_t, 8> authGenerations{};
+    std::array<uint32_t, 8> selectionGenerations{};
+    std::array<uint8_t, 8> selections{};
+    size_t authCalls = 0;
+    size_t selectionCalls = 0;
+    bool accept = true;
+
+    bool beginAuthentication(uint32_t generation) noexcept override {
+        if (authCalls < authGenerations.size()) authGenerations[authCalls++] = generation;
+        return accept;
+    }
+    bool selectBuild(uint32_t generation, uint8_t channel) noexcept override {
+        if (selectionCalls < selectionGenerations.size()) {
+            selectionGenerations[selectionCalls] = generation;
+            selections[selectionCalls++] = channel;
+        }
+        return accept;
+    }
+};
+
+VerifiedHandoff validHandoff(uint8_t channel, uint8_t nonce = 1) {
+    VerifiedHandoff handoff;
+    handoff.profile = 1;
+    handoff.channel = channel;
+    handoff.size = 100;
+    handoff.digest[0] = 1;
+    handoff.nonce[0] = nonce;
+    handoff.receivedMs = now;
+    handoff.validForMs = 60'000;
+    return handoff;
+}
+
+EventResult authenticate(StartupController& controller, std::span<const uint8_t> channels,
+                         bool deviceSession = false) {
+    ProviderEvent event;
+    event.kind = EventKind::Authenticated;
+    event.generation = controller.generation();
+    event.channelCount = static_cast<uint8_t>(channels.size());
+    std::copy(channels.begin(), channels.end(), event.channels.begin());
+    event.deviceSession = deviceSession;
+    return controller.authenticated(event.generation, channels, event.deviceSession);
+}
+}  // namespace
+
+TEST_CASE("startup: first launch starts Discord auth and accepts current authorized roles") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 1'000;
+    CHECK(controller.begin());
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.jvmWaiting());
+    CHECK(provider.authCalls == 1);
+    CHECK(provider.authGenerations[0] == controller.generation());
+    const std::array<uint8_t, 2> roles{MOTCHI_STARTUP_CHANNEL_STABLE, MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(authenticate(controller, roles) == EventResult::Applied);
+    CHECK(controller.view() == View::SelectBuild);
+    CHECK(!controller.usedDeviceSession());
+    CHECK(controller.channels().size() == 2);
+}
+
+TEST_CASE("startup: a valid device session skips browser login but keeps current entitlement selection") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.begin());
+    const std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, stable, true) == EventResult::Applied);
+    CHECK(controller.usedDeviceSession());
+    CHECK(controller.view() == View::SelectBuild);
+    CHECK(controller.channels().size() == 1);
+    CHECK(controller.selectBuild(MOTCHI_STARTUP_CHANNEL_STABLE));
+    CHECK(provider.selectionCalls == 1);
+}
+
+TEST_CASE("startup: invalid entitlements and UI-selected unauthorized channel fail closed") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 50;
+    CHECK(controller.begin());
+    const std::array<uint8_t, 2> unordered{MOTCHI_STARTUP_CHANNEL_BETA, MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, unordered) == EventResult::Invalid);
+    const std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(!controller.selectBuild(MOTCHI_STARTUP_CHANNEL_DEV));
+    CHECK(provider.selectionCalls == 0);
+    CHECK(controller.selectBuild(MOTCHI_STARTUP_CHANNEL_BETA));
+    CHECK(provider.selections[0] == MOTCHI_STARTUP_CHANNEL_BETA);
+}
+
+TEST_CASE("startup: provisioning requires ordered fresh-download progress and ready is terminal") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 1;
+    CHECK(controller.begin());
+    const std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_DEV};
+    CHECK(authenticate(controller, allowed, true) == EventResult::Applied);
+    CHECK(controller.selectBuild(MOTCHI_STARTUP_CHANNEL_DEV));
+    const uint32_t generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 0, 100}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 90, 100}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 80, 100}) == EventResult::Invalid);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 100, 100}) == EventResult::Applied);
+    const auto handoff = validHandoff(MOTCHI_STARTUP_CHANNEL_DEV);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Invalid);
+    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+    CHECK(provider.launches == 1);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    CHECK(controller.outcome() == HostOutcome::MotchiReady);
+    CHECK(!controller.jvmWaiting());
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Late);
+}
+
+TEST_CASE("startup: Retry restarts the failed authentication with a new generation") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.begin());
+    const uint32_t failedGeneration = controller.generation();
+    CHECK(controller.failed(failedGeneration,
+        {MOTCHI_STARTUP_ERR_AUTHENTICATION_FAILED, true, Stage::None}) == EventResult::Applied);
+    CHECK(controller.view() == View::Error);
+    now = 101;
+    CHECK(controller.retry());
+    CHECK(controller.generation() == failedGeneration + 1);
+    CHECK(provider.authCalls == 2);
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.jvmWaiting());
+}
+
+TEST_CASE("startup: Retry restarts the same failed build operation with a fresh generation") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.begin());
+    const std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(authenticate(controller, allowed, true) == EventResult::Applied);
+    CHECK(controller.selectBuild(MOTCHI_STARTUP_CHANNEL_BETA));
+    const uint32_t failedGeneration = controller.generation();
+    CHECK(controller.failed(failedGeneration,
+        {MOTCHI_STARTUP_ERR_NETWORK_TIMEOUT, true, Stage::Download}) == EventResult::Applied);
+    CHECK(controller.failedOperation() == Operation::Provisioning);
+    now = 10;
+    CHECK(controller.retry());
+    CHECK(controller.generation() == failedGeneration + 1);
+    CHECK(provider.selectionCalls == 2);
+    CHECK(provider.selections[1] == MOTCHI_STARTUP_CHANNEL_BETA);
+}
+
+TEST_CASE("startup: Continue without Motchi and Exit yield distinct host outcomes") {
+    FakeProvider continueProvider;
+    StartupController continueController(continueProvider, fakeClock, &continueProvider);
+    now = 0;
+    CHECK(continueController.begin());
+    CHECK(continueController.failed(continueController.generation(),
+        {MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE, true, Stage::None}) == EventResult::Applied);
+    CHECK(continueController.continueWithoutMotchi());
+    CHECK(continueController.outcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(!continueController.jvmWaiting());
+
+    FakeProvider exitProvider;
+    StartupController exitController(exitProvider, fakeClock, &exitProvider);
+    now = 0;
+    CHECK(exitController.begin());
+    CHECK(exitController.exit());
+    CHECK(exitController.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(exitController.cancellation()->requestedGeneration() == exitController.generation());
+    CHECK(!exitController.jvmWaiting());
+}
+
+TEST_CASE("startup: ignored error and hung provider time out to abort, never implicit continue") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 5'000;
+    CHECK(controller.begin());
+    const uint32_t generation = controller.generation();
+    now = 5'000 + kOverallStartupDeadlineMs - 1;
+    CHECK(controller.poll() == EventResult::Applied);
+    CHECK(controller.jvmWaiting());
+    now = 5'000 + kOverallStartupDeadlineMs;
+    CHECK(controller.poll() == EventResult::Applied);
+    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    CHECK(controller.authenticated(generation, {}, true) == EventResult::Late);
+    CHECK(!controller.continueWithoutMotchi());
+}
+
+TEST_CASE("startup: visible error deadline remains bounded across Retry") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 10;
+    CHECK(controller.begin());
+    CHECK(controller.failed(controller.generation(),
+        {MOTCHI_STARTUP_ERR_NETWORK_UNREACHABLE, true, Stage::None}) == EventResult::Applied);
+    now = 100;
+    CHECK(controller.remainingMs() == kOverallStartupDeadlineMs - 90);
+    now = 100;
+    CHECK(controller.retry());
+    now = 100;
+    CHECK(controller.remainingMs() == kOverallStartupDeadlineMs - 90);
+    now = 10 + kOverallStartupDeadlineMs;
+    CHECK(controller.poll() == EventResult::Applied);
+    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+}
+
+TEST_CASE("startup: provider rejection is surfaced and remains an explicit three-action error state") {
+    FakeProvider provider;
+    provider.accept = false;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(!controller.begin());
+    CHECK(controller.view() == View::Error);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_ERR_INTERNAL);
+    CHECK(controller.continueWithoutMotchi());
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
+}
+
+TEST_CASE("startup: provider mailbox is bounded and accepts concurrent sanitized events") {
+    HWND target = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(target != nullptr);
+    StartupEventQueue events;
+    CHECK(events.attach(target));
+    std::array<uint32_t, 4> accepted{};
+    std::array<std::thread, 4> producers;
+    for (size_t i = 0; i < producers.size(); ++i) {
+        producers[i] = std::thread([&, i] {
+            for (uint32_t j = 0; j < 8; ++j) {
+                ProviderEvent event;
+                event.kind = EventKind::Progress;
+                event.generation = 1;
+                accepted[i] += events.post(event) ? 1u : 0u;
+            }
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    uint32_t acceptedTotal = 0;
+    for (const uint32_t count : accepted) acceptedTotal += count;
+    CHECK(acceptedTotal == 32);
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(events.drain(controller) == 1);
+    events.detach();
+    CHECK(!events.post(ProviderEvent{}));
+    DestroyWindow(target);
+}
+
+TEST_CASE("startup: the host deadline starts at suspension and expires without UI dispatch") {
+    now = 100;
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock);
+    CHECK(controller.armHostDeadline() == 100 + kOverallStartupDeadlineMs);
+    now += kOverallStartupDeadlineMs - 1;
+    CHECK(controller.hostOutcome() == HostOutcome::Pending);
+    CHECK(controller.begin());
+    ++now;
+    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.authenticated(controller.generation(), {}, true) == EventResult::Late);
+    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.cancellation()->requestedGeneration() == controller.generation());
+}
+
+TEST_CASE("startup: cancellation retires auth, selection, every progress stage, and runtime start") {
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    for (unsigned stage = 0; stage <= 5; ++stage) {
+        now = 0;
+        FakeProvider provider;
+        StartupController controller(provider, fakeClock, &provider);
+        CHECK(controller.begin());
+        if (stage >= 1) CHECK(authenticate(controller, allowed) == EventResult::Applied);
+        if (stage >= 2) CHECK(controller.selectBuild(allowed[0]));
+        const auto generation = controller.generation();
+        if (stage >= 2) CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+        if (stage >= 3) CHECK(controller.progress(generation, {Stage::Download, 0, 1}) == EventResult::Applied);
+        if (stage >= 4) CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+        const auto handoff = validHandoff(allowed[0]);
+        if (stage == 5) CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+        CHECK(controller.exit());
+        CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+        CHECK(controller.view() == View::Cancelling);
+        CHECK(controller.cancellation()->requestedGeneration() == generation);
+        CHECK(controller.artifactVerified(generation, handoff) == EventResult::Late);
+        CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Late);
+        CHECK(!controller.retry());
+        CHECK(controller.cancellation()->acknowledge(generation));
+        CHECK(!controller.cancellation()->acknowledge(generation));
+        (void)controller.poll();
+        CHECK(controller.view() == View::Terminal);
+    }
+}
+
+TEST_CASE("startup: progress bursts preserve stage order and handoff, with one bounded batch per dispatch") {
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(window != nullptr);
+    StartupEventQueue events;
+    CHECK(events.attach(window));
+    now = 0;
+    FakeProvider provider;
+    provider.replenish = &events;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    ProviderEvent event;
+    event.generation = controller.generation();
+    event.kind = EventKind::Progress;
+    event.progress = {Stage::VerifyMetadata, 0, 0};
+    CHECK(events.post(event));
+    for (uint64_t bytes = 0; bytes <= 32; ++bytes) {
+        event.progress = {Stage::Download, bytes, 32};
+        CHECK(events.post(event));
+    }
+    event.progress = {Stage::VerifyArtifact, 32, 32};
+    CHECK(events.post(event));
+    event.kind = EventKind::ArtifactVerified;
+    event.handoff = validHandoff(allowed[0]);
+    CHECK(events.post(event));
+    CHECK(events.drain(controller) == 4);
+    CHECK(provider.queuedAck);
+    CHECK(controller.view() == View::Starting);
+    CHECK(events.drain(controller) == 1);
+    CHECK(controller.outcome() == HostOutcome::MotchiReady);
+    events.detach();
+    DestroyWindow(window);
+}
+
+TEST_CASE("startup: mailbox surfaces future, malformed, regressed progress, and overflow") {
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(window != nullptr);
+    StartupEventQueue events;
+    CHECK(events.attach(window));
+    for (unsigned fault = 0; fault < 5; ++fault) {
+        now = 0;
+        FakeProvider provider;
+        StartupController controller(provider, fakeClock, &provider);
+        CHECK(controller.begin());
+        ProviderEvent event;
+        event.kind = EventKind::Authenticated;
+        event.generation = controller.generation();
+        event.channels[0] = MOTCHI_STARTUP_CHANNEL_STABLE;
+        event.channelCount = 1;
+        if (fault == 0) {
+            ++event.generation;
+            CHECK(events.post(event));
+        } else if (fault == 1) {
+            event.channelCount = UINT8_MAX;
+            CHECK(!events.post(event));
+        } else if (fault == 2 || fault == 3) {
+            constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+            CHECK(authenticate(controller, allowed) == EventResult::Applied);
+            CHECK(controller.selectBuild(allowed[0]));
+            event.generation = controller.generation();
+            event.kind = EventKind::Progress;
+            event.progress = {Stage::VerifyMetadata, 4, 10};
+            CHECK(events.post(event));
+            if (fault == 3) CHECK(events.drain(controller) == 1);
+            event.progress.done = 3;
+            CHECK(events.post(event));
+            if (fault == 3) {
+                event.progress.done = 5;
+                CHECK(events.post(event));
+            }
+        } else {
+            for (size_t i = 0; i < StartupEventQueue::kCapacity; ++i) CHECK(events.post(event));
+            CHECK(!events.post(event));
+        }
+        (void)events.drain(controller);
+        CHECK(controller.currentError().code == MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION);
+        CHECK(controller.view() == View::Cancelling);
+        CHECK(!controller.retry());
+        CHECK(controller.cancellation()->acknowledge(controller.generation()));
+        (void)controller.poll();
+        CHECK(controller.view() == View::Error);
+        CHECK(controller.retry());
+        CHECK(controller.authenticated(controller.generation() - 1, {}, false) == EventResult::Late);
+    }
+    events.detach();
+    DestroyWindow(window);
+}
+
+TEST_CASE("startup: only a fresh single-use handoff and matching runtime acknowledgement publish readiness") {
+    now = 0;
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.begin());
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    auto stageHandoff = [&] {
+        const auto generation = controller.generation();
+        CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+        CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+        CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+        return generation;
+    };
+    const auto first = stageHandoff();
+    auto handoff = validHandoff(allowed[0]);
+    handoff.validForMs = 1;
+    now = 1;
+    CHECK(controller.artifactVerified(first, handoff) == EventResult::Invalid);
+    handoff = validHandoff(MOTCHI_STARTUP_CHANNEL_DEV);
+    CHECK(controller.artifactVerified(first, handoff) == EventResult::Invalid);
+    CHECK(provider.launches == 0);
+    handoff = validHandoff(allowed[0]);
+    CHECK(controller.artifactVerified(first, handoff) == EventResult::Applied);
+    CHECK(provider.launchDeadline == 60'001);
+    CHECK(controller.artifactVerified(first, handoff) == EventResult::Invalid);
+    CHECK(controller.runtimeResult(first, HandoffNonce{2}, true) == EventResult::Invalid);
+    CHECK(controller.hostOutcome() == HostOutcome::Pending);
+    CHECK(controller.runtimeResult(first, handoff.nonce, false) == EventResult::Applied);
+    CHECK(provider.launches == 1);
+    CHECK(controller.cancellation()->acknowledge(first));
+    (void)controller.poll();
+    CHECK(controller.retry());
+    CHECK(!controller.retry());
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    const auto second = stageHandoff();
+    CHECK(controller.artifactVerified(second, handoff) == EventResult::Invalid);
+    handoff = validHandoff(allowed[0], 2);
+    CHECK(controller.artifactVerified(second, handoff) == EventResult::Applied);
+    CHECK(controller.runtimeResult(first, handoff.nonce, true) == EventResult::Late);
+    CHECK(controller.runtimeResult(second, handoff.nonce, true) == EventResult::Applied);
+    CHECK(provider.launches == 2);
+    CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+}
+
+MOTCHI_TEST_MAIN()

@@ -62,6 +62,8 @@ if(MSVC)
     add_subdirectory(client/runtime/overlay)
     add_subdirectory(client/runtime/ui)
     add_subdirectory(client/runtime/clickgui)
+    # S08 (UX-01/UX-02). Native standalone startup controller and accessible window.
+    add_subdirectory(client/startup)
 endif()
 
 # --- Test graph (isolated output directory, never packaged) ----------------------------------------
@@ -77,5 +79,8 @@ if(MOTCHI_BUILD_TESTS)
         add_subdirectory(tests/visual/gfx)
         add_subdirectory(tests/unit/ui)
         add_subdirectory(tests/visual/clickgui)
+        # S08 (UX-01/UX-02).
+        add_subdirectory(tests/unit/startup)
+        add_subdirectory(tests/visual/startup)
     endif()
 endif()
