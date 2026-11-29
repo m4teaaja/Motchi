@@ -157,7 +157,7 @@ func runCase(p *Policy, c rejectCase, files map[string]string, graph map[string]
 	var r *Report
 	switch c.check {
 	case "cmake":
-		r = CheckCMakeGraph(graph, p)
+		r = CheckCMakeGraph(graph, p, nil)
 	default:
 		dir, err := os.MkdirTemp("", "motchi-foundation-")
 		if err != nil {
@@ -200,6 +200,8 @@ func SelfTest(p *Policy) int {
 			failures++
 		}
 	}
-	fmt.Printf("selftest: %d cases, %d failures\n", len(rejectCases())+3, failures)
+	linkCases, linkFailures := selfTestDirectLinks(p)
+	failures += linkFailures
+	fmt.Printf("selftest: %d cases, %d failures\n", len(rejectCases())+3+linkCases, failures)
 	return failures
 }

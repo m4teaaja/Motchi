@@ -60,6 +60,8 @@ if(MSVC)
     # S02 (GFX-01/GFX-02). D3D12/DirectComposition renderer and the instance-owned overlay.
     add_subdirectory(client/runtime/gfx)
     add_subdirectory(client/runtime/overlay)
+    add_subdirectory(client/runtime/ui)
+    add_subdirectory(client/runtime/clickgui)
 endif()
 
 # --- Test graph (isolated output directory, never packaged) ----------------------------------------
@@ -73,5 +75,7 @@ if(MOTCHI_BUILD_TESTS)
         add_subdirectory(tests/unit/gfx)
         add_subdirectory(tests/integration/gfx)
         add_subdirectory(tests/visual/gfx)
+        add_subdirectory(tests/unit/ui)
+        add_subdirectory(tests/visual/clickgui)
     endif()
 endif()

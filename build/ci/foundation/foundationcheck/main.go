@@ -22,7 +22,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: foundationcheck <deps|paths|cmake-graph|selftest> [-root dir] [-policy file] [-git] [-build dir]")
+		fmt.Fprintln(os.Stderr, "usage: foundationcheck <deps|paths|cmake-graph|selftest> [-root dir] [-policy file] [-git] [-build dir] [-links file]")
 		return 2
 	}
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
@@ -30,6 +30,7 @@ func run(args []string) int {
 	policyPath := fs.String("policy", "", "policy file (default <root>/build/ci/foundation/policy.json)")
 	useGit := fs.Bool("git", false, "check tracked files (git ls-files) instead of walking the tree")
 	buildDir := fs.String("build", "", "configured CMake build directory (cmake-graph)")
+	linksFile := fs.String("links", "", "same-configure Graphviz file (default <build>/direct-links.dot)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return 2
 	}
@@ -68,6 +69,14 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "cmake-graph needs -build")
 			return 2
 		}
+		if *linksFile == "" {
+			*linksFile = filepath.Join(*buildDir, "direct-links.dot")
+		}
+		links, err := loadDirectCMakeLinks(*linksFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
 		targets, err := LoadCodemodel(*buildDir)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -77,7 +86,7 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stderr, "codemodel has no targets")
 			return 2
 		}
-		r := CheckCMakeGraph(targets, p)
+		r := CheckCMakeGraph(targets, p, links)
 		r.Finish(p)
 		return r.Print("cmake-graph", len(targets))
 	case "selftest":
