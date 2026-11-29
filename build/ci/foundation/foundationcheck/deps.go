@@ -38,6 +38,9 @@ func ListFiles(root string, useGit bool) ([]string, error) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		rel = filepath.ToSlash(rel)
+		if rel == ".git" && !d.IsDir() {
+			return nil // linked worktree: .git is a pointer file
+		}
 		if d.IsDir() {
 			if rel == ".git" || rel == "out" {
 				return filepath.SkipDir
