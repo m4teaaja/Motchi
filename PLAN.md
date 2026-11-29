@@ -51,7 +51,7 @@ Stable, Beta and Dev are signed release assignments of one codebase. Eligible re
 | Phase | Status | Exit evidence and dependency |
 | --- | --- | --- |
 | P0 | PARTIAL · 2026-11-29 | S00 `d51fc38` on `integration/autonomous-dev`: Runtime V1 1.0, startup 1.0 + pipe binding 1.0, HTTP 1.0.0, compatibility 1, artifact/evidence 1, toolchain lock, hardening and dependency-graph checks. Q01 PASS (Windows MSVC C11/C++20, Linux gcc/clang, Go windows/linux), Q12 PR/main subset PASS. CI run 46221578782 `ci-gate` green. Remaining for exit: consumer sign-off on frozen contracts in S01–S08 and owner merge to `main`. [S00 handoff](docs/handoffs/S00.md) |
-| P1 | NOT_RUN | Native parity, safe lifecycle and harmless modules in the owned standalone host |
+| P1 | IN_PROGRESS · 2026-11-29 | MOD-01/02 (S03, `75ee465`): typed settings, module registry, demo catalog, FPS Display from host samples only, scoped config/presets with atomic writes. Q06 PASS in unit/integration scope (CI run 46225831200); real-game FPS profile BLOCKED (OD-01). GFX-01/02 (S02), UI-01/02 (S01) and HOST-01/02 (S04) NOT_RUN. Order per lead decision LD-06. [S03 handoff](docs/handoffs/S03.md) |
 | P2 | NOT_RUN | Trusted fixture and exact-byte handoff with verified release floors and failure matrix |
 | P3 | NOT_RUN | Local authorized service, concurrent identity and overload gates, F-01 closed |
 | P4 | NOT_RUN | One accessible cancellation-ready startup surface |
