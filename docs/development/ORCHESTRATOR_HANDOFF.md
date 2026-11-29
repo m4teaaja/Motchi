@@ -73,5 +73,5 @@ Collected from consumer sign-off. Apply them in one steward amendment with golde
 
 ## Next action
 
-1. Apply contract errata CE-01 … CE-10 as one steward amendment (`contracts/runtime/RUNTIME_V1.md`, fixtures, ADR-003 note) before S04 relies on them.
-2. Launch S04 (HOST-01, HOST-02) through Codex (`gpt-6.2-sol`, medium, `workspace-write`, no commit rights) in worktree `feature/HOST-01-02-host` from the integration head. Lead reviews the diff, reruns verification, commits, pushes and checks CI on the exact SHA. Edit tracked docs with file tools only, because PowerShell `Get-Content`/`Set-Content` round-trips corrupt UTF-8.
+1. Done: contract errata CE-01 … CE-10 applied as Errata 1.0.1 (wording only, `contracts/runtime/RUNTIME_V1.md`, `fixtures/errata-v1.0.1.txt`, ADR-003 note), branch `feature/CONTRACT-runtime-v1-errata` `a2e6ca9`, CI #16 green, merged at `6df1c14`. (CI triggers only on `feature/**`, `integration/**`, `fix/**` branches.)
+2. S04 (HOST-01, HOST-02) is running through Codex (`gpt-6.2-sol`, medium, `workspace-write`, no commit rights) in worktree `feature/HOST-01-02-host` from `6df1c14`. Lead reviews the diff, reruns verification, commits, pushes and checks CI on the exact SHA. Edit tracked docs with file tools only, because PowerShell `Get-Content`/`Set-Content` round-trips corrupt UTF-8.

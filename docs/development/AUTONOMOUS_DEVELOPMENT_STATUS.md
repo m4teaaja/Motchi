@@ -22,7 +22,7 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S03 | MOD-01, MOD-02 | ACCEPTED (real-game FPS profile BLOCKED, OD-01) | `feature/MOD-01-02-model-config` `75ee465`; [handoff](../handoffs/S03.md) |
 | S02 | GFX-01, GFX-02 | ACCEPTED (in-game, mixed-DPI, multi-monitor lanes NOT_RUN/BLOCKED) | `feature/GFX-01-02-renderer` `19aa559`; [handoff](../handoffs/S02.md) |
 | S01 | UI-01, UI-02 | ACCEPTED (capture-profile approval for the pixel lane pending; in-game lanes BLOCKED) | `feature/UI-01-02-clickgui` `164686e`; [handoff](../handoffs/S01.md) |
-| S04 | HOST-01, HOST-02 | NEXT (Codex) | waits on contract errata amendment |
+| S04 | HOST-01, HOST-02 | IN PROGRESS (Codex, base `6df1c14`) | `feature/HOST-01-02-host` |
 | S05 | REL-01, REL-02 | NOT_RUN | S00 done |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
 | S07 | SVC-01..03 | NOT_RUN | S00 done; S05 fixture for delivery acceptance |
@@ -46,7 +46,7 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S02 known limitations | Mixed DPI, real `WM_DPICHANGED`, monitor/adapter change, multi-monitor/hybrid GPU, compositor restart and OOM on the hardware lane NOT_RUN (S04/S10); `gpu-hw` lane is a local/self-hosted gate, excluded explicitly on hosted CI; retirement-overlap guard has no direct test (unreachable by design); `queue_signal.cpp` is an intentional link seam (BLD-02 allowlist) |
 | S00 known limitations | CMake graph check cannot see interface-library edges (include check covers them); only controller side of pipe protocol pinned (S06 adds provider side); STRICT toolchain-mismatch rejection NOT_RUN |
 | S03 known limitations | Config root ACL left to the host; worker destructor joins a stuck job (S04 must quarantine on stop timeout); model/config libraries built on the MSVC lane only; long/UNC roots NOT_RUN |
-| Contract errata queue | CE-01 … CE-04 in the [orchestrator handoff](ORCHESTRATOR_HANDOFF.md#contract-errata-queue-runtime-v10-wording-no-abi-change) |
+| Contract errata | CE-01 … CE-10 applied as Runtime V1.0 Errata 1.0.1 (wording only, ABI unchanged), CI #16 green, merged at `6df1c14`; list in the [orchestrator handoff](ORCHESTRATOR_HANDOFF.md#contract-errata-queue-runtime-v10-wording-no-abi-change) |
 
 ## Test results
 
@@ -97,4 +97,4 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 
 ## Next action
 
-Apply contract errata CE-01 … CE-10 as one steward amendment, then launch S04 (HOST-01, HOST-02) through Codex in its own worktree from the integration head; review, verify, commit, push and check CI on the exact SHA.
+Finish S04 (HOST-01, HOST-02) through Codex in worktree `feature/HOST-01-02-host`: review, lead verification, commits, push, CI on the exact SHA, merge. Then S05–S08.
