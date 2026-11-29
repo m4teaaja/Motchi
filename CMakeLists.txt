@@ -54,6 +54,9 @@ add_subdirectory(contracts/startup)
 add_subdirectory(client/runtime/core)
 if(MSVC)
     add_subdirectory(client/platform/windows)
+    # S03 (MOD-01/MOD-02). Portable code, built on the Windows lane only until a Linux lane verifies it.
+    add_subdirectory(client/runtime/model)
+    add_subdirectory(client/runtime/config)
 endif()
 
 # --- Test graph (isolated output directory, never packaged) ----------------------------------------
