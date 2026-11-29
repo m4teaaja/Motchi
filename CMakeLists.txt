@@ -41,7 +41,9 @@ include(MotchiToolchain)
 include(MotchiHardening)
 include(MotchiTargets)
 
-# Request the CMake file-API code model so build/ci/foundation can check the real target graph.
+# Request the CMake file-API code model so build/ci/foundation can check the real target graph. CMake
+# reads queries before configuring, so this takes effect from the second configure; CI creates the query
+# file before its first configure.
 file(WRITE "${CMAKE_BINARY_DIR}/.cmake/api/v1/query/codemodel-v2" "")
 
 enable_testing()
