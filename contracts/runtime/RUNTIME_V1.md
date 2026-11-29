@@ -25,7 +25,7 @@ Golden offsets and sizes are recorded in [`fixtures/layout-v1.0.txt`](fixtures/l
 | `motchi_rt_query_info` / `motchi_rt_query_result` | 24 / 32 | Host-owned input and sized output. |
 | `motchi_rt_create_info` | 64 | Host-owned. Spans copied by the runtime before `create` returns. |
 | `motchi_rt_init_info` | 16 | Host-owned. |
-| `motchi_rt_surface_info` | 48 | Host-owned. |
+| `motchi_rt_surface_info` | 48 | Host-owned. Carries no screen position. |
 | `motchi_rt_input_event` / `motchi_rt_input_batch` | 32 / 32 | Host-owned events. Host-owned disposition buffer written by the runtime. |
 | `motchi_rt_capture_info` | 16 | Host-owned. |
 | `motchi_rt_frame_sample` | 32 | Host-owned. |
@@ -42,7 +42,7 @@ Golden offsets and sizes are recorded in [`fixtures/layout-v1.0.txt`](fixtures/l
 
 | Category | Range | Meaning and caller action |
 | --- | --- | --- |
-| Success | 0–99 | `OK` 0, `PENDING` 1 (completion reported later), `DROPPED` 2 (accepted, intentionally dropped or coalesced). |
+| Success | 0–99 | `OK` 0, `PENDING` 1 (completion reported later), `DROPPED` 2 (accepted, intentionally discarded input, including stale or duplicate frame samples). |
 | Negotiation | 100–199 | Rejected before any instance resource exists: `ABI_MAJOR_UNSUPPORTED`, `STRUCT_SIZE`, `RESERVED_NONZERO`, `MISSING_CAPABILITY`, `PROFILE_UNSUPPORTED`, `PLATFORM_UNSUPPORTED`. Do not retry with the same inputs. |
 | Argument | 200–299 | `NULL_ARGUMENT`, `INVALID_ARGUMENT`, `BUFFER_TOO_SMALL`, `INVALID_UTF8`, `SPAN_TOO_LONG`, `SURFACE_MISMATCH`, `SURFACE_SIZE_INCONSISTENT`. The call had no effect. |
 | State | 300–399 | `WRONG_STATE`, `REENTRANT` (nested event refused and dropped), `STALE_GENERATION` (event dropped), `STOPPING` (admission closed), `QUIESCENCE_TIMEOUT` (stop incomplete, instance quarantined). |
@@ -100,7 +100,7 @@ The loader checks signed target compatibility (see [compatibility contract](../c
 | `create(info, out)` | Host dispatch thread | Validates and negotiates again, copies spans and creates an inactive instance (`NEW`). `*out` is written only on `OK`. `BUSY` while a previous instance from the same image is stopping or quarantined. Partial creation frees what it made. |
 | `initialize(instance, info)` | Dispatch | `NEW` only, else `WRONG_STATE`. Starts internal resources for `instance_generation` and returns `PENDING`, or a failure after cleaning up. Readiness is reported exactly once through `readiness(context, generation, status)`, never synchronously from inside `initialize`. If not ready within `readiness_timeout_ms` the runtime reports `DEADLINE_EXCEEDED`, enters `FAILED` and requires `request_stop`. |
 | `surface_changed(instance, info)` | Dispatch | Validates with `motchi_rt_validate_surface`. Order: size, flags, identity (`SURFACE_MISMATCH` unless the handle equals the approved `create_info.surface_handle`), generation (must strictly increase, else `STALE_GENERATION` and dropped), extents. |
-| `request_frame(instance, generation)` | Dispatch | Invalidates at most one render slot. Generation other than the current surface generation returns `STALE_GENERATION` and is dropped. Never blocks on the GPU. |
+| `request_frame(instance, generation)` | Dispatch | Invalidates at most one render slot. A request merged into the pending slot returns `MOTCHI_RT_OK`. Generation other than the current surface generation returns `STALE_GENERATION` and is dropped. Never blocks on the GPU. |
 | `input(instance, batch)` | Dispatch | Validates the whole batch first; on failure nothing is processed. `disposition_capacity < event_count` is `BUFFER_TOO_SMALL`. Writes one disposition per event without blocking dispatch: `PASS`, `CONSUMED` or `DROPPED` (stale capture epoch, overflow, stopping). |
 | `capture_changed(instance, info)` | Dispatch | Host-authoritative capture state. Epoch must strictly increase, else `STALE_GENERATION`. |
 | `frame_sample(instance, sample)` | Dispatch | Optional host game timing. A sample whose `frame_index` does not increase returns `DROPPED`. Absent or stale samples hide FPS. Overlay refresh is never substituted for game FPS. Standalone samples carry `SAMPLE_SYNTHETIC`. |
@@ -133,12 +133,28 @@ These rules come from the ADR-003 amendment and the 02G findings. They are bindi
 
 ## Data rules
 
-- `create_info.data_root` is the Motchi-owned absolute data directory (UTF-8, at most 1,024 bytes). `options` holds local `key=value` lines (at most 4,096 bytes). Neither carries a service origin, credentials, trust state or test hooks.
-- `surface_handle` is the host-approved target surface. On `windows-x64` it is the value of the target top-level `HWND`. The runtime uses it only to attach its own composition surface.
-- Client extents are 1–16,384 physical pixels. Minimized surfaces carry `SURFACE_MINIMIZED` and 0×0. DPI is 48–960 per axis.
-- Input: `KEY` uses the set-1 scan code (`0xE0` prefix in bits 8–15 for extended keys) with value 0 up, 1 down, 2 repeat. `TEXT` carries a Unicode scalar value and is distinct from key events. Pointer coordinates are normalized to the client area in [0, 1]. `WHEEL` value is the delta in 1/120 notches. `CANCEL` discards transient interaction after overflow or focus loss. At most 256 events per batch.
-- Frame samples: at least one of `HAS_TIMESTAMP` and `HAS_INTERVAL`. Intervals are 1 ns to 10 s.
+- `create_info.data_root` is the Motchi-owned absolute data directory (UTF-8, at most 1,024 bytes). A runtime may enforce a stricter documented limit and return `MOTCHI_RT_E_INVALID_ARGUMENT`. Standalone `ScopedRoot` accepts drive-letter absolute paths up to 160 characters. The standalone host must supply a conforming root. Long-path support is deferred. `options` holds local `key=value` lines (at most 4,096 bytes). Neither carries a service origin, credentials, trust state or test hooks.
+- `surface_handle` is the host-approved target surface. On `windows-x64` it is the value of the target top-level `HWND`. The runtime uses it to attach its own composition surface and may query the client rectangle's screen origin and monitor read-only. These are the only permitted queries against the host window. The runtime must never alter the host window.
+- Client extents are 1–16,384 physical pixels. Minimized surfaces carry `SURFACE_MINIMIZED` and 0×0. DPI is 48–960 per axis. On `windows-x64`, `dpi_x` is authoritative and `dpi_y` is informational.
+- Input: `KEY` uses the set-1 scan code (`0xE0` prefix in bits 8–15 for extended keys) with value 0 up, 1 down, 2 repeat. `TEXT` carries a Unicode scalar value and is distinct from key events. Pointer coordinates are normalized to the client area in [0, 1]. `WHEEL` carries valid normalized `x`, `y` and a delta in 1/120 notches. The UI uses the wheel position when present and falls back to the last pointer position. For `MOUSE_BUTTON`, the host maps platform buttons to `code` 1 left, 2 right, 3 middle, 4 and 5 extra buttons. At most 256 events per batch.
+- `CANCEL` discards transient interaction after overflow or focus loss. The runtime must consume the matching break for a make it consumed, including after `CANCEL` or capture loss. The host must suppress any orphan break for a consumed make from pass-through delivery. ClickGUI retains a bounded consumed-make ledger across `CANCEL` and close.
+- Frame samples: at least one of `HAS_TIMESTAMP` and `HAS_INTERVAL`. Intervals are 1 ns to 10 s. The first `frame_index` must be 1 or higher. The host frame counter is per instance and must not reset on a new surface generation. The runtime must reject samples marked `MOTCHI_RT_SAMPLE_SYNTHETIC` unless the profile is `MOTCHI_RT_PROFILE_STANDALONE_DEV`.
 
 ## Change control
 
 A change to this contract requires the steward, review by every consumer (S01–S04 and later host owners), updated golden fixtures and an ADR-003 amendment for policy or ABI changes. Minor additions follow the append-only rule and update both fixtures. The contract tests, `tests/contract/runtime/`, must pass on Windows MSVC (C11 and C++20) and Linux gcc/clang.
+
+### Errata 1.0.1 (wording only)
+
+The ABI remains 1.0. The observable rules are recorded in [`fixtures/errata-v1.0.1.txt`](fixtures/errata-v1.0.1.txt).
+
+- CE-01 · Documented standalone data-root limit.
+- CE-02 · First frame index is at least 1.
+- CE-03 · Frame counter is per instance across surface generations.
+- CE-04 · Synthetic samples are standalone-only.
+- CE-05 · Read-only client origin and monitor queries on the approved surface.
+- CE-06 · `dpi_x` is authoritative on Windows x64.
+- CE-07 · Coalesced frame requests return `MOTCHI_RT_OK`.
+- CE-08 · Normalized wheel position and UI fallback.
+- CE-09 · Host mapping of mouse button ordinals.
+- CE-10 · Consumed make/break pairing across cancellation and capture loss.
