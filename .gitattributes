@@ -10,6 +10,9 @@
 *.json text eol=lf
 *.yaml text eol=lf
 *.yml text eol=lf
+*.expect text eol=lf
+*.script text eol=lf
+*.inc text eol=lf
 
 # Do not diff, merge, or normalize binary files.
 *.png binary
@@ -36,3 +39,7 @@
 *.pdb binary
 *.msi binary
 *.msix binary
+
+# Golden contract fixtures are exact bytes; never normalize them.
+*.bin binary
+contracts/**/fixtures/**/*.bin binary

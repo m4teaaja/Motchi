@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.motchi.invalid/artifact/evidence-v1.schema.json",
+  "title": "Motchi CI/candidate evidence record v1",
+  "description": "Binds a source commit (and optional immutable tag) to artifact digests, toolchain identity, CI run and scoped Q results. Never carries a channel assignment, signature, credential or approval. Reference validator: tests/contract/artifact.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "source", "build", "artifacts", "ci", "tests", "channelAssignment"],
+  "properties": {
+    "schema": { "const": 1 },
+    "kind": { "const": "ci-evidence" },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "commit", "ref", "tag"],
+      "properties": {
+        "repository": { "const": "m4teaaja/Motchi" },
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "ref": { "type": "string", "maxLength": 200, "pattern": "^refs/(heads|pull|tags)/[A-Za-z0-9._/-]{1,180}$" },
+        "tag": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "object"],
+              "properties": {
+                "name": { "type": "string", "maxLength": 65, "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$" },
+                "object": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["toolchainLockSha256", "matchesLock", "invocations"],
+      "properties": {
+        "toolchainLockSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "matchesLock": { "type": "boolean" },
+        "invocations": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "maxLength": 256 } }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "kind", "platform", "sha256", "length"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" },
+          "kind": { "enum": ["standalone-runtime-exe", "test-report", "toolchain-identity"] },
+          "platform": { "enum": ["windows-x64", "linux-x64", "any"] },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "length": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+        }
+      }
+    },
+    "ci": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "workflow", "runId", "runAttempt", "event", "checks", "gate"],
+      "properties": {
+        "provider": { "const": "github-actions" },
+        "workflow": { "const": ".github/workflows/ci.yml" },
+        "runId": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "runAttempt": { "type": "integer", "minimum": 1, "maximum": 1000 },
+        "event": { "enum": ["pull_request", "push", "workflow_dispatch"] },
+        "checks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "conclusion"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" },
+              "conclusion": { "enum": ["success", "failure", "cancelled", "skipped"] }
+            }
+          }
+        },
+        "gate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "conclusion"],
+          "properties": {
+            "name": { "const": "ci-gate" },
+            "conclusion": { "enum": ["success", "failure"] }
+          },
+          "x-rule": "conclusion is success if and only if every check concluded success"
+        }
+      }
+    },
+    "tests": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "scope", "result", "artifactSha256", "evidence"],
+        "properties": {
+          "id": { "type": "string", "pattern": "^Q(0[1-9]|1[0-6])$" },
+          "scope": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "result": { "enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"] },
+          "artifactSha256": { "oneOf": [ { "type": "null" }, { "type": "string", "pattern": "^[0-9a-f]{64}$" } ] },
+          "evidence": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "x-rule": "a non-null artifactSha256 must equal the sha256 of an entry in artifacts"
+      }
+    },
+    "channelAssignment": { "type": "null", "description": "Always null: CI never assigns a channel. Assignments are separate signed records (channel-assignment-v1.schema.json)." }
+  },
+  "x-max-bytes": 65536,
+  "x-max-depth": 6
+}

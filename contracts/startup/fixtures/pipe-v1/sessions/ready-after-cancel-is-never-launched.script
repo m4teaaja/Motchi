@@ -1,0 +1,10 @@
+offer 0
+recv
+select 2 1
+recv
+recv
+recv
+cancel
+recv
+recv
+eof

@@ -1,0 +1,6 @@
+recv 1: accept HELLO_ACK gen=0
+recv 2: accept STATE gen=2
+recv 3: accept STATE gen=2
+recv 4: accept PROGRESS gen=2
+recv 5: error invalid_progress
+stop

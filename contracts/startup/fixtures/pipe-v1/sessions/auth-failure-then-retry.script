@@ -1,0 +1,8 @@
+offer 0
+recv
+sign_in 1
+recv
+sign_in 2
+recv
+recv
+eof

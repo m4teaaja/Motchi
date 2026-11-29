@@ -1,0 +1,264 @@
+# Motchi PR and main CI (S00, FND-02).
+#
+# Security posture: read-only token, no secrets, no pull_request_target, no credential persistence,
+# every external action pinned by full commit SHA, tools downloaded from locked URLs and verified by
+# SHA-256 (build/toolchains/toolchain-lock.json) before use. CI never signs, publishes or assigns channels.
+#
+# Action pins (tag -> commit, resolved 2026-11-29 through the public GitHub API, git/ref/tags):
+#   actions/checkout        v7.0.1 -> 3d3c42e5aac5ba805825da76410c181273ba90b1
+#   actions/upload-artifact v7.0.2 -> cf430e030ddbb5b0abf93d22962f4752f3646cd9
+#
+# Required check for merging: "ci-gate". It fails unless every required job concluded success;
+# a failed, cancelled or skipped job can never produce a green gate.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'integration/**'
+      - 'feature/**'
+      - 'fix/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+  GOPROXY: off
+  CMAKE_BUILD_PARALLEL_LEVEL: '4'
+
+jobs:
+  windows-native:
+    name: windows-native
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install locked Go
+        shell: pwsh
+        run: ./build/ci/foundation/install-tool.ps1 -Tool go -Destination "$env:RUNNER_TEMP/tools/go"
+      - name: Enter MSVC developer environment
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC x64 tools not found on the runner' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $lines = cmd /c "`"$vcvars`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'vcvars64 failed' }
+          foreach ($l in $lines) { if ($l -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 } }
+      - name: Request CMake file-API code model before the first configure
+        shell: pwsh
+        run: New-Item -ItemType File -Force -Path out/build/windows-msvc-ci/.cmake/api/v1/query/codemodel-v2 | Out-Null
+      - name: Configure (MSVC, Ninja, hosted toolchain reported)
+        shell: pwsh
+        run: cmake --preset windows-msvc-ci
+      - name: Build
+        shell: pwsh
+        run: cmake --build --preset windows-msvc-ci
+      - name: CTest (contract, PE hardening, rejected fixture)
+        shell: pwsh
+        run: ctest --preset windows-msvc-ci --output-junit "${{ github.workspace }}/out/ctest-windows-msvc-ci.xml"
+      - name: Packaging graph (CMake file API) with rejected fixtures
+        shell: pwsh
+        run: ./build/ci/foundation/run-foundation-checks.ps1 -Check cmake-graph -BuildDir out/build/windows-msvc-ci
+      - name: Record toolchain identity
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Content out/build/windows-msvc-ci/toolchain-identity.json -ErrorAction SilentlyContinue
+          cl 2>&1 | Select-Object -First 1
+          go version
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-native-${{ github.sha }}
+          path: |
+            out/build/windows-msvc-ci/toolchain-identity.json
+            out/ctest-windows-msvc-ci.xml
+          retention-days: 14
+          if-no-files-found: warn
+
+  go-test:
+    name: go-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install locked Go
+        shell: pwsh
+        run: ./build/ci/foundation/install-tool.ps1 -Tool go -Destination "$env:RUNNER_TEMP/tools/go"
+      - name: gofmt
+        shell: pwsh
+        run: |
+          $bad = gofmt -l build tests
+          if ($bad) { $bad; throw 'gofmt differences' }
+      - name: go vet
+        shell: pwsh
+        run: go vet ./...
+      - name: go test (contracts, golden corpus, foundation checks)
+        shell: pwsh
+        run: go test -count=1 ./...
+
+  c-header-linux:
+    name: c-header-linux (${{ matrix.compiler }})
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tool identity
+        run: |
+          cmake --version
+          ninja --version
+          ${{ matrix.compiler }} --version
+      - name: Configure portable contract lane
+        run: cmake --preset linux-contract-${{ matrix.compiler }}
+      - name: Build (C11 and C++20 headers, contract tests, portable core)
+        run: cmake --build --preset linux-contract-${{ matrix.compiler }}
+      - name: CTest
+        run: ctest --preset linux-contract-${{ matrix.compiler }}
+
+  dependency-graph:
+    name: dependency-graph
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install locked Go
+        shell: pwsh
+        run: ./build/ci/foundation/install-tool.ps1 -Tool go -Destination "$env:RUNNER_TEMP/tools/go"
+      - name: Include/import direction with rejected fixtures
+        shell: pwsh
+        run: ./build/ci/foundation/run-foundation-checks.ps1 -Check deps
+
+  forbidden-paths:
+    name: forbidden-paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install locked Go
+        shell: pwsh
+        run: ./build/ci/foundation/install-tool.ps1 -Tool go -Destination "$env:RUNNER_TEMP/tools/go"
+      - name: Forbidden paths and fixture exclusion with rejected fixtures
+        shell: pwsh
+        run: ./build/ci/foundation/run-foundation-checks.ps1 -Check paths
+
+  secret-scan:
+    name: secret-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install locked gitleaks
+        shell: pwsh
+        run: ./build/ci/foundation/install-tool.ps1 -Tool gitleaks -Destination "$env:RUNNER_TEMP/tools/gitleaks"
+      - name: Scan history (all fetched refs)
+        run: gitleaks git --redact --no-banner --exit-code 1 --log-opts="--all" .
+      - name: Scan working tree
+        run: gitleaks dir --redact --no-banner --exit-code 1 .
+
+  ci-gate:
+    name: ci-gate
+    if: always()
+    needs: [windows-native, go-test, c-header-linux, dependency-graph, forbidden-paths, secret-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Evaluate required jobs and write evidence
+        id: gate
+        shell: pwsh
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          $needs = $env:NEEDS_JSON | ConvertFrom-Json
+          $checks = @()
+          foreach ($p in $needs.PSObject.Properties) { $checks += [ordered]@{ name = $p.Name; conclusion = $p.Value.result } }
+          if ($checks.Count -ne 6) { throw "expected 6 required jobs, got $($checks.Count)" }
+          $green = @($checks | Where-Object { $_.conclusion -ne 'success' }).Count -eq 0
+          $q01 = @('windows-native', 'go-test', 'c-header-linux') | ForEach-Object { $n = $_; ($checks | Where-Object { $_.name -eq $n }).conclusion -eq 'success' }
+          $q12 = @('windows-native', 'dependency-graph', 'forbidden-paths', 'secret-scan') | ForEach-Object { $n = $_; ($checks | Where-Object { $_.name -eq $n }).conclusion -eq 'success' }
+          $result = { param($ok) if (@($ok | Where-Object { -not $_ }).Count -eq 0) { 'PASS' } else { 'FAIL' } }
+          $evidence = [ordered]@{
+            schema = 1; kind = 'ci-evidence'
+            source = [ordered]@{ repository = 'm4teaaja/Motchi'; commit = $env:GITHUB_SHA; ref = $env:GITHUB_REF; tag = $null }
+            build = [ordered]@{ toolchainLockSha256 = ('0' * 64); matchesLock = $false; invocations = @('cmake --preset windows-msvc-ci', 'ctest --preset windows-msvc-ci', 'cmake --preset linux-contract-{gcc,clang}', 'go test -count=1 ./...', 'foundationcheck selftest|deps|paths|cmake-graph', 'gitleaks git|dir') }
+            artifacts = @()
+            ci = [ordered]@{ provider = 'github-actions'; workflow = '.github/workflows/ci.yml'; runId = [int64]$env:GITHUB_RUN_ID; runAttempt = [int]$env:GITHUB_RUN_ATTEMPT; event = $env:GITHUB_EVENT_NAME; checks = $checks; gate = [ordered]@{ name = 'ci-gate'; conclusion = $(if ($green) { 'success' } else { 'failure' }) } }
+            tests = @(
+              [ordered]@{ id = 'Q01'; scope = 'contract ABI layout, negotiation and startup framing on hosted runners (Windows MSVC, Linux gcc/clang, Go windows/linux)'; result = (& $result $q01); artifactSha256 = $null; evidence = "GitHub Actions run $env:GITHUB_RUN_ID" },
+              [ordered]@{ id = 'Q12'; scope = 'PR/main gate subset: PE hardening, dependency and packaging graph, forbidden paths, secret scan; no packaged candidate'; result = (& $result $q12); artifactSha256 = $null; evidence = "GitHub Actions run $env:GITHUB_RUN_ID" }
+            )
+            channelAssignment = $null
+          }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $evidence | ConvertTo-Json -Depth 8 | Out-File -FilePath out/ci-evidence.json -Encoding utf8NoBOM
+          Get-Content out/ci-evidence.json
+          "green=$($green.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+      - name: Validate evidence record against contracts/artifact
+        shell: pwsh
+        run: |
+          $lock = (Get-FileHash -Algorithm SHA256 -LiteralPath src/build/toolchains/toolchain-lock.json).Hash.ToLowerInvariant()
+          $e = Get-Content -Raw out/ci-evidence.json | ConvertFrom-Json
+          $e.build.toolchainLockSha256 = $lock
+          $e | ConvertTo-Json -Depth 8 | Out-File -FilePath out/ci-evidence.json -Encoding utf8NoBOM
+          $go = ./src/build/ci/foundation/install-tool.ps1 -Tool go -Destination "$env:RUNNER_TEMP/tools/go"
+          Push-Location src
+          & (Join-Path $go 'go') run ./tests/contract/artifact/cmd/evidencecheck ../out/ci-evidence.json
+          if ($LASTEXITCODE -ne 0) { throw 'evidence record rejected' }
+          Pop-Location
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-evidence-${{ github.sha }}
+          path: out/ci-evidence.json
+          retention-days: 30
+          if-no-files-found: error
+      - name: Enforce gate
+        shell: pwsh
+        run: |
+          if ('${{ steps.gate.outputs.green }}' -ne 'true') { throw 'ci-gate: a required job failed, was cancelled or was skipped' }
+          'ci-gate: all required jobs succeeded'

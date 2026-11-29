@@ -1,0 +1,3 @@
+recv 1: accept HELLO_ACK gen=0
+recv 2: error unsupported_major
+stop
