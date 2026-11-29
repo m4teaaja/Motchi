@@ -57,6 +57,9 @@ if(MSVC)
     # S03 (MOD-01/MOD-02). Portable code, built on the Windows lane only until a Linux lane verifies it.
     add_subdirectory(client/runtime/model)
     add_subdirectory(client/runtime/config)
+    # S02 (GFX-01/GFX-02). D3D12/DirectComposition renderer and the instance-owned overlay.
+    add_subdirectory(client/runtime/gfx)
+    add_subdirectory(client/runtime/overlay)
 endif()
 
 # --- Test graph (isolated output directory, never packaged) ----------------------------------------
@@ -66,5 +69,9 @@ if(MOTCHI_BUILD_TESTS)
         add_subdirectory(tests/unit/model)
         add_subdirectory(tests/unit/config)
         add_subdirectory(tests/integration/config)
+        # S02 (GFX-01/GFX-02).
+        add_subdirectory(tests/unit/gfx)
+        add_subdirectory(tests/integration/gfx)
+        add_subdirectory(tests/visual/gfx)
     endif()
 endif()

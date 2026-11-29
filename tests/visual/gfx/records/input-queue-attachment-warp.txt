@@ -1,0 +1,1 @@
+render-thread GetFocus()=host window host focus=host window -> input queues ATTACHED (shared focus state)

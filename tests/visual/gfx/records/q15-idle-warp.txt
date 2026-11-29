@@ -1,0 +1,9 @@
+settled 1000 ms: renders 0 presents 0 wakeups 0; burst of 1000 requests -> 1 presents, 999 coalesced
+wakeups=5 renders=2 presents=2 frameRequests=1000 coalescedRequests=999 staleRequests=2
+surfaceGenerations=1 busySkips=0 gpuStallWarnings=0 surfaceCreates=1 surfaceResizes=0
+surfaceReleases=0 surfaceRecreations=0 deviceCreates=1 deviceLosses=0
+deviceRecoveryAttempts=0 deviceRecoveryFailures=0 outOfMemory=0 renderErrors=0
+providerErrors=0 providerPasses=0 staleEntriesSkipped=0 sinkDrops=0 hides=0
+closeRequestsIgnored=0 showsSuppressed=0 gpuBlockingWaits=0 gpuWaitTimeouts=0
+quarantineWaits=0 lastDrawCalls=1 lastInstances=18 state=3 disabled=0 adapterSoftware=1
+adapterDrivesTargetMonitor=0 surfaceCapacity=256x128
