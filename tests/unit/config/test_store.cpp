@@ -1,6 +1,8 @@
 // Q06: configuration round trip, absent/malformed/forward versions, corrupt backups, interrupted writes at store
 // level, single-writer arbitration, future-schema protection and isolation from other data (MOD-02).
 // Inline mode (no worker thread) keeps these deterministic; threads are covered by tests/integration/config.
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <string>
@@ -430,6 +432,32 @@ TEST_CASE("arbitration: an unusable root disables writes and reports it") {
         CHECK(!store->writable() && store->status() == StoreStatus::RootUnavailable);
         CHECK(readAll(t.path() / "afile") == "x");
     }
+}
+
+TEST_CASE("arbitration: a root or presets directory that is a junction or symlink is refused") {
+    TempDir t("s18b");
+    fs::create_directories(t.path() / "real" / "presets");
+    const std::string cmd = "mklink /J \"" + (t.path() / "linkroot").string() + "\" \"" + (t.path() / "real").string() + "\" >nul 2>&1";
+    if (std::system(("cmd /c " + cmd).c_str()) != 0 || !fs::exists(t.path() / "linkroot")) {
+        std::printf("SKIPPED (a junction could not be created in this environment)\n");
+        return;
+    }
+    {
+        auto store = openStore(t.path() / "linkroot");
+        CHECK(!store->writable() && store->status() == StoreStatus::RootUnavailable);
+        Reg reg;
+        CHECK(!store->writeNow(ConfigStore::snapshot(reg.r, reg.gui)));
+        CHECK(fileNames(t.path() / "real").empty());  // nothing was written through the link
+    }
+    fs::create_directories(t.root());
+    const std::string cmd2 = "mklink /J \"" + (t.root() / "presets").string() + "\" \"" + (t.path() / "real" / "presets").string() + "\" >nul 2>&1";
+    if (std::system(("cmd /c " + cmd2).c_str()) == 0) {
+        auto store = openStore(t.root());
+        CHECK(!store->writable() && store->status() == StoreStatus::RootUnavailable);
+    }
+    // Removing a junction (not its target) leaves the real directory alone.
+    (void)std::system(("cmd /c rmdir \"" + (t.path() / "linkroot").string() + "\" >nul 2>&1").c_str());
+    (void)std::system(("cmd /c rmdir \"" + (t.root() / "presets").string() + "\" >nul 2>&1").c_str());
 }
 
 TEST_CASE("isolation: only the store's own files are touched; credentials never enter the configuration") {
