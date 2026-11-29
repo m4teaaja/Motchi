@@ -23,7 +23,7 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S02 | GFX-01, GFX-02 | ACCEPTED (in-game, mixed-DPI, multi-monitor lanes NOT_RUN/BLOCKED) | `feature/GFX-01-02-renderer` `19aa559`; [handoff](../handoffs/S02.md) |
 | S01 | UI-01, UI-02 | ACCEPTED (capture-profile approval for the pixel lane pending; in-game lanes BLOCKED) | `feature/UI-01-02-clickgui` `164686e`; [handoff](../handoffs/S01.md) |
 | S04 | HOST-01, HOST-02 | ACCEPTED (real game BLOCKED OD-01; mixed DPI, IME, fullscreen NOT_RUN) | `feature/HOST-01-02-host` `62a6ebf`; [handoff](../handoffs/S04.md) |
-| S05 | REL-01, REL-02 | IN REVIEW FIX (Luna draft, Sol review REWORK, Sol fixing; go-tuf v2.6.0 approved as TUF provider, LD-11) | `feature/REL-01-02-release` |
+| S05 | REL-01, REL-02 | ACCEPTED (Luna draft, Sol review REWORK 1 P0 + 5 P1 fixed, go-tuf v2.6.0 approved as TUF provider, LD-11; full composed Q10 gate BLOCKED until S06/S07/S09; production key custody open per OD-08 proposal) | `feature/REL-01-02-release` `c591569`; [handoff](../handoffs/S05.md) |
 | S07 | SVC-01..03 | IN PROGRESS (Luna) | `feature/SVC-01-03-service` |
 | S08 | UX-01, UX-02 | IN PROGRESS (Luna) | `feature/UX-01-02-startup` |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
@@ -72,10 +72,19 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S04 lead rerun, clean `out/`, `62a6ebf` | Debug + Release + CI preset, `go test`, `foundationcheck selftest|deps|paths|cmake-graph` | PASS · CTest 117/117 ×2 and 81/81 (CI preset), selftest 32/32, deps/paths 608 inputs 0 violations, cmake-graph 51 inputs 0 violations, gitleaks clean |
 | S04 CI, `62a6ebf` | CI #18 on `feature/HOST-01-02-host` (6m 7s) | PASS · green |
 
+| S05 independent review (Codex `gpt-6.2-sol`, read-only) | order and verdict in the S05 handoff | REWORK · 1 P0 (provider not qualified, no signed vectors), 5 P1 (floors without digests, case-insensitive decoding and minMinor handling, unbounded read and symlink paths, cancellation after lock, hard-coded skew), 1 test P1; all fixed by Codex `gpt-6.2-sol` high |
+| S05 lead rerun, `0583d58` | `go mod verify`, `go vet ./...`, `go test -count=1 ./...`, `go test -count=10 ./tests/security/release`, `foundationcheck selftest|deps|paths`, `GOOS=linux go vet` | PASS · all Go packages ok incl. signed vectors with disposable keys, selftest 32/32, deps/paths 604 inputs 0 violations, gitleaks clean (the Codex sandbox could not download four modules; the lead ran `go mod tidy` and set the 12-module allowlist) |
+| S05 CI, `0583d58` | CI #20 | FAIL · both `go-test` jobs: `GOPROXY=off` in the workflow could not resolve go-tuf (environment, not code) |
+| S05 CI, `c591569` | CI #22 (5m 0s) | PASS · workflow now uses the official Go proxy, pinned by go.sum and the checksum database |
+| S08 lead rerun (draft, not committed; reworked for OD-03/OD-05) | full verification script | PASS on a quiet machine; under parallel agent load `integration_overlay.*.coalescing-and-idle` failed twice (R-S02-2 reproduced under load, passes alone, to be investigated by Sol) |
+
 ## Recent commits
 
 | SHA | Branch | Summary |
 | --- | --- | --- |
+| S05 merge `1a7e1c6` | integration/autonomous-dev | Merge S05 at `c591569` |
+| `c591569` | feature/REL-01-02-release | CI workflow uses the Go module proxy for the approved TUF provider |
+| `0583d58` | feature/REL-01-02-release | S05 handoff (commits `c31abe4` deps, `8224f62` release, `5c77312` tests) |
 | S04 merge `b5372f4` | integration/autonomous-dev | Merge S04 at `62a6ebf` |
 | `62a6ebf` | feature/HOST-01-02-host | S04 handoff (commits `71db791` host-common, `461f2b3` standalone, `ac49d9b` tests) |
 | S01 merge | integration/autonomous-dev | Merge S01 at `164686e` |
