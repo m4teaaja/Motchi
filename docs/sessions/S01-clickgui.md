@@ -21,7 +21,7 @@ Replay expand/collapse/control animation, keybind/text/capture, hover delay, cli
 
 ## Acceptance
 
-Q02 scoped CPU/visual evidence and smoke Q05 pass, with deterministic fixture commands and justified pixel masks. Record uncovered hardware cases for S04.
+Q02 scoped CPU/visual evidence and smoke Q05 pass, with deterministic fixture commands and justified pixel masks. Agents own S01 pixel tests and the capture profile, including configuration, validation, corrections and final technical acceptance with independent review. Record that review and any uncovered hardware cases for S04. [Owner decision B](../OWNER_DECISIONS.md#b--pixel-tests-and-capture-profile)
 
 ## Stop conditions
 

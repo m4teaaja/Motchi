@@ -21,6 +21,8 @@ Replay ordinary pass-through, capture/restore, delayed and failure ready, duplic
 
 ## Acceptance
 
+Use dummy or diagnostic render components to prove rendering with ClickGUI open and closed, repeated open/close, screen transitions, resizing, fullscreen transitions, minimize/restore, resource cleanup at shutdown, and low render and idle overhead. ClickGUI visibility cannot start, stop, suspend or destroy rendering. Use synthetic host transitions where necessary and track the Minecraft-specific matrix separately in S13. [OD-09 acceptance](../quality/TEST_STRATEGY.md#owner-acceptance-matrices)
+
 Q01/Q03–Q06 scoped pass, no stale publication, exact close count, safe capture state. Record full-image baseline for integration.
 
 ## Stop conditions

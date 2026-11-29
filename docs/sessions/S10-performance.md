@@ -21,7 +21,9 @@ Run capped/uncapped, idle/static/animation/settings/FPS, DPI/resolution, 30 star
 
 ## Acceptance
 
-Q15 standalone outcomes include raw distributions, sample-size limits and cause validation before filing regressions. House game-only coverage as BLOCKED without runtime claims.
+Use dummy or diagnostic render components to prove rendering with ClickGUI open and closed, repeated open/close, screen transitions, resizing, fullscreen transitions, minimize/restore, resource cleanup at shutdown, and low render and idle overhead. ClickGUI visibility cannot start, stop, suspend or destroy rendering. Use synthetic host transitions where necessary and track the Minecraft-specific matrix separately in S13. [OD-09 acceptance](../quality/TEST_STRATEGY.md#owner-acceptance-matrices)
+
+Q15 standalone outcomes include raw distributions, sample-size limits and cause validation before filing regressions. Record game-only coverage as BLOCKED pending full supported startup proof and independent host review. Use the OD-07 target matrix for qualification and claim only combinations with qualifying evidence.
 
 ## Stop conditions
 

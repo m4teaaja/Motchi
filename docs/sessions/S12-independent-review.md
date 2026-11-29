@@ -6,14 +6,14 @@ You are responsible for **REV-01** in the Motchi product workspace. Treat the tw
 | --- | --- |
 | Prerequisites | S09–S11 |
 | Capability | Most capable review model, very high reasoning, independent of build authors |
-| Allowed edits | `docs/reviews/`, `docs/handoffs/S12.md`, and `docs/handoffs/S12.md` |
+| Allowed edits | `docs/reviews/` and `docs/handoffs/S12.md` |
 | Common reading | [Agent rules](../../AGENTS.md), [PLAN](../../PLAN.md), [architecture](../architecture/ARCHITECTURE.md), [open decisions](../OPEN_DECISIONS.md), [test strategy](../quality/TEST_STRATEGY.md), [Git workflow](../development/GIT_WORKFLOW.md), [release workflow](../development/RELEASE_WORKFLOW.md) |
 | Session reading | All ADRs, source audit, threat model, PLAN and Q gates, signed artifact inventories and S00–S11 handoffs. Compare final research handoff, risk register and blocked canonical path. |
 | Shared interfaces | Audit frozen architecture and exact artifacts. Owners implement corrections. Any host path needs separate approval and signed review. |
 
 ## Scope and expected changes
 
-Independently inspect implementation/contracts/fixtures and evidence, rerun permitted isolated checks, review source rights, retention, threat closure and operational recovery. Check promotion of identical bytes, attribution/CI policy evidence, and that standalone processes/storage never become implicit production requirements. Establish decision docket and gate scopes.
+Independently inspect implementation/contracts/fixtures and evidence, rerun permitted isolated checks, review source rights, retention, threat closure and operational recovery. Check promotion of identical bytes, attribution/CI policy evidence, and the OD-01 single-argument footprint with temporary components, no permanent installation or extra setup. Verify OD-06 provenance and licenses, OD-02 CT 600 development/test scope, OD-03/04/05 identity, device authorization, roles, Remember Me and bounded three-action errors, OD-12 fresh download and cleanup and OD-08/11 owner-only Beta/Stable authority. Review completeness of OD-07/09 matrices and keep fixture claims scoped. Record technical gates and evidence gaps.
 
 ## Tests to run
 
@@ -21,7 +21,7 @@ Exercise release signature/identity negative paths, F-01 and RUN-NEW regressions
 
 ## Acceptance
 
-Revision-bound Q10–Q13 and relevant Q16 review verdict, scope and risk decisions recorded. Product gate remains blocked on prerequisites. No inferred success.
+Revision-bound Q10–Q13 and relevant Q16 review verdict, scope and risk decisions recorded. OD-01 is decided but technically unresolved. Keep canonical Stage 0/G2 and canonical G4 BLOCKED / NO-GO, reference G3/G4 BLOCKED and production distribution NO-GO. S13 needs complete supported startup, exact-artifact evidence and independent host/security review.
 
 ## Stop conditions
 
