@@ -1,0 +1,1 @@
+{"schema":1,"environment":"production","product":"motchi","artifactKind":"standalone-runtime-exe","displayVersion":"1.2.3","platform":"windows-x64","runtimeAbi":{"major":1,"minMinor":0,"maxMinor":0},"profiles":["standalone-dev-windows-x64"],"compatibility":{"minOsBuild":22000},"channel":"dev","promotionOrdinal":1,"sourceCommit":"0123456789abcdef0123456789abcdef01234567"}
