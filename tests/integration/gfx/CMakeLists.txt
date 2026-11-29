@@ -13,6 +13,7 @@ function(motchi_add_gpu_test exe)
     file(TO_NATIVE_PATH "${MOTCHI_TEST_DIR}/evidence/gfx" MOTCHI_GFX_EVIDENCE_DIR_NATIVE)
     file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}/tests/visual/gfx/expected" MOTCHI_GFX_EXPECT_DIR_NATIVE)
     motchi_add_test_executable(${exe} SOURCES ${ARG_SOURCES} LIBS ${ARG_LIBS} dbghelp NO_TEST)
+    target_compile_definitions(${exe} PRIVATE MOTCHI_GFX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     target_include_directories(${exe} PRIVATE "${CMAKE_SOURCE_DIR}/tests/unit/gfx" "${CMAKE_SOURCE_DIR}/tests/integration/gfx")
     foreach(lane warp hw)
         if(lane STREQUAL "warp")
@@ -51,7 +52,7 @@ motchi_add_gpu_test(integration_overlay
     CASES ready window-identity main-window-selection external-wm-close coalescing-and-idle
           frame-rate-limit-and-animation no-allocations-after-warmup focus minimize-restore maximize-resize
           dpi-change framebuffer-tolerance surface-release-recreate device-removed-while-rendering
-          device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery
+          device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery failed-submit-signal
           target-destroyed-before-stop stop-sequence stop-quarantine stop-before-ready restart-cycles
           input-queue-attachment-observation
     WARP_ONLY_CASES out-of-memory-backoff

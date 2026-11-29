@@ -26,6 +26,17 @@ using overlay::TraceKind;
 
 namespace {
 
+std::atomic<ID3D12CommandQueue*> rejectSignalsFor{nullptr};
+std::atomic<unsigned> rejectedSignals{0};
+
+struct RejectQueueSignals {
+    explicit RejectQueueSignals(ID3D12CommandQueue* queue) {
+        rejectedSignals = 0;
+        rejectSignalsFor = queue;
+    }
+    ~RejectQueueSignals() { rejectSignalsFor = nullptr; }
+};
+
 std::string countersText(const OverlayCounters& k);
 
 struct Fixture {
@@ -165,6 +176,17 @@ std::string countersText(const OverlayCounters& k) {
 }
 
 }  // namespace
+
+// The test executable supplies this symbol instead of the static library's queue_signal.cpp.
+namespace motchi::gfx {
+HRESULT signalQueue(ID3D12CommandQueue& queue, ID3D12Fence& fence, uint64_t value) {
+    if (&queue == rejectSignalsFor.load()) {
+        ++rejectedSignals;
+        return E_FAIL;
+    }
+    return queue.Signal(&fence, value);
+}
+}  // namespace motchi::gfx
 
 // ------------------------------------------------------------------------------------------ lifecycle
 
@@ -515,20 +537,24 @@ TEST_CASE("resize-while-gpu-busy") {
     REQUIRE(f.start());
     REQUIRE(f.publish() == MOTCHI_RT_OK);
     REQUIRE(f.waitPresents(1));
-    const uint32_t before = f.c().surfaceCapacityWidth;
+    const OverlayCounters before = f.c();
     QueueBlocker blocker;
     REQUIRE(blocker.block(f.gpu.device().Get(), f.gpu.queue().Get()));
     // Grow within the display: the window manager caps windows at the screen size (hosted runners use small
     // displays), so the target is the size the host actually publishes, which must exceed the buffers.
     f.host.resizeClient(960, 540);
     const uint32_t target = f.host.surface(0, true).client_width;
-    REQUIRE(target > before);
+    REQUIRE(target > before.surfaceCapacityWidth);
     const uint64_t p = f.c().presents;
     REQUIRE(f.publish() == MOTCHI_RT_OK);
-    sleepMs(1500);  // buffer growth needs an idle GPU: it must wait, not reallocate
-    CHECK(f.c().surfaceCapacityWidth == before);
-    CHECK(f.c().busySkips >= 1);
-    CHECK(f.c().presents == p);
+    // Observe the blocked resize attempt before sampling counters, even on a slow runner.
+    REQUIRE(waitUntil([&] { return f.c().busySkips > before.busySkips; }, 5000));
+    const OverlayCounters stalled = f.c();
+    CHECK(stalled.surfaceCapacityWidth == before.surfaceCapacityWidth);
+    CHECK(stalled.busySkips >= 1);
+    CHECK(stalled.presents == p);
+    CHECK(stalled.surfaceResizes == before.surfaceResizes);
+    CHECK(stalled.surfaceCreates == before.surfaceCreates);
     blocker.release();
     CHECK(f.waitPresents(p + 1, 5000));
     CHECK(f.c().surfaceCapacityWidth >= target);  // the presented frame used grown buffers
@@ -542,7 +568,24 @@ TEST_CASE("bounded-device-recovery") {
     REQUIRE(f.waitPresents(1));
     for (int i = 1; i <= 3; ++i) {
         REQUIRE(waitUntil([&] { return f.gpu.device() != nullptr; }, 10000));
-        REQUIRE(f.gpu.removeDevice());
+        {
+            struct StalledFrame {
+                QueueBlocker blocker;
+                std::atomic<uint64_t> presentsBeforeSubmit{0};
+            };
+            auto stall = std::make_shared<StalledFrame>();
+            f.content.onNextBuild([&f, stall] {
+                if (stall->blocker.block(f.gpu.device().Get(), f.gpu.queue().Get()))
+                    stall->presentsBeforeSubmit = f.c().presents;
+            });
+            f.ov->invalidate();
+            // The render thread inserts the queue wait before submitting this frame.
+            REQUIRE(waitUntil([&] {
+                const uint64_t p = stall->presentsBeforeSubmit.load();
+                return p != 0 && f.c().presents > p;
+            }, 5000));
+            REQUIRE(f.gpu.removeDevice());
+        }
         REQUIRE(waitUntil([&] { return f.c().deviceLosses == static_cast<uint64_t>(i); }, 5000));
         if (i < 3) REQUIRE(waitUntil([&] { return f.c().deviceCreates == static_cast<uint64_t>(i + 1); }, 10000));
     }
@@ -556,7 +599,64 @@ TEST_CASE("bounded-device-recovery") {
     CHECK(f.c().renders == a.renders && f.c().deviceCreates == 3);
     CHECK(!f.overlayVisible());
     CHECK(f.stop() == MOTCHI_RT_OK);  // a disabled overlay still stops cleanly
-    writeText("q15-bounded-recovery-" + args().adapterName + ".txt", countersText(a));
+    overlay::TraceEvent events[Overlay::kTraceCapacity];
+    const size_t n = f.ov->trace(events, Overlay::kTraceCapacity);
+    std::vector<overlay::TraceEvent> lifecycle;
+    for (size_t i = 0; i < n; ++i) {
+        const auto kind = events[i].kind;
+        if (kind == TraceKind::DeviceCreated || kind == TraceKind::RemovedDeviceRetired ||
+            kind == TraceKind::RetiredGpuReleased)
+            lifecycle.push_back(events[i]);
+    }
+    REQUIRE(lifecycle.size() == 9);
+    const uint64_t graceNs = static_cast<uint64_t>(f.options.removedDeviceRetireMs) * 1000000;
+    for (size_t i = 0; i < lifecycle.size(); i += 3) {
+        CHECK(lifecycle[i].kind == TraceKind::DeviceCreated);
+        CHECK(lifecycle[i + 1].kind == TraceKind::RemovedDeviceRetired);
+        CHECK(lifecycle[i + 2].kind == TraceKind::RetiredGpuReleased);
+        CHECK(lifecycle[i + 2].timeNs >= lifecycle[i + 1].timeNs + graceNs);
+    }
+    CHECK(f.c().removedDeviceRetirements == 3);
+    writeText("q15-bounded-recovery-" + args().adapterName + ".txt", traceText(*f.ov) + countersText(a));
+}
+
+TEST_CASE("failed-submit-signal") {
+    Fixture f;
+    f.options.teardownWaitMs = 100;
+    f.options.quiescenceTimeoutMs = 300;
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+    QueueBlocker blocker;
+    const auto queue = f.gpu.queue();
+    {
+        const auto device = f.gpu.device();
+        ComPtr<ID3D12Fence> beforeStall;
+        REQUIRE(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&beforeStall))));
+        REQUIRE(SUCCEEDED(queue->Signal(beforeStall.Get(), 1)));
+        REQUIRE(waitUntil([&] { return beforeStall->GetCompletedValue() == 1; }, 5000));
+        REQUIRE(blocker.block(device.Get(), queue.Get()));
+    }
+    {
+        RejectQueueSignals reject(queue.Get());
+        f.ov->invalidate();
+        // The renderer queued commands, then both its frame signal and the retirement signal failed.
+        REQUIRE(waitUntil([&] { return rejectedSignals.load() >= 2; }, 5000));
+        CHECK(f.c().deviceLosses == 1);
+        REQUIRE(f.ov->requestStop(MOTCHI_RT_STOP_HOST_SHUTDOWN) == MOTCHI_RT_OK);
+    }
+    // A new fence can be queued now, but it is still behind the blocked work.
+    motchi_rt_stop_status st{};
+    REQUIRE(waitUntil([&] {
+        st.struct_size = sizeof st;
+        return f.ov->pollStop(&st) == MOTCHI_RT_E_QUIESCENCE_TIMEOUT;
+    }, 5000));
+    CHECK(st.state == MOTCHI_RT_STATE_QUARANTINED);
+    CHECK(!f.ov->destroyPermitted());
+    CHECK(f.c().removedDeviceRetirements == 0);
+    CHECK(f.c().deviceCreates == 1);
+    blocker.release();
+    CHECK(f.stop() == MOTCHI_RT_OK);
 }
 
 // OOM: a job-object commit limit makes the renderer's instance-buffer growth fail for real (WARP allocates

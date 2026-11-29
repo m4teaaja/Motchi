@@ -169,7 +169,9 @@ TEST_CASE("device-removal") {
     CHECK(s.device.removedReason() == DXGI_ERROR_DEVICE_REMOVED);
     CHECK(WaitForSingleObject(s.device.removedEvent(), 2000) == WAIT_OBJECT_0);  // detected without rendering
     CHECK(s.device.waitIdle(1000) == gfx::WaitResult::DeviceRemoved);
+    CHECK(s.device.waitFor(1, 0) == gfx::WaitResult::DeviceRemoved);
     CHECK(!s.device.isComplete(1));  // a removed fence never counts as completion
+    CHECK(s.device.completedValue() == 0);
     Status st = Status::Ok;
     for (int i = 0; i < 3 && st == Status::Ok; ++i) st = s.frame({{&scene, 1.0f}});
     CHECK(st == Status::DeviceLost);

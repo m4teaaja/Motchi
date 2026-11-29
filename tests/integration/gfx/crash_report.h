@@ -9,13 +9,22 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 namespace motchi::gfxtest {
 
-inline std::string& crashDumpDir() {
-    static std::string d;
+inline std::filesystem::path& crashDumpDir() {
+    static std::filesystem::path d;
     return d;
+}
+
+inline const char* basename(const char* path) {
+    if (!path) return "?";
+    const char* name = path;
+    for (; *path; ++path)
+        if (*path == '\\' || *path == '/') name = path + 1;
+    return name;
 }
 
 inline void printFrame(HANDLE process, DWORD64 addr, int index) {
@@ -25,10 +34,9 @@ inline void printFrame(HANDLE process, DWORD64 addr, int index) {
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCSTR>(addr), &m) &&
         m) {
-        char path[MAX_PATH];
+        char path[MAX_PATH]{};
         const DWORD n = GetModuleFileNameA(m, path, MAX_PATH);
-        const char* slash = n ? std::strrchr(path, '\\') : nullptr;
-        std::snprintf(module, sizeof module, "%s", slash ? slash + 1 : path);
+        if (n && n < MAX_PATH) std::snprintf(module, sizeof module, "%s", basename(path));
         base = reinterpret_cast<DWORD64>(m);
     }
     alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256] = {};
@@ -43,7 +51,7 @@ inline void printFrame(HANDLE process, DWORD64 addr, int index) {
     const bool haveLine = SymGetLineFromAddr64(process, addr, &lineDisp, &line) != FALSE;
     std::fprintf(stderr, "  #%02d %s+0x%llx %s+0x%llx %s:%lu\n", index, module,
                  static_cast<unsigned long long>(addr - base), haveSym ? sym->Name : "?",
-                 static_cast<unsigned long long>(disp), haveLine ? line.FileName : "?",
+                 static_cast<unsigned long long>(disp), haveLine ? basename(line.FileName) : "?",
                  haveLine ? line.LineNumber : 0ul);
 }
 
@@ -127,24 +135,24 @@ inline LONG WINAPI crashFilter(EXCEPTION_POINTERS* ep) {
         printFrame(process, frame.AddrPC.Offset, i);
     }
     if (!crashDumpDir().empty()) {
-        char path[MAX_PATH];
-        std::snprintf(path, sizeof path, "%s\\crash-%lu.dmp", crashDumpDir().c_str(), GetCurrentProcessId());
-        HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const wchar_t* path = crashDumpDir().c_str();
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
             MINIDUMP_EXCEPTION_INFORMATION mei{GetCurrentThreadId(), ep, FALSE};
             MiniDumpWriteDump(process, GetCurrentProcessId(), f,
                               static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory),
                               &mei, nullptr, nullptr);
             CloseHandle(f);
-            std::fprintf(stderr, "minidump: %s\n", path);
+            std::fprintf(stderr, "minidump: crash-%lu.dmp\n", GetCurrentProcessId());
         }
     }
     std::fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-inline void installCrashReporter(const std::string& dumpDir) {
-    crashDumpDir() = dumpDir;
+inline void installCrashReporter(const std::filesystem::path& dumpDir) {
+    if (!dumpDir.empty())
+        crashDumpDir() = dumpDir / (L"crash-" + std::to_wstring(GetCurrentProcessId()) + L".dmp");
     SetUnhandledExceptionFilter(&crashFilter);
 }
 

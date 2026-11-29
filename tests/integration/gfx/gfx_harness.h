@@ -5,11 +5,13 @@
 #pragma once
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -61,9 +63,35 @@ inline std::string outPath(const std::string& file) {
 
 // Test-only crash diagnosis: stack to stderr, minidump into the evidence directory (build tree).
 inline void installCrashReporterForArgs() {
-    std::string dir = outPath("x");
-    if (!dir.empty()) dir.resize(dir.size() - 2);
-    installCrashReporter(dir);
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto source = fs::canonical(MOTCHI_GFX_SOURCE_DIR, ec);
+    const auto outRoot = source / "out";
+    fs::path dumpDir;
+    const auto insideOut = [&outRoot](const fs::path& p) {
+        return std::mismatch(outRoot.begin(), outRoot.end(), p.begin(), p.end()).first == outRoot.end();
+    };
+    // Walk from the trusted root. Resolve each component before descending or creating a child.
+    if (!source.empty() && fs::canonical(outRoot, ec) == outRoot && !args().outDir.empty()) {
+        const auto requested = fs::absolute(args().outDir, ec).lexically_normal();
+        const auto [rootEnd, firstChild] =
+            std::mismatch(outRoot.begin(), outRoot.end(), requested.begin(), requested.end());
+        if (!ec && rootEnd == outRoot.end()) {
+            auto dir = outRoot;
+            for (auto component = firstChild; component != requested.end(); ++component) {
+                const auto child = dir / *component;
+                auto resolved = fs::canonical(child, ec);
+                if (ec && fs::create_directory(child, ec)) resolved = fs::canonical(child, ec);
+                if (ec || !insideOut(resolved) || !fs::is_directory(resolved, ec)) {
+                    dir.clear();
+                    break;
+                }
+                dir = std::move(resolved);
+            }
+            dumpDir = std::move(dir);
+        }
+    }
+    installCrashReporter(dumpDir);
 }
 
 // A hardware lane without a hardware adapter is a missing prerequisite (BLOCKED), never a pass.
