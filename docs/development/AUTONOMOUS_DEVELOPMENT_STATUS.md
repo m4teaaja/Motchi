@@ -31,8 +31,8 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S10 | PERF-01, PERF-02 | NOT_RUN | waits on S09; game lane BLOCKED |
 | S11 | BLD-01, BLD-02, OPS-01 | NOT_RUN | waits on S09 |
 | S12 | REV-01 | NOT_RUN | waits on S09–S11 |
-| S13 | HOST-03 | BLOCKED | OD-01 approved startup + host interface absent |
-| S14 | PROD-01 | BLOCKED | S13, OD-02/08/11 absent |
+| S13 | HOST-03 | NOT_RUN, no longer blocked on an owner decision (OD-01 decided 2026-11-29) but on technical validation: the secure, supported bootstrap and complete startup flow must be demonstrated and independently reviewed; waits on S06–S09 | [OWNER_DECISIONS](../OWNER_DECISIONS.md#od-01--bootstrap-and-game-integration) |
+| S14 | PROD-01 | NOT_RUN, gated by S13 and by evidence; production hosting is out of scope (OD-02), Beta/Stable promotion stays owner-only (OD-08/OD-11), production distribution stays NO-GO until evidence exists | OWNER_DECISIONS OD-02/08/11 |
 
 ## Gates and findings
 
@@ -98,9 +98,9 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 | Decision | State |
 | --- | --- |
 | Install required development tools | Granted in chat 2026-11-29 |
-| OD-01 … OD-12 | Unchanged from [register](../OPEN_DECISIONS.md); none approved during this campaign |
-| Merge to `main` | Not granted; integration stays on `integration/autonomous-dev` |
-| Delete probe branch `fix/S00-ci-gate-negative-probe` | Not requested; branch kept as evidence |
+| OD-01 … OD-12, A, B, C | **DECIDED 2026-11-29** in chat, recorded in [OWNER_DECISIONS](../OWNER_DECISIONS.md) and the [register](../OPEN_DECISIONS.md). OD-01 stays technically unresolved until the complete supported startup flow is demonstrated. Impact list: lead decision LD-12 in the handoff |
+| Merge to `main` | Granted for the end of the campaign only: after PLAN is complete and all acceptance criteria pass, final integration review and full suite, then merge into `main` and verify `main` (no earlier merge; merging does not publish Beta or Stable) |
+| Delete probe branch `fix/S00-ci-gate-negative-probe` and all other project branches | Granted for after the final merge and verification of `main`, after evidence is preserved in the docs; `main` must be the only remaining project branch |
 
 ## Next action
 
