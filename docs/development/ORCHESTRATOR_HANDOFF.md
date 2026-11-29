@@ -35,6 +35,8 @@ To build from PowerShell, use a batch file: put `%ProgramFiles(x86)%\Microsoft V
 | LD-02 | Sessions run sequentially because only one implementation agent may be active: S00 → S01 → S02 → S03 → S04 → S05 → S06 → S07 → S08 → S09 → S10/S11 → S12. S13 and S14 are BLOCKED on owner approvals. |
 | LD-03 | Developer tools installed user-locally from official sources with checksum verification. S00 recorded the pinned versions in `build/toolchains/toolchain-lock.json`. |
 | LD-04 | S00 accepted with its six decisions (handoff "Design decisions"). Unmigrated A core files are assigned: `core/thread` and `core/log` to S02 (S00 contract review), `core/json` to S03. Core/platform seam tests stay in `tests/contract/foundation/` until a `tests/unit/` owner exists. |
+| LD-06 | P1 order is S03 → S02 → S01 → S04, replacing the numeric order in LD-02. S00 froze only core/platform primitives, and A's UI widgets include the settings model (`app/setting.h`, S03) and the draw list/text system (`gfx/`, S02). S01 visual baselines also need the renderer. Running the producers first lets S01 port widgets onto real seams instead of inventing them. The PLAN allows any order among S01–S03. |
+| LD-07 | Steward-granted scope additions: each P1 session may add only its own `add_subdirectory` lines to the root `CMakeLists.txt`. S03 may add A `core/json` to `client/runtime/core/` (with NOTICE-A provenance); S02 may add A `core/log` and `core/thread` there. `build/ci/foundation/policy.json` changes go to the lead as proposals. |
 | LD-05 | Negative CI evidence uses throwaway branch `fix/S00-ci-gate-negative-probe` (a deliberate workstation-path file). It is never merged. Delete it only with owner authorization. |
 
 ## Session log
