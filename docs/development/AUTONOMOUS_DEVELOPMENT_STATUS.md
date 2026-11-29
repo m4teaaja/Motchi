@@ -27,7 +27,7 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S06 | PRV-01, PRV-02 | DRAFT (Luna), review REWORK (2 P0, 4 P1), fix not started, uncommitted | `feature/PRV-01-02-provision` |
 | S07 | SVC-01..03 | DRAFT (Luna, Discord rework), review REWORK (8 P1), fix not started, uncommitted | `feature/SVC-01-03-service` |
 | S08 | UX-01, UX-02 | DRAFT (Luna, Discord rework), review REWORK (1 P0, 5 P1) fixed by Sol, lead verification pending, uncommitted | `feature/UX-01-02-startup` |
-| OD-09 | overlay lifetime validation | DRAFT (Luna), review REWORK (3 P1), Luna fix pass result unread, uncommitted | `feature/HOST-OD09-overlay-lifetime` |
+| OD-09 | overlay lifetime validation | DRAFT (Luna), review REWORK (3 P1), Luna fix pass done 00:36 (lead verification and Sol re-review pending), uncommitted | `feature/HOST-OD09-overlay-lifetime` |
 | R-S02-2 | idle-wakeup flake | investigation not started | `fix/S02-idle-wakeup` |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
 | S09 | INT-01, INT-02 | NOT_RUN | waits on S04–S08 |
