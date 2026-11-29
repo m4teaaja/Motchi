@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.motchi.invalid/http/error-v1.schema.json",
+  "title": "Motchi service error body v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [ "error", "requestId" ],
+  "properties": {
+    "error": {
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "invalid_credentials",
+        "unauthenticated",
+        "forbidden",
+        "not_found",
+        "method_not_allowed",
+        "request_too_large",
+        "unsupported_media_type",
+        "rate_limited",
+        "headers_too_large",
+        "internal_error",
+        "not_ready"
+      ]
+    },
+    "requestId": { "type": "string", "pattern": "^[0-9a-f]{32}$" }
+  },
+  "x-max-bytes": 1024
+}

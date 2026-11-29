@@ -1,0 +1,21 @@
+{
+  "namespace": "motchi.v1",
+  "profiles": [
+    {
+      "id": "standalone-dev-windows-x64",
+      "runtimeProfileId": 1,
+      "status": "development",
+      "platform": "windows-x64",
+      "os": { "family": "windows", "minBuild": 22000 },
+      "runtimeAbi": { "major": 1, "minMinor": 0 },
+      "requiredHostCapabilities": [
+        "surface_events",
+        "non_reentrant_events",
+        "stop_before_surface_destroy",
+        "no_unload_while_active"
+      ],
+      "frameSamples": "synthetic",
+      "note": "Motchi-owned standalone host for development and isolated QA. No game, JVM or launcher. Game host profiles are absent until OD-01 approval and an ADR amendment."
+    }
+  ]
+}
