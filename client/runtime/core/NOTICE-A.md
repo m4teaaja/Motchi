@@ -10,6 +10,8 @@ Files in this directory listed below are copied from or adapted from reference A
 | `include/motchi/core/utf8.h`, `src/utf8.cpp` | `native/src/core/utf.h`, `native/src/core/utf.cpp` | `67778e287edf2b4c176620050964c6acbab585e858d7f1d3991ee3bdccdadefa`, `0d8768860d83726264f255eb9948a509ce7efcb2d77e6818d6b7cd70b4b76800` | Adapted: portable code-point functions kept unchanged; strict `isValid` added; UTF-16 conversion moved to `client/platform/windows` |
 | `include/motchi/core/scope_exit.h` | `native/src/core/platform.h` (`ScopeExit`) | `4f3f99c9c30c7ded72720ddda318851515a38eb2da7a88bd4d687556a2e238d6` | Adapted: extracted without Windows headers |
 
+| `include/motchi/core/json.h`, `src/json.cpp` | `native/src/core/json.h`, `native/src/core/json.cpp` | `8b9bbd8e4da657e552781c1717aded0633475ca91d6b49a9486b62fbdfb18792`, `19eed16bfa450a8d2438ad10ce7118af2152a0d6056e4cf7ccaf970b629dd4c7` | Adapted (S03, MOD-01/02, steward grant LD-07): include paths; strict UTF-8 input, JSON number grammar, duplicate-key rejection and a node limit added; DOM accessors and writer unchanged. Used for configuration and presets only, not for signed metadata |
+
 ## MIT License (reference A `LICENSE`, SHA-256 `207edcb3a6b6afe03be316c0d7462ae8194a03218410f421ec63f3e279581352`)
 
 ```text
