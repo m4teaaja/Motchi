@@ -71,5 +71,7 @@ if(MOTCHI_BUILD_TESTS)
         add_subdirectory(tests/integration/config)
         # S02 (GFX-01/GFX-02).
         add_subdirectory(tests/unit/gfx)
+        add_subdirectory(tests/integration/gfx)
+        add_subdirectory(tests/visual/gfx)
     endif()
 endif()

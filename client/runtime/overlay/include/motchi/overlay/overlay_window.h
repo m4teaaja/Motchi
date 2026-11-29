@@ -60,13 +60,14 @@ private:
     HWND hwnd_ = nullptr;
     HWND target_ = nullptr;
     DWORD targetPid_ = 0;
-    HWINEVENTHOOK hooks_[2] = {};
+    HWINEVENTHOOK hooks_[3] = {};
     log::Log* log_ = nullptr;
     bool changed_ = true;
     bool shown_ = false;
     bool wantShown_ = false;
     bool destroying_ = false;
     bool lost_ = false;
+    bool targetGone_ = false;
     RECT placed_{};
     uint64_t closeIgnored_ = 0;
     uint64_t showsSuppressed_ = 0;

@@ -62,6 +62,7 @@ bool OverlayWindow::create(HWND target, log::Log* log) {
     SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
     changed_ = true;
     lost_ = false;
+    targetGone_ = false;
     return true;
 }
 
@@ -78,7 +79,7 @@ void OverlayWindow::destroy() {
     target_ = nullptr;
 }
 
-bool OverlayWindow::targetAlive() const { return target_ && IsWindow(target_) != FALSE; }
+bool OverlayWindow::targetAlive() const { return target_ && !targetGone_ && IsWindow(target_) != FALSE; }
 
 bool OverlayWindow::clientOrigin(POINT& out) const {
     if (!targetAlive()) return false;
@@ -97,6 +98,9 @@ void OverlayWindow::setTracking(bool on) {
                                     &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
         hooks_[1] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
                                     &OverlayWindow::winEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+        // Destruction of the target without a prior stop (a host contract breach) must be noticed at once.
+        hooks_[2] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
+                                    targetPid_, 0, WINEVENT_OUTOFCONTEXT);
         t_tracked = this;
         changed_ = true;
     } else {
@@ -117,8 +121,12 @@ bool OverlayWindow::takeTargetChanged() {
 void CALLBACK OverlayWindow::winEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
     OverlayWindow* self = t_tracked;
     if (!self) return;
-    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-        if (hwnd == self->target_ && idObject == OBJID_WINDOW) self->changed_ = true;
+    if (event == EVENT_OBJECT_LOCATIONCHANGE || event == EVENT_OBJECT_DESTROY) {
+        if (hwnd == self->target_ && idObject == OBJID_WINDOW) {
+            self->changed_ = true;
+            // The event can arrive while the target is still inside its destruction (IsWindow still true).
+            if (event == EVENT_OBJECT_DESTROY) self->targetGone_ = true;
+        }
         return;
     }
     if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND)

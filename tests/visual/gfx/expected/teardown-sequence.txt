@@ -1,0 +1,22 @@
+# Expected overlay stop sequence (S02, GFX-02). One trace kind per line, in order, from request_stop to the
+# dispatch thread observing quiescence. Compared by tests/integration/gfx/test_overlay.cpp (case stop-sequence).
+#
+# Reference A OverlayHost::teardown order (native/src/overlay/overlay_host.cpp, SHA-256 c66d0615...):
+#   stop event -> loop exit -> (persistence, mailbox, GUI: owned by S03/S04 here) -> releaseGpu (waitIdle, then
+#   reset) -> window.destroy -> thread returns -> owner join.
+# Reference B 02G real-process trace (QA-07 native.log, SHA-256 17ef4b51...; observation only, OD-06):
+#   "GPU resources released (teardown; idle wait: completed)" -> "overlay window destroyed" ->
+#   "overlay thread exit state=stopped" -> "overlay thread joined".
+# Product: the same order, with admission closed first, the content provider detached before GPU release,
+# the window hidden before the idle wait, and the GPU objects released on the render thread.
+stop-requested
+admission-closed
+render-loop-exited
+content-detached
+window-hidden
+gpu-idle-wait-begin
+gpu-idle-wait-end
+gpu-released
+window-destroyed
+thread-exit
+joined

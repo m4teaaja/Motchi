@@ -262,6 +262,11 @@ void Render::loop() {
             Sleep(50);  // bounded: the stop event still ends the loop
         }
         pumpMessages();
+        const uint64_t closes = window_.closeRequestsIgnored(), suppressed = window_.showsSuppressed();
+        core_.bump([closes, suppressed](OverlayCounters& c) {
+            c.closeRequestsIgnored = closes;
+            c.showsSuppressed = suppressed;
+        });
         if (core_.stopRequested.load(std::memory_order_acquire)) break;
         const double now = Clock::seconds();
         if (removedIndex != MAXDWORD && w == WAIT_OBJECT_0 + removedIndex) loseDevice(now, "device removed");
@@ -528,7 +533,10 @@ bool Render::renderFrame(double now) {
 // Every renderer status has a defined reaction; none of them reuses or releases resources the GPU may still be
 // using (A onRenderStatus, decisions in RecoveryPolicy).
 void Render::onRenderStatus(Status status, double now) {
-    core_.bump([status](OverlayCounters& c) {
+    const gfx::GpuDeviceStats ds = gpu_ ? gpu_->device.stats() : gfx::GpuDeviceStats{};
+    core_.bump([status, ds](OverlayCounters& c) {
+        c.gpuBlockingWaits = ds.blockingWaits;
+        c.gpuWaitTimeouts = ds.timeouts;
         if (status == Status::Busy) ++c.busySkips;
         else if (status == Status::OutOfMemory) ++c.outOfMemory;
         else if (status == Status::Error || status == Status::SurfaceLost) ++c.renderErrors;
