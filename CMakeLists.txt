@@ -62,4 +62,7 @@ endif()
 # --- Test graph (isolated output directory, never packaged) ----------------------------------------
 if(MOTCHI_BUILD_TESTS)
     add_subdirectory(tests/contract)
+    if(MSVC)
+        add_subdirectory(tests/unit/model)
+    endif()
 endif()
