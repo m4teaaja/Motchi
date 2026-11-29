@@ -8,9 +8,9 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | --- | --- |
 | Integration branch | `integration/autonomous-dev` (worktree `Motchi-worktrees/integration`) |
 | Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 + S01 merges |
-| Current session | S04 · HOST-01, HOST-02 (order per LD-06: S03 → S02 → S01 → S04), preceded by the contract errata amendment |
+| Current sessions | S05 (review fixes), S07 and S08 in parallel (up to three Luna agents, owner instruction), then S06; S09 needs S04–S08 |
 | Lead | Claude Sonnet 5.5 (owner instruction 2026-11-29) |
-| Active agent | none between sessions. Codex first (`gpt-6.2-sol`, medium), Astra models forbidden, Claude Sonnet 5.5 subagent only as fallback ([policy](ORCHESTRATOR_HANDOFF.md#operating-rules)) |
+| Active agents | Codex `gpt-6-luna` (high) writes first drafts, up to three in parallel; `gpt-6.2-sol` reviews and fixes; Astra models forbidden; Claude Sonnet 5.5 subagent only as fallback ([policy](ORCHESTRATOR_HANDOFF.md#operating-rules)) |
 | Active researcher | none |
 | Main branch | `ceef719`, unchanged; merging to `main` needs owner approval |
 
@@ -22,11 +22,11 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S03 | MOD-01, MOD-02 | ACCEPTED (real-game FPS profile BLOCKED, OD-01) | `feature/MOD-01-02-model-config` `75ee465`; [handoff](../handoffs/S03.md) |
 | S02 | GFX-01, GFX-02 | ACCEPTED (in-game, mixed-DPI, multi-monitor lanes NOT_RUN/BLOCKED) | `feature/GFX-01-02-renderer` `19aa559`; [handoff](../handoffs/S02.md) |
 | S01 | UI-01, UI-02 | ACCEPTED (capture-profile approval for the pixel lane pending; in-game lanes BLOCKED) | `feature/UI-01-02-clickgui` `164686e`; [handoff](../handoffs/S01.md) |
-| S04 | HOST-01, HOST-02 | IN PROGRESS (Codex, base `6df1c14`) | `feature/HOST-01-02-host` |
-| S05 | REL-01, REL-02 | NOT_RUN | S00 done |
+| S04 | HOST-01, HOST-02 | ACCEPTED (real game BLOCKED OD-01; mixed DPI, IME, fullscreen NOT_RUN) | `feature/HOST-01-02-host` `62a6ebf`; [handoff](../handoffs/S04.md) |
+| S05 | REL-01, REL-02 | IN REVIEW FIX (Luna draft, Sol review REWORK, Sol fixing; go-tuf v2.6.0 approved as TUF provider, LD-11) | `feature/REL-01-02-release` |
+| S07 | SVC-01..03 | IN PROGRESS (Luna) | `feature/SVC-01-03-service` |
+| S08 | UX-01, UX-02 | IN PROGRESS (Luna) | `feature/UX-01-02-startup` |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
-| S07 | SVC-01..03 | NOT_RUN | S00 done; S05 fixture for delivery acceptance |
-| S08 | UX-01, UX-02 | NOT_RUN | S00 done |
 | S09 | INT-01, INT-02 | NOT_RUN | waits on S04–S08 |
 | S10 | PERF-01, PERF-02 | NOT_RUN | waits on S09; game lane BLOCKED |
 | S11 | BLD-01, BLD-02, OPS-01 | NOT_RUN | waits on S09 |
@@ -67,10 +67,17 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S01 lead rerun, clean `out/`, `164686e` | Debug + Release + CI preset, `go test`, `foundationcheck selftest|deps|paths|cmake-graph` | PASS · CTest 100/100 ×2 and 67/67 (CI preset), selftest 32/32, deps/paths 587 inputs 0 violations, cmake-graph 44 inputs 0 violations, gitleaks clean |
 | S01 CI, `164686e` | CI #14 on `feature/UI-01-02-clickgui` (5m 37s) | PASS · green, including the first hosted run of the direct-link `--graphviz` cmake-graph gate |
 
+| S04 independent review (Codex `gpt-6.2-sol`, read-only) | order and verdict in the S04 handoff | REWORK · 6 P1 (capture release lost on resize and on overflow, consumed-make poisoning a later press, initialize-failure cleanup and locking, dropped retained settings snapshot, tests not proving the concrete quarantine), 1 P2; all fixed by Codex |
+| S04 pixel lane | `visual_host_desktop.hw.pixel-parity` in the lead's interactive session | FAIL 1 in 4 after the fixes (restart image differed), then FAIL on first run after a DWM-counter settle gate (stalled on an idle window); settle logic rewritten (state condition plus three identical reads 50 ms apart) · PASS 50/50 under load from three parallel agents |
+| S04 lead rerun, clean `out/`, `62a6ebf` | Debug + Release + CI preset, `go test`, `foundationcheck selftest|deps|paths|cmake-graph` | PASS · CTest 117/117 ×2 and 81/81 (CI preset), selftest 32/32, deps/paths 608 inputs 0 violations, cmake-graph 51 inputs 0 violations, gitleaks clean |
+| S04 CI, `62a6ebf` | CI #18 on `feature/HOST-01-02-host` (6m 7s) | PASS · green |
+
 ## Recent commits
 
 | SHA | Branch | Summary |
 | --- | --- | --- |
+| S04 merge `b5372f4` | integration/autonomous-dev | Merge S04 at `62a6ebf` |
+| `62a6ebf` | feature/HOST-01-02-host | S04 handoff (commits `71db791` host-common, `461f2b3` standalone, `ac49d9b` tests) |
 | S01 merge | integration/autonomous-dev | Merge S01 at `164686e` |
 | `164686e` | feature/UI-01-02-clickgui | S01 handoff (commits `69ae710` gate, `6120e8a` libraries, `99d0b53` tests) |
 | `d15cf64` | integration/autonomous-dev | Merge S02 at `19aa559` |
@@ -97,4 +104,4 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 
 ## Next action
 
-Finish S04 (HOST-01, HOST-02) through Codex in worktree `feature/HOST-01-02-host`: review, lead verification, commits, push, CI on the exact SHA, merge. Then S05–S08.
+Finish S05 (Sol fixes, then lead verification and CI), review and verify S07 and S08 when Luna returns, then S06 (needs S05) and S09.
