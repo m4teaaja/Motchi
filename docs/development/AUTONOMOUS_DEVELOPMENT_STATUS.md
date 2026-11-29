@@ -8,7 +8,7 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | --- | --- |
 | Integration branch | `integration/autonomous-dev` (worktree `Motchi-worktrees/integration`) |
 | Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 + S01 merges |
-| Current sessions | S05 (review fixes), S07 and S08 in parallel (up to three Luna agents, owner instruction), then S06; S09 needs S04–S08 |
+| Current sessions | **PAUSED on the owner's request (2026-11-29 ~23:45).** Drafts of S06, S07, S08 and OD-09 await fixes, verification and merge; see the orchestrator handoff |
 | Lead | Claude Sonnet 5.5 (owner instruction 2026-11-29) |
 | Active agents | Codex `gpt-6-luna` (high) writes first drafts, up to three in parallel; `gpt-6.2-sol` reviews and fixes; Astra models forbidden; Claude Sonnet 5.5 subagent only as fallback ([policy](ORCHESTRATOR_HANDOFF.md#operating-rules)) |
 | Active researcher | none |
@@ -24,8 +24,11 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S01 | UI-01, UI-02 | ACCEPTED (capture-profile approval for the pixel lane pending; in-game lanes BLOCKED) | `feature/UI-01-02-clickgui` `164686e`; [handoff](../handoffs/S01.md) |
 | S04 | HOST-01, HOST-02 | ACCEPTED (real game BLOCKED OD-01; mixed DPI, IME, fullscreen NOT_RUN) | `feature/HOST-01-02-host` `62a6ebf`; [handoff](../handoffs/S04.md) |
 | S05 | REL-01, REL-02 | ACCEPTED (Luna draft, Sol review REWORK 1 P0 + 5 P1 fixed, go-tuf v2.6.0 approved as TUF provider, LD-11; full composed Q10 gate BLOCKED until S06/S07/S09; production key custody open per OD-08 proposal) | `feature/REL-01-02-release` `c591569`; [handoff](../handoffs/S05.md) |
-| S07 | SVC-01..03 | IN PROGRESS (Luna) | `feature/SVC-01-03-service` |
-| S08 | UX-01, UX-02 | IN PROGRESS (Luna) | `feature/UX-01-02-startup` |
+| S06 | PRV-01, PRV-02 | DRAFT (Luna), review REWORK (2 P0, 4 P1), fix not started, uncommitted | `feature/PRV-01-02-provision` |
+| S07 | SVC-01..03 | DRAFT (Luna, Discord rework), review REWORK (8 P1), fix not started, uncommitted | `feature/SVC-01-03-service` |
+| S08 | UX-01, UX-02 | DRAFT (Luna, Discord rework), review REWORK (1 P0, 5 P1) fixed by Sol, lead verification pending, uncommitted | `feature/UX-01-02-startup` |
+| OD-09 | overlay lifetime validation | DRAFT (Luna), review REWORK (3 P1), Luna fix pass result unread, uncommitted | `feature/HOST-OD09-overlay-lifetime` |
+| R-S02-2 | idle-wakeup flake | investigation not started | `fix/S02-idle-wakeup` |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
 | S09 | INT-01, INT-02 | NOT_RUN | waits on S04–S08 |
 | S10 | PERF-01, PERF-02 | NOT_RUN | waits on S09; game lane BLOCKED |
@@ -113,4 +116,4 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 
 ## Next action
 
-Finish S05 (Sol fixes, then lead verification and CI), review and verify S07 and S08 when Luna returns, then S06 (needs S05) and S09.
+Resume when the owner says so, following the ordered list in the [orchestrator handoff](ORCHESTRATOR_HANDOFF.md#next-action): S08 verification and merge, S06 fix, S07 fix, R-S02-2, OD-09, contract amendment, S09 onward, final merge into `main` and branch cleanup (owner decisions A and C).
