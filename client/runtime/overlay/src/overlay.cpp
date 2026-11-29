@@ -169,6 +169,7 @@ private:
     bool createGpu();
     bool releaseGpu(DWORD timeoutMs);
     void tryRetire();
+    [[nodiscard]] double retireDeadline() const;
     void loseDevice(double now, const char* reason);
     void retryGpu(double now);
     void disable(double now, const char* reason, motchi_rt_status code);
@@ -184,6 +185,8 @@ private:
     gfx::TextSystem text_;
     std::unique_ptr<GpuStack> gpu_;
     std::unique_ptr<GpuStack> retired_;  // left service without confirmed completion; freed once complete
+    bool retiredRemoved_ = false;        // retired_ belongs to a removed device: freed after the grace period
+    double retiredAt_ = 0;
     FrameScheduler scheduler_;
     RecoveryPolicy policy_;
     ContentSink sink_;
@@ -303,7 +306,7 @@ void Render::tick() {
         if (now >= at) releaseSurface(now, "inactive");
         else consider(at);
     }
-    if (retired_) consider(now + 0.05);
+    if (retired_) consider(retiredRemoved_ ? retireDeadline() : now + 0.05);
     if (disabled_) {
         scheduler_.reset();
         window_.setTracking(false);
@@ -612,13 +615,27 @@ bool Render::releaseGpu(DWORD timeoutMs) {
     gpu_->device.watchBudget(false);
     if (core_.options.gpuObserver) core_.options.gpuObserver->deviceReleasing();
     const WaitResult w = gpu_->device.lost() ? WaitResult::DeviceRemoved : gpu_->device.waitIdle(timeoutMs);
-    if (released(w)) {
+    if (w == WaitResult::Completed) {
         gpu_.reset();
         return true;
     }
-    warn(MOTCHI_RT_E_DEADLINE_EXCEEDED, "GPU did not finish; its objects are kept alive until it does");
+    if (w == WaitResult::DeviceRemoved) {
+        // A removed device's fence reads UINT64_MAX at once, but work submitted before the removal can still be
+        // executing or being torn down (observed with WARP: freeing the objects then is a use-after-free inside
+        // the driver's worker threads). Retire the objects for a bounded grace period instead of freeing them now.
+        core_.bump([](OverlayCounters& c) { ++c.removedDeviceRetirements; });
+        if (!retired_) {
+            retired_ = std::move(gpu_);
+            retiredRemoved_ = true;
+            retiredAt_ = Clock::seconds();
+            return false;
+        }
+    } else {
+        warn(MOTCHI_RT_E_DEADLINE_EXCEEDED, "GPU did not finish; its objects are kept alive until it does");
+    }
     if (!retired_) {
         retired_ = std::move(gpu_);
+        retiredRemoved_ = false;
     } else {
         // Two stacks in flight at once: keep both alive (never free unconfirmed work) and stop recovering.
         (void)gpu_.release();
@@ -627,10 +644,24 @@ bool Render::releaseGpu(DWORD timeoutMs) {
     return false;
 }
 
+double Render::retireDeadline() const {
+    return retiredAt_ + static_cast<double>(core_.options.removedDeviceRetireMs) / 1000.0;
+}
+
 void Render::tryRetire() {
     if (!retired_) return;
     gfx::GpuDevice& d = retired_->device;
-    if (d.lost() || d.isComplete(d.lastSubmitted())) retired_.reset();
+    if (retiredRemoved_) {
+        if (Clock::seconds() >= retireDeadline()) retired_.reset();
+        return;
+    }
+    if (d.lost()) {
+        // Work that timed out and then saw its device removed: the same grace applies from now.
+        retiredRemoved_ = true;
+        retiredAt_ = Clock::seconds();
+        return;
+    }
+    if (d.isComplete(d.lastSubmitted())) retired_.reset();
 }
 
 void Render::loseDevice(double now, const char* reason) {
@@ -653,11 +684,21 @@ void Render::loseDevice(double now, const char* reason) {
         return;
     }
     gpuRetryAt_ = d.at > 0 ? d.at : now;
+    // D3D12 devices are per-adapter singletons: a new device can be created only once the retired objects of
+    // the removed one are released.
+    if (retired_ && retiredRemoved_) gpuRetryAt_ = std::max(gpuRetryAt_, retireDeadline());
     scheduler_.request();  // render again as soon as a device exists
     SetEvent(core_.wakeEvent.get());
 }
 
 void Render::retryGpu(double now) {
+    if (retired_) {
+        tryRetire();
+        if (retired_) {  // still retiring: recreate once it is released (not counted as an attempt)
+            gpuRetryAt_ = retiredRemoved_ ? std::max(now, retireDeadline()) : now + 0.05;
+            return;
+        }
+    }
     core_.bump([](OverlayCounters& c) { ++c.deviceRecoveryAttempts; });
     if (createGpu()) {
         gpuReady_ = true;
@@ -819,6 +860,18 @@ void Render::teardown() {
             wr = d.lost() ? WaitResult::DeviceRemoved : waitPumping(d, d.lastSubmitted(), kPumpSliceMs);
             if (wr == WaitResult::Failed && d.isComplete(d.lastSubmitted())) wr = WaitResult::Completed;
         }
+    }
+    // Removed devices are freed only after the retirement grace (bounded by removedDeviceRetireMs), as in
+    // releaseGpu(); the thread keeps pumping messages meanwhile.
+    double graceUntil = 0;
+    const double grace = static_cast<double>(core_.options.removedDeviceRetireMs) / 1000.0;
+    if (gpu_ && w == WaitResult::DeviceRemoved) graceUntil = Clock::seconds() + grace;
+    if (retired_ && (retiredRemoved_ || wr == WaitResult::DeviceRemoved))
+        graceUntil = std::max(graceUntil, retiredRemoved_ ? retireDeadline() : Clock::seconds() + grace);
+    for (double t = Clock::seconds(); t < graceUntil; t = Clock::seconds()) {
+        const DWORD ms = static_cast<DWORD>(std::min(50.0, (graceUntil - t) * 1000.0)) + 1;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, ms, QS_ALLINPUT);
+        pumpMessages();
     }
     const bool hadGpu = gpu_ || retired_;
     gpu_.reset();  // renderer, swap chain + composition target, device: released on the owning thread

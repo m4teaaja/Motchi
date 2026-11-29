@@ -47,6 +47,10 @@ struct OverlayOptions {
     double frameRateLimit = 144.0;          // A default fpsLimit (overlay redraw cap, never game FPS)
     double surfaceRetainSeconds = 30.0;     // A kSurfaceRetain: hidden swap chain kept for a fast reopen
     uint32_t teardownWaitMs = 2000;         // A kTeardownWaitMs: first bounded GPU idle wait in stop
+    // Objects of a removed device are kept this long before they are freed: D3D12 reports removal by completing
+    // fences at once, which does not prove that work submitted before the removal has stopped (WARP was observed
+    // to still execute it). Also delays the recreation, because devices are per-adapter singletons.
+    uint32_t removedDeviceRetireMs = 1000;
     uint32_t quiescenceTimeoutMs = MOTCHI_RT_STOP_QUIESCENCE_TIMEOUT_MS;
     RecoveryLimits recovery;
     GpuLifecycleObserver* gpuObserver = nullptr;
@@ -115,6 +119,7 @@ struct OverlayCounters {
     uint64_t gpuBlockingWaits = 0;   // fence waits that blocked (current device)
     uint64_t gpuWaitTimeouts = 0;
     uint64_t quarantineWaits = 0;    // 50 ms rounds waited for stuck GPU work during stop
+    uint64_t removedDeviceRetirements = 0;  // removed-device stacks kept for the grace period before release
     uint32_t lastDrawCalls = 0;
     uint32_t lastInstances = 0;
     double lastGpuMs = 0;
