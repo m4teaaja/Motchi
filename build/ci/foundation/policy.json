@@ -35,11 +35,5 @@
   "forbiddenNames": [".env", "id_rsa", "id_ed25519", "id_ecdsa", ".netrc", ".git-credentials", "credentials.json", "settings.local.json", "CMakeCache.txt", "CMakeUserPresets.json"],
   "forbiddenDirs": ["out/", "CMakeFiles/", ".vs/", "node_modules/", "Testing/"],
   "fixtureDirNames": ["fixtures", "testdata", "mocks", "fakes"],
-  "knownExceptions": [
-    {
-      "rule": "absolute-user-path",
-      "path": "docs/development/ORCHESTRATOR_HANDOFF.md",
-      "reason": "Pre-existing lead-owned operator note (commit f64da2c) records workstation paths; outside S00 edit scope. Reported to the lead for removal; the check fails again once the exception is stale or another file violates."
-    }
-  ]
+  "knownExceptions": []
 }

@@ -50,7 +50,7 @@ Stable, Beta and Dev are signed release assignments of one codebase. Eligible re
 
 | Phase | Status | Exit evidence and dependency |
 | --- | --- | --- |
-| P0 | NOT_RUN | P00 established private Git. S00 delivers approved contracts, reproducible build/test and running PR/main CI |
+| P0 | PARTIAL · 2026-11-29 | S00 `d51fc38` on `integration/autonomous-dev`: Runtime V1 1.0, startup 1.0 + pipe binding 1.0, HTTP 1.0.0, compatibility 1, artifact/evidence 1, toolchain lock, hardening and dependency-graph checks. Q01 PASS (Windows MSVC C11/C++20, Linux gcc/clang, Go windows/linux), Q12 PR/main subset PASS. CI run 46221578782 `ci-gate` green. Remaining for exit: consumer sign-off on frozen contracts in S01–S08 and owner merge to `main`. [S00 handoff](docs/handoffs/S00.md) |
 | P1 | NOT_RUN | Native parity, safe lifecycle and harmless modules in the owned standalone host |
 | P2 | NOT_RUN | Trusted fixture and exact-byte handoff with verified release floors and failure matrix |
 | P3 | NOT_RUN | Local authorized service, concurrent identity and overload gates, F-01 closed |
