@@ -6,3 +6,19 @@ foreach(case lifecycle readiness reentrancy quarantine input samples review-pair
 endforeach()
 add_test(NAME integration_host.review-checkpoint COMMAND integration_host review-checkpoint "${CMAKE_BINARY_DIR}")
 set_tests_properties(integration_host.review-checkpoint PROPERTIES LABELS "integration;host" TIMEOUT 15)
+
+motchi_add_test_executable(integration_host_overlay_lifetime SOURCES overlay_lifetime.cpp
+    LIBS motchi_runtime_overlay dbghelp NO_TEST)
+target_include_directories(integration_host_overlay_lifetime PRIVATE "${CMAKE_SOURCE_DIR}/tests/integration/gfx")
+target_compile_definitions(integration_host_overlay_lifetime PRIVATE MOTCHI_GFX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+foreach(lane warp hw)
+    if(lane STREQUAL "warp")
+        set(_adapter warp)
+    else()
+        set(_adapter hardware)
+    endif()
+    add_test(NAME integration_host.overlay-lifetime.${lane}
+        COMMAND integration_host_overlay_lifetime --adapter ${_adapter} --case overlay-lifetime)
+    set_tests_properties(integration_host.overlay-lifetime.${lane} PROPERTIES
+        LABELS "integration;host;desktop;gpu-${lane}" TIMEOUT 90 RUN_SERIAL TRUE)
+endforeach()

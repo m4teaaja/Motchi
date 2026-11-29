@@ -18,3 +18,10 @@ add_test(NAME visual_host_desktop.hw.pixel-parity
     COMMAND visual_host_desktop "${MOTCHI_TEST_DIR}/evidence/host" "${CMAKE_BINARY_DIR}")
 set_tests_properties(visual_host_desktop.hw.pixel-parity PROPERTIES TIMEOUT 35 RUN_SERIAL TRUE
     LABELS "host;visual;gpu-hw;desktop")
+
+# The diagnostic content is rendered through the same hidden WARP lane as integration; this
+# visual-lane registration keeps the OD-09 open/closed composition evidence discoverable.
+add_test(NAME visual_host.overlay-lifetime.warp
+    COMMAND integration_host_overlay_lifetime --adapter warp --case overlay-lifetime)
+set_tests_properties(visual_host.overlay-lifetime.warp PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
+    LABELS "host;visual;gpu-warp;desktop")
