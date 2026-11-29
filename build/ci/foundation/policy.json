@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "description": "Repository dependency-direction, packaging-graph and forbidden-path policy (REPOSITORY_STRUCTURE.md). Owned by the contract steward/build owner. Every source tree must belong to a layer; an edge is legal only if the target layer is the same layer or listed in 'allow'. Shipping layers never depend on test or tooling layers.",
+  "module": "github.com/m4teaaja/Motchi",
+  "layers": [
+    { "id": "contracts.runtime", "paths": ["contracts/runtime/"], "allow": [], "fixturesAllowed": true, "systemIncludesOnly": ["stddef.h", "stdint.h"] },
+    { "id": "contracts.startup", "paths": ["contracts/startup/"], "allow": [], "fixturesAllowed": true, "systemIncludesOnly": [] },
+    { "id": "contracts.data", "paths": ["contracts/http/", "contracts/compatibility/", "contracts/artifact/", "contracts/README.md"], "allow": [], "fixturesAllowed": true },
+    { "id": "platform.windows", "paths": ["client/platform/windows/"], "allow": [] },
+    { "id": "runtime.core", "paths": ["client/runtime/core/"], "allow": ["contracts.runtime"], "forbiddenSystemIncludes": ["windows.h"] },
+    { "id": "runtime.model", "paths": ["client/runtime/model/", "client/runtime/config/"], "allow": ["runtime.core", "contracts.runtime", "platform.windows"] },
+    { "id": "runtime.gfx", "paths": ["client/runtime/gfx/"], "allow": ["runtime.core", "contracts.runtime", "platform.windows"] },
+    { "id": "runtime.ui", "paths": ["client/runtime/ui/", "client/runtime/clickgui/"], "allow": ["runtime.core", "runtime.model", "runtime.gfx", "contracts.runtime"] },
+    { "id": "runtime.overlay", "paths": ["client/runtime/overlay/"], "allow": ["runtime.core", "runtime.model", "runtime.gfx", "runtime.ui", "contracts.runtime", "platform.windows"] },
+    { "id": "host.common", "paths": ["client/host/common/"], "allow": ["contracts.runtime", "platform.windows", "runtime.core"] },
+    { "id": "host.standalone", "paths": ["client/host/standalone/"], "allow": ["host.common", "contracts.runtime", "platform.windows", "runtime.core", "runtime.model", "runtime.gfx", "runtime.ui", "runtime.overlay"] },
+    { "id": "startup.shell", "paths": ["client/startup/"], "allow": ["contracts.startup", "platform.windows"] },
+    { "id": "provisioner", "paths": ["client/provisioner/"], "allow": ["contracts.startup", "contracts.data", "release.policy"] },
+    { "id": "release.policy", "paths": ["release/policy/"], "allow": ["contracts.data"] },
+    { "id": "release.tooling", "paths": ["release/repository/", "release/packaging/"], "allow": ["release.policy", "contracts.data"] },
+    { "id": "service", "paths": ["service/"], "allow": ["contracts.data", "release.policy"] },
+    { "id": "tests", "paths": ["tests/"], "allow": ["*"], "nonShipping": true },
+    { "id": "build.tooling", "paths": ["build/"], "allow": ["*"], "nonShipping": true }
+  ],
+  "forbiddenSystemIncludesAll": ["jni.h", "jvmti.h", "jni_md.h"],
+  "forbiddenNetworkIncludes": ["winhttp.h", "wininet.h", "winsock.h", "winsock2.h", "ws2tcpip.h", "mswsock.h", "curl/curl.h"],
+  "networkAllowedLayers": [],
+  "generatedIncludes": [],
+  "externalGoModules": [],
+  "cmakeNeutralTargets": ["motchi_hardening"],
+  "blockedPaths": [
+    { "path": "client/host/minecraft/", "reason": "OD-01: no approved game host interface; created only after owner approval and independent review" }
+  ],
+  "forbiddenExtensions": [".exe", ".dll", ".lib", ".obj", ".o", ".a", ".so", ".dylib", ".pdb", ".ilk", ".exp", ".pch", ".pem", ".key", ".pfx", ".p12", ".pk8", ".ppk", ".jks", ".keystore", ".jar", ".class", ".zip", ".7z", ".tar", ".gz", ".tgz", ".zst", ".dmp", ".mdmp", ".etl", ".log", ".msi", ".msix"],
+  "forbiddenNames": [".env", "id_rsa", "id_ed25519", "id_ecdsa", ".netrc", ".git-credentials", "credentials.json", "settings.local.json", "CMakeCache.txt", "CMakeUserPresets.json"],
+  "forbiddenDirs": ["out/", "CMakeFiles/", ".vs/", "node_modules/", "Testing/"],
+  "fixtureDirNames": ["fixtures", "testdata", "mocks", "fakes"],
+  "knownExceptions": [
+    {
+      "rule": "absolute-user-path",
+      "path": "docs/development/ORCHESTRATOR_HANDOFF.md",
+      "reason": "Pre-existing lead-owned operator note (commit f64da2c) records workstation paths; outside S00 edit scope. Reported to the lead for removal; the check fails again once the exception is stale or another file violates."
+    }
+  ]
+}
