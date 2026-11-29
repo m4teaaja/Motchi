@@ -7,8 +7,8 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | Field | Value |
 | --- | --- |
 | Integration branch | `integration/autonomous-dev` (worktree `Motchi-worktrees/integration`) |
-| Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 merges |
-| Current session | S01 · UI-01, UI-02 (order per LD-06: S03 → S02 → S01 → S04) |
+| Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 + S01 merges |
+| Current session | S04 · HOST-01, HOST-02 (order per LD-06: S03 → S02 → S01 → S04), preceded by the contract errata amendment |
 | Lead | Claude Sonnet 5.5 (owner instruction 2026-11-29) |
 | Active agent | none between sessions. Codex first (`gpt-6.2-sol`, medium), Astra models forbidden, Claude Sonnet 5.5 subagent only as fallback ([policy](ORCHESTRATOR_HANDOFF.md#operating-rules)) |
 | Active researcher | none |
@@ -21,8 +21,8 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S00 | FND-01, FND-02 | ACCEPTED (P0 PARTIAL until consumer sign-off and owner merge) | `feature/FND-01-02-foundation` `d51fc38`; [handoff](../handoffs/S00.md) |
 | S03 | MOD-01, MOD-02 | ACCEPTED (real-game FPS profile BLOCKED, OD-01) | `feature/MOD-01-02-model-config` `75ee465`; [handoff](../handoffs/S03.md) |
 | S02 | GFX-01, GFX-02 | ACCEPTED (in-game, mixed-DPI, multi-monitor lanes NOT_RUN/BLOCKED) | `feature/GFX-01-02-renderer` `19aa559`; [handoff](../handoffs/S02.md) |
-| S01 | UI-01, UI-02 | NEXT (Codex) | `feature/UI-01-02-clickgui` |
-| S04 | HOST-01, HOST-02 | NOT_RUN | waits on S01–S03 |
+| S01 | UI-01, UI-02 | ACCEPTED (capture-profile approval for the pixel lane pending; in-game lanes BLOCKED) | `feature/UI-01-02-clickgui` `164686e`; [handoff](../handoffs/S01.md) |
+| S04 | HOST-01, HOST-02 | NEXT (Codex) | waits on contract errata amendment |
 | S05 | REL-01, REL-02 | NOT_RUN | S00 done |
 | S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
 | S07 | SVC-01..03 | NOT_RUN | S00 done; S05 fixture for delivery acceptance |
@@ -63,10 +63,16 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S02 lead rerun, clean `out/`, uncommitted tree = `19aa559` | Debug + Release incl. `gpu-hw` and `gpu-warp`, `go test`, `foundationcheck selftest|deps|paths` | PASS · CTest 96/96 ×2, selftest 26/26, deps/paths 529 inputs 0 violations |
 | S02 CI, `19aa559` | [run 46271499904](https://github.com/m4teaaja/Motchi/actions/runs/46271499904) | PASS · 9/9 jobs, `ci-gate` green, the two failing tests pass on the hosted runner (single run; flakiness to be tracked in S10/S11) |
 
+| S01 independent review (Codex `gpt-6.2-sol`, read-only) | order and verdict in the S01 handoff | REWORK · 3 P1 (HEX commit on CANCEL, consumed-make ledger, CMake gate false positive), fixed by Codex |
+| S01 lead rerun, clean `out/`, `164686e` | Debug + Release + CI preset, `go test`, `foundationcheck selftest|deps|paths|cmake-graph` | PASS · CTest 100/100 ×2 and 67/67 (CI preset), selftest 32/32, deps/paths 587 inputs 0 violations, cmake-graph 44 inputs 0 violations, gitleaks clean |
+| S01 CI, `164686e` | CI #14 on `feature/UI-01-02-clickgui` (5m 37s) | PASS · green, including the first hosted run of the direct-link `--graphviz` cmake-graph gate |
+
 ## Recent commits
 
 | SHA | Branch | Summary |
 | --- | --- | --- |
+| S01 merge | integration/autonomous-dev | Merge S01 at `164686e` |
+| `164686e` | feature/UI-01-02-clickgui | S01 handoff (commits `69ae710` gate, `6120e8a` libraries, `99d0b53` tests) |
 | `d15cf64` | integration/autonomous-dev | Merge S02 at `19aa559` |
 | `19aa559` | feature/GFX-01-02-renderer | S02 handoff (fix commits `dd09403` code, `52a81fe` tests) |
 | S03 merge | integration/autonomous-dev | Merge S03 at `75ee465` |
@@ -91,4 +97,4 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 
 ## Next action
 
-Launch S01 (UI-01, UI-02) through Codex in its own worktree from the integration head, then review, verify, commit, push and check CI on the exact SHA.
+Apply contract errata CE-01 … CE-10 as one steward amendment, then launch S04 (HOST-01, HOST-02) through Codex in its own worktree from the integration head; review, verify, commit, push and check CI on the exact SHA.
