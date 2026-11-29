@@ -12,3 +12,7 @@ Reusing the native ABI as written would bring JVMTI assumptions, updater/health 
 2. **Non-reentrant host events.** Frame and surface events are delivered non-reentrantly. A host whose blocking operations render nested frames (Minecraft 26.3 world open, save and disconnect do) drops or defers the nested events. No runtime callback invokes a blocking host operation.
 
 B's research native bootstrap calls `FreeLibrary` immediately after `shutdown()`, which violates rule 1. This is a further reason not to reuse that ABI. [Findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md)
+
+## Amendment 2026-11-29: Runtime V1.0 errata
+
+Errata 1.0.1 clarifies the Runtime V1.0 wording. Policy and ABI 1.0 are unchanged. The S02 and S03 consumers agreed CE-01 through CE-07. S01 review raised CE-08 through CE-10. S04 consumes all ten clarifications. [Runtime V1 errata](../../../contracts/runtime/RUNTIME_V1.md#errata-101-wording-only)
