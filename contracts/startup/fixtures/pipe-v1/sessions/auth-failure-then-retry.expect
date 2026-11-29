@@ -1,0 +1,5 @@
+recv 1: accept HELLO_ACK gen=0
+recv 2: accept ERROR gen=1
+recv 3: drop ENTITLEMENTS gen=1
+recv 4: accept ENTITLEMENTS gen=2
+eof: clean

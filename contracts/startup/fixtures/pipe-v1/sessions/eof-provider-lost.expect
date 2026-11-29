@@ -1,0 +1,3 @@
+recv 1: accept HELLO_ACK gen=0
+recv 2: accept STATE gen=2
+eof: provider_lost
