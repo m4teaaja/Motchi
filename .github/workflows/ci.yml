@@ -64,7 +64,7 @@ jobs:
         run: New-Item -ItemType File -Force -Path out/build/windows-msvc-ci/.cmake/api/v1/query/codemodel-v2 | Out-Null
       - name: Configure (MSVC, Ninja, hosted toolchain reported)
         shell: pwsh
-        run: cmake --preset windows-msvc-ci
+        run: cmake --preset windows-msvc-ci --graphviz=out/build/windows-msvc-ci/direct-links.dot
       - name: Build
         shell: pwsh
         run: cmake --build --preset windows-msvc-ci

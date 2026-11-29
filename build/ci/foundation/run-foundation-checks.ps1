@@ -19,7 +19,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "foundationcheck selftest failed ($LASTEXITCODE)" }
     if ($Check -eq 'cmake-graph') {
         if (-not $BuildDir) { throw 'cmake-graph needs -BuildDir' }
-        go run ./build/ci/foundation/foundationcheck cmake-graph -root . -build $BuildDir
+        go run ./build/ci/foundation/foundationcheck cmake-graph -root . -build $BuildDir -links (Join-Path $BuildDir 'direct-links.dot')
     } else {
         go run ./build/ci/foundation/foundationcheck $Check -root . -git
     }

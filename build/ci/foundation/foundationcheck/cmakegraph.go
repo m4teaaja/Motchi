@@ -98,7 +98,7 @@ func LoadCodemodel(buildDir string) (map[string]*cmTarget, error) {
 // CheckCMakeGraph enforces the packaging graph on real CMake targets: layer direction of build
 // dependencies, no shipping target depending on a test/tooling target or compiling fixture sources, and
 // isolated output directories (ship/ versus test/).
-func CheckCMakeGraph(targets map[string]*cmTarget, p *Policy) *Report {
+func CheckCMakeGraph(targets map[string]*cmTarget, p *Policy, links directCMakeLinks) *Report {
 	r := &Report{}
 	layerOf := func(t *cmTarget) *Layer {
 		src := strings.TrimPrefix(t.Paths.Source, "./")
@@ -106,6 +106,15 @@ func CheckCMakeGraph(targets map[string]*cmTarget, p *Policy) *Report {
 			return nil
 		}
 		return p.LayerOf(src + "/")
+	}
+	layers := make(map[string]*Layer, len(targets))
+	for _, t := range targets {
+		if t.Type != "UTILITY" && !contains(p.CMakeNeutralTargets, t.Name) {
+			layers[t.Name] = layerOf(t)
+		}
+	}
+	allowed := func(from, to string) bool {
+		return layers[from] != nil && layers[to] != nil && p.EdgeAllowed(layers[from], layers[to])
 	}
 	ids := make([]string, 0, len(targets))
 	for id := range targets {
@@ -135,7 +144,7 @@ func CheckCMakeGraph(targets map[string]*cmTarget, p *Policy) *Report {
 			}
 			if shipping && to.NonShipping {
 				r.Add("shipping-depends-on-test", t.Name, "links %s (%s)", dt.Name, to.ID)
-			} else if !p.EdgeAllowed(from, to) {
+			} else if !p.EdgeAllowed(from, to) && !links.allowedIndirect(t.Name, dt.Name, allowed) {
 				r.Add("forbidden-dependency", t.Name, "%s -> %s (%s)", from.ID, to.ID, dt.Name)
 			}
 		}
