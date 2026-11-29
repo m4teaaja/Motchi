@@ -59,6 +59,7 @@ if(MSVC)
     add_subdirectory(client/runtime/config)
     # S02 (GFX-01/GFX-02). D3D12/DirectComposition renderer and the instance-owned overlay.
     add_subdirectory(client/runtime/gfx)
+    add_subdirectory(client/runtime/overlay)
 endif()
 
 # --- Test graph (isolated output directory, never packaged) ----------------------------------------
