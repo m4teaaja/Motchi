@@ -1,0 +1,2 @@
+# Known false positive: synthetic Discord application id used only as a test fixture (not a real application).
+a2492d25b7772a27c5d038c60b37a618fe350bbf:tests/integration/provisioner/http_v2_test.go:discord-client-id:284
