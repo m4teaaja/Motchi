@@ -25,8 +25,8 @@ set_tests_properties(visual_host_desktop.hw.pixel-parity PROPERTIES TIMEOUT 35 R
 add_test(NAME visual_host.overlay-lifetime.warp
     COMMAND integration_host_overlay_lifetime --adapter warp --case overlay-lifetime)
 set_tests_properties(visual_host.overlay-lifetime.warp PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
-    LABELS "host;visual;gpu-warp;desktop")
+    LABELS "host;visual;gpu-warp;gpu-hw;desktop")
 add_test(NAME visual_host.overlay-lifetime.standalone-owner
     COMMAND integration_host_overlay_lifetime --adapter warp --case overlay-lifetime --owner-mode standalone)
 set_tests_properties(visual_host.overlay-lifetime.standalone-owner PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE
-    LABELS "host;visual;gpu-warp;desktop;foreground")
+    LABELS "host;visual;gpu-warp;gpu-hw;desktop;foreground")

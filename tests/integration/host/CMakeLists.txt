@@ -14,11 +14,13 @@ target_compile_definitions(integration_host_overlay_lifetime PRIVATE MOTCHI_GFX_
 foreach(lane warp hw)
     if(lane STREQUAL "warp")
         set(_adapter warp)
+        set(_gpu_labels "gpu-warp;gpu-hw")
     else()
         set(_adapter hardware)
+        set(_gpu_labels "gpu-hw")
     endif()
     add_test(NAME integration_host.overlay-lifetime.${lane}
         COMMAND integration_host_overlay_lifetime --adapter ${_adapter} --case overlay-lifetime)
     set_tests_properties(integration_host.overlay-lifetime.${lane} PROPERTIES
-        LABELS "integration;host;desktop;gpu-${lane}" TIMEOUT 90 RUN_SERIAL TRUE)
+        LABELS "integration;host;desktop;${_gpu_labels}" TIMEOUT 90 RUN_SERIAL TRUE)
 endforeach()

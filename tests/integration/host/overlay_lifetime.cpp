@@ -439,18 +439,22 @@ struct Fixture {
                 std::printf(" #%06X:%zu", colors[i].first, colors[i].second);
             std::putchar('\n');
             constexpr int patch = 64;
+            const int patchLeft = std::clamp(emptyLocalX, 0, static_cast<int>(stagingDesc.Width));
+            const int patchTop = std::clamp(emptyLocalY, 0, static_cast<int>(stagingDesc.Height));
+            const int patchRight = std::clamp(emptyLocalX + patch, 0, static_cast<int>(stagingDesc.Width));
+            const int patchBottom = std::clamp(emptyLocalY + patch, 0, static_cast<int>(stagingDesc.Height));
             size_t patchNonBlack = 0;
-            for (int py = 0; py < patch; ++py) for (int px = 0; px < patch; ++px) {
-                const int sx = emptyLocalX + px, sy = emptyLocalY + py;
-                if (sx >= 0 && sy >= 0 && sx < static_cast<int>(stagingDesc.Width) &&
-                    sy < static_cast<int>(stagingDesc.Height)) {
-                    uint32_t rgb = 0;
-                    if (rgbAt(sx, sy, rgb) && rgb != 0) ++patchNonBlack;
-                }
+            for (int py = patchTop; py < patchBottom; ++py) for (int px = patchLeft; px < patchRight; ++px) {
+                uint32_t rgb = 0;
+                if (rgbAt(px, py, rgb) && rgb != 0) ++patchNonBlack;
             }
             std::printf("OD-09 live-desktop patch state=%u screen=(%d,%d)-(%d,%d) "
-                        "outside_diagnostic_content=(600,400) patch_non_black=%zu/%d\n",
-                        state, emptyX, emptyY, emptyX + patch, emptyY + patch, patchNonBlack, patch * patch);
+                        "outside_diagnostic_content=(600,400) clipped_patch_non_black=%zu/%d\n",
+                        state, outputDesc.DesktopCoordinates.left + patchLeft,
+                        outputDesc.DesktopCoordinates.top + patchTop,
+                        outputDesc.DesktopCoordinates.left + patchRight,
+                        outputDesc.DesktopCoordinates.top + patchBottom, patchNonBlack,
+                        (patchRight - patchLeft) * (patchBottom - patchTop));
             std::fflush(stdout);
         };
         while (std::chrono::steady_clock::now() < deadline) {
@@ -469,9 +473,7 @@ struct Fixture {
             D3D11_TEXTURE2D_DESC desc{};
             source->GetDesc(&desc);
             if (localX < 0 || localY < 0 || static_cast<UINT>(localX) >= desc.Width ||
-                static_cast<UINT>(localY) >= desc.Height || emptyLocalX < 0 || emptyLocalY < 0 ||
-                static_cast<UINT>(emptyLocalX + 64) > desc.Width ||
-                static_cast<UINT>(emptyLocalY + 64) > desc.Height) { duplication->ReleaseFrame(); return {}; }
+                static_cast<UINT>(localY) >= desc.Height) { duplication->ReleaseFrame(); return {}; }
             if (!staging) {
                 stagingDesc = desc;
                 stagingDesc.Usage = D3D11_USAGE_STAGING;
