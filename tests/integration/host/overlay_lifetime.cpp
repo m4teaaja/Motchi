@@ -7,11 +7,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
+#include <climits>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 using namespace motchi;
 using namespace motchi::gfxtest;
@@ -314,7 +318,14 @@ struct Fixture {
         CHECK(EqualRect(&actual, &expected) != FALSE);
     }
 
-    std::optional<COLORREF> captureDesktopPixel(HWND window, int x, int y, HRESULT& captureStatus) {
+    static bool markerColorMatches(uint32_t state, COLORREF pixel) {
+        const int r = GetRValue(pixel), g = GetGValue(pixel), b = GetBValue(pixel);
+        return state == 1 ? (r > 110 && r > g * 3 / 2 && r > b * 3 / 2)
+                          : (b > 90 && b > r * 3 / 2 && b > g * 3 / 2);
+    }
+
+    std::optional<COLORREF> captureDesktopPixel(HWND window, uint32_t state, int x, int y,
+                                                 const RECT& overlayRect, HRESULT& captureStatus) {
         using Microsoft::WRL::ComPtr;
         ComPtr<IDXGIFactory1> factory;
         captureStatus = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
@@ -354,54 +365,170 @@ struct Fixture {
         if (FAILED(captureStatus)) return {};
         const int localX = x - outputDesc.DesktopCoordinates.left;
         const int localY = y - outputDesc.DesktopCoordinates.top;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        const int emptyX = host.clientScreenRect().left + 600;
+        const int emptyY = host.clientScreenRect().top + 400;
+        const int emptyLocalX = emptyX - outputDesc.DesktopCoordinates.left;
+        const int emptyLocalY = emptyY - outputDesc.DesktopCoordinates.top;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        uint64_t acquiredFrames = 0;
+        DXGI_OUTDUPL_FRAME_INFO lastFrameInfo{};
+        COLORREF lastPixel = RGB(0, 0, 0);
+        ComPtr<ID3D11Texture2D> staging;
+        D3D11_TEXTURE2D_DESC stagingDesc{};
+        auto writeFailureEvidence = [&](const D3D11_MAPPED_SUBRESOURCE& mapped) {
+            const auto* bytes = static_cast<const uint8_t*>(mapped.pData);
+            auto rgbAt = [&](int px, int py) -> uint32_t {
+                const auto* p = bytes + size_t(py) * mapped.RowPitch + size_t(px) * 4;
+                return (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]);
+            };
+            const LONG left = std::max<LONG>(overlayRect.left, outputDesc.DesktopCoordinates.left);
+            const LONG top = std::max<LONG>(overlayRect.top, outputDesc.DesktopCoordinates.top);
+            const LONG right = std::min<LONG>(overlayRect.right, outputDesc.DesktopCoordinates.right);
+            const LONG bottom = std::min<LONG>(overlayRect.bottom, outputDesc.DesktopCoordinates.bottom);
+            size_t nonBlack = 0;
+            LONG minX = LONG_MAX, minY = LONG_MAX, maxX = -1, maxY = -1;
+            std::unordered_map<uint32_t, size_t> frequencies;
+            if (left < right && top < bottom) {
+                for (LONG sy = top; sy < bottom; ++sy) for (LONG sx = left; sx < right; ++sx) {
+                    const int px = sx - outputDesc.DesktopCoordinates.left;
+                    const int py = sy - outputDesc.DesktopCoordinates.top;
+                    const uint32_t rgb = rgbAt(px, py);
+                    if (rgb != 0) {
+                        ++nonBlack;
+                        minX = std::min(minX, sx - overlayRect.left);
+                        minY = std::min(minY, sy - overlayRect.top);
+                        maxX = std::max(maxX, sx - overlayRect.left);
+                        maxY = std::max(maxY, sy - overlayRect.top);
+                    }
+                    ++frequencies[rgb];
+                }
+            }
+            std::vector<std::pair<uint32_t, size_t>> colors(frequencies.begin(), frequencies.end());
+            std::sort(colors.begin(), colors.end(), [](const auto& a, const auto& b) {
+                return a.second > b.second || (a.second == b.second && a.first < b.first);
+            });
+            const auto path = std::filesystem::path(MOTCHI_GFX_SOURCE_DIR) / "out/evidence" /
+                (state == 1 ? "od09-capture-open.ppm" : "od09-capture-closed.ppm");
+            std::error_code ec;
+            std::filesystem::create_directories(path.parent_path(), ec);
+            std::FILE* file = _wfopen(path.c_str(), L"wb");
+            if (file) {
+                std::fprintf(file, "P6\n%ld %ld\n255\n", right - left, bottom - top);
+                for (LONG sy = top; sy < bottom; ++sy) for (LONG sx = left; sx < right; ++sx) {
+                    const uint32_t rgb = rgbAt(sx - outputDesc.DesktopCoordinates.left,
+                                               sy - outputDesc.DesktopCoordinates.top);
+                    const std::array<uint8_t, 3> triplet{uint8_t(rgb >> 16), uint8_t(rgb >> 8), uint8_t(rgb)};
+                    std::fwrite(triplet.data(), 1, triplet.size(), file);
+                }
+                std::fclose(file);
+            }
+            std::printf("OD-09 failure image state=%u ppm=%s write_ok=%d overlay_pixels=%ldx%ld "
+                        "non_black=%zu bbox_valid=%d bbox_non_black_local=(%ld,%ld)-(%ld,%ld) top_colors=",
+                        state, path.string().c_str(), file != nullptr, right - left, bottom - top,
+                        nonBlack, maxX >= 0, minX, minY, maxX, maxY);
+            for (size_t i = 0; i < std::min<size_t>(5, colors.size()); ++i)
+                std::printf(" #%06X:%zu", colors[i].first, colors[i].second);
+            std::putchar('\n');
+            constexpr int patch = 64;
+            size_t patchNonBlack = 0;
+            for (int py = 0; py < patch; ++py) for (int px = 0; px < patch; ++px) {
+                const int sx = emptyLocalX + px, sy = emptyLocalY + py;
+                if (sx >= 0 && sy >= 0 && sx < static_cast<int>(stagingDesc.Width) &&
+                    sy < static_cast<int>(stagingDesc.Height) && rgbAt(sx, sy) != 0) ++patchNonBlack;
+            }
+            std::printf("OD-09 live-desktop patch state=%u screen=(%d,%d)-(%d,%d) "
+                        "outside_diagnostic_content=(600,400) patch_non_black=%zu/%d\n",
+                        state, emptyX, emptyY, emptyX + patch, emptyY + patch, patchNonBlack, patch * patch);
+            std::fflush(stdout);
+        };
         while (std::chrono::steady_clock::now() < deadline) {
             DXGI_OUTDUPL_FRAME_INFO frameInfo{};
             ComPtr<IDXGIResource> resource;
-            const HRESULT acquired = duplication->AcquireNextFrame(100, &frameInfo, &resource);
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            const UINT waitMs = static_cast<UINT>(std::clamp<int64_t>(remaining.count(), 1, 100));
+            const HRESULT acquired = duplication->AcquireNextFrame(waitMs, &frameInfo, &resource);
             if (acquired == DXGI_ERROR_WAIT_TIMEOUT) continue;
             captureStatus = acquired;
             if (FAILED(acquired)) return {};
+            ++acquiredFrames;
+            lastFrameInfo = frameInfo;
             ComPtr<ID3D11Texture2D> source;
             if (FAILED(resource.As(&source))) { duplication->ReleaseFrame(); return {}; }
             D3D11_TEXTURE2D_DESC desc{};
             source->GetDesc(&desc);
             if (localX < 0 || localY < 0 || static_cast<UINT>(localX) >= desc.Width ||
-                static_cast<UINT>(localY) >= desc.Height) { duplication->ReleaseFrame(); return {}; }
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.BindFlags = 0;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            desc.MiscFlags = 0;
-            ComPtr<ID3D11Texture2D> staging;
-            if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) { duplication->ReleaseFrame(); return {}; }
+                static_cast<UINT>(localY) >= desc.Height || emptyLocalX < 0 || emptyLocalY < 0 ||
+                static_cast<UINT>(emptyLocalX + 64) > desc.Width ||
+                static_cast<UINT>(emptyLocalY + 64) > desc.Height) { duplication->ReleaseFrame(); return {}; }
+            if (!staging) {
+                stagingDesc = desc;
+                stagingDesc.Usage = D3D11_USAGE_STAGING;
+                stagingDesc.BindFlags = 0;
+                stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                stagingDesc.MiscFlags = 0;
+                if (FAILED(device->CreateTexture2D(&stagingDesc, nullptr, &staging))) {
+                    duplication->ReleaseFrame(); return {};
+                }
+            }
             context->CopyResource(staging.Get(), source.Get());
-            duplication->ReleaseFrame();
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            captureStatus = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-            if (FAILED(captureStatus)) return {};
+            const HRESULT mapStatus = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+            if (FAILED(mapStatus)) { duplication->ReleaseFrame(); captureStatus = mapStatus; return {}; }
             const auto* pixel = static_cast<const uint8_t*>(mapped.pData) + size_t(localY) * mapped.RowPitch + size_t(localX) * 4;
             const COLORREF result = RGB(pixel[2], pixel[1], pixel[0]);
-            std::printf("OD-09 compositor patch screen=(%d,%d) desktop_origin=(%ld,%ld) "
-                        "local=(%d,%d) format=%u BGRA8_rows=5x5\n",
-                        x, y, outputDesc.DesktopCoordinates.left, outputDesc.DesktopCoordinates.top,
-                        localX, localY, static_cast<unsigned>(desc.Format));
-            for (int dy = -2; dy <= 2; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    const int px = localX + dx, py = localY + dy;
-                    if (px < 0 || py < 0 || static_cast<UINT>(px) >= desc.Width ||
-                        static_cast<UINT>(py) >= desc.Height) {
-                        std::printf(" -- -- --");
-                        continue;
-                    }
-                    const auto* sample = static_cast<const uint8_t*>(mapped.pData) +
-                        size_t(py) * mapped.RowPitch + size_t(px) * 4;
-                    std::printf(" %02X%02X%02X", sample[2], sample[1], sample[0]);
-                }
-                std::putchar('\n');
+            lastPixel = result;
+            const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            std::printf("OD-09 capture poll state=%u presents=%llu timestamp=%lld accumulated=%u "
+                        "frame=%llu elapsed_clock_us=%lld pixel_rgb=(%u,%u,%u)\n",
+                        state, static_cast<unsigned long long>(instance->counters().presents),
+                        static_cast<long long>(frameInfo.LastPresentTime.QuadPart), frameInfo.AccumulatedFrames,
+                        static_cast<unsigned long long>(acquiredFrames), static_cast<long long>(elapsedUs),
+                        GetRValue(result), GetGValue(result), GetBValue(result));
+            const bool visible = markerColorMatches(state, result);
+            if (visible && !mutateBlankReadback) {
+                context->Unmap(staging.Get(), 0);
+                duplication->ReleaseFrame();
+                std::printf("OD-09 capture poll result state=%u marker=visible frames=%llu presents=%llu "
+                            "last_present_qpc=%lld accumulated=%u\n", state,
+                            static_cast<unsigned long long>(acquiredFrames),
+                            static_cast<unsigned long long>(instance->counters().presents),
+                            static_cast<long long>(lastFrameInfo.LastPresentTime.QuadPart), lastFrameInfo.AccumulatedFrames);
+                return result;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                writeFailureEvidence(mapped);
+                context->Unmap(staging.Get(), 0);
+                duplication->ReleaseFrame();
+                std::printf("OD-09 capture poll result state=%u marker=invisible frames=%llu presents=%llu "
+                            "last_present_qpc=%lld accumulated=%u format=%u\n", state,
+                            static_cast<unsigned long long>(acquiredFrames),
+                            static_cast<unsigned long long>(instance->counters().presents),
+                            static_cast<long long>(lastFrameInfo.LastPresentTime.QuadPart), lastFrameInfo.AccumulatedFrames,
+                            static_cast<unsigned>(desc.Format));
+                captureStatus = S_OK;
+                return result;
             }
             context->Unmap(staging.Get(), 0);
-            captureStatus = S_OK;
-            return result;
+            duplication->ReleaseFrame();
+            continue;
+        }
+        if (staging && acquiredFrames) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            captureStatus = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+            if (SUCCEEDED(captureStatus)) {
+                writeFailureEvidence(mapped);
+                context->Unmap(staging.Get(), 0);
+                captureStatus = S_OK;
+                std::printf("OD-09 capture poll result state=%u marker=invisible timeout_ms=2000 frames=%llu "
+                            "presents=%llu last_present_qpc=%lld accumulated=%u format=%u pixel_rgb=(%u,%u,%u)\n",
+                            state, static_cast<unsigned long long>(acquiredFrames),
+                            static_cast<unsigned long long>(instance->counters().presents),
+                            static_cast<long long>(lastFrameInfo.LastPresentTime.QuadPart),
+                            lastFrameInfo.AccumulatedFrames, static_cast<unsigned>(stagingDesc.Format),
+                            GetRValue(lastPixel), GetGValue(lastPixel), GetBValue(lastPixel));
+                return lastPixel;
+            }
         }
         return {};
     }
@@ -417,16 +544,6 @@ struct Fixture {
         const int y = state == 1 ? 50 : 20;
         const RECT client = host.clientScreenRect();
         HRESULT captureStatus = E_FAIL;
-        auto pixel = mutateBlankReadback ? std::optional<COLORREF>{RGB(80, 80, 80)}
-                                         : captureDesktopPixel(expectedWindow, client.left + x,
-                                                               client.top + y, captureStatus);
-        if (!pixel && captureStatus == E_ACCESSDENIED) {
-            compositorCaptureBlocked = true;
-            std::printf("OD-09 compositor marker state=%u BLOCKED: DXGI Desktop Duplication E_ACCESSDENIED\n", state);
-            return;
-        }
-        REQUIRE(pixel.has_value());
-        const int r = GetRValue(*pixel), g = GetGValue(*pixel), b = GetBValue(*pixel);
         RECT overlayRect{};
         const BOOL gotOverlayRect = GetWindowRect(expectedWindow, &overlayRect);
         RECT expectedRect = client;
@@ -434,18 +551,61 @@ struct Fixture {
             expectedRect.right = std::min<LONG>(expectedRect.right, expectedRect.left + 256);
             expectedRect.bottom = std::min<LONG>(expectedRect.bottom, expectedRect.top + 128);
         }
-        std::printf("OD-09 compositor diagnostic state=%u hwnd=%p visible=%d rect_ok=%d "
+        const LONG_PTR exStyle = GetWindowLongPtrW(expectedWindow, GWL_EXSTYLE);
+        DWORD affinity = 0;
+        SetLastError(ERROR_SUCCESS);
+        const BOOL affinityQuery = GetWindowDisplayAffinity(expectedWindow, &affinity);
+        const DWORD affinityError = affinityQuery ? ERROR_SUCCESS : GetLastError();
+        const bool rectMatches = gotOverlayRect && EqualRect(&overlayRect, &expectedRect);
+        std::printf("OD-09 window facts state=%u visible=%d rect_query_ok=%d rect_matches_expected=%d "
                     "overlay_rect=(%ld,%ld)-(%ld,%ld) expected_rect=(%ld,%ld)-(%ld,%ld) "
-                    "host_client=(%ld,%ld)-(%ld,%ld) "
-                    "sample_screen=(%d,%d) pixel_rgb=(%d,%d,%d)\n",
+                    "exstyle=0x%llX layered=%d noredirectionbitmap=%d transparent=%d "
+                    "display_affinity_query_ok=%d affinity=0x%08lX affinity_error=%lu "
+                    "dcomp_alpha_mode=PREMULTIPLIED(runtime-query-unavailable; composition_surface.cpp:41) "
+                    "marker_rgb_expected=%s alpha=%s draw_rect=(%.0f,%.0f,%.0f,%.0f) sample_client=(%d,%d)\n",
+                    state, IsWindowVisible(expectedWindow) != FALSE, gotOverlayRect != FALSE, rectMatches,
+                    overlayRect.left, overlayRect.top, overlayRect.right, overlayRect.bottom,
+                    expectedRect.left, expectedRect.top, expectedRect.right, expectedRect.bottom,
+                    static_cast<unsigned long long>(exStyle), (exStyle & WS_EX_LAYERED) != 0,
+                    (exStyle & WS_EX_NOREDIRECTIONBITMAP) != 0, (exStyle & WS_EX_TRANSPARENT) != 0,
+                    affinityQuery != FALSE, static_cast<unsigned long>(affinity), static_cast<unsigned long>(affinityError),
+                    state == 1 ? "#D02040" : "#204080", state == 1 ? "0xE0" : "0xFF",
+                    state == 1 ? 40.0 : 12.0, state == 1 ? 40.0 : 12.0,
+                    state == 1 ? 240.0 : 180.0, state == 1 ? 100.0 : 40.0, x, y);
+        std::fflush(stdout);
+        auto pixel = gotOverlayRect ? captureDesktopPixel(expectedWindow, state, client.left + x,
+                                                           client.top + y, overlayRect, captureStatus)
+                                    : std::optional<COLORREF>{};
+        if (mutateBlankReadback) pixel = RGB(80, 80, 80);
+        if (!pixel && captureStatus == E_ACCESSDENIED) {
+            compositorCaptureBlocked = true;
+            std::printf("OD-09 compositor marker state=%u BLOCKED: DXGI Desktop Duplication E_ACCESSDENIED\n", state);
+            return;
+        }
+        REQUIRE(pixel.has_value());
+        const int r = GetRValue(*pixel), g = GetGValue(*pixel), b = GetBValue(*pixel);
+        std::printf("OD-09 compositor diagnostic state=%u hwnd=%p visible=%d rect_query_ok=%d rect_matches_expected=%d "
+                    "overlay_rect=(%ld,%ld)-(%ld,%ld) expected_rect=(%ld,%ld)-(%ld,%ld) "
+                    "host_client=(%ld,%ld)-(%ld,%ld) sample_screen=(%d,%d) "
+                    "marker_rgb_expected=state%u:%s marker_draw_rect=(%.0f,%.0f,%.0f,%.0f) "
+                    "exstyle=0x%llX layered=%d noredirectionbitmap=%d transparent=%d "
+                    "display_affinity_query_ok=%d affinity=0x%08lX affinity_error=%lu "
+                    "dcomp_alpha_mode=PREMULTIPLIED(runtime-query-unavailable; see composition_surface.cpp:41) "
+                    "pixel_rgb=(%d,%d,%d)\n",
                     state, static_cast<void*>(expectedWindow), IsWindowVisible(expectedWindow) != FALSE,
-                    gotOverlayRect != FALSE, overlayRect.left, overlayRect.top, overlayRect.right,
+                    gotOverlayRect != FALSE, rectMatches, overlayRect.left, overlayRect.top, overlayRect.right,
                     overlayRect.bottom, expectedRect.left, expectedRect.top, expectedRect.right,
                     expectedRect.bottom, client.left, client.top, client.right, client.bottom,
-                    client.left + x, client.top + y, r, g, b);
+                    client.left + x, client.top + y, state, state == 1 ? "D02040/alpha=E0" : "204080/alpha=FF",
+                    state == 1 ? 40.0 : 12.0, state == 1 ? 40.0 : 12.0,
+                    state == 1 ? 240.0 : 180.0, state == 1 ? 100.0 : 40.0,
+                    static_cast<unsigned long long>(exStyle), (exStyle & WS_EX_LAYERED) != 0,
+                    (exStyle & WS_EX_NOREDIRECTIONBITMAP) != 0, (exStyle & WS_EX_TRANSPARENT) != 0,
+                    affinityQuery != FALSE, static_cast<unsigned long>(affinity), static_cast<unsigned long>(affinityError),
+                    r, g, b);
         std::fflush(stdout);
-        // Closed marker is opaque blue. The open GUI's opaque red panel is alpha blended; accept a
-        // broad red-dominant range while rejecting blank or wrong-state compositor output.
+        // Diagnostic marker colors identify the two synthetic content states. The open marker is
+        // alpha blended; accept a broad red-dominant range while rejecting blank/wrong-state output.
         const bool markerVisible = state == 1 ? (r > 110 && r > g * 3 / 2 && r > b * 3 / 2)
                                               : (b > 90 && b > r * 3 / 2 && b > g * 3 / 2);
         CHECK(markerVisible);
