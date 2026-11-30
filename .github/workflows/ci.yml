@@ -133,7 +133,7 @@ jobs:
             $_ -notmatch '(^|/)vendor/' -and
             $_ -notmatch '(^|/)(third_party|third-party)/'
           } | ForEach-Object {
-            $dir = $_ -replace '/go\.mod$', ''
+            $dir = $_ -replace '(^|/)go\.mod$', ''
             if (-not $dir) { '.' } else { $dir }
           } | Sort-Object -Unique)
 
