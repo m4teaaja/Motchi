@@ -211,6 +211,24 @@ func (a *Admission) reserve(alias, account, source string, shared bool) (*Reserv
 	}
 	return r, true
 }
+
+func (a *Admission) admitIngress(source string) error {
+	r, ok := a.reserve("", "", source, true)
+	if ok {
+		if r.Start() {
+			return nil
+		}
+		return ErrUnavailable
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.clock.Now()
+	if a.current(a.shared, now).count >= a.cfg.Shared || a.current(a.sources[source], now).count >= a.cfg.PerSource {
+		remaining := a.windowStart(now).Add(a.cfg.Window).Sub(now)
+		return &APIError{Status: 429, Code: "rate_limited", RetryAfter: max(1, int((remaining+time.Second-1)/time.Second))}
+	}
+	return ErrUnavailable
+}
 func (a *Admission) charge(b bucket) bucket {
 	if b.generation == 0 {
 		a.generation++

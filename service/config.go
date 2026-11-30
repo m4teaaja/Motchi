@@ -19,6 +19,7 @@ type Config struct {
 	DiscordRoleDeveloper, DiscordRoleAdmin                     string
 	DiscordSupportChannelID, DiscordAuditChannelID             string
 	DiscordRedirectURI, Environment, PublicURL                 string
+	ProofIssuer, ProofAudience                                 string
 	PostgresHost, PostgresDB, PostgresUser, PostgresPassword   string
 	PostgresPort                                               int
 }
@@ -57,7 +58,7 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("missing required configuration %s", key)
 		}
 	}
-	for _, key := range []string{"DISCORD_SUPPORT_CHANNEL_ID", "DISCORD_AUDIT_CHANNEL_ID"} {
+	for _, key := range []string{"DISCORD_SUPPORT_CHANNEL_ID", "DISCORD_AUDIT_CHANNEL_ID", "MOTCHI_PROOF_ISSUER", "MOTCHI_PROOF_AUDIENCE"} {
 		if v, ok := lookup(key); ok {
 			values[key] = v
 		}
@@ -66,13 +67,16 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return Config{}, errors.New("invalid configuration POSTGRES_PORT")
 	}
-	public, err := url.Parse(values["MOTCHI_PUBLIC_URL"])
-	if err != nil || public.Scheme != "https" || public.Host == "" || public.User != nil || public.Path != "" || public.RawQuery != "" || public.Fragment != "" || strings.HasSuffix(public.Host, ".") || strings.HasSuffix(values["MOTCHI_PUBLIC_URL"], "/") {
+	if !validPublicOrigin(values["MOTCHI_PUBLIC_URL"]) {
 		return Config{}, errors.New("invalid configuration MOTCHI_PUBLIC_URL")
 	}
 	redirect := strings.TrimSuffix(values["MOTCHI_PUBLIC_URL"], "/") + "/v2/sessions/discord/callback"
 	if values["DISCORD_REDIRECT_URI"] != redirect {
 		return Config{}, errors.New("invalid configuration DISCORD_REDIRECT_URI")
+	}
+	issuer, audience := values["MOTCHI_PROOF_ISSUER"], values["MOTCHI_PROOF_AUDIENCE"]
+	if (issuer != "" || audience != "") && (!proofIdentifier.MatchString(issuer) || !proofIdentifier.MatchString(audience)) {
+		return Config{}, errors.New("invalid configuration MOTCHI_PROOF_ISSUER or MOTCHI_PROOF_AUDIENCE")
 	}
 	return Config{
 		DiscordClientID: values["DISCORD_CLIENT_ID"], DiscordClientSecret: values["DISCORD_CLIENT_SECRET"],
@@ -81,9 +85,24 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 		DiscordRoleDeveloper: values["DISCORD_ROLE_DEVELOPER"], DiscordRoleAdmin: values["DISCORD_ROLE_ADMIN"],
 		DiscordSupportChannelID: values["DISCORD_SUPPORT_CHANNEL_ID"], DiscordAuditChannelID: values["DISCORD_AUDIT_CHANNEL_ID"],
 		DiscordRedirectURI: redirect, Environment: values["MOTCHI_ENV"], PublicURL: values["MOTCHI_PUBLIC_URL"],
+		ProofIssuer: issuer, ProofAudience: audience,
 		PostgresHost: values["POSTGRES_HOST"], PostgresPort: port, PostgresDB: values["POSTGRES_DB"],
 		PostgresUser: values["POSTGRES_USER"], PostgresPassword: values["POSTGRES_PASSWORD"],
 	}, nil
+}
+
+func validPublicOrigin(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || raw != "https://"+u.Host || u.Hostname() == "" || u.User != nil || u.Host != strings.ToLower(u.Host) || strings.HasSuffix(u.Hostname(), ".") || u.Port() == "443" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if u.Port() != "" {
+		port, err := strconv.Atoi(u.Port())
+		if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != u.Port() {
+			return false
+		}
+	}
+	return true
 }
 
 func readEnvFile(path string, values map[string]string) error {

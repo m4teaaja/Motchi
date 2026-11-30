@@ -103,7 +103,7 @@ type Repository interface {
 	RevokeDevice(context.Context, string, string, string) error
 	DisableAccount(context.Context, string, string, string) error
 }
-type DiscordIdentity struct{ UserID string }
+type DiscordIdentity struct{ UserID, Username string }
 type DiscordMembership struct {
 	InGuild bool
 	RoleIDs []string

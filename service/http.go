@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -59,6 +60,7 @@ type RequestEvent struct {
 }
 type Server struct {
 	Identity                           *IdentityService
+	DiscordV2                          *DiscordV2
 	Admin                              AdminCommands
 	Repo                               Repository
 	Inventory                          Inventory
@@ -66,6 +68,8 @@ type Server struct {
 	initOnce                           sync.Once
 	protectedSlots                     chan struct{}
 	authLane, lookupLane, deliveryLane *ConcurrencyLane
+	browserLane                        *ConcurrencyLane
+	browserIngress                     *Admission
 	// V1LoginFixture is only consulted by FixtureHandler for synthetic V1
 	// consumer tests. Production identity is Discord.
 	V1LoginFixture V1LoginFixture
@@ -97,6 +101,8 @@ func (s *Server) init() {
 		s.authLane = NewConcurrencyLane(LaneCaps{Shared: authShared, Source: 2, Account: 1})
 		s.lookupLane = NewConcurrencyLane(LaneCaps{Shared: 8, Source: 2})
 		s.deliveryLane = NewConcurrencyLane(LaneCaps{Shared: deliveryShared, Source: 2, Account: 2})
+		s.browserLane = NewConcurrencyLane(LaneCaps{Shared: 4, Source: 1, Account: 1})
+		s.browserIngress = NewAdmission(AdmissionConfig{PerSource: 12, Shared: 120, MaxBuckets: 120}, nil)
 		if s.Config.RequestTimeout <= 0 {
 			s.Config.RequestTimeout = 15 * time.Second
 		}
@@ -119,7 +125,9 @@ func (s *Server) handler(fixture bool) http.Handler {
 }
 func (s *Server) HTTPServer(address string) *http.Server {
 	handler := s.Handler()
-	return &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: s.Config.RequestTimeout, WriteTimeout: s.Config.RequestTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaders}
+	return &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: s.Config.RequestTimeout, WriteTimeout: s.Config.RequestTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaders,
+		// net/http's exceptional diagnostics are free-form and may include client bytes.
+		ErrorLog: log.New(io.Discard, "", 0)}
 }
 func (s *Server) InternalHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +157,16 @@ func (s *Server) InternalHTTPServer(address string) *http.Server {
 	return &http.Server{Addr: address, Handler: s.InternalHandler(), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, MaxHeaderBytes: 2048}
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
+	path := r.URL.Path
+	browser := s.DiscordV2 != nil && browserPath(path)
+	interactive := s.DiscordV2 != nil && (path == discordPollPath || path == "/v2/device/challenges")
+	lineOK := withinLimits(r)
+	var callbackQuery string
+	var hasCallbackQuery bool
+	if browser {
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		r, callbackQuery, hasCallbackQuery = stripCallbackQuery(r)
+	}
 	tracked := &statusWriter{ResponseWriter: w}
 	w = tracked
 	common(w)
@@ -160,7 +178,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		default:
 		}
 	}()
-	if !withinLimits(r) {
+	if !lineOK {
 		fail(w, 431, "headers_too_large", 0)
 		return
 	}
@@ -168,24 +186,68 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		fail(w, 400, "invalid_request", 0)
 		return
 	}
-	if len(r.Header.Values("Range")) != 0 || len(r.Header.Values("Content-Encoding")) != 0 || len(r.TransferEncoding) > 0 {
+	if (browser || interactive) && r.Host != strings.TrimPrefix(s.DiscordV2.provider.config.PublicURL, "https://") {
 		fail(w, 400, "invalid_request", 0)
 		return
 	}
-	path := r.URL.Path
+	if len(r.Header.Values("Range")) != 0 || !browser && !interactive && len(r.Header.Values("Content-Encoding")) != 0 || len(r.TransferEncoding) > 0 {
+		fail(w, 400, "invalid_request", 0)
+		return
+	}
 	method := routeMethod(path, fixture)
+	if browser || interactive {
+		switch path {
+		case discordStart:
+			method = "GET, POST"
+		case discordCallback:
+			method = http.MethodGet
+		default:
+			method = http.MethodPost
+		}
+	}
 	if method == "" {
 		fail(w, 404, "not_found", 0)
 		return
 	}
-	if r.Method != method {
+	if r.Method != method && !(path == discordStart && (r.Method == http.MethodGet || r.Method == http.MethodPost)) {
 		w.Header().Set("Allow", method)
 		fail(w, 405, "method_not_allowed", 0)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, id), s.Config.RequestTimeout)
+	timeout := s.Config.RequestTimeout
+	if browser || interactive {
+		timeout = min(timeout, 15*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, id), timeout)
 	defer cancel()
 	r = r.WithContext(ctx)
+	if browser || interactive {
+		controller := http.NewResponseController(w)
+		deadline, _ := ctx.Deadline()
+		_ = controller.SetReadDeadline(deadline)
+		_ = controller.SetWriteDeadline(deadline)
+	}
+	if browser {
+		s.discordBrowser(w, r, callbackQuery, hasCallbackQuery)
+		return
+	}
+	if interactive {
+		if err := s.Config.LoginIngress.admitIngress(clientSource(r)); err != nil {
+			discordError(w, err)
+			return
+		}
+		if path == discordPollPath {
+			s.discordPoll(w, r)
+			return
+		}
+		if !s.authLane.Acquire(ctx, LaneRequest{ID: id + "-auth", Source: clientSource(r)}) {
+			discordError(w, ErrUnavailable)
+			return
+		}
+		defer s.authLane.ReleaseAndDispatch(id + "-auth")
+		s.discordChallenge(w, r)
+		return
+	}
 	lane := s.Config.ProtectedIngress
 	work := s.protectedSlots
 	delivery := isDeliveryPath(path)
@@ -631,8 +693,12 @@ func common(w http.ResponseWriter) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 }
 func withinLimits(r *http.Request) bool {
-	line := len(r.Method) + 1 + len(r.RequestURI) + 1 + len(r.Proto) + 2
-	if line > maxLine {
+	line := len(r.Method) + 1 + len(r.RequestURI) + 1 + len("HTTP/1.1") + 2
+	lineLimit := maxLine
+	if r.Method == http.MethodGet && r.URL.Path == discordCallback && r.URL.RawPath == "" && strings.SplitN(r.RequestURI, "?", 2)[0] == discordCallback {
+		lineLimit = 8192
+	}
+	if line > lineLimit {
 		return false
 	}
 	size := line + 2
@@ -688,6 +754,12 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 		fail(w, 415, "unsupported_media_type", 0)
 		return false
 	}
+	return decodeJSONBody(w, r, v, validJSONBytes)
+}
+func validJSONBytes(b []byte) bool {
+	return json.Valid(b) && utf8.Valid(b) && !bytes.HasPrefix(b, []byte{0xef, 0xbb, 0xbf}) && uniqueJSON(b)
+}
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any, validate func([]byte) bool) bool {
 	b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if e != nil {
 		var over *http.MaxBytesError
@@ -699,7 +771,7 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	defer clear(b)
-	if !json.Valid(b) || !utf8.Valid(b) || len(b) >= 3 && bytes.Equal(b[:3], []byte{0xef, 0xbb, 0xbf}) || !uniqueJSON(b) {
+	if !validate(b) {
 		fail(w, 400, "invalid_request", 0)
 		return false
 	}
@@ -889,6 +961,12 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 }
 func routeLabel(r *http.Request) string {
 	switch {
+	case r.URL.Path == discordStart:
+		return "discord_start"
+	case r.URL.Path == discordCallback:
+		return "discord_callback"
+	case r.URL.Path == discordConfirm:
+		return "discord_confirm"
 	case r.URL.Path == "/v2/sessions/discord":
 		return "discord_login"
 	case r.URL.Path == "/v2/sessions/refresh":

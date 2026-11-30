@@ -28,15 +28,19 @@ func (c *clock) Now() time.Time          { c.mu.Lock(); defer c.mu.Unlock(); ret
 func (c *clock) Advance(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.now = c.now.Add(d) }
 
 type repo struct {
-	mu         sync.Mutex
-	accounts   map[string]svc.Account
-	devices    map[string]svc.Device
-	challenges map[string]svc.Challenge
-	sessions   map[string]svc.Session
-	refresh    map[string]svc.Refresh
-	audits     []string
-	auditIDs   []string
-	now        func() time.Time
+	mu           sync.Mutex
+	accounts     map[string]svc.Account
+	devices      map[string]svc.Device
+	challenges   map[string]svc.Challenge
+	sessions     map[string]svc.Session
+	refresh      map[string]svc.Refresh
+	audits       []string
+	auditIDs     []string
+	now          func() time.Time
+	browser      map[string]svc.DiscordClaim
+	browserLog   []svc.DiscordAudit
+	auditDown    bool
+	browserFault error
 }
 
 func newRepo(c *clock) *repo {
@@ -249,10 +253,15 @@ func (r *repo) DisableAccount(_ context.Context, id, actor, reason string) error
 }
 
 type discord struct {
-	mu      sync.Mutex
-	roles   map[string][]string
-	members map[string]bool
-	check   func(context.Context, string) error
+	mu       sync.Mutex
+	roles    map[string][]string
+	members  map[string]bool
+	check    func(context.Context, string) error
+	identify func(context.Context, string) (svc.DiscordIdentity, error)
+}
+
+func (d *discord) Identity(ctx context.Context, token string) (svc.DiscordIdentity, error) {
+	return d.identify(ctx, token)
 }
 
 func (d *discord) ExchangeAuthorizationCode(_ context.Context, code, verifier string) (svc.DiscordIdentity, error) {
