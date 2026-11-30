@@ -52,6 +52,15 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         launchDeadline = expiration;
         return accept;
     }
+    unsigned launchOutcomes = 0;
+    uint8_t lastOutcome = 0;
+    bool custody = true;
+    bool enqueueLaunchOutcome(uint32_t, uint8_t outcome) noexcept override {
+        ++launchOutcomes;
+        lastOutcome = outcome;
+        return true;
+    }
+    bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept override { return custody; }
     std::array<uint32_t, 8> authGenerations{};
     std::array<uint32_t, 8> selectionGenerations{};
     std::array<uint8_t, 8> selections{};
@@ -115,6 +124,21 @@ EventResult authenticate(StartupController& controller, std::span<const uint8_t>
     event.deviceSession = deviceSession;
     return controller.authenticated(event.generation, channels, event.deviceSession);
 }
+
+// Implements only the V1 entry points; authenticateDevice keeps its failing default.
+struct V1OnlyProvider final : Provider {
+    bool beginAuthentication(uint32_t) noexcept override { return true; }
+    bool selectBuild(uint32_t, uint8_t) noexcept override { return true; }
+};
+
+// A V2 probe whose authenticateDevice fails while beginAuthentication would succeed.
+struct DowngradeProbe final : Provider, VerifiedLaunchAdapter {
+    bool beginCalled = false;
+    bool enqueueVerifiedLaunch(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
+    bool beginAuthentication(uint32_t) noexcept override { beginCalled = true; return true; }
+    bool authenticateDevice(uint32_t, AuthenticationRequestMode, bool) noexcept override { return false; }
+    bool selectBuild(uint32_t, uint8_t) noexcept override { return true; }
+};
 }  // namespace
 
 TEST_CASE("startup V2: typed device modes keep Remember Me scoped to interactive auth") {
@@ -160,7 +184,7 @@ TEST_CASE("startup V2: artifact offer waits asynchronously for host-arbitrated c
     CHECK(provider.launches == 0);
     CHECK(controller.readyConsumed(generation - 1, handoff.nonce) == EventResult::Late);
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Applied);
-    CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Late);
+    CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Invalid);
     CHECK(controller.view() == View::Starting);
     CHECK(provider.launches == 1);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
@@ -184,10 +208,10 @@ TEST_CASE("startup V2: consume paused at the host deadline cannot start or publi
     auto handoff = validV2Handoff(stable[0], now, 22);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     now = 100 + kOverallStartupDeadlineMs;
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Late);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(provider.launches == 0);
 }
 
@@ -306,16 +330,18 @@ TEST_CASE("startup V2: protected session expiry cleans up then Retry starts fres
     CHECK(!controller.retry());
     CHECK(controller.cancelled(expired) == EventResult::Applied);
     CHECK(controller.view() == View::Error);
+    // A helper CANCELLED alone must not release Retry; the host also proves retirement.
+    CHECK(!controller.retry());
+    controller.cancellation()->recordHostRetirement(expired);
     CHECK(controller.retry());
     CHECK(controller.generation() == expired + 1);
     CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
     CHECK(controller.deviceAuthenticated(controller.generation(), beta,
         AuthenticationResultMode::ExistingDeviceSession) == EventResult::Applied);
-    CHECK(controller.view() == View::Progress);
-    CHECK(provider.selections[1] == MOTCHI_STARTUP_CHANNEL_BETA);
+    CHECK(controller.view() == View::SelectBuild);
 }
 
-TEST_CASE("startup V2: remembered service retry starts a fresh auth challenge before reselecting") {
+TEST_CASE("startup V2: remembered service retry starts a fresh auth challenge and returns to selection") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
@@ -334,9 +360,8 @@ TEST_CASE("startup V2: remembered service retry starts a fresh auth challenge be
     CHECK(provider.selectionCalls == 1);
     CHECK(controller.deviceAuthenticated(controller.generation(), stable,
         AuthenticationResultMode::ExistingDeviceSession) == EventResult::Applied);
-    CHECK(controller.view() == View::Progress);
-    CHECK(provider.selectionCalls == 2);
-    CHECK(provider.selections[1] == MOTCHI_STARTUP_CHANNEL_STABLE);
+    CHECK(controller.view() == View::SelectBuild);
+    CHECK(provider.selectionCalls == 1);
 }
 
 TEST_CASE("startup V2: remembered authentication 301 retries as explicit interactive Discord auth") {
@@ -642,7 +667,7 @@ TEST_CASE("startup: Continue without Motchi and Exit yield distinct host outcome
     CHECK(!exitController.jvmWaiting());
 }
 
-TEST_CASE("startup: ignored error and hung provider time out to abort, never implicit continue") {
+TEST_CASE("startup: an unattended hung provider falls back to Continue without Motchi at the deadline") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     now = 5'000;
@@ -652,10 +677,10 @@ TEST_CASE("startup: ignored error and hung provider time out to abort, never imp
     CHECK(controller.poll() == EventResult::Applied);
     CHECK(controller.jvmWaiting());
     now = 5'000 + kOverallStartupDeadlineMs;
-    CHECK(controller.poll() == EventResult::Applied);
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    // The host scheduler applies the V2 fallback with no UI dispatch.
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.cancellation()->requestedGeneration() == generation);
     CHECK(controller.authenticated(generation, {}, true) == EventResult::Late);
     CHECK(!controller.continueWithoutMotchi());
@@ -675,13 +700,12 @@ TEST_CASE("startup: visible error deadline remains bounded across Retry") {
     now = 100;
     CHECK(controller.remainingMs() == kOverallStartupDeadlineMs - 90);
     now = 10 + kOverallStartupDeadlineMs;
-    CHECK(controller.poll() == EventResult::Applied);
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
 }
 
-TEST_CASE("startup: host arbiter rejects Continue queued while its pre-deadline sample is paused") {
+TEST_CASE("startup: host arbiter re-samples the clock and applies the V2 fallback for a queued Continue") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     {
@@ -715,13 +739,13 @@ TEST_CASE("startup: host arbiter rejects Continue queued while its pre-deadline 
     }
     clockCv.notify_all();
     host.join();
-    CHECK(arbitrated == HostOutcome::AbortMinecraftStartup);
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(arbitrated == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
 }
 
-TEST_CASE("startup: host arbiter rejects Ready queued while its pre-deadline sample is paused") {
+TEST_CASE("startup: host arbiter falls back to Continue when Ready is queued across the deadline") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     {
@@ -762,10 +786,10 @@ TEST_CASE("startup: host arbiter rejects Ready queued while its pre-deadline sam
     }
     clockCv.notify_all();
     host.join();
-    CHECK(arbitrated == HostOutcome::AbortMinecraftStartup);
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(arbitrated == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.awaitingCleanup());
     CHECK(controller.cancellation()->requestedGeneration() == generation);
     CHECK(controller.cancellation()->acknowledge(generation));
@@ -827,10 +851,10 @@ TEST_CASE("startup: the host deadline starts at suspension and expires without U
     CHECK(controller.hostOutcome() == HostOutcome::Pending);
     CHECK(controller.begin());
     ++now;
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.view() == View::Authenticating);
     CHECK(controller.authenticated(controller.generation(), {}, true) == EventResult::Late);
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.cancellation()->requestedGeneration() == controller.generation());
 }
 
@@ -1044,6 +1068,191 @@ TEST_CASE("startup: only a fresh single-use handoff and matching runtime acknowl
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
     (void)controller.poll();
     CHECK(controller.outcome() == HostOutcome::MotchiReady);
+}
+
+TEST_CASE("startup: cancellation after runtime readiness supersedes Ready in host arbitration") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validHandoff(allowed[0]);
+    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+    // Runtime readiness queues Ready; an Exit/destruction that requests cleanup before the host
+    // arbitrates must supersede it in the single host-owned transition.
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    CHECK(controller.exit());
+    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    (void)controller.poll();
+    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.awaitingCleanup());
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    CHECK(controller.cancellation()->acknowledge(generation));
+    (void)controller.poll();
+    CHECK(!controller.awaitingCleanup());
+    CHECK(controller.view() == View::Terminal);
+}
+
+TEST_CASE("startup V2: a protected-302 cleanup timeout records 803 and quarantines the attempt") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> beta{MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(controller.deviceAuthenticated(controller.generation(), beta,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(beta[0]));
+    const auto failed = controller.generation();
+    CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED, true, Stage::Download}) ==
+          EventResult::Applied);
+    CHECK(controller.view() == View::Cancelling);
+    // No helper ACK arrives; the bounded cleanup window elapses.
+    now = kCleanupDeadlineMs;
+    (void)controller.poll();
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    CHECK(controller.view() == View::Error);
+    CHECK(!controller.retryAvailable());
+    CHECK(!controller.retry());
+    // Continue and Exit remain available; the deadline fallback is still the terminal action.
+    CHECK(controller.continueWithoutMotchi());
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+}
+
+TEST_CASE("startup V2: a cancellation-stage 803 is preserved as the cleanup cause") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> beta{MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(controller.deviceAuthenticated(controller.generation(), beta,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(beta[0]));
+    const auto failed = controller.generation();
+    CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED, true, Stage::Download}) ==
+          EventResult::Applied);
+    CHECK(controller.view() == View::Cancelling);
+    // The helper reports 803 during cancellation instead of a matching CANCELLED.
+    CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::None}) ==
+          EventResult::Applied);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    CHECK(controller.view() == View::Error);
+    CHECK(!controller.retryAvailable());
+    CHECK(!controller.retry());
+}
+
+TEST_CASE("startup V2: Retry admits after host retirement in either order") {
+    // Host retires before the helper ACK.
+    FakeProvider hostFirst;
+    StartupController controller(hostFirst, fakeClock, &hostFirst);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> beta{MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(controller.deviceAuthenticated(controller.generation(), beta,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(beta[0]));
+    const auto failed = controller.generation();
+    CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED, true, Stage::Download}) ==
+          EventResult::Applied);
+    controller.cancellation()->recordHostRetirement(failed);
+    CHECK(!controller.retry());  // helper has not yet acknowledged
+    CHECK(controller.cancelled(failed) == EventResult::Applied);
+    CHECK(controller.retry());
+    CHECK(controller.generation() == failed + 1);
+}
+
+TEST_CASE("startup V2: an expired offer is retired by a late ACK instead of leaving the UI pending") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now, 33);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.view() == View::ConsumePending);
+    now += 60'000;
+    CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Late);
+    CHECK(controller.view() != View::ConsumePending);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_READINESS_TIMEOUT);
+    CHECK(controller.awaitingCleanup());
+}
+
+TEST_CASE("startup V2: READY_CONSUMED without host custody bars launch and faults the consume") {
+    FakeProvider provider;
+    provider.custody = false;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now, 34);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Invalid);
+    CHECK(provider.launches == 0);
+    CHECK(controller.view() == View::ConsumePending);
+}
+
+TEST_CASE("startup: the started launch outcome is emitted exactly once after host commitment") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validHandoff(allowed[0]);
+    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+    (void)controller.poll();
+    CHECK(provider.launchOutcomes == 1);
+    CHECK(provider.lastOutcome == kLaunchOutcomeStarted);
+    (void)controller.poll();
+    CHECK(provider.launchOutcomes == 1);
+}
+
+TEST_CASE("startup: a V1-only provider starts through its beginAuthentication entry point") {
+    V1OnlyProvider provider;
+    StartupController controller(provider, fakeClock);
+    now = 0;
+    CHECK(controller.begin());
+    CHECK(controller.view() == View::Authenticating);
+}
+
+TEST_CASE("startup: V2 authentication never downgrades to the V1 entry point") {
+    DowngradeProbe provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(!controller.begin());
+    CHECK(!provider.beginCalled);
 }
 
 MOTCHI_TEST_MAIN()

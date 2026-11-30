@@ -136,6 +136,7 @@ HWND makeErrorWindow(StartupController& controller, int code = MOTCHI_STARTUP_ER
     if (controller.awaitingCleanup()) {
         (void)controller.cancelled(controller.generation());
         (void)controller.poll();
+        controller.cancellation()->recordHostRetirement(controller.generation());
     }
     refreshStartupWindow(window);
     pumpMessages(window);
@@ -311,7 +312,7 @@ TEST_CASE("startup UI: opening the combo preserves selection across refresh and 
     DestroyWindow(window);
 }
 
-TEST_CASE("startup UI: a Continue click at the deadline aborts before a timer is dispatched") {
+TEST_CASE("startup UI: a Continue click at the deadline still resumes vanilla Minecraft") {
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock);
@@ -320,7 +321,7 @@ TEST_CASE("startup UI: a Continue click at the deadline aborts before a timer is
     now = kOverallStartupDeadlineMs;
     click(window, L"Continue without Motchi");
     arbitrateHostAndRefresh(window, controller);
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(!IsWindow(window));
 }
 
@@ -409,7 +410,7 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         now = 1 + kOverallStartupDeadlineMs - (expired ? 0u : 1u);
         pumpMessages(window);
         arbitrateHostAndRefresh(window, controller);
-        CHECK(controller.outcome() == (expired ? HostOutcome::AbortMinecraftStartup : HostOutcome::MotchiReady));
+        CHECK(controller.outcome() == (expired ? HostOutcome::ContinueWithoutMotchi : HostOutcome::MotchiReady));
         CHECK(provider.launches == (expired ? 0u : 1u));
         CHECK(controller.cancellation()->requestedGeneration() == (expired ? generation : 0));
         if (expired) {
@@ -455,6 +456,76 @@ TEST_CASE("startup UI: initial DPI client area fits actions and huge downloads r
     refreshStartupWindow(window);
     pumpMessages(window);
     CHECK(SendMessageW(progress.found, PBM_GETPOS, 0, 0) == 100);
+    DestroyWindow(window);
+}
+
+TEST_CASE("startup UI: the dialog default action follows the enabled Retry state") {
+    // Non-retryable error: Retry is disabled and Continue is the default action.
+    {
+        FakeProvider provider;
+        now = 0;
+        StartupController controller(provider, fakeClock, &provider);
+        HWND window = makeErrorWindow(controller, MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION, false);
+        CHECK(window != nullptr);
+        CHECK(!IsWindowEnabled(button(window, L"Retry")));
+        const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
+        CHECK(HIWORD(defid) == DC_HASDEFID);
+        wchar_t caption[64]{};
+        GetWindowTextW(GetDlgItem(window, static_cast<int>(LOWORD(defid))), caption,
+                       static_cast<int>(std::size(caption)));
+        CHECK(wcscmp(caption, L"Continue without Motchi") == 0);
+        DestroyWindow(window);
+    }
+    // Retryable error: Retry is the default action.
+    {
+        FakeProvider provider;
+        now = 0;
+        StartupController controller(provider, fakeClock, &provider);
+        HWND window = makeErrorWindow(controller);
+        CHECK(window != nullptr);
+        CHECK(IsWindowEnabled(button(window, L"Retry")));
+        const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
+        wchar_t caption[64]{};
+        GetWindowTextW(GetDlgItem(window, static_cast<int>(LOWORD(defid))), caption,
+                       static_cast<int>(std::size(caption)));
+        CHECK(wcscmp(caption, L"Retry") == 0);
+        DestroyWindow(window);
+    }
+}
+
+TEST_CASE("startup UI: injected handoff secrets never appear in window text") {
+    now = 0;
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    startInteractive(window);
+    constexpr std::array<uint8_t, 1> channels{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), channels,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(channels[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    now = 1;
+    auto handoff = validV2Handoff(channels[0], now, 99);
+    handoff.digest.fill(0x5A);
+    handoff.nonce.fill(0x3C);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    // The provider-injected digest/nonce bytes must never leak into any control caption; the
+    // only provider data rendered is the sanitized channel name and static status text.
+    for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        wchar_t caption[256]{};
+        GetWindowTextW(child, caption, static_cast<int>(std::size(caption)));
+        const std::wstring text(caption);
+        CHECK(text.find(L"5A5A") == std::wstring::npos);
+        CHECK(text.find(L"3C3C") == std::wstring::npos);
+        CHECK(text.find(L"5a5a") == std::wstring::npos);
+        CHECK(text.find(L"3c3c") == std::wstring::npos);
+    }
     DestroyWindow(window);
 }
 

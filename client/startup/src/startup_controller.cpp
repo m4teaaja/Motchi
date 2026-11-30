@@ -209,6 +209,8 @@ bool StartupController::nextGeneration(bool keepSelection) noexcept {
     generationTerminal_ = false;
     operationActive_ = false;
     consumedAckAccepted_ = false;
+    cleanupFailed_ = false;
+    retirementGeneration_ = 0;
     if (!keepSelection) selected_ = 0;
     return true;
 }
@@ -229,20 +231,34 @@ uint64_t StartupController::armHostDeadline() noexcept {
 }
 
 HostOutcome StartupController::hostOutcome() noexcept {
-    const auto requested = requestedOutcome_.load();
     const auto deadline = deadlineMs_.load();
+    auto expected = HostOutcome::Pending;
+    // Single host-owned terminal transition. Deadline expiry fences work and applies the V2
+    // fallback (Continue without Motchi), unless an explicit abort was already requested.
+    const auto fallback = [&] {
+        const auto winner = requestedOutcome_.load() == HostOutcome::AbortMinecraftStartup
+                                ? HostOutcome::AbortMinecraftStartup
+                                : HostOutcome::ContinueWithoutMotchi;
+        (void)hostOutcome_.compare_exchange_strong(expected, winner);
+    };
     if (deadline != 0 && clock_() >= deadline) {
-        auto pending = HostOutcome::Pending;
-        (void)hostOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
-    } else if (hostOutcome_.load() == HostOutcome::Pending) {
-        const bool expiredAtAction = deadline != 0 && clock_() >= deadline;
-        if (expiredAtAction) {
-            auto pending = HostOutcome::Pending;
-            (void)hostOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
-        } else if (requested != HostOutcome::Pending) {
-            auto pending = HostOutcome::Pending;
-            (void)hostOutcome_.compare_exchange_strong(pending, requested);
-        }
+        fallback();
+        return hostOutcome_.load();
+    }
+    if (hostOutcome_.load() != HostOutcome::Pending) return hostOutcome_.load();
+    // Re-sample the clock immediately before committing, so a request that straddles the
+    // deadline still falls back rather than being committed late.
+    if (deadline != 0 && clock_() >= deadline) {
+        fallback();
+        return hostOutcome_.load();
+    }
+    // Commit the latest request. Cancellation and Continue supersede a provisional Ready in
+    // requestedOutcome_, so this transition publishes the winner once.
+    for (;;) {
+        const auto requested = requestedOutcome_.load();
+        if (requested == HostOutcome::Pending) break;
+        expected = HostOutcome::Pending;
+        if (hostOutcome_.compare_exchange_weak(expected, requested)) break;
     }
     return hostOutcome_.load();
 }
@@ -252,18 +268,21 @@ bool StartupController::beforeDeadline() noexcept {
     const auto committed = hostOutcome_.load();
     if (committed != HostOutcome::Pending) {
         outcome_ = committed;
-        if (committed == HostOutcome::AbortMinecraftStartup) requestCleanup();
-        else if (committed == HostOutcome::MotchiReady) {
+        if (committed == HostOutcome::AbortMinecraftStartup || committed == HostOutcome::ContinueWithoutMotchi) {
+            requestCleanup();
+        } else if (committed == HostOutcome::MotchiReady) {
             operationActive_ = false;
             sessionOpen_ = false;
+            emitLaunchOutcome();
         }
         view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
         return false;
     }
     const auto deadline = deadlineMs_.load();
     if (deadline != 0 && clock_() >= deadline) {
-        auto pending = HostOutcome::Pending;
-        (void)requestedOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
+        // V2 fallback: fence work and continue Minecraft without Motchi. An explicit abort
+        // already requested is not overwritten.
+        terminal(HostOutcome::ContinueWithoutMotchi);
         return false;
     }
     return true;
@@ -296,7 +315,11 @@ bool StartupController::startAuthentication(bool keepSelection) noexcept {
     channelCount_ = 0;
     deviceSession_ = false;
     view_ = View::Authenticating;
-    if (provider_.authenticateDevice(generation_, authRequestMode_, rememberRequested_)) {
+    // V2 authenticates through the device-auth seam; V1 keeps its explicit beginAuthentication
+    // entry point. V2 never downgrades to the V1 call.
+    const bool accepted = v2Flow_ ? provider_.authenticateDevice(generation_, authRequestMode_, rememberRequested_)
+                                  : provider_.beginAuthentication(generation_);
+    if (accepted) {
         operationActive_ = true;
         return true;
     }
@@ -322,7 +345,15 @@ bool StartupController::selectBuild(uint8_t channel) noexcept {
 }
 
 bool StartupController::retry() noexcept {
-    if (!beforeDeadline() || view_ != View::Error || awaitingCleanup() || (v2Flow_ && !error_.retryable)) return false;
+    if (!beforeDeadline() || view_ != View::Error || awaitingCleanup() || cleanupFailed_) return false;
+    if (v2Flow_) {
+        // V2 Retry always starts fresh authentication, clears selection, and requires both
+        // owners to have proven retirement before a new attempt is admitted.
+        if (!error_.retryable || !cancellation_->retiredByHost(retirementGeneration_)) return false;
+        return startAuthentication(false);
+    }
+    // V1 legacy: a fresh generation repeats every online check, reusing the session when it
+    // survives the failure and re-authenticating after an expired session.
     if (failedOperation_ == Operation::Authentication || retrySelectionAfterAuthentication_)
         return startAuthentication(retrySelectionAfterAuthentication_);
     return startProvisioning(selected_);
@@ -337,19 +368,31 @@ bool StartupController::continueWithoutMotchi() noexcept {
 
 bool StartupController::exit() noexcept {
     if (outcome_ != HostOutcome::Pending) return false;
+    if (hostOutcome_.load() != HostOutcome::Pending) return false;  // already committed (e.g. Ready)
     terminal(HostOutcome::AbortMinecraftStartup);
     return true;
 }
 
 void StartupController::terminal(HostOutcome value) noexcept {
     if (value == HostOutcome::MotchiReady) {
+        // Readiness is provisional; a later cancellation or Continue supersedes it.
         auto pending = HostOutcome::Pending;
         (void)requestedOutcome_.compare_exchange_strong(pending, value);
         return;
     }
     requestCleanup();
-    auto pending = HostOutcome::Pending;
-    (void)requestedOutcome_.compare_exchange_strong(pending, value);
+    // A retiring decision supersedes any provisional Ready request, but the first retiring
+    // decision (Continue vs Abort) wins among themselves.
+    auto expected = requestedOutcome_.load();
+    while (expected == HostOutcome::Pending || expected == HostOutcome::MotchiReady) {
+        if (requestedOutcome_.compare_exchange_weak(expected, value)) break;
+    }
+    // Abort is final and cannot be overridden by the deadline; commit it in the same
+    // host-owned decision register so a concurrent Ready commitment loses.
+    if (value == HostOutcome::AbortMinecraftStartup) {
+        auto pending = HostOutcome::Pending;
+        (void)hostOutcome_.compare_exchange_strong(pending, value);
+    }
     view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
 }
 
@@ -359,6 +402,7 @@ void StartupController::requestCleanup(bool retireConnection) noexcept {
     operationActive_ = false;
     sessionOpen_ = false;
     cleanupGeneration_ = generation_;
+    retirementGeneration_ = generation_;
     cleanupStartedMs_ = clock_();
     cleanupDeadlineMs_ = cleanupStartedMs_ > UINT64_MAX - MOTCHI_STARTUP_V2_CLEANUP_MS ? UINT64_MAX :
         cleanupStartedMs_ + MOTCHI_STARTUP_V2_CLEANUP_MS;
@@ -372,8 +416,10 @@ void StartupController::pollCleanup() noexcept {
     if (!acknowledged && clock_() < cleanupDeadlineMs_) return;
     cleanupGeneration_ = 0;
     cleanupDeadlineMs_ = 0;
-    if (!acknowledged && outcome_ == HostOutcome::Pending) {
-        terminal(HostOutcome::AbortMinecraftStartup);
+    if (!acknowledged) {
+        // The bounded cleanup window elapsed without a matching ACK. Record 803 and quarantine
+        // the unretired resources; Continue and Exit stay available, Retry is blocked.
+        recordCleanupFailure({MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::None});
         return;
     }
     view_ = outcome_ == HostOutcome::Pending ? View::Error : View::Terminal;
@@ -401,18 +447,26 @@ void StartupController::failLocally() noexcept {
 
 EventResult StartupController::poll() noexcept {
     pollCleanup();
+    // Drive the host-owned arbiter here too, so the deadline fallback still applies when the
+    // host scheduler is the UI message loop and the window has already been torn down.
+    (void)hostOutcome();
     const auto committed = hostOutcome_.load();
     if (committed != HostOutcome::Pending) {
         outcome_ = committed;
-        view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
-        if (committed == HostOutcome::AbortMinecraftStartup) requestCleanup();
-        else if (committed == HostOutcome::MotchiReady) {
+        if (committed == HostOutcome::AbortMinecraftStartup || committed == HostOutcome::ContinueWithoutMotchi) {
+            requestCleanup();
+        } else if (committed == HostOutcome::MotchiReady) {
             operationActive_ = false;
             sessionOpen_ = false;
+            emitLaunchOutcome();
         }
+        view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
     }
     if (outcome_ != HostOutcome::Pending) return EventResult::Late;
     if (beforeDeadline() && view_ == View::Dormant) return EventResult::Invalid;
+    // Retire a pending offer whose lease expired without a matching ACK.
+    if (view_ == View::ConsumePending && pendingHandoffExpiryMs_ != 0 && clock_() >= pendingHandoffExpiryMs_)
+        retireExpiredOffer();
     return EventResult::Applied;
 }
 
@@ -469,7 +523,9 @@ EventResult StartupController::authenticatedInternal(uint32_t generation, std::s
     deviceSession_ = deviceSession;
     authResultMode_ = deviceSession ? AuthenticationResultMode::ExistingDeviceSession :
                                       AuthenticationResultMode::BrowserFlowCompleted;
-    if (retrySelectionAfterAuthentication_) {
+    // V1 legacy resubmits the remembered selection after an expired-session re-authentication;
+    // V2 always returns to explicit build selection after fresh authentication.
+    if (!v2Flow_ && retrySelectionAfterAuthentication_) {
         retrySelectionAfterAuthentication_ = false;
         selected_ = retryChannel_;
         retryChannel_ = 0;
@@ -585,13 +641,21 @@ EventResult StartupController::artifactOffered(uint32_t generation, const Verifi
 EventResult StartupController::readyConsumed(uint32_t generation, const HandoffNonce& nonce) noexcept {
     if (const auto result = classify(generation); result != EventResult::Applied) return result;
     if (view_ != View::ConsumePending) {
-        if (consumedAckAccepted_ && nonce == pendingHandoff_.nonce) return EventResult::Late;
+        // A READY_CONSUMED outside the awaiting window, including a duplicate for an already
+        // consumed offer while the generation is still active, faults the connection.
         return EventResult::Invalid;
     }
     if (nonce != pendingHandoff_.nonce) return EventResult::Invalid;
-    if (!beforeDeadline() || clock_() >= pendingHandoffExpiryMs_) return EventResult::Late;
+    if (!beforeDeadline()) return EventResult::Late;
+    if (clock_() >= pendingHandoffExpiryMs_) {
+        retireExpiredOffer();
+        return EventResult::Late;
+    }
+    // The host must have established its own protected staging/lease custody before the ACK is
+    // accepted; uncertain custody bars launch and faults the consume.
+    if (launch_ && !launch_->hasConsumeCustody(generation, nonce)) return EventResult::Invalid;
     consumedAckAccepted_ = true;
-    if (!launch_->enqueueVerifiedLaunch(generation, pendingHandoff_, pendingHandoffExpiryMs_)) {
+    if (!launch_ || !launch_->enqueueVerifiedLaunch(generation, pendingHandoff_, pendingHandoffExpiryMs_)) {
         requestCleanup();
         error_ = {MOTCHI_STARTUP_V2_ERR_START_FAILED, true, Stage::None};
         failedOperation_ = Operation::Provisioning;
@@ -636,6 +700,15 @@ EventResult StartupController::runtimeResult(uint32_t generation, const HandoffN
 }
 
 EventResult StartupController::failed(uint32_t generation, Error error) noexcept {
+    // A matching cancellation-stage 803 is the cleanup-failure cause; it is preserved and
+    // quarantines the unretired work instead of being dropped as late work.
+    const bool cleanupStage803 = cleanupGeneration_ != 0 && generation == cleanupGeneration_ &&
+        error.code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED && view_ == View::Cancelling;
+    if (cleanupStage803) {
+        if (!validError(error) || error.retryable != retryable(error.code)) return EventResult::Invalid;
+        recordCleanupFailure(error);
+        return EventResult::Applied;
+    }
     if (const auto result = classify(generation); result != EventResult::Applied) return result;
     if ((view_ != View::Authenticating && view_ != View::DiscordLogin && view_ != View::Progress &&
          view_ != View::OfferPending && view_ != View::ConsumePending && view_ != View::Starting &&
@@ -645,6 +718,8 @@ EventResult StartupController::failed(uint32_t generation, Error error) noexcept
     operationActive_ = false;
     failedOperation_ = operation_;
     if (error.code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED) {
+        // Protected 302 clears entitlements/selection and retires the connection. A V1 retry
+        // re-authenticates and resubmits the previous selection; a V2 retry returns to selection.
         if (operation_ == Operation::Provisioning) retryChannel_ = selected_;
         selected_ = 0;
         channelCount_ = 0;
@@ -658,15 +733,34 @@ EventResult StartupController::failed(uint32_t generation, Error error) noexcept
         authRequestMode_ = AuthenticationRequestMode::Interactive;
         rememberRequested_ = false;
     }
-    if ((error.code == MOTCHI_STARTUP_V2_ERR_RATE_LIMITED ||
-         error.code == MOTCHI_STARTUP_V2_ERR_SERVICE_UNAVAILABLE) &&
-        authRequestMode_ == AuthenticationRequestMode::Remembered && operation_ == Operation::Provisioning) {
-        retryChannel_ = selected_;
-        retrySelectionAfterAuthentication_ = true;
-    }
     view_ = awaitingCleanup() ? View::Cancelling : View::Error;
     generationTerminal_ = true;
     return EventResult::Applied;
+}
+
+void StartupController::retireExpiredOffer() noexcept {
+    pendingHandoff_ = {};
+    pendingHandoffExpiryMs_ = 0;
+    consumedAckAccepted_ = false;
+    requestCleanup();
+    error_ = {MOTCHI_STARTUP_V2_ERR_READINESS_TIMEOUT, true, Stage::None};
+    failedOperation_ = Operation::Provisioning;
+    view_ = awaitingCleanup() ? View::Cancelling : View::Error;
+}
+
+void StartupController::recordCleanupFailure(Error error) noexcept {
+    cleanupFailed_ = true;
+    cleanupGeneration_ = 0;
+    cleanupDeadlineMs_ = 0;
+    error_ = error;
+    failedOperation_ = operation_;
+    view_ = View::Error;
+}
+
+void StartupController::emitLaunchOutcome() noexcept {
+    if (launchOutcomeSent_) return;
+    launchOutcomeSent_ = true;
+    if (launch_) (void)launch_->enqueueLaunchOutcome(generation_, kLaunchOutcomeStarted);
 }
 
 }  // namespace motchi::startup

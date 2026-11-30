@@ -26,6 +26,11 @@ enum class AuthenticationResultMode : uint8_t { ExistingDeviceSession = MOTCHI_S
                                                   BrowserFlowCompleted = MOTCHI_STARTUP_V2_RESULT_BROWSER_FLOW_COMPLETED };
 inline constexpr uint64_t kOverallStartupDeadlineMs = 120'000;
 inline constexpr uint64_t kCleanupDeadlineMs = 2'000;
+// Transport-neutral launch outcomes the controller reports through the provider adapter.
+// Values match Startup/Pipe LAUNCH_OUTCOME (started=1, failed=2, abandoned=3).
+inline constexpr uint8_t kLaunchOutcomeStarted = 1;
+inline constexpr uint8_t kLaunchOutcomeFailed = 2;
+inline constexpr uint8_t kLaunchOutcomeAbandoned = 3;
 using MonotonicClock = uint64_t (*)() noexcept;
 [[nodiscard]] uint64_t startupMonotonicMs() noexcept;
 
@@ -51,6 +56,19 @@ public:
     // Legacy V1/local fixture acknowledgement only. V2 rejects this shortcut; its controller
     // accepts a matching CANCELLED event through StartupEventQueue::drain.
     [[nodiscard]] bool acknowledge(uint32_t generation) noexcept;
+    // Host-owned retirement proof. The trusted launch/host adapter records that it has fully
+    // retired its owned attempt and custody for `generation`. The controller blocks Retry until
+    // this matches the generation whose retirement is outstanding.
+    void recordHostRetirement(uint32_t generation) noexcept {
+        if (generation == 0) return;
+        auto previous = hostRetired_.load();
+        while (previous < generation) {
+            if (hostRetired_.compare_exchange_weak(previous, generation)) return;
+        }
+    }
+    [[nodiscard]] bool retiredByHost(uint32_t generation) const noexcept {
+        return generation == 0 || hostRetired_.load() >= generation;
+    }
 
 private:
     friend class StartupController;
@@ -58,6 +76,7 @@ private:
     std::atomic<uint32_t> requested_{0};
     std::atomic<uint32_t> acknowledged_{0};
     std::atomic<bool> pipeV2StrictAck_{false};
+    std::atomic<uint32_t> hostRetired_{0};
 };
 
 using HandoffNonce = std::array<uint8_t, 16>;
@@ -88,6 +107,10 @@ public:
     [[nodiscard]] virtual bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept {
         return false;
     }
+    // The host reports whether it has established its own protected staging/lease custody for
+    // the offer before the controller accepts the matching READY_CONSUMED. Uncertain custody
+    // bars launch and faults the consume.
+    [[nodiscard]] virtual bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept { return true; }
     // Enqueue the single provider LAUNCH_OUTCOME after the corresponding local Runtime V1
     // readiness/failure result has been correlated. Never waits for pipe I/O.
     [[nodiscard]] virtual bool enqueueLaunchOutcome(uint32_t, uint8_t) noexcept { return false; }
@@ -159,7 +182,9 @@ private:
 };
 
 // UI-thread-owned controller. Never waits for the provider. `jvmWaiting()` exposes the suspended
-// host condition; the 120-second overall deadline ends in AbortMinecraftStartup, never auto-continue.
+// host condition. The independent host owns the single terminal transition: at the 120-second
+// deadline it fences work and applies the V2 fallback (Continue without Motchi), so an unattended
+// dialog can never leave the JVM suspended indefinitely.
 class StartupController final {
 public:
     explicit StartupController(Provider& provider, MonotonicClock clock = startupMonotonicMs,
@@ -167,7 +192,9 @@ public:
         : provider_(provider), clock_(clock), launch_(launch) {}
     ~StartupController();
     // Host arms this at suspension and checks hostOutcome on its own deadline scheduler.
-    // Both functions are thread-safe. All other state and transitions belong to the UI thread.
+    // Both functions are thread-safe. hostOutcome() commits the single host-owned terminal
+    // transition: deadline expiry falls back to Continue without Motchi unless an explicit
+    // abort was requested. All other state and transitions belong to the UI thread.
     uint64_t armHostDeadline() noexcept;
     [[nodiscard]] HostOutcome hostOutcome() noexcept;
     [[nodiscard]] bool begin() noexcept;
@@ -206,6 +233,13 @@ public:
     [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_ == HostOutcome::Pending; }
     [[nodiscard]] uint64_t remainingMs() const noexcept;
     [[nodiscard]] bool awaitingCleanup() const noexcept { return cleanupGeneration_ != 0; }
+    // Retry is offered only when both owners have proven retirement and no cleanup failure
+    // quarantined the attempt. Mirrors the preconditions retry() enforces.
+    [[nodiscard]] bool retryAvailable() const noexcept {
+        if (view_ != View::Error || awaitingCleanup() || cleanupFailed_) return false;
+        if (v2Flow_) return error_.retryable && cancellation_->retiredByHost(retirementGeneration_);
+        return true;
+    }
     // Give adapters their own reference before beginning startup.
     [[nodiscard]] std::shared_ptr<Cancellation> cancellation() const noexcept { return cancellation_; }
     void protocolViolation() noexcept;
@@ -223,6 +257,9 @@ private:
     [[nodiscard]] bool beforeDeadline() noexcept;
     void requestCleanup(bool retireConnection = false) noexcept;
     void pollCleanup() noexcept;
+    void retireExpiredOffer() noexcept;
+    void recordCleanupFailure(Error error) noexcept;
+    void emitLaunchOutcome() noexcept;
 
     Provider& provider_;
     const MonotonicClock clock_;
@@ -258,6 +295,10 @@ private:
     uint32_t cleanupGeneration_ = 0;
     uint64_t cleanupStartedMs_ = 0;
     uint64_t cleanupDeadlineMs_ = 0;
+    // Generation whose retirement must be proven before V2 Retry (0 = none outstanding).
+    uint32_t retirementGeneration_ = 0;
+    bool cleanupFailed_ = false;
+    bool launchOutcomeSent_ = false;
     std::array<HandoffNonce, 64> usedNonces_{};
     size_t usedNonceCount_ = 0;
 };

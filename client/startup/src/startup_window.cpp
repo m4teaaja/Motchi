@@ -103,7 +103,7 @@ void update(HWND window) {
     ShowWindow(GetDlgItem(window, kContinue), error ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kExit), error ? SW_SHOW : SW_HIDE);
     EnableWindow(GetDlgItem(window, kPrimary), selecting || dormant);
-    EnableWindow(GetDlgItem(window, kRetry), error && controller.currentError().retryable);
+    EnableWindow(GetDlgItem(window, kRetry), error && controller.retryAvailable());
 
     if (view == View::Dormant) {
         setStatus(window, L"Choose whether this device may be remembered, then continue to secure authorization.");
@@ -157,7 +157,7 @@ void update(HWND window) {
         const uint64_t remaining = controller.remainingMs();
         const auto seconds = static_cast<unsigned long long>((remaining + 999) / 1000);
         std::wstring message = errorMessage(controller.currentError().code);
-        message += L"\nMinecraft is waiting. Startup will abort in ";
+        message += L"\nMinecraft is waiting. It will continue without Motchi in ";
         message += std::to_wstring(seconds);
         message += L" seconds unless you choose an action.";
         setStatus(window, message.c_str());
@@ -255,7 +255,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     if (message == DM_GETDEFID) {
         if (controller.view() == View::Dormant) return MAKELRESULT(kPrimary, DC_HASDEFID);
         if (controller.view() == View::SelectBuild) return MAKELRESULT(kPrimary, DC_HASDEFID);
-        if (controller.view() == View::Error) return MAKELRESULT(kRetry, DC_HASDEFID);
+        if (controller.view() == View::Error)
+            return MAKELRESULT(controller.retryAvailable() ? kRetry : kContinue, DC_HASDEFID);
         return 0;
     }
     if (message == WM_COMMAND) {
