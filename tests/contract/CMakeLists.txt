@@ -33,6 +33,14 @@ motchi_add_test_executable(contract_startup_pipe_golden
     LIBS motchi_contract_startup
     ARGS "${MOTCHI_PIPE_FIXTURES}")
 
+# Startup Pipe V2: independently decode provider bytes using the public C bindings.
+set(MOTCHI_PIPE_V2_FIXTURES "${CMAKE_SOURCE_DIR}/contracts/startup/fixtures/pipe-v2")
+motchi_add_test_executable(contract_startup_pipe_v2_consumer
+    SOURCES startup/pipe_v2_consumer_golden.cpp
+    LIBS motchi_contract_startup
+    ARGS "${MOTCHI_PIPE_V2_FIXTURES}/consumer-session.bin"
+         "${MOTCHI_PIPE_V2_FIXTURES}/consumer-mixed-major.bin")
+
 # Shared primitives frozen for P1 (portable core everywhere, Windows platform on MSVC).
 motchi_add_test_executable(contract_runtime_core
     SOURCES foundation/core_tests.cpp
