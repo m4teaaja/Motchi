@@ -13,19 +13,19 @@ You are responsible for **UX-01, UX-02** in the Motchi product workspace. Treat 
 
 ## Scope and expected changes
 
-Build one native accessible window for the standalone development and QA lane with custom styling, username/password, channel and progress, success close, error/retry/cancel/normal close. Guarantee zero blocking UI network calls. Keep remembered session disabled unless owner approves.
+Build one native accessible window for the standalone development and QA lane with custom styling, Discord authentication, authorized build selection, progress, success close and generation-safe cancellation. First start covers membership, roles and device registration. Returning Remember Me users go directly to build selection after secure device authentication and current server-side entitlement checks. The UI handles redacted state and never blocks on network or renderer callbacks.
 
 ## Tests to run
 
-Test screen reader/keyboard, DPI/IME/high contrast, keyboard password behavior, late and duplicate progress, rapid retry, cancellation at each stage, closed window races and no secret in dumps/logs/argv.
+Test screen reader/keyboard, DPI/IME/high contrast, accessible Discord and device flow, late and duplicate progress, rapid retry, cancellation at each stage, closed window races and no secret in dumps/logs/argv.
 
 ## Acceptance
 
-Q03/Q11 mock and accessibility acceptance, bounded UI acknowledgement, no second generic progress window. Controller ownership and credential cleanup reviewed.
+Q03/Q11 mock and accessibility acceptance, bounded UI acknowledgement, no second generic progress window. Controller ownership, credential cleanup, UI design and accessibility are reviewed. Recoverable failures show exactly Retry, Continue without Motchi and Exit. Retry issues a fresh bounded attempt. In the game flow Continue safely resumes normal Minecraft startup without Motchi and Exit aborts Minecraft startup. Exercise equivalent outcomes with standalone fixtures and prove no indefinite JVM suspension in S13, including when the dialog is unattended.
 
 ## Stop conditions
 
-Stop at standalone startup surface. Final branding and optional persistent sessions stay deferred pending policy. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
+Stop at standalone startup surface. Final branding remains deferred. Keep shared contract changes with the steward. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
 
 ## Handoff
 

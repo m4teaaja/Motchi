@@ -1,0 +1,520 @@
+{
+  "contract": "motchi-startup",
+  "version": "2.0",
+  "states": [
+    {
+      "id": 1,
+      "name": "SignedOut",
+      "owner": "controller",
+      "async": false
+    },
+    {
+      "id": 2,
+      "name": "Authenticating",
+      "owner": "controller",
+      "async": true
+    },
+    {
+      "id": 3,
+      "name": "SelectBuild",
+      "owner": "controller",
+      "async": false
+    },
+    {
+      "id": 4,
+      "name": "VerifyMetadata",
+      "owner": "provider",
+      "async": true
+    },
+    {
+      "id": 5,
+      "name": "Download",
+      "owner": "provider",
+      "async": true
+    },
+    {
+      "id": 6,
+      "name": "VerifyArtifact",
+      "owner": "provider",
+      "async": true
+    },
+    {
+      "id": 7,
+      "name": "Starting",
+      "owner": "controller",
+      "async": true
+    },
+    {
+      "id": 8,
+      "name": "Ready",
+      "owner": "controller",
+      "async": false
+    },
+    {
+      "id": 9,
+      "name": "Cancelling",
+      "owner": "controller",
+      "async": true
+    },
+    {
+      "id": 10,
+      "name": "Failed",
+      "owner": "controller",
+      "async": false
+    },
+    {
+      "id": 11,
+      "name": "OfferPending",
+      "owner": "controller",
+      "async": true
+    },
+    {
+      "id": 12,
+      "name": "ConsumePending",
+      "owner": "controller",
+      "async": true
+    }
+  ],
+  "events": [
+    {
+      "name": "authenticate_device",
+      "source": "ui",
+      "new_generation": true
+    },
+    {
+      "name": "authenticated",
+      "source": "provider",
+      "new_generation": false
+    },
+    {
+      "name": "select_build",
+      "source": "ui",
+      "new_generation": true
+    },
+    {
+      "name": "metadata_verified",
+      "source": "provider",
+      "new_generation": false
+    },
+    {
+      "name": "download_complete",
+      "source": "provider",
+      "new_generation": false
+    },
+    {
+      "name": "runtime_ready",
+      "source": "launch",
+      "new_generation": false
+    },
+    {
+      "name": "cancel",
+      "source": "ui",
+      "new_generation": false
+    },
+    {
+      "name": "cancel_complete",
+      "source": "provider",
+      "new_generation": false
+    },
+    {
+      "name": "failure",
+      "source": "any",
+      "new_generation": false
+    },
+    {
+      "name": "retry",
+      "source": "ui",
+      "new_generation": true
+    },
+    {
+      "name": "offer_pending",
+      "source": "provider",
+      "new_generation": false
+    },
+    {
+      "name": "consume_ready",
+      "source": "launch",
+      "new_generation": false
+    },
+    {
+      "name": "ready_consumed",
+      "source": "provider",
+      "new_generation": false
+    },
+    {
+      "name": "continue_without_motchi",
+      "source": "ui",
+      "new_generation": false
+    },
+    {
+      "name": "exit",
+      "source": "ui",
+      "new_generation": false
+    },
+    {
+      "name": "protected_session_invalidated",
+      "source": "provider",
+      "new_generation": false
+    }
+  ],
+  "transitions": [
+    {
+      "from": "SignedOut",
+      "event": "authenticate_device",
+      "to": "Authenticating"
+    },
+    {
+      "from": "Authenticating",
+      "event": "authenticated",
+      "to": "SelectBuild"
+    },
+    {
+      "from": "Authenticating",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "Authenticating",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "SelectBuild",
+      "event": "select_build",
+      "to": "VerifyMetadata"
+    },
+    {
+      "from": "VerifyMetadata",
+      "event": "metadata_verified",
+      "to": "Download"
+    },
+    {
+      "from": "VerifyMetadata",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "VerifyMetadata",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "Download",
+      "event": "download_complete",
+      "to": "VerifyArtifact"
+    },
+    {
+      "from": "Download",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "Download",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "VerifyArtifact",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "VerifyArtifact",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "Starting",
+      "event": "runtime_ready",
+      "to": "Ready",
+      "guard": "matching_owned_instance_generation_nonce_before_host_deadline"
+    },
+    {
+      "from": "Starting",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "Starting",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "Cancelling",
+      "event": "failure",
+      "to": "Failed",
+      "guard": "matching_cleanup_803_or_first_cancel_deadline_including_equality"
+    },
+    {
+      "from": "VerifyArtifact",
+      "event": "offer_pending",
+      "to": "OfferPending"
+    },
+    {
+      "from": "OfferPending",
+      "event": "consume_ready",
+      "to": "ConsumePending",
+      "guard": "descriptor_current_and_unexpired"
+    },
+    {
+      "from": "ConsumePending",
+      "event": "ready_consumed",
+      "to": "Starting",
+      "guard": "matching_ack_and_continuous_custody"
+    },
+    {
+      "from": "Cancelling",
+      "event": "cancel_complete",
+      "to": "Failed",
+      "guard": "before_first_cancel_deadline_both_owners_retired"
+    },
+    {
+      "from": "Failed",
+      "event": "retry",
+      "to": "Authenticating",
+      "guard": "both_owners_retired_no_quarantine_host_before_deadline_and_pair_authenticated"
+    },
+    {
+      "from": "OfferPending",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "OfferPending",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "ConsumePending",
+      "event": "cancel",
+      "to": "Cancelling"
+    },
+    {
+      "from": "ConsumePending",
+      "event": "failure",
+      "to": "Failed"
+    },
+    {
+      "from": "Authenticating",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "VerifyMetadata",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "Download",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "VerifyArtifact",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "OfferPending",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "ConsumePending",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    }
+  ],
+  "channels": [
+    {
+      "id": 1,
+      "name": "stable"
+    },
+    {
+      "id": 2,
+      "name": "beta"
+    },
+    {
+      "id": 3,
+      "name": "dev"
+    }
+  ],
+  "errors": [
+    {
+      "code": 101,
+      "name": "protocol_violation",
+      "retryable": false
+    },
+    {
+      "code": 102,
+      "name": "version_unsupported",
+      "retryable": false
+    },
+    {
+      "code": 201,
+      "name": "invalid_input",
+      "retryable": false
+    },
+    {
+      "code": 301,
+      "name": "authentication_failed",
+      "retryable": true
+    },
+    {
+      "code": 302,
+      "name": "session_expired",
+      "retryable": true
+    },
+    {
+      "code": 401,
+      "name": "not_entitled",
+      "retryable": false
+    },
+    {
+      "code": 402,
+      "name": "entitlement_withdrawn",
+      "retryable": false
+    },
+    {
+      "code": 501,
+      "name": "network_unreachable",
+      "retryable": true
+    },
+    {
+      "code": 502,
+      "name": "tls_identity",
+      "retryable": false
+    },
+    {
+      "code": 503,
+      "name": "network_timeout",
+      "retryable": true
+    },
+    {
+      "code": 504,
+      "name": "redirect_refused",
+      "retryable": false
+    },
+    {
+      "code": 505,
+      "name": "response_too_large",
+      "retryable": false
+    },
+    {
+      "code": 506,
+      "name": "truncated_response",
+      "retryable": true
+    },
+    {
+      "code": 601,
+      "name": "rate_limited",
+      "retryable": true
+    },
+    {
+      "code": 602,
+      "name": "service_unavailable",
+      "retryable": true
+    },
+    {
+      "code": 603,
+      "name": "unexpected_status",
+      "retryable": false
+    },
+    {
+      "code": 701,
+      "name": "metadata_invalid",
+      "retryable": false
+    },
+    {
+      "code": 702,
+      "name": "metadata_expired",
+      "retryable": false
+    },
+    {
+      "code": 703,
+      "name": "rollback_detected",
+      "retryable": false
+    },
+    {
+      "code": 704,
+      "name": "no_compatible_target",
+      "retryable": false
+    },
+    {
+      "code": 801,
+      "name": "artifact_size_mismatch",
+      "retryable": true
+    },
+    {
+      "code": 802,
+      "name": "artifact_digest_mismatch",
+      "retryable": true
+    },
+    {
+      "code": 803,
+      "name": "staging_failed",
+      "retryable": true
+    },
+    {
+      "code": 901,
+      "name": "cancelled",
+      "retryable": true
+    },
+    {
+      "code": 902,
+      "name": "already_running",
+      "retryable": false
+    },
+    {
+      "code": 903,
+      "name": "start_failed",
+      "retryable": true
+    },
+    {
+      "code": 904,
+      "name": "readiness_timeout",
+      "retryable": true
+    },
+    {
+      "code": 1001,
+      "name": "internal",
+      "retryable": false
+    }
+  ],
+  "limits": {
+    "channels": 3,
+    "artifact_bytes": 134217728,
+    "handoff_validity_ms": 60000,
+    "cleanup_ms": 2000,
+    "host_ms": 120000
+  },
+  "hostOutcomes": {
+    "continue_without_motchi": [
+      "explicit_action",
+      "host_deadline"
+    ],
+    "exit": [
+      "explicit_action"
+    ],
+    "ready": [
+      "correlated_runtime_ready_before_deadline"
+    ]
+  },
+  "authRequestModes": {
+    "interactive": 1,
+    "remembered": 2
+  },
+  "authResultModes": {
+    "existing_device_session": 1,
+    "browser_flow_completed": 2
+  },
+  "profiles": {
+    "standalone_dev": 1
+  }
+}

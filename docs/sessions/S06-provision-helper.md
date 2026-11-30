@@ -13,15 +13,15 @@ You are responsible for **PRV-01, PRV-02** in the Motchi product workspace. Trea
 
 ## Scope and expected changes
 
-Implement bounded helper for login/session, channel selection, signed verification, exact byte staging and cancellable typed events. Implement fixed verified executable handoff for the owned standalone case. Qualify fresh online downloads and optional cache reuse with fresh exact-target authorization, current signed metadata and full re-verification. Keep durable executable caching disabled by default and do not freeze OD-12. Bind installed paired helper and process arguments to approved identities and private handles.
+Implement bounded helper for login/session, channel selection, signed verification, exact byte staging and cancellable typed events. Implement fixed verified executable handoff for the owned standalone case. Use Discord first-start authentication and secure device authentication for server-managed Remember Me. Recheck current device and entitlements before authorized build selection and each protected download. Download the selected runtime afresh every authorized startup, verify signed metadata and exact bytes and keep no persistent runtime cache. Clean up temporary files when no longer needed, subject to OS constraints. Route recoverable failures to S08 with bounded status and cancellation. Bind installed paired helper and process arguments to approved identities and private handles.
 
 ## Tests to run
 
-Wrong TLS, origin/redirect, expired/tampered/mixed bytes, download stall/short/big, rollback, stale or corrupted cache, revoked cached-target authorization, transient cleanup, partial writes, multi-start race, faulty child, replaced path/file/reparse, verified bytes and child execution accounting.
+Wrong TLS, origin/redirect, expired/tampered/mixed bytes, download stall/short/big, rollback, stale or corrupted trust state, revoked device or role, required fresh download on repeat startup, absence of cached runtime reuse, transient cleanup, partial writes, multi-start race, faulty child, replaced path/file/reparse, verified bytes and child execution accounting.
 
 ## Acceptance
 
-Q10/Q11 pass and file identity proof reviewed. Helper exit and no password/token in logs/argv. Failed candidate never executes. Provide UI interface fixture.
+Q10/Q11 pass and file identity proof reviewed. Verify helper exit, cleanup on success/failure/cancellation and absence of credentials and tokens in logs/argv. Cover bounded error transitions for Retry, Continue without Motchi and Exit with S08. Failed candidate never executes. Provide UI interface fixture.
 
 ## Stop conditions
 

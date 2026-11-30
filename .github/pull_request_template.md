@@ -13,7 +13,7 @@
 
 ## Source provenance
 
-<!-- Reference A (MIT) copies: product path, A path, SHA-256, notice file. Reference B: behavior only, nothing copied (OD-06). -->
+<!-- Reference A (MIT) copies: product path, A path, SHA-256, notice file. Reference B (OD-06): for any reused first-party material record product path, B path, SHA-256 and applicable licenses/notices. Preserve third-party terms for both references. -->
 
 ## Tests and evidence
 

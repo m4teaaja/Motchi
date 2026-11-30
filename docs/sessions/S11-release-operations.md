@@ -13,7 +13,7 @@ You are responsible for **BLD-01, BLD-02, OPS-01** in the Motchi product workspa
 
 ## Scope and expected changes
 
-Pin reproducible runners, Debug/Release and reviewable release candidate, deterministic unsigned artifacts, attestations, SBOM, secret and exact import/namespace/file gates. Author versioned staging deploy, backup and restore playbooks and isolate roots. Qualify automatic eligible Dev and explicit owner-approved Beta and Stable promotions within isolated trust, compare exact artifact bytes across channels and record signed assignments, unique ordinals, CI/build evidence and approvals.
+Pin reproducible runners, Debug/Release and reviewable release candidate, deterministic unsigned artifacts, attestations, SBOM, secret and exact import/namespace/file gates. Author portable staging deploy, backup and restore playbooks for CT 600 under OD-02. Manage secrets outside the repository and isolate trust roots. Qualify automatic eligible Dev and exercise Beta/Stable verification and denial with disposable fixture roles. Compare exact artifact bytes across channels and record signed assignments, unique ordinals, CI/build evidence and approvals. Only the owner promotes or publishes Beta and Stable.
 
 ## Tests to run
 
@@ -25,7 +25,7 @@ Q12/Q13 pass for exact candidate. Provide independent verification commands, gat
 
 ## Stop conditions
 
-Stop before production, CT 600 mutation, external promotion or secret duplication. If no approved staging host exists, provide local fixture evidence and mark staging proof BLOCKED. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
+Use only assigned development/test services on CT 600 and preserve existing research services and Funnel outside that scope. Stop before public production distribution, unauthorized changes or secret duplication. If the scoped staging lane is unavailable, retain local fixture evidence and mark staging proof BLOCKED. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
 
 ## Handoff
 

@@ -33,7 +33,11 @@ concurrency:
 env:
   GOTOOLCHAIN: local
   GOFLAGS: -mod=readonly
-  GOPROXY: off
+  # The TUF provider (LD-11) is the first external Go module set. Modules are fetched only through the
+  # official proxy, pinned by go.mod/go.sum and verified against the Go checksum database (GOSUMDB
+  # stays at its default); -mod=readonly rejects any go.mod/go.sum change, and the foundation check
+  # restricts the module allowlist.
+  GOPROXY: https://proxy.golang.org
   CMAKE_BUILD_PARALLEL_LEVEL: '4'
 
 jobs:
