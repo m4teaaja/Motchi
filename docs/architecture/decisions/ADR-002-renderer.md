@@ -22,3 +22,7 @@ In exclusive fullscreen the overlay was composed, but alignment for moving conte
 - The overlay window ignores external `WM_CLOSE` and is never chosen as the process main window.
 
 Exclusive fullscreen remains outside the commitment pending OD-07. [Findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md) · [Native audit](../../research/SOURCE_REPOSITORY_AUDIT.md) · [Composition swap-chain API](https://learn.microsoft.com/en-us/windows/desktop/api/dxgi1_2/nf-dxgi1_2-idxgifactory2-createswapchainforcomposition)
+
+## Amendment 2026-11-29
+
+OD-07 targets Windows 10/11 x64, Java 25, Minecraft 26.3, common launchers, NVIDIA/AMD/Intel, windowed and borderless modes, multi-monitor and DPI scaling. Exclusive fullscreen is optional if reliably achievable. Claim only configurations with qualifying evidence. Under OD-09 the runtime owns overlay lifetime for the whole Minecraft session independently of ClickGUI visibility. Opening or closing the ClickGUI cannot start, stop, suspend or destroy rendering. Diagnostic rendering, transitions, shutdown cleanup and overhead must satisfy [Q04/Q14/Q15](../../quality/TEST_STRATEGY.md). This amendment supersedes the earlier pending OD-07 wording.

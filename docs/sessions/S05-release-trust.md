@@ -13,7 +13,7 @@ You are responsible for **REL-01, REL-02** in the Motchi product workspace. Trea
 
 ## Scope and expected changes
 
-Qualify pinned Go TUF provider on Windows/Linux, Ed25519, typed target schema, delegated role layout, independent roots, accepted versions/digests and clock rules with signed fixtures and scoped standalone state. Keep production trust state location and executable persistence open under OD-01/08/12. Define operator recovery and distinct artifact identity, display version, signed channel assignment and environment-scoped promotion ordinal with S11 handoff.
+Qualify pinned Go TUF provider on Windows/Linux, Ed25519, typed target schema, delegated role layout, independent roots, accepted versions/digests and clock rules with signed fixtures and scoped standalone state. Keep production trust-state location and approved enrollment open under OD-01/08. OD-12 requires fresh runtime downloads and no persistent runtime cache. Device credentials and trust floors have separate lifecycles. Define operator recovery and distinct artifact identity, display version, signed channel assignment and environment-scoped promotion ordinal with S11 handoff.
 
 ## Tests to run
 

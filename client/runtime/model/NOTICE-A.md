@@ -10,7 +10,7 @@ Files in this directory listed below are copied from or adapted from reference A
 | `include/motchi/model/demo_modules.h`, `src/demo_modules.cpp` | `native/src/app/demo_modules.h`, `native/src/app/demo_modules.cpp` | `65d4d5a6fffd42d8ad284f62b3b76dbec24173b178ef2e08cac5aeeebf4077f3`, `ee473db7ffd0f6318d509e7c0f6ed0a89c28e8b738fa0762df6a8cebaca57489` | Adapted: `perfMonitor` development setting removed; FPS Display registered; include paths |
 | `include/motchi/model/gui_state.h` | `native/src/app/config_store.h` (`ColumnState`, `GuiState`) | `a330005b98f65df1a1e295934b650bfe9a7e58cbd91991dee9a5c553aa517f6a` | Moved into the model; members unchanged |
 
-Independently authored (no reference source): `ids.h`/`ids.cpp`, `frame_sample.h`/`frame_sample.cpp`, `fps_display.h`/`fps_display.cpp`. The FPS Display module follows reference B's observable behaviour only (module name, setting names, "n FPS" readout, HUD behaviour); nothing from B was copied (OD-06 unresolved).
+Independently authored (no reference source): `ids.h`/`ids.cpp`, `frame_sample.h`/`frame_sample.cpp`, `fps_display.h`/`fps_display.cpp`. The FPS Display module follows reference B's observable behaviour only (module name, setting names, "n FPS" readout, HUD behaviour); nothing from B was copied in S03. OD-06 subsequently authorized relevant first-party reuse with provenance.
 
 ## MIT License (reference A `LICENSE`, SHA-256 `207edcb3a6b6afe03be316c0d7462ae8194a03218410f421ec63f3e279581352`)
 

@@ -26,7 +26,20 @@
   "forbiddenNetworkIncludes": ["winhttp.h", "wininet.h", "winsock.h", "winsock2.h", "ws2tcpip.h", "mswsock.h", "curl/curl.h"],
   "networkAllowedLayers": [],
   "generatedIncludes": [],
-  "externalGoModules": [],
+  "externalGoModules": [
+    "github.com/theupdateframework/go-tuf/v2",
+    "github.com/sigstore/sigstore",
+    "github.com/sigstore/protobuf-specs",
+    "github.com/secure-systems-lab/go-securesystemslib",
+    "github.com/google/go-containerregistry",
+    "github.com/opencontainers/go-digest",
+    "github.com/youmark/pkcs8",
+    "golang.org/x/crypto",
+    "golang.org/x/sys",
+    "golang.org/x/term",
+    "google.golang.org/genproto/googleapis/api",
+    "google.golang.org/protobuf"
+  ],
   "cmakeNeutralTargets": ["motchi_hardening"],
   "blockedPaths": [
     { "path": "client/host/minecraft/", "reason": "OD-01: no approved game host interface; created only after owner approval and independent review" }

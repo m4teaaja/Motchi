@@ -1,6 +1,6 @@
 # Git workflow
 
-[Private Motchi on GitHub](https://github.com/m4teaaja/Motchi) is the authoritative repository. Fetch from `origin` and use `main` as the integration base. Read [repository setup](GITHUB_SETUP.md) for effective server controls. The maintainer enforces the review and CI rules while GitHub branch protections are unavailable. The P00 initial publication is the bootstrap exception for establishing `main`.
+[Private Motchi on GitHub](https://github.com/m4teaaja/Motchi) is the authoritative repository. Fetch from `origin` and use `integration/autonomous-dev` as the campaign integration branch. `main` is the final merge destination. Read [repository setup](GITHUB_SETUP.md) for effective server controls. The maintainer enforces the review and CI rules while GitHub branch protections are unavailable. The P00 initial publication is the bootstrap exception for establishing `main`.
 
 ## Start work
 
@@ -10,7 +10,7 @@
 4. Make focused changes and run applicable tests. Review staged paths, diffs, binary/fixture exclusions and sensitive material. Commit atomic checkpoints with clear messages. Keep unrelated changes in their existing locations.
 5. Update the session handoff and the assigned progress row in [PLAN](../../PLAN.md). The plan steward serializes progress edits and review of blocked gates. If multiple agents are active, include the proposed progress change in the handoff or PR until the steward applies it. Preserve the rest of the plan.
 6. Verify the complete outgoing range and push the assigned branch to the private repository via the owner's authorized authentication. Prepare a PR or documented integration handoff naming its review owner. CI and a reviewer independent of the change must approve the head SHA before an authorized maintainer merges. Review and recheck after any update.
-7. Delete merged feature branches/worktrees only with authorization and after verifying evidence and local changes. Never force-push, delete `main`, rewrite existing history without explicit owner approval, bypass review, merge another agent's protected change, or authorize a production release.
+7. Delete merged feature branches/worktrees only with authorization and after verifying evidence and local changes. Owner decision C supplies authorization for final campaign branch cleanup after verified healthy `main` and evidence preservation. Never force-push, delete `main`, rewrite existing history without explicit owner approval, bypass review, merge another agent's protected change, or authorize a production release.
 
 | Purpose | Branch convention |
 | --- | --- |
@@ -22,6 +22,12 @@
 | Documentation | `docs/<description>` |
 
 Use short lowercase hyphenated descriptions and the work-package identifier when required. Branches are temporary revision-management tools. Channel promotion is a signed release operation reviewed under the [release workflow](RELEASE_WORKFLOW.md).
+
+## Final campaign merge and cleanup
+
+Under owner decisions A and C, complete PLAN and pass all applicable acceptance criteria before starting final merge. Conduct independent final integration review, run the full relevant suite on the reviewed SHA, and complete documentation and evidence. An authorized maintainer merges `integration/autonomous-dev` into `main` without further owner approval, through the reviewed workflow and required CI. Verify the resulting `main` SHA and healthy checks on `main` before cleanup. The merge conveys no Beta or Stable publication authority.
+
+Preserve relevant research, results and evidence in the repository and verify no necessary unmerged work is lost. Then delete remaining obsolete local and remote project development and test branches, including `integration/autonomous-dev` and `fix/S00-ci-gate-negative-probe`. Finish with `main` as the only project branch. [Owner decisions](../OWNER_DECISIONS.md)
 
 ## Owner identity and attribution
 

@@ -21,6 +21,8 @@ Test frame coalescing, inactive waits, batch count, glyph/default fallback gener
 
 ## Acceptance
 
+Use dummy or diagnostic render components to prove rendering with ClickGUI open and closed, repeated open/close, screen transitions, resizing, fullscreen transitions, minimize/restore, resource cleanup at shutdown, and low render and idle overhead. ClickGUI visibility cannot start, stop, suspend or destroy rendering. Use synthetic host transitions where necessary and track the Minecraft-specific matrix separately in S13. [OD-09 acceptance](../quality/TEST_STRATEGY.md#owner-acceptance-matrices)
+
 Q04 passes in controlled GPU harness. Q15 counters show no idle renders after settlement and bounded recovery. No premature release of GPU resources.
 
 ## Stop conditions

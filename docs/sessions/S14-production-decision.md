@@ -4,16 +4,16 @@ You are responsible for **PROD-01** in the Motchi product workspace. Treat the t
 
 | Dispatch field | Value |
 | --- | --- |
-| Prerequisites | S12 and S13 exact-artifact evidence, required OD approvals |
+| Prerequisites | S12 and S13 exact-artifact evidence, production prerequisites and owner-only publication decisions under OD-08/11 |
 | Capability | Most capable security/SRE review model, very high reasoning |
-| Allowed edits | `docs/releases/`, `docs/reviews/production/`, `infra/production/` specifications only unless separately authorized, and `docs/handoffs/S14.md` |
+| Allowed edits | `docs/releases/`, `docs/reviews/production/`, `docs/handoffs/S14.md` |
 | Common reading | [Agent rules](../../AGENTS.md), [PLAN](../../PLAN.md), [architecture](../architecture/ARCHITECTURE.md), [open decisions](../OPEN_DECISIONS.md), [test strategy](../quality/TEST_STRATEGY.md), [Git workflow](../development/GIT_WORKFLOW.md), [release workflow](../development/RELEASE_WORKFLOW.md) |
 | Session reading | All owner decisions, independent Q16 evidence, S11 OPS proof, S12 review and S13 final artifact/account/host evidence. Read PLAN P8 and threat model. |
-| Shared interfaces | Require final source/toolchain/bytes chain, approved trust anchor distribution and key policy, production origin and current rights. Require explicit OD-12 policy and OD-01 sign-off on the final client footprint. Dev and QA processes are excluded unless separately approved. Follow documented product startup only. |
+| Shared interfaces | Require final source/toolchain/bytes chain, approved trust-anchor distribution and key policy, and current rights. Verify OD-12 fresh download and cleanup, and the independently reviewed OD-01 startup and footprint. CT 600 is limited to development and test. Production hosting, public domains and actual rollout are outside the campaign. |
 
 ## Scope and expected changes
 
-Assemble product launch decision dossier, secure signed rollout and approved separate container and monitoring/restore plan. Re-review any changed build/host/config/security input. Draft forward rollback and comms for authorized operator.
+Assemble the readiness dossier and document production trust, monitoring, restore and rollout prerequisites. Evaluate custody, quorum, rotation, expiration, recovery, freshness and revocation, and record outstanding production decisions. Re-review any changed build/host/config/security input. Draft forward rollback and comms for authorized operator.
 
 ## Tests to run
 
@@ -21,11 +21,11 @@ Verify exact artifacts independently, approval inventory, failure mode restore w
 
 ## Acceptance
 
-All Q gates applicable at production PASS or explicit policy-allowed disposition signed by owner and reviewer. No open blocking defect. Record distinct canonical and reference states. Request explicit distribution authorization before any rollout.
+All Q gates applicable at production PASS or explicit policy-allowed disposition signed by owner and reviewer. No open blocking defect. Record distinct canonical and reference states. Record readiness or NO-GO with evidence. Production distribution stays NO-GO without the full evidence and explicit owner decisions. Only the owner approves and publishes Beta or Stable. A merge to main carries no release permission.
 
 ## Stop conditions
 
-Stop with BLOCKED on missing approvals or evidence. No automatic promotion or infrastructure changes, and no modification of the research environment. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
+Stop with BLOCKED on missing approvals or evidence. S14 is a readiness scope. Keep public production infrastructure and publication outside agent execution. Eligible isolated Dev remains governed by S11 and OD-08. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
 
 ## Handoff
 

@@ -17,9 +17,11 @@ Compose signed benign development runtime artifacts, local HTTPS/DB/identity, di
 
 ## Tests to run
 
-Run three channels, denial, cancellation at each stage, tampered roots/target, incompatible profile, blocked identity and retry, freshly authorized verify-before-reuse cache cases and transient cleanup, 30 startup/stop races and no duplicate owner. Verify cancellation and before/after no-exec counters.
+Run three channels, denial, cancellation at each stage, tampered roots/target, incompatible profile, blocked identity and retry, first and returning Discord/device flows, the OD-04 role matrix, current entitlement checks, repeat fresh download with no persistent runtime cache, transient cleanup and all three bounded recoverable-error actions, 30 startup/stop races and no duplicate owner. Verify cancellation and before/after no-exec counters.
 
 ## Acceptance
+
+Use dummy or diagnostic render components to prove rendering with ClickGUI open and closed, repeated open/close, screen transitions, resizing, fullscreen transitions, minimize/restore, resource cleanup at shutdown, and low render and idle overhead. ClickGUI visibility cannot start, stop, suspend or destroy rendering. Use synthetic host transitions where necessary and track the Minecraft-specific matrix separately in S13. [OD-09 acceptance](../quality/TEST_STRATEGY.md#owner-acceptance-matrices)
 
 Q01–Q12 composed subset passes on product-equivalent artifacts, no cross-boundary security regressions, no leaked processes or files in success and recoverable fault cases.
 
