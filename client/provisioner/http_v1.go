@@ -98,6 +98,19 @@ func (c *HTTPClient) authenticateV1(ctx context.Context, creds DeviceCredential)
 }
 
 func (c *HTTPClient) currentEntitlements(ctx context.Context, token Session) ([]Channel, error) {
+	if c.useV2 {
+		if !validV2AccessToken(token) {
+			return nil, failure(StageAuthenticate, CodeInvalidInput, nil)
+		}
+		var out v2Me
+		if err := (&HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: c, Now: c.now}}).v2Request(ctx, http.MethodGet, "/v2/me", token, nil, 200, &out, false); err != nil {
+			return nil, err
+		}
+		if !validV2Time(out.ExpiresAt, c.now()) || !validDiscordAccount(out.Account) || !validDeviceID(out.Device) || !validChannels(out.Grants) {
+			return nil, failure(StageVerifyMetadata, CodeProtocolViolation, nil)
+		}
+		return append([]Channel(nil), out.Grants...), nil
+	}
 	data, err := c.v1Bytes(ctx, http.MethodGet, "/v1/me", token, nil, http.StatusOK, maxJSONBytes)
 	if err != nil {
 		return nil, err
@@ -248,10 +261,36 @@ func (c *HTTPClient) Download(ctx context.Context, token Session, target string,
 }
 
 func (c *HTTPClient) Revoke(ctx context.Context, token Session) error {
+	if c.useV2 {
+		if !validV2AccessToken(token) {
+			return failure(StageAuthenticate, CodeInvalidInput, nil)
+		}
+		status, h, data, err := (&HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: c, Now: c.now}}).rawV2(ctx, http.MethodDelete, "/v2/sessions/current", token, nil)
+		defer wipe(data)
+		if err != nil {
+			return err
+		}
+		if status != http.StatusNoContent {
+			return mapV2Error(status, h, data, false, false)
+		}
+		if len(data) != 0 || len(h.Values("Content-Type")) != 0 {
+			return failure(StageAuthenticate, CodeProtocolViolation, nil)
+		}
+		return nil
+	}
 	return c.v1(ctx, http.MethodDelete, "/v1/sessions/current", token, nil, http.StatusNoContent, "", func(resp *http.Response) error {
 		_, err := readBody(resp, 0)
 		return err
 	})
+}
+
+func validV2AccessToken(token Session) bool {
+	if len(token) != 43 {
+		return false
+	}
+	b, e := dec64(string(token), 32)
+	wipe(b)
+	return e == nil
 }
 
 func (c *HTTPClient) v1Bytes(ctx context.Context, method, path string, token Session, body io.Reader, status int, limit int64) ([]byte, error) {

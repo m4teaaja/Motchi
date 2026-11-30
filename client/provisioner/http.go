@@ -37,6 +37,7 @@ type HTTPClient struct {
 	origin *url.URL
 	client *http.Client
 	now    func() time.Time
+	useV2  bool
 }
 
 func NewHTTPClient(cfg HTTPConfig) (*HTTPClient, error) {
@@ -71,6 +72,7 @@ func NewHTTPClient(cfg HTTPConfig) (*HTTPClient, error) {
 		MaxResponseHeaderBytes: 16 << 10,
 		MaxConnsPerHost:        2, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second,
 		DisableCompression: true,
+		Proxy:              nil,
 		DialContext:        (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext,
 	}
 	now := cfg.TrustedNow

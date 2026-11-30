@@ -74,10 +74,11 @@ const (
 )
 
 type Failure struct {
-	Code      ErrorCode
-	Retryable bool
-	Stage     Stage
-	cause     error
+	Code               ErrorCode
+	Retryable          bool
+	Stage              Stage
+	cause              error
+	refreshUncommitted bool
 }
 
 func (f *Failure) Error() string { return "provisioning failed" }
@@ -127,6 +128,10 @@ type Session []byte
 type DeviceAuthenticator interface {
 	Authenticate(context.Context, DeviceCredential) (Session, []Channel, error)
 }
+
+// AuthenticationCommitCleaner retires persisted refresh material when an
+// authenticator issued a session that the coordinator could not publish.
+type AuthenticationCommitCleaner interface{ AuthenticationCommitFailed(context.Context) error }
 
 type SessionService interface {
 	AuthorizeTarget(context.Context, Session, Channel, string) (Authorization, error)
@@ -306,6 +311,11 @@ func (c *Coordinator) authenticate(parent context.Context, generation uint32, ow
 			out.channels = append([]Channel(nil), channels...)
 		} else {
 			out.err = errors.Join(out.err, c.revoke(token))
+			if len(token) != 0 {
+				if cleaner, ok := c.auth.(AuthenticationCommitCleaner); ok {
+					out.err = errors.Join(out.err, cleaner.AuthenticationCommitFailed(ctx))
+				}
+			}
 		}
 		results <- out
 	}()
