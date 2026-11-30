@@ -135,15 +135,24 @@ bool observeForeground(HWND p) {
 // The removed system-wide foreground/minimize hook, reinstated on the render thread by the positive control.
 std::atomic<unsigned> g_mutationEvents{0};    // every event the removed hook receives (broad range)
 std::atomic<unsigned> g_foregroundEvents{0};  // only EVENT_SYSTEM_FOREGROUND (the transition we correlate)
-void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
+// The window that last came to the foreground, as seen by the hook. Stored so the positive control can tie a
+// message wake-up to B's specific EVENT_SYSTEM_FOREGROUND instead of any foreground event satisfying one wait
+// and any unrelated message satisfying another.
+std::atomic<HWND> g_foregroundHwnd{nullptr};
+void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD, DWORD) {
     g_mutationEvents.fetch_add(1, std::memory_order_relaxed);
-    if (event == EVENT_SYSTEM_FOREGROUND) g_foregroundEvents.fetch_add(1, std::memory_order_relaxed);
+    if (event == EVENT_SYSTEM_FOREGROUND) {
+        g_foregroundHwnd.store(hwnd, std::memory_order_relaxed);
+        g_foregroundEvents.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 // RAII for the removed hook. The state is heap-shared and captured by value by the render-thread build()
 // callbacks, so it stays valid until the fixture stops and joins the renderer even if installation or removal
-// races the test's teardown. The destructor unregisters on the render thread, so BLOCKED and assertion exits
-// cannot leak the hook.
+// races the test's teardown. Cleanup is tied to renderer-owner teardown: install() registers a detach()
+// callback the overlay runs on the render thread during teardown (before GPU retirement and thread exit), so
+// the hook is released deterministically even when no further frame builds. The destructor also attempts a
+// synchronous release via the build() seam for the normal path, but never depends on it.
 struct MutationHook {
     struct State {
         std::atomic<HWINEVENTHOOK> hook{nullptr};
@@ -154,14 +163,31 @@ struct MutationHook {
     TestContent* content = nullptr;
     Overlay* ov = nullptr;
 
+    MutationHook() = default;
     ~MutationHook() { unregister(); }
     MutationHook(const MutationHook&) = delete;
     MutationHook& operator=(const MutationHook&) = delete;
+
+    // Releases the hook once, on the render thread (the thread that installed it). Both the build() seam and
+    // the teardown detach() reach this; a hook whose first UnhookWinEvent fails is kept for the backstop pass,
+    // and any surviving hook is still removed by Windows at thread exit.
+    static void releaseHook(State& s) {
+        HWINEVENTHOOK handle = s.hook.exchange(nullptr);
+        if (!handle) return;  // already released
+        if (!UnhookWinEvent(handle)) {
+            s.hook.store(handle);  // retry on the teardown backstop pass
+            return;
+        }
+        s.removed.store(true);
+    }
 
     bool install(TestContent& c, Overlay& o) {
         content = &c;
         ov = &o;
         auto s = state;
+        // Tie cleanup to renderer-owner teardown before attempting the install, so the hook is released even
+        // if a later build never runs (overlay stopping/stuck) or unregister() times out.
+        content->onDetach([s] { releaseHook(*s); });
         content->onNextBuild([s] {
             s->hook.store(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
                                           &mutationWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT));
@@ -172,11 +198,12 @@ struct MutationHook {
     }
     void unregister() {
         auto s = state;
-        if (!content || !ov || s->removed.load() || s->hook.load() == nullptr) return;
-        content->onNextBuild([s] {
-            if (HWINEVENTHOOK handle = s->hook.exchange(nullptr)) UnhookWinEvent(handle);
-            s->removed.store(true);
-        });
+        if (!content || !ov || s->removed.load()) return;
+        // Best-effort synchronous release via the build() seam while the overlay is still building. Overwriting
+        // a still-pending install callback here also means a late install can never fire after teardown begins.
+        // A build timeout is non-fatal: the detach() cleanup registered at install releases the hook during
+        // teardown.
+        content->onNextBuild([s] { releaseHook(*s); });
         ov->invalidate();
         (void)waitUntil([s] { return s->removed.load(); }, 5000);
     }
