@@ -8,16 +8,21 @@ import (
 	"io"
 	"math"
 	"net"
+	"sync"
 	"time"
 )
 
 // V2Readiness is the host's local Runtime V1 readiness correlation hook; it is
 // a fixture seam until the approved Windows launch boundary exists.
 type V2Readiness interface{ CorrelatedReady(uint32, [16]byte) bool }
+
+// V2Authenticator is a synthetic, nonpersistent authentication callback used
+// only with NewFixture and no coordinator-owned authenticator.
 type V2Authenticator func(context.Context, byte, bool) (Session, []Channel, error)
 type v2Input struct {
-	frame pipeV2Frame
-	err   error
+	frame  pipeV2Frame
+	err    error
+	readAt time.Time
 }
 type v2Result struct {
 	artifact *StagedArtifact
@@ -40,6 +45,7 @@ type v2Writer struct {
 	// HELLO_ACK and other generation-0 frames never count against it.
 	genFrames  *uint32
 	generation uint32
+	cutoff     time.Time
 }
 
 func newPipeGenerationContext(parent context.Context) (context.Context, context.CancelFunc) {
@@ -53,6 +59,12 @@ func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
 // sendBy bounds the write by an explicit deadline. Cancellation ACKs use the
 // latched cleanup deadline so an ACK cannot complete after it.
 func (w *v2Writer) sendBy(kind uint16, g uint32, p []byte, deadline time.Time) error {
+	if !w.cutoff.IsZero() {
+		deadline = minDeadline(deadline, w.cutoff)
+	}
+	if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
 	if w.seq == math.MaxUint32 {
 		return pipeFault("bad_sequence")
 	}
@@ -76,6 +88,9 @@ func (w *v2Writer) sendBy(kind uint16, g uint32, p []byte, deadline time.Time) e
 			return io.ErrShortWrite
 		}
 		raw = raw[n:]
+	}
+	if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
 	}
 	return nil
 }
@@ -139,26 +154,58 @@ func (w *v2Writer) drainEvents(events *Events, generation uint32) error {
 // ServePipeV2Fixture runs the provider over an already paired owned QA stream.
 // Pair installation, inherited clock qualification and custody proof remain
 // fixture inputs; this function never discovers peers or creates processes.
-func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, auth V2Authenticator, clock PipeV2Clock, custody V2Custody, readiness V2Readiness) error {
-	if parent == nil || conn == nil || c == nil || auth == nil || clock == nil {
+func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, auth V2Authenticator, clock PipeV2Clock, custody V2Custody, readiness V2Readiness) (err error) {
+	if parent == nil || conn == nil || c == nil || clock == nil {
 		return pipeFault("invalid_field")
 	}
+	var authenticate authFunc
+	var cleaner AuthenticationCommitCleaner
+	switch {
+	case c.auth != nil:
+		if _, enrolled := c.auth.(*HTTPV2Authenticator); !c.fixture && !enrolled {
+			return pipeFault("invalid_field")
+		}
+		authenticate = c.auth.Authenticate
+		cleaner, _ = c.auth.(AuthenticationCommitCleaner)
+	case c.fixture && auth != nil:
+		authenticate = func(ctx context.Context, credential DeviceCredential) (Session, []Channel, error) {
+			return auth(ctx, credential[0], credential[1] != 0)
+		}
+	default:
+		return pipeFault("invalid_field")
+	}
+	anchor := time.Now()
 	utc, mono, host, err := clock.Sample()
 	if err != nil || utc.IsZero() || host <= mono || host-mono > uint64(MaxAttempt/time.Millisecond) {
+		_ = conn.Close()
 		return failure(StageAuthenticate, CodeInvalidInput, err)
 	}
-	hostDeadline := time.Now().Add(time.Duration(host-mono) * time.Millisecond)
-	ctx, stopDeadline := context.WithDeadline(parent, hostDeadline)
-	ctx, stop := context.WithCancel(ctx)
+	ctx, stop := context.WithDeadline(parent, anchor.Add(time.Duration(host-mono)*time.Millisecond))
+	hostDeadline, _ := ctx.Deadline()
+	if err := ctx.Err(); err != nil {
+		stop()
+		_ = conn.Close()
+		return err
+	}
+	pipe := &pipeRun{stop: stop, done: make(chan struct{})}
+	if err := c.bindPipe(pipe); err != nil {
+		stop()
+		return err
+	}
+	// Close interrupts blocked I/O when the coordinator or deadline fences the
+	// stream. The coordinator still waits for actor and worker retirement.
+	stopIO := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	input := make(chan v2Input, 1)
 	readerDone := make(chan struct{})
+	var workers sync.WaitGroup
 	var consumeCh <-chan v2ConsumeResult
-	var consumeDone chan struct{}
 	var cancelGeneration context.CancelFunc
+	var cancelTimer *time.Timer
+	var cancelDeadline time.Time
 	go func() {
 		defer close(readerDone)
 		for {
-			if e := conn.SetReadDeadline(time.Now().Add(pipeIdleTimeout)); e != nil {
+			if e := conn.SetReadDeadline(minDeadline(time.Now().Add(pipeIdleTimeout), hostDeadline)); e != nil {
 				select {
 				case input <- v2Input{err: e}:
 				case <-ctx.Done():
@@ -167,7 +214,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			}
 			f, e := readPipeV2Frame(conn, true)
 			select {
-			case input <- v2Input{frame: f, err: e}:
+			case input <- v2Input{frame: f, err: e, readAt: time.Now()}:
 			case <-ctx.Done():
 				wipe(f.payload)
 				return
@@ -181,34 +228,30 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		if cancelGeneration != nil {
 			cancelGeneration()
 		}
+		if cancelTimer != nil {
+			cancelTimer.Stop()
+		}
 		stop()
-		stopDeadline()
+		stopIO()
 		_ = conn.Close()
 		<-readerDone
-		// All exits, including EOF, SHUTDOWN, protocol faults and the host
-		// cutoff, retire the callback before stage cleanup can run in Close.
-		if consumeCh != nil {
-			retireBy := time.Now().Add(2 * time.Second)
-			if hostDeadline.Before(retireBy) {
-				retireBy = hostDeadline
-			}
-			timer := time.NewTimer(max(0, time.Until(retireBy)))
-			select {
-			case <-consumeCh:
-				c.retireConsume(consumeDone)
-			case <-timer.C:
-				c.quarantine()
-			}
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+		select {
+		case in := <-input:
+			wipe(in.frame.payload)
+		default:
 		}
-		cc, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = c.Close(cc)
+		go func() {
+			workers.Wait()
+			close(pipe.done)
+		}()
+		closeBy := minDeadline(time.Now().Add(2*time.Second), hostDeadline)
+		if !cancelDeadline.IsZero() {
+			closeBy = minDeadline(closeBy, cancelDeadline)
+		}
+		cc, cancel := context.WithDeadline(context.Background(), closeBy)
+		cleanupErr := c.Close(cc)
 		cancel()
+		err = errors.Join(err, cleanupErr)
 	}()
 	var random [8]byte
 	if _, e := rand.Read(random[:]); e != nil {
@@ -219,7 +262,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		connection = 1
 	}
 	var genFrames uint32
-	w := v2Writer{conn: conn, genFrames: &genFrames}
+	w := v2Writer{conn: conn, genFrames: &genFrames, cutoff: hostDeadline}
 	var inSeq, lastGen, activeGen uint32
 	var cancelOp context.CancelFunc
 	var generationCtx context.Context
@@ -228,17 +271,8 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	var offer *pendingOffer
 	var authMode byte
 	var consumed, cancelling, cancelled bool
-	var cancelDeadline time.Time
-	var cancelTimer *time.Timer
 	var cancelCh <-chan time.Time
 	var sessionExpired bool
-	// The coordinator owns the authenticator and its cleanup capability. This
-	// prevents a caller from accidentally omitting cleanup for persisted V2
-	// credentials while keeping fixture-only callbacks non-persistent.
-	var authCleaner AuthenticationCommitCleaner
-	if c.auth != nil {
-		authCleaner, _ = c.auth.(AuthenticationCommitCleaner)
-	}
 	seenNonces := map[[16]byte]bool{}
 	first := true
 	// cancelCleanup latches the actor's cancellation timer: it bounds the
@@ -252,10 +286,10 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			cancelTimer = nil
 			cancelCh = nil
 		}
-		cc, cancel := context.WithDeadline(context.Background(), cancelDeadline)
+		cc, cancel := context.WithDeadline(ctx, cancelDeadline)
 		defer cancel()
 		cleanup := make(chan error, 1)
-		go func() { cleanup <- c.settleCancellation(cc, gen, artifact) }()
+		workers.Go(func() { cleanup <- c.settleCancellation(cc, gen, artifact) })
 		var e error
 		select {
 		case e = <-cleanup:
@@ -269,6 +303,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			return err
 		}
 		cancelled = true
+		cancelDeadline = time.Time{}
 		if cancelGeneration != nil {
 			cancelGeneration()
 			cancelGeneration = nil
@@ -291,11 +326,10 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-cancelCh:
-			// A consume callback may still own the staged bytes. Quarantine that
-			// custody and fail closed instead of settling or acknowledging early.
+			// A consume callback may still own staging. Fence the connection
+			// and let Close join the worker before cleanup.
 			cancelCh = nil
 			if consumeCh != nil {
-				c.quarantine()
 				return failure(StageCancelled, CodeStaging, errors.New("consume custody did not quiesce"))
 			}
 			if err := cancelCleanup(activeGen, nil); err != nil {
@@ -303,6 +337,10 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			}
 			offer = nil
 		case in := <-input:
+			if err := ctx.Err(); err != nil {
+				wipe(in.frame.payload)
+				return err
+			}
 			if in.err != nil {
 				wipe(in.frame.payload)
 				if in.err == io.EOF && activeGen == 0 {
@@ -346,9 +384,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				if activeGen != 0 || offer != nil || f.generation <= lastGen {
 					return pipeFault("bad_generation")
 				}
-				mode, remember := f.payload[0], f.payload[1] != 0
+				credential := append(DeviceCredential(nil), f.payload[:2]...)
+				authMode = credential[0]
 				wipe(f.payload)
-				authMode = mode
 				cancelled = false
 				sessionExpired = false
 				lastGen, activeGen = f.generation, f.generation
@@ -361,9 +399,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				ch := make(chan v2Result, 1)
 				result = ch
 				go func(g uint32) {
-					chs, e := c.authenticate(opctx, g, []byte{mode, byteBool(remember)}, func(call context.Context, _ DeviceCredential) (Session, []Channel, error) {
-						return auth(call, mode, remember)
-					}, authCleaner, ev)
+					chs, e := c.authenticate(opctx, g, credential, authenticate, cleaner, ev, pipe)
 					ch <- v2Result{channels: chs, err: e}
 				}(f.generation)
 			case p2Select:
@@ -383,20 +419,22 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				ev := events
 				ch := make(chan v2Result, 1)
 				result = ch
-				go func(g uint32) { a, e := c.ProvisionV2(opctx, g, channel, "", ev); ch <- v2Result{artifact: a, err: e} }(f.generation)
+				go func(g uint32) {
+					a, e := c.provision(opctx, g, channel, "", true, ev, pipe)
+					ch <- v2Result{artifact: a, err: e}
+				}(f.generation)
 			case p2Cancel:
 				wipe(f.payload)
 				if f.generation != activeGen || activeGen == 0 || cancelled {
 					continue
 				}
 				if !cancelling {
-					cancelling = true
-					// Bound cancellation cleanup and its ACK by the original
-					// host cutoff, never a later sample that could extend it.
-					cancelDeadline = time.Now().Add(2 * time.Second)
-					if cancelDeadline.After(hostDeadline) {
-						cancelDeadline = hostDeadline
+					// The read timestamp includes time spent queued behind a write.
+					cancelDeadline = minDeadline(in.readAt.Add(2*time.Second), hostDeadline)
+					if !time.Now().Before(cancelDeadline) {
+						return failure(StageCancelled, CodeStaging, context.DeadlineExceeded)
 					}
+					cancelling = true
 					cancelTimer = time.NewTimer(time.Until(cancelDeadline))
 					cancelCh = cancelTimer.C
 					if cancelOp != nil {
@@ -436,18 +474,13 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				o, g := offer, f.generation
 				seq := w.seq + 1
 				ch := make(chan v2ConsumeResult, 1)
-				done := make(chan struct{})
-				if err := c.registerConsume(done); err != nil {
-					return err
-				}
-				consumeDone = done
 				consumeCh = ch
-				go func() {
-					defer close(done)
-					ack, deadline, e := o.consume(generationCtx, connection, g, nonce, clock, custody, seq)
+				consumeCtx := generationCtx
+				workers.Go(func() {
+					ack, deadline, e := o.consume(consumeCtx, connection, g, nonce, clock, custody, seq)
 					wipe(nonce)
 					ch <- v2ConsumeResult{ack: ack, deadline: deadline, err: e}
-				}()
+				})
 			case p2Outcome:
 				outcome := f.payload[0]
 				wipe(f.payload)
@@ -460,7 +493,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				if !validOfferAt(offer.ready, clock, offer.host) {
 					return failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 				}
-				if e := offer.artifact.Close(); e != nil {
+				if e := c.closeStage(offer.artifact.state); e != nil {
 					return e
 				}
 				offer = nil
@@ -557,7 +590,6 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 					return e
 				}
 				if seenNonces[offer.ready.Nonce] {
-					_ = offer.cancel()
 					return pipeFault("nonce_reused")
 				}
 				seenNonces[offer.ready.Nonce] = true
@@ -576,9 +608,13 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			for _, ch := range r.channels {
 				p = append(p, channelID(ch))
 			}
+			if !c.admitPipeWrite(pipe, activeGen) {
+				return context.Canceled
+			}
 			if e := w.send(p2Entitlements, activeGen, p); e != nil {
 				return e
 			}
+			c.publishedEntitlements(activeGen)
 			activeGen = 0
 			if cancelGeneration != nil {
 				cancelGeneration()
@@ -588,8 +624,6 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			result = nil
 		case cr := <-consumeCh:
 			consumeCh = nil
-			c.retireConsume(consumeDone)
-			consumeDone = nil
 			if cancelling {
 				if err := cancelCleanup(activeGen, offer.artifact); err != nil {
 					return err
@@ -598,34 +632,23 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				continue
 			}
 			if cr.err != nil {
-				if cancelling || cancelled {
-					// Cancellation won while custody was in flight: quarantine
-					// the failed consume and keep the cancellation settlement.
-					continue
-				}
 				return cr.err
 			}
-			if cancelling || cancelled {
-				// The consume completed but CANCEL already entered: discard the
-				// ACK so a superseded offer can never authorize launch.
-				continue
+			if !c.admitPipeWrite(pipe, activeGen) {
+				return context.Canceled
 			}
-			deadline := cr.deadline
-			if deadline.After(hostDeadline) {
-				deadline = hostDeadline
-			}
-			if e := w.sendBy(cr.ack.kind, cr.ack.generation, cr.ack.payload, deadline); e != nil {
+			if e := w.sendBy(cr.ack.kind, cr.ack.generation, cr.ack.payload, cr.deadline); e != nil {
 				return e
 			}
 			consumed = true
 		}
 	}
 }
-func byteBool(v bool) byte {
-	if v {
-		return 1
+func minDeadline(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
 	}
-	return 0
+	return a
 }
 
 // v2ResultMode maps the DEVICE_AUTH request mode to the typed DEVICE_ENTITLEMENTS

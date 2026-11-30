@@ -151,5 +151,11 @@ func (a *StagedArtifact) Close() error {
 	if a == nil || a.state == nil {
 		return nil
 	}
+	a.owner.mu.Lock()
+	ownedByPipe := a.owner.pipe != nil && a.owner.staged == a.state
+	a.owner.mu.Unlock()
+	if ownedByPipe {
+		return &CleanupFailure{Err: errors.New("staging belongs to the Pipe run")}
+	}
 	return a.owner.closeStage(a.state)
 }

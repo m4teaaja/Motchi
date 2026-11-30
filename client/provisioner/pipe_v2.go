@@ -280,13 +280,13 @@ type V2Custody interface {
 // pendingOffer is connection-scoped and copy-free. It spends before custody
 // confirmation, so a lost ACK cannot be retried into a launch-authorizing ACK.
 type pendingOffer struct {
-	mu                        sync.Mutex
-	artifact                  *StagedArtifact
-	ready                     Ready
-	connection                uint64
-	generation                uint32
-	host                      uint64
-	spent, cancelled, settled bool
+	mu         sync.Mutex
+	artifact   *StagedArtifact
+	ready      Ready
+	connection uint64
+	generation uint32
+	host       uint64
+	spent      bool
 }
 
 func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, clock PipeV2Clock, host uint64) (*pendingOffer, error) {
@@ -331,7 +331,7 @@ func (o *pendingOffer) consume(parent context.Context, connection uint64, genera
 	// Spend the nonce and validate the binding atomically before any blocking
 	// custody work, so a racing cancellation cannot observe an un-spent offer.
 	o.mu.Lock()
-	if o.settled || o.cancelled || o.spent || connection != o.connection || generation != o.generation ||
+	if o.spent || connection != o.connection || generation != o.generation ||
 		len(nonce) != 16 || !equalBytes(nonce, o.ready.Nonce[:]) {
 		o.mu.Unlock()
 		return pipeV2Frame{}, time.Time{}, pipeFault("invalid_consume")
@@ -359,6 +359,9 @@ func (o *pendingOffer) consume(parent context.Context, connection uint64, genera
 	ackDeadline := wallNow.Add(time.Duration(cutoff-mono) * time.Millisecond)
 	cctx, cancel := context.WithDeadline(parent, ackDeadline)
 	defer cancel()
+	if err := cctx.Err(); err != nil {
+		return pipeV2Frame{}, time.Time{}, classify(StageVerifyArtifact, err)
+	}
 	if _, err := o.artifact.Claim(cctx); err != nil {
 		return pipeV2Frame{}, time.Time{}, err
 	}
@@ -368,25 +371,13 @@ func (o *pendingOffer) consume(parent context.Context, connection uint64, genera
 	if err := custody.Confirm(cctx, o.artifact, ready); err != nil {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeStaging, err)
 	}
-	// Recheck every cutoff after custody and quarantine a cancellation that won
-	// the race while the callback was in flight.
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.cancelled || o.settled {
-		return pipeV2Frame{}, time.Time{}, failure(StageCancelled, CodeCancelled, errors.New("consume superseded by cancellation"))
+	if err := cctx.Err(); err != nil {
+		return pipeV2Frame{}, time.Time{}, classify(StageVerifyArtifact, err)
 	}
 	if !validOfferAt(ready, clock, host) {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
 	return pipeV2Frame{kind: p2ReadyConsumed, seq: seq, generation: o.generation, payload: append([]byte(nil), ready.Nonce[:]...)}, ackDeadline, nil
-}
-
-func (o *pendingOffer) cancel() error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.cancelled = true
-	o.settled = true
-	return o.artifact.Close()
 }
 
 func equalBytes(a, b []byte) bool {

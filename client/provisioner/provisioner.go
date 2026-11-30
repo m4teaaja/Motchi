@@ -201,12 +201,12 @@ func (r Ready) Valid() bool {
 func (r Ready) Digest() string { return hex.EncodeToString(r.SHA256[:]) }
 
 type operation struct {
-	generation   uint32
-	cancel       context.CancelFunc
-	done         chan struct{}
-	terminal     bool
-	cleaner      AuthenticationCommitCleaner
-	authOwnerSet bool
+	generation uint32
+	cancel     context.CancelFunc
+	done       chan struct{}
+	terminal   bool
+	cleaner    AuthenticationCommitCleaner
+	pipe       *pipeRun
 }
 
 type closeRun struct {
@@ -219,7 +219,18 @@ type refreshClearRun struct {
 	err  error
 }
 
-type consumeRun struct{ done <-chan struct{} }
+// A Pipe run owns publication and staging custody until the actor and every
+// callback it started have retired. Closing the stream fences new traffic.
+type pipeRun struct {
+	stop context.CancelFunc
+	done chan struct{}
+}
+
+type refreshRetirement struct {
+	generation  uint32
+	owner       AuthenticationCommitCleaner
+	unpublished bool
+}
 
 var errLeaseHeld = errors.New("standalone profile already in use")
 
@@ -233,22 +244,18 @@ type Coordinator struct {
 	timeout  time.Duration
 	fixture  bool
 
-	mu       sync.Mutex
-	active   *operation
-	last     uint32
-	closed   bool
-	session  Session
-	channels []Channel
-	lease    func() error
-	staged   *stagedFile
-	closeRun *closeRun
-	// refreshClearPending records that authentication reported a session-expired
-	// outcome whose owned refresh-store clear failed; settlement retries it.
-	refreshClearPending bool
-	refreshClearOwner   AuthenticationCommitCleaner
-	refreshClearRun     *refreshClearRun
-	quarantined         bool
-	consume             *consumeRun
+	mu           sync.Mutex
+	active       *operation
+	last         uint32
+	closed       bool
+	session      Session
+	channels     []Channel
+	lease        func() error
+	staged       *stagedFile
+	closeRun     *closeRun
+	pipe         *pipeRun
+	refresh      *refreshRetirement
+	refreshClear *refreshClearRun
 }
 
 // New binds the approved standalone shell configuration to S05. The service
@@ -265,25 +272,16 @@ func New(service SessionService, auth DeviceAuthenticator, trust ShellTrust) (*C
 		trust.Host.ABIMajor != 1 || trust.Host.ABIMinor < 0 || trust.Host.ABIMinor > 65535 {
 		return nil, failure(StageAuthenticate, CodeInvalidInput, errors.New("invalid shell trust configuration"))
 	}
-	var v2Transport *HTTPClient
+	checkedNow := func() (time.Time, error) { return checkedTrustNow(trust.Store) }
 	if v2, ok := auth.(*HTTPV2Authenticator); ok {
 		transport, sameTransport := service.(*HTTPClient)
-		if !sameTransport || transport == nil || transport != v2.cfg.HTTP || !transport.useV2 {
+		if !sameTransport || transport == nil || v2 == nil || transport != v2.cfg.HTTP || !transport.useV2 {
 			return nil, failure(StageAuthenticate, CodeTLSIdentity, errors.New("V2 authentication and delivery must share one enrolled transport"))
 		}
-		v2Transport = transport
 		// Authenticator construction can precede New. Rebind its own expiry
 		// clock at composition to a checked sample that includes the durable
 		// trusted-time floor. Raw wall-clock samples are never used for expiry.
-		checkedNow := func() (time.Time, error) { return checkedTrustNow(trust.Store) }
 		v2.cfg.TrustedNow = checkedNow
-		v2.cfg.Now = func() time.Time {
-			now, err := checkedNow()
-			if err != nil {
-				return time.Time{}
-			}
-			return now
-		}
 	}
 	if transport, ok := service.(*HTTPClient); ok {
 		// HTTP-facing expiry checks use the same durable floor as release policy.
@@ -294,9 +292,6 @@ func New(service SessionService, auth DeviceAuthenticator, trust ShellTrust) (*C
 			}
 			return now
 		}
-	}
-	if v2Transport != nil {
-		v2Transport.now = auth.(*HTTPV2Authenticator).cfg.Now
 	}
 	v := releaseVerifier{root: trust.Root, rootBytes: append([]byte(nil), trust.RootBytes...), store: trust.Store}
 	return newCoordinator(service, auth, v, trust.Host, trust.StagingRoot, trust.Store.Clock.Now)
@@ -332,7 +327,7 @@ func (c *Coordinator) Authenticate(ctx context.Context, generation uint32, crede
 	owned := append(DeviceCredential(nil), credential...)
 	wipe(credential)
 	cleaner, _ := c.auth.(AuthenticationCommitCleaner)
-	return c.authenticate(ctx, generation, owned, c.auth.Authenticate, cleaner, events)
+	return c.authenticate(ctx, generation, owned, c.auth.Authenticate, cleaner, events, nil)
 }
 
 func checkedTrustNow(store policy.Store) (time.Time, error) {
@@ -350,14 +345,13 @@ func checkedTrustNow(store policy.Store) (time.Time, error) {
 
 type authFunc func(context.Context, DeviceCredential) (Session, []Channel, error)
 
-func (c *Coordinator) authenticate(parent context.Context, generation uint32, owned DeviceCredential, auth authFunc, cleaner AuthenticationCommitCleaner, events *Events) ([]Channel, error) {
-	ctx, op, err := c.begin(parent, generation)
+func (c *Coordinator) authenticate(parent context.Context, generation uint32, owned DeviceCredential, auth authFunc, cleaner AuthenticationCommitCleaner, events *Events, pipe *pipeRun) ([]Channel, error) {
+	ctx, op, err := c.begin(parent, generation, pipe)
 	if err != nil {
 		wipe(owned)
 		return nil, err
 	}
 	op.cleaner = cleaner
-	op.authOwnerSet = true
 	type result struct {
 		channels []Channel
 		err      error
@@ -380,15 +374,15 @@ func (c *Coordinator) authenticate(parent context.Context, generation uint32, ow
 			out.channels = append([]Channel(nil), channels...)
 		} else {
 			out.err = errors.Join(out.err, c.revoke(token))
-			if len(token) != 0 {
-				if op.cleaner != nil {
-					if clearErr := op.cleaner.AuthenticationCommitFailed(ctx); clearErr != nil {
-						out.err = markRefreshClearPending(errors.Join(out.err, clearErr))
-						c.mu.Lock()
-						c.refreshClearPending = true
-						c.refreshClearOwner = op.cleaner
-						c.mu.Unlock()
-					}
+			if len(token) != 0 && op.cleaner != nil {
+				cleanup, stop := context.WithTimeout(context.Background(), 2*time.Second)
+				clearErr := op.cleaner.AuthenticationCommitFailed(cleanup)
+				stop()
+				if clearErr != nil {
+					out.err = markRefreshClearPending(errors.Join(out.err, clearErr))
+					c.mu.Lock()
+					c.refresh = &refreshRetirement{generation: op.generation, owner: op.cleaner}
+					c.mu.Unlock()
 				}
 			}
 		}
@@ -430,17 +424,15 @@ func (c *Coordinator) commitAuth(ctx context.Context, op *operation, token Sessi
 		var orig *Failure
 		if errors.As(err, &orig) && orig.refreshClearPending {
 			f.refreshClearPending = true
-			c.refreshClearPending = true
-			owner := op.cleaner
-			if !op.authOwnerSet {
-				owner, _ = c.auth.(AuthenticationCommitCleaner)
-			}
-			c.refreshClearOwner = owner
+			c.refresh = &refreshRetirement{generation: op.generation, owner: op.cleaner}
 		}
 		return f
 	}
 	if ctx.Err() != nil {
 		return classify(StageAuthenticate, ctx.Err())
+	}
+	if c.closed || c.active != op {
+		return failure(StageCancelled, CodeCancelled, nil)
 	}
 	if len(token) == 0 || len(token) > 4096 || !validChannels(channels) {
 		return failure(StageAuthenticate, CodeProtocolViolation, errors.New("invalid session response"))
@@ -449,6 +441,9 @@ func (c *Coordinator) commitAuth(ctx context.Context, op *operation, token Sessi
 		return err
 	}
 	c.session, c.channels = token, append([]Channel(nil), channels...)
+	if op.pipe != nil && op.cleaner != nil {
+		c.refresh = &refreshRetirement{generation: op.generation, owner: op.cleaner, unpublished: true}
+	}
 	op.terminal = true
 	return nil
 }
@@ -456,20 +451,20 @@ func (c *Coordinator) commitAuth(ctx context.Context, op *operation, token Sessi
 // Provision selects a requested target, or the single eligible channel
 // candidate for V1's channel-only selection. Every call needs a new session.
 func (c *Coordinator) Provision(parent context.Context, generation uint32, channel Channel, target string, events *Events) (artifact *StagedArtifact, err error) {
-	return c.provision(parent, generation, channel, target, false, events)
+	return c.provision(parent, generation, channel, target, false, events, nil)
 }
 
 // ProvisionV2 applies the stronger V2 applicability gate. V1 remains a frozen
 // compatibility fixture and keeps its original TUF-only publication behavior.
 func (c *Coordinator) ProvisionV2(parent context.Context, generation uint32, channel Channel, target string, events *Events) (*StagedArtifact, error) {
-	return c.provision(parent, generation, channel, target, true, events)
+	return c.provision(parent, generation, channel, target, true, events, nil)
 }
 
-func (c *Coordinator) provision(parent context.Context, generation uint32, channel Channel, target string, requireApplicability bool, events *Events) (artifact *StagedArtifact, err error) {
+func (c *Coordinator) provision(parent context.Context, generation uint32, channel Channel, target string, requireApplicability bool, events *Events, pipe *pipeRun) (artifact *StagedArtifact, err error) {
 	if !validChannel(channel) || target != "" && !validTargetName(target) {
 		return nil, failure(StageVerifyMetadata, CodeInvalidInput, errors.New("invalid selection"))
 	}
-	ctx, op, err := c.begin(parent, generation)
+	ctx, op, err := c.begin(parent, generation, pipe)
 	if err != nil {
 		return nil, err
 	}
@@ -644,7 +639,7 @@ func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *st
 	return &StagedArtifact{state: staged, owner: c}, nil
 }
 
-func (c *Coordinator) begin(parent context.Context, generation uint32) (context.Context, *operation, error) {
+func (c *Coordinator) begin(parent context.Context, generation uint32, pipe *pipeRun) (context.Context, *operation, error) {
 	stage := StageAuthenticate
 	if parent == nil || generation == 0 {
 		return nil, nil, failure(stage, CodeInvalidInput, nil)
@@ -654,7 +649,10 @@ func (c *Coordinator) begin(parent context.Context, generation uint32) (context.
 	if c.closed {
 		return nil, nil, failure(stage, CodeCancelled, nil)
 	}
-	if c.refreshClearPending {
+	if c.pipe != pipe {
+		return nil, nil, failure(stage, CodeAlreadyRunning, nil)
+	}
+	if c.refresh != nil {
 		return nil, nil, failure(StageAuthenticate, CodeStaging, errors.New("refresh credential retirement pending"))
 	}
 	if generation <= c.last {
@@ -677,7 +675,7 @@ func (c *Coordinator) begin(parent context.Context, generation uint32) (context.
 		c.lease = release
 	}
 	ctx, cancel := context.WithTimeout(parent, c.timeout)
-	op := &operation{generation: generation, cancel: cancel, done: make(chan struct{})}
+	op := &operation{generation: generation, cancel: cancel, done: make(chan struct{}), pipe: pipe}
 	c.active, c.last = op, generation
 	return ctx, op, nil
 }
@@ -691,29 +689,36 @@ func (c *Coordinator) finish(op *operation) {
 	op.cancel()
 }
 
-// registerConsume gives the coordinator sole responsibility for joining a
-// callback that may still hold the staged descriptor. Only one consume can
-// exist for the active offer.
-func (c *Coordinator) registerConsume(done <-chan struct{}) error {
+func (c *Coordinator) bindPipe(pipe *pipeRun) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if done == nil || c.consume != nil {
-		return failure(StageVerifyArtifact, CodeProtocolViolation, errors.New("consume worker already registered"))
+	if c.closed || c.pipe != nil || c.active != nil || c.staged != nil || c.session != nil || c.refresh != nil {
+		return failure(StageAuthenticate, CodeAlreadyRunning, nil)
 	}
-	c.consume = &consumeRun{done: done}
+	c.pipe = pipe
 	return nil
 }
 
-func (c *Coordinator) retireConsume(done <-chan struct{}) {
+// admitPipeWrite linearizes publication admission against Close. The actor
+// retains custody for an admitted write until the stream and actor retire.
+func (c *Coordinator) admitPipeWrite(pipe *pipeRun, generation uint32) bool {
 	c.mu.Lock()
-	if c.consume != nil && c.consume.done == done {
-		c.consume = nil
+	defer c.mu.Unlock()
+	return !c.closed && c.pipe == pipe && c.last == generation
+}
+
+// Only the Pipe actor can clear this obligation, after a complete frame write.
+// Close joins the actor before inspecting the obligation.
+func (c *Coordinator) publishedEntitlements(generation uint32) {
+	c.mu.Lock()
+	if c.refresh != nil && c.refresh.unpublished && c.refresh.generation == generation {
+		c.refresh = nil
 	}
 	c.mu.Unlock()
 }
 
 func (c *Coordinator) releaseIdle() {
-	if c.active == nil && c.staged == nil && c.session == nil && c.lease != nil {
+	if c.active == nil && c.staged == nil && c.session == nil && c.refresh == nil && c.lease != nil {
 		_ = c.lease()
 		c.lease = nil
 	}
@@ -728,11 +733,15 @@ func (c *Coordinator) takeSession() Session {
 }
 
 func (c *Coordinator) revoke(token Session) error {
+	return c.revokeWithin(context.Background(), token)
+}
+
+func (c *Coordinator) revokeWithin(parent context.Context, token Session) error {
 	if len(token) == 0 {
 		return nil
 	}
 	defer wipe(token)
-	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, stop := context.WithTimeout(parent, 2*time.Second)
 	defer stop()
 	if err := c.service.Revoke(ctx, token); err != nil {
 		return classify(StageCancelled, err)
@@ -740,37 +749,39 @@ func (c *Coordinator) revoke(token Session) error {
 	return nil
 }
 
-// clearRefresh retries the owned refresh-store clear that authentication
-// reported as pending. A still-failing clear returns its fault so settlement
-// can suppress CANCELLED while owned refresh material remains uncleared.
-func (c *Coordinator) clearRefresh() error {
+// clearRefresh settles a failed clear or a session whose entitlements were
+// never published. Concurrent callers join the one store operation.
+func (c *Coordinator) clearRefresh(ctx context.Context) error {
 	c.mu.Lock()
-	if !c.refreshClearPending {
+	if c.refresh == nil {
 		c.mu.Unlock()
 		return nil
 	}
-	if run := c.refreshClearRun; run != nil {
+	if run := c.refreshClear; run != nil {
 		c.mu.Unlock()
-		<-run.done
-		return run.err
+		select {
+		case <-run.done:
+			return run.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	cleaner := c.refreshClearOwner
+	cleaner := c.refresh.owner
 	if cleaner == nil {
 		c.mu.Unlock()
 		return failure(StageCancelled, CodeStaging, errors.New("refresh credential cleaner unavailable"))
 	}
 	run := &refreshClearRun{done: make(chan struct{})}
-	c.refreshClearRun = run
+	c.refreshClear = run
 	c.mu.Unlock()
-	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	run.err = cleaner.AuthenticationCommitFailed(ctx)
 	c.mu.Lock()
 	if run.err == nil {
-		c.refreshClearPending = false
-		c.refreshClearOwner = nil
+		c.refresh = nil
 	}
-	c.refreshClearRun = nil
+	c.refreshClear = nil
 	close(run.done)
 	c.mu.Unlock()
 	return run.err
@@ -786,9 +797,8 @@ func (c *Coordinator) Cancel(generation uint32) {
 	c.mu.Unlock()
 }
 
-// The serial V1 adapter calls this after cancelling its worker and before
-// acknowledging. Authentication can return to the caller before its job
-// unwinds, so wait for worker cleanup within the binding's deadline.
+// The serial adapter calls this after cancelling its worker and retiring any
+// custody callback. Authentication may return before its job unwinds.
 func (c *Coordinator) settleCancellation(ctx context.Context, generation uint32, artifact *StagedArtifact) error {
 	bounded, stop := context.WithTimeout(ctx, 3*time.Second)
 	defer stop()
@@ -802,22 +812,13 @@ func (c *Coordinator) settleCancellation(ctx context.Context, generation uint32,
 			return bounded.Err()
 		}
 	}
-	c.mu.Lock()
-	consume := c.consume
-	c.mu.Unlock()
-	if consume != nil {
-		select {
-		case <-consume.done:
-			c.retireConsume(consume.done)
-		case <-bounded.Done():
-			c.quarantine()
-			return bounded.Err()
-		}
+	if err := bounded.Err(); err != nil {
+		return err
 	}
-	err := c.revoke(c.takeSession())
+	err := c.revokeWithin(bounded, c.takeSession())
 	// Retry owned refresh-material cleanup so a session-expired outcome that
 	// left refresh material behind cannot acknowledge CANCELLED.
-	err = errors.Join(err, c.clearRefresh())
+	err = errors.Join(err, c.clearRefresh(bounded))
 	// Settle the coordinator's actual staging custody. A nil artifact must not
 	// mask a stage that a failed cleanup left pinned behind the coordinator.
 	c.mu.Lock()
@@ -850,7 +851,11 @@ func (c *Coordinator) Close(ctx context.Context) error {
 		if op != nil && !op.terminal {
 			op.cancel()
 		}
-		go c.drain(op, c.closeRun)
+		pipe := c.pipe
+		if pipe != nil {
+			pipe.stop()
+		}
+		go c.drain(op, pipe, c.closeRun)
 	}
 	run := c.closeRun
 	c.mu.Unlock()
@@ -858,28 +863,19 @@ func (c *Coordinator) Close(ctx context.Context) error {
 	case <-run.done:
 		return run.err
 	case <-bounded.Done():
-		c.mu.Lock()
-		if c.consume != nil {
-			c.quarantined = true
-		}
-		c.mu.Unlock()
 		return classify(StageCancelled, bounded.Err())
 	}
 }
 
-func (c *Coordinator) drain(op *operation, run *closeRun) {
+func (c *Coordinator) drain(op *operation, pipe *pipeRun, run *closeRun) {
+	if pipe != nil {
+		<-pipe.done
+	}
 	if op != nil {
 		<-op.done
 	}
-	c.mu.Lock()
-	consume := c.consume
-	c.mu.Unlock()
-	if consume != nil {
-		<-consume.done
-		c.retireConsume(consume.done)
-	}
 	err := c.revoke(c.takeSession())
-	err = errors.Join(err, c.clearRefresh())
+	err = errors.Join(err, c.clearRefresh(context.Background()))
 	c.mu.Lock()
 	staged := c.staged
 	c.mu.Unlock()
@@ -903,12 +899,6 @@ func (c *Coordinator) closeStage(s *stagedFile) error {
 	if s == nil {
 		return nil
 	}
-	c.mu.Lock()
-	quarantined := c.quarantined
-	c.mu.Unlock()
-	if quarantined {
-		return &CleanupFailure{Err: errors.New("staging custody quarantined")}
-	}
 	if err := s.close(); err != nil {
 		return &CleanupFailure{Err: err}
 	}
@@ -919,15 +909,6 @@ func (c *Coordinator) closeStage(s *stagedFile) error {
 	}
 	c.releaseIdle()
 	return nil
-}
-
-// quarantine preserves the stage and profile lease when an external custody
-// callback outlives its cancellation deadline. Only process retirement can
-// safely release that resource after the worker's ownership is uncertain.
-func (c *Coordinator) quarantine() {
-	c.mu.Lock()
-	c.quarantined = true
-	c.mu.Unlock()
 }
 
 type boundedWriter struct {

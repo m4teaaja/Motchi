@@ -78,13 +78,27 @@ func (c *blockingCustody) Confirm(ctx context.Context, _ *StagedArtifact, _ Read
 
 type gateWriteConn struct {
 	net.Conn
+	kind             uint16
 	started, release chan struct{}
 	once             sync.Once
+	deadline         time.Time
+	cancelAck        chan time.Time
+}
+
+func (c *gateWriteConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadline = deadline
+	return c.Conn.SetWriteDeadline(deadline)
 }
 
 func (c *gateWriteConn) Write(p []byte) (int, error) {
-	if len(p) >= 8 && binary.LittleEndian.Uint16(p[6:8]) == p2ArtifactReady {
-		c.once.Do(func() { close(c.started); <-c.release })
+	if len(p) >= 8 {
+		kind := binary.LittleEndian.Uint16(p[6:8])
+		if kind == c.kind {
+			c.once.Do(func() { close(c.started); <-c.release })
+		}
+		if kind == p2Cancelled && c.cancelAck != nil {
+			c.cancelAck <- c.deadline
+		}
 	}
 	return c.Conn.Write(p)
 }
@@ -113,10 +127,10 @@ func TestPipeV2CancelDuringGatedReadyWriteCleansThenAcknowledges(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	svc := &pipeTestService{target: target, bytes: payload}
-	c := &Coordinator{service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	c := &Coordinator{fixture: true, service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
 	started, release := make(chan struct{}), make(chan struct{})
-	gated := &gateWriteConn{Conn: server, started: started, release: release}
+	gated := &gateWriteConn{Conn: server, kind: p2ArtifactReady, started: started, release: release, cancelAck: make(chan time.Time, 1)}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	custody := &pipeTestCustody{}
@@ -162,6 +176,10 @@ func TestPipeV2CancelDuringGatedReadyWriteCleansThenAcknowledges(t *testing.T) {
 	if err = writeController(client, p2Cancel, 2, 4, nil); err != nil {
 		t.Fatal(err)
 	}
+	// A fully received CANCEL waits behind the blocked ARTIFACT_READY write.
+	// Its ACK must spend the original budget, including the time queued here.
+	latestAck := time.Now().Add(2100 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	close(release)
 	seenReady, seenCancel := false, false
 	for !seenCancel {
@@ -173,6 +191,9 @@ func TestPipeV2CancelDuringGatedReadyWriteCleansThenAcknowledges(t *testing.T) {
 			}
 			if typ == p2Cancelled {
 				seenCancel = true
+				if actual := <-gated.cancelAck; actual.After(latestAck) {
+					t.Errorf("queued CANCEL started a fresh cleanup window: ACK deadline exceeded original budget by %v", actual.Sub(latestAck))
+				}
 				if !seenReady {
 					t.Fatal("CANCELLED preceded in-flight Ready write")
 				}
@@ -318,7 +339,7 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseWorker)
 	svc := &stallingService{target: target, entered: entered, release: release}
-	c := &Coordinator{service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	c := &Coordinator{fixture: true, service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -366,17 +387,23 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	// The worker stalls inside Download. CANCEL must bound the actor by its own
 	// cancellation deadline rather than waiting for the host deadline.
 	var f *Failure
+	wait := time.NewTimer(3500 * time.Millisecond)
+	defer wait.Stop()
 	select {
 	case err := <-done:
 		if !errors.As(err, &f) || f.Code != CodeStaging {
 			t.Fatalf("stalled worker was not bounded by a staging failure: %v", err)
 		}
+	case <-wait.C:
+		t.Fatal("provider waited a second cleanup window after CANCEL")
 	case <-ctx.Done():
 		t.Fatal("stalled worker held the connection past the cancellation deadline")
 	}
-	// Teardown release: let the quarantined worker retire so it cannot leak the
-	// stage or its goroutine after the test.
+	// Release the worker and join the existing drain before removing test files.
 	releaseWorker()
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("drain after the stalled worker returned: %v", err)
+	}
 }
 
 func TestPipeV2ConsumeAckWriteIsBoundedByOfferDeadline(t *testing.T) {
@@ -400,7 +427,7 @@ func TestPipeV2ConsumeAckWriteIsBoundedByOfferDeadline(t *testing.T) {
 		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
 	}
 	now := time.Now().UTC()
-	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Second)},
+	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Second)},
 		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root,
 		now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	clock := &pipeTestClock{utc: now, mono: 100, host: 120000}
@@ -480,7 +507,7 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
 	}
 	now := time.Now().UTC()
-	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
+	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
 		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root,
 		now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
@@ -607,17 +634,17 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 
 func TestPipeV2CancelCannotAckWhenAuthenticatorCredentialCleanupFails(t *testing.T) {
 	now := time.Now().UTC()
-	cleaner := &recordingCleaner{err: errors.New("cleanup denied")}
-	c := &Coordinator{service: &pipeTestService{}, auth: cleaner, root: t.TempDir(), now: func() time.Time { return now }, timeout: time.Second}
+	cleaner := &recordingCleaner{err: errors.New("cleanup denied"), auth: func(context.Context, DeviceCredential) (Session, []Channel, error) {
+		return Session("rotated-access"), nil, failure(StageAuthenticate, CodeAuthentication, nil)
+	}}
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, auth: cleaner, root: t.TempDir(), now: func() time.Time { return now }, timeout: time.Second}
 	server, client := net.Pipe()
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
-			return Session("rotated-access"), nil, failure(StageAuthenticate, CodeAuthentication, nil)
-		}, &pipeTestClock{utc: now, mono: 1, host: 120000}, nil, nil)
+		done <- ServePipeV2Fixture(ctx, server, c, nil, &pipeTestClock{utc: now, mono: 1, host: 120000}, nil, nil)
 	}()
 	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
 		t.Fatal(err)
@@ -685,7 +712,7 @@ func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {
 		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
 	}
 	now := time.Now().UTC()
-	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

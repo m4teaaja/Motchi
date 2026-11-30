@@ -520,13 +520,13 @@ func validV2Session(s v2Session, now time.Time, refresh bool) bool {
 func (a *HTTPV2Authenticator) clearRemembered(_ context.Context) error {
 	cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := a.cfg.Remembered.Clear(cleanup); err != nil {
+	return a.AuthenticationCommitFailed(cleanup)
+}
+func (a *HTTPV2Authenticator) AuthenticationCommitFailed(ctx context.Context) error {
+	if err := a.cfg.Remembered.Clear(ctx); err != nil {
 		return markRefreshClearPending(failure(StageAuthenticate, CodeStaging, nil))
 	}
 	return nil
-}
-func (a *HTTPV2Authenticator) AuthenticationCommitFailed(ctx context.Context) error {
-	return a.clearRemembered(ctx)
 }
 func (a *HTTPV2Authenticator) revokeAccess(access []byte) {
 	cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -535,7 +535,7 @@ func (a *HTTPV2Authenticator) revokeAccess(access []byte) {
 }
 func validV2Time(v string, now time.Time) bool {
 	t, e := time.Parse("2006-01-02T15:04:05Z", v)
-	return e == nil && t.UTC().Format("2006-01-02T15:04:05Z") == v && now.Before(t)
+	return e == nil && t.UTC().Format("2006-01-02T15:04:05Z") == v && !now.IsZero() && now.Before(t)
 }
 func validEncoded(v string, n int) bool { b, e := dec64(v, n); wipe(b); return e == nil }
 func validDiscordAccount(v string) bool {

@@ -1,10 +1,14 @@
 package provisioner
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -111,21 +115,21 @@ func (f failingClearCleaner) AuthenticationCommitFailed(context.Context) error {
 func TestCommitAuthCarriesRefreshClearFaultIntoClearRefresh(t *testing.T) {
 	auth := failingClearCleaner{err: errors.New("refresh-store failure")}
 	c := &Coordinator{auth: auth}
-	err := c.commitAuth(context.Background(), &operation{generation: 1, cleaner: auth, authOwnerSet: true}, nil, nil,
+	err := c.commitAuth(context.Background(), &operation{generation: 1, cleaner: auth}, nil, nil,
 		withSessionEstablished(markRefreshClearPending(failure(StageAuthenticate, CodeSessionExpired, nil))), nil)
 	var f *Failure
 	if !errors.As(err, &f) || f.Code != CodeSessionExpired || !f.refreshClearPending {
 		t.Fatalf("correlated 302 or refresh clear fault lost: %v", err)
 	}
 	c.mu.Lock()
-	pending := c.refreshClearPending
+	pending := c.refresh != nil
 	c.mu.Unlock()
 	if !pending {
 		t.Fatal("coordinator did not record the pending refresh clear")
 	}
 	// Settlement retries the owned clear and surfaces a still-failing fault so
 	// CANCELLED is suppressed.
-	if e := c.clearRefresh(); e == nil {
+	if e := c.clearRefresh(context.Background()); e == nil {
 		t.Fatal("failing refresh clear retry did not surface its fault")
 	}
 }
@@ -133,10 +137,14 @@ func TestCommitAuthCarriesRefreshClearFaultIntoClearRefresh(t *testing.T) {
 type recordingCleaner struct {
 	calls int
 	err   error
+	auth  authFunc
 }
 
 func (c *recordingCleaner) AuthenticationCommitFailed(context.Context) error { c.calls++; return c.err }
-func (c *recordingCleaner) Authenticate(context.Context, DeviceCredential) (Session, []Channel, error) {
+func (c *recordingCleaner) Authenticate(ctx context.Context, cred DeviceCredential) (Session, []Channel, error) {
+	if c.auth != nil {
+		return c.auth(ctx, cred)
+	}
 	return nil, nil, errors.New("test authenticator unused")
 }
 
@@ -144,31 +152,31 @@ func TestPendingRefreshClearUsesOwningAuthenticatorAndFencesAdmission(t *testing
 	wrong := &recordingCleaner{err: errors.New("wrong owner called")}
 	owner := &recordingCleaner{}
 	c := &Coordinator{auth: wrong, root: t.TempDir(), timeout: time.Second}
-	op := &operation{generation: 1, cleaner: owner, authOwnerSet: true}
+	op := &operation{generation: 1, cleaner: owner}
 	err := c.commitAuth(context.Background(), op, nil, nil,
 		markRefreshClearPending(failure(StageAuthenticate, CodeStaging, nil)), nil)
 	var f *Failure
 	if !errors.As(err, &f) || !f.refreshClearPending {
 		t.Fatalf("pending clear state lost: %v", err)
 	}
-	if _, _, err := c.begin(context.Background(), 2); !errors.As(err, &f) || f.Code != CodeStaging {
+	if _, _, err := c.begin(context.Background(), 2, nil); !errors.As(err, &f) || f.Code != CodeStaging {
 		t.Fatalf("new generation admitted before retirement: %v", err)
 	}
-	if err := c.clearRefresh(); err != nil {
+	if err := c.clearRefresh(context.Background()); err != nil {
 		t.Fatalf("owner clear failed: %v", err)
 	}
 	if owner.calls != 1 || wrong.calls != 0 {
 		t.Fatalf("cleanup used wrong owner: owner=%d coordinator-auth=%d", owner.calls, wrong.calls)
 	}
 	c.mu.Lock()
-	pending := c.refreshClearPending
+	pending := c.refresh != nil
 	c.mu.Unlock()
 	if pending {
 		t.Fatal("successful owner cleanup did not retire the pending state")
 	}
 }
 
-func TestCloseRetainsStageAndLeaseUntilConsumeWorkerRetires(t *testing.T) {
+func TestCloseRetainsStageAndLeaseUntilPipeRetires(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "stage")
 	if err := os.Mkdir(dir, 0700); err != nil {
@@ -181,11 +189,12 @@ func TestCloseRetainsStageAndLeaseUntilConsumeWorkerRetires(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = f.Close() })
 	var released atomic.Int32
-	c := &Coordinator{root: root, staged: &stagedFile{dir: dir, path: path, file: f}, lease: func() error { released.Add(1); return nil }}
+	c := &Coordinator{root: root}
 	done := make(chan struct{})
-	if err := c.registerConsume(done); err != nil {
+	if err := c.bindPipe(&pipeRun{stop: func() {}, done: done}); err != nil {
 		t.Fatal(err)
 	}
+	c.staged, c.lease = &stagedFile{dir: dir, path: path, file: f}, func() error { released.Add(1); return nil }
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
 	if err := c.Close(ctx); err == nil {
@@ -198,26 +207,16 @@ func TestCloseRetainsStageAndLeaseUntilConsumeWorkerRetires(t *testing.T) {
 		t.Fatal("profile lease released while consume custody was unproven")
 	}
 	close(done)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		c.mu.Lock()
-		run := c.closeRun
-		c.mu.Unlock()
-		if run != nil {
-			select {
-			case <-run.done:
-				break
-			case <-time.After(time.Millisecond):
-				continue
-			}
-		}
-		break
+	drain, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	if err := c.Close(drain); err != nil {
+		t.Fatalf("Close after proven Pipe retirement: %v", err)
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("unproven consume did not retain quarantined stage: %v", err)
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("proven retirement did not remove the stage: %v", err)
 	}
-	if released.Load() != 0 {
-		t.Fatal("profile lease released after consume timeout")
+	if released.Load() != 1 {
+		t.Fatal("proven retirement must release the profile lease once")
 	}
 }
 
@@ -236,11 +235,11 @@ func (c *gateCleaner) AuthenticationCommitFailed(context.Context) error {
 
 func TestConcurrentRefreshSettlementUsesOneClearArbiter(t *testing.T) {
 	owner := &gateCleaner{started: make(chan struct{}), release: make(chan struct{})}
-	c := &Coordinator{refreshClearPending: true, refreshClearOwner: owner}
+	c := &Coordinator{refresh: &refreshRetirement{owner: owner}}
 	results := make(chan error, 2)
-	go func() { results <- c.clearRefresh() }()
+	go func() { results <- c.clearRefresh(context.Background()) }()
 	<-owner.started
-	go func() { results <- c.clearRefresh() }()
+	go func() { results <- c.clearRefresh(context.Background()) }()
 	time.Sleep(20 * time.Millisecond)
 	if got := owner.calls.Load(); got != 1 {
 		t.Fatalf("credential owner called %d times", got)
@@ -251,7 +250,7 @@ func TestConcurrentRefreshSettlementUsesOneClearArbiter(t *testing.T) {
 			t.Fatalf("settlement: %v", err)
 		}
 	}
-	if owner.calls.Load() != 1 || c.refreshClearPending {
+	if owner.calls.Load() != 1 || c.refresh != nil {
 		t.Fatal("refresh retirement did not settle once")
 	}
 }
@@ -311,7 +310,43 @@ func TestValidV2SessionHonorsRememberFlag(t *testing.T) {
 
 type httpV2TestClock struct{ now time.Time }
 
-func (c httpV2TestClock) Now() time.Time { return c.now }
+func (c *httpV2TestClock) Now() time.Time { return c.now }
+
+type v2TestRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f v2TestRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func v2TestResponse(status int, value any) (*http.Response, error) {
+	h := http.Header{}
+	h.Set("X-Request-ID", "0123456789abcdef0123456789abcdef")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	var body []byte
+	if value != nil {
+		h.Set("Content-Type", "application/json")
+		var err error
+		body, err = json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}, nil
+}
+
+func enrollV2TestTrust(t *testing.T, clock *httpV2TestClock) ShellTrust {
+	t.Helper()
+	root := []byte("fixture root")
+	store := policy.Store{
+		Path: filepath.Join(t.TempDir(), "enrolled", "state.json"), Clock: clock,
+		ClockPolicy: policy.ClockPolicy{Earliest: clock.now.Add(-time.Hour), Latest: clock.now.Add(time.Hour), MaxRegression: time.Minute},
+	}
+	trust := ShellTrust{StagingRoot: t.TempDir(), Root: policy.MetadataIdentity{Version: 1, Length: int64(len(root)), SHA256: policy.Digest(root)},
+		RootBytes: root, Host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, Store: store}
+	if err := store.Enroll(context.Background(), trust.Host.Environment, trust.Root); err != nil {
+		t.Fatal(err)
+	}
+	return trust
+}
 
 func TestV2ExpiryEqualityAndCompositionClockBinding(t *testing.T) {
 	expiry := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
@@ -331,29 +366,62 @@ func TestV2ExpiryEqualityAndCompositionClockBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := []byte("fixture root")
-	store := policy.Store{Path: filepath.Join(t.TempDir(), "state.json"), Clock: httpV2TestClock{expiry},
-		ClockPolicy: policy.ClockPolicy{Earliest: expiry.Add(-time.Hour), Latest: expiry.Add(time.Hour), MaxRegression: time.Minute}}
-	trust := ShellTrust{StagingRoot: t.TempDir(), Root: policy.MetadataIdentity{Version: 1, Length: int64(len(root)), SHA256: policy.Digest(root)},
-		RootBytes: root, Host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, Store: store}
+	clock := &httpV2TestClock{now: expiry}
+	trust := enrollV2TestTrust(t, clock)
+	clock.now = expiry.Add(-time.Second)
+	me := v2Me{Account: "123", Device: "acacacacacacacacacacacacacacacac", Grants: []Channel{Stable}, ExpiresAt: stamp}
+	var meCalls, metadataCalls int
+	transport.client = &http.Client{Timeout: time.Second, Transport: v2TestRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v2/me" {
+			meCalls++
+			return v2TestResponse(http.StatusOK, me)
+		}
+		metadataCalls++
+		return nil, errors.New("metadata must not be requested after invalid /v2/me")
+	})}
 	if _, err := New(transport, auth, trust); err != nil {
 		t.Fatal(err)
 	}
 	if auth.cfg.TrustedNow == nil || auth.cfg.Now == nil || transport.now == nil {
 		t.Fatal("transport and V2 authenticator were not rebound to a shell-qualified clock")
 	}
-	floor := expiry.UnixNano()
-	checked := func() (time.Time, error) {
-		return store.ClockPolicy.Check(expiry.Add(-time.Second), floor)
-	}
-	auth.cfg.TrustedNow = checked
 	if now, err := auth.expiryNow(); err != nil || !now.Equal(expiry) || validV2Time(stamp, now) {
 		t.Fatalf("durable floor equality did not fail expiry closed: now=%v err=%v", now, err)
 	}
-	auth.cfg.TrustedNow = func() (time.Time, error) { return time.Time{}, errors.New("unqualified clock") }
-	if _, err := auth.expiryNow(); err == nil {
-		t.Fatal("HTTP V2 expiry check accepted an invalid trusted-clock sample")
+	token := Session(enc64(make([]byte, 32)))
+	ctx := context.Background()
+	assertRejected := func(t *testing.T) {
+		t.Helper()
+		start := meCalls
+		var f *Failure
+		if _, err := auth.meGrants(ctx, token); !errors.As(err, &f) || f.Code != CodeProtocolViolation {
+			t.Errorf("authentication /v2/me accepted unqualified expiry: %v", err)
+		}
+		if _, err := transport.AuthorizeTarget(ctx, token, Stable, ""); !errors.As(err, &f) || f.Code != CodeProtocolViolation {
+			t.Errorf("selection /v2/me accepted unqualified expiry: %v", err)
+		}
+		if meCalls != start+2 || metadataCalls != 0 {
+			t.Errorf("expected two /v2/me reads and no metadata, got %d and %d", meCalls-start, metadataCalls)
+		}
 	}
+	t.Run("durable-floor-equality", assertRejected)
+	t.Run("unreadable-state", func(t *testing.T) {
+		me.ExpiresAt = expiry.Add(time.Minute).Format("2006-01-02T15:04:05Z")
+		for _, reader := range []func(context.Context, Session) ([]Channel, error){func(ctx context.Context, token Session) ([]Channel, error) {
+			return auth.meGrants(ctx, token)
+		}, transport.currentEntitlements} {
+			if grants, err := reader(ctx, token); err != nil || len(grants) != 1 || grants[0] != Stable {
+				t.Fatalf("positive /v2/me control: %v %v", grants, err)
+			}
+		}
+		if err := os.Rename(trust.Store.Path, trust.Store.Path+".saved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(trust.Store.Path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		assertRejected(t)
+	})
 	other, err := NewHTTPClient(HTTPConfig{Origin: "https://qa.example", RootCAs: x509.NewCertPool()})
 	if err != nil {
 		t.Fatal(err)

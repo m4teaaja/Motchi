@@ -168,7 +168,7 @@ func TestPipeV2Protected302KeepsCancelAdmissionOpen(t *testing.T) {
 	// reports 302 and still acknowledges a matching CANCEL after owned cleanup,
 	// rather than dropping the generation so the CANCEL is ignored.
 	now := time.Now().UTC()
-	c := &Coordinator{service: &pipeTestService{}, verifier: pipeTestVerifier{expiry: now.Add(time.Minute)},
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, verifier: pipeTestVerifier{expiry: now.Add(time.Minute)},
 		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1},
 		root: t.TempDir(), now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
@@ -409,19 +409,23 @@ func TestPipeV2FrameBudgetFaultsOnOverflow(t *testing.T) {
 	}
 }
 
-func TestQuarantinedStageCannotBeReleased(t *testing.T) {
+func TestPipeOwnedStageCannotBeReleasedThroughArtifact(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owned-stage")
 	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s := &stagedFile{path: path, unpinDir: func() {}, unpinRoot: func() {}}
-	c := &Coordinator{staged: s, lease: func() error { t.Fatal("quarantined lease released"); return nil }}
-	c.quarantine()
-	if err := c.closeStage(s); err == nil {
-		t.Fatal("quarantined stage was treated as settled")
+	c := &Coordinator{}
+	if err := c.bindPipe(&pipeRun{stop: func() {}, done: make(chan struct{})}); err != nil {
+		t.Fatal(err)
+	}
+	c.staged, c.lease = s, func() error { t.Fatal("Pipe-owned lease released"); return nil }
+	a := &StagedArtifact{state: s, owner: c}
+	if err := a.Close(); err == nil {
+		t.Fatal("Pipe-owned stage was treated as settled")
 	}
 	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("quarantined custody was destroyed: %v", err)
+		t.Fatalf("Pipe custody was destroyed: %v", err)
 	}
 }
 
