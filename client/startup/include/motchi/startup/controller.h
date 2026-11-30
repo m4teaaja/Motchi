@@ -56,6 +56,12 @@ public:
     // Legacy V1/local fixture acknowledgement only. V2 rejects this shortcut; its controller
     // accepts a matching CANCELLED event through StartupEventQueue::drain.
     [[nodiscard]] bool acknowledge(uint32_t generation) noexcept;
+    // Thread-safe cancellation fence for the host's deadline scheduler. Publishes the generation
+    // to retire without touching UI-thread state, so the fence survives HWND teardown.
+    void requestRetirement(uint32_t generation) noexcept {
+        if (generation == 0) return;
+        requested_.store(generation);
+    }
     // Host-owned retirement proof. The trusted launch/host adapter records that it has fully
     // retired its owned attempt and custody for `generation`. The controller blocks Retry until
     // this matches the generation whose retirement is outstanding.
@@ -69,6 +75,20 @@ public:
     [[nodiscard]] bool retiredByHost(uint32_t generation) const noexcept {
         return generation == 0 || hostRetired_.load() >= generation;
     }
+    // Helper-owned local retirement proof after a closed transport (EOF), where no wire CANCELLED
+    // can arrive. Counts the same as a matching CANCELLED for recovery.
+    void recordHelperRetirement(uint32_t generation) noexcept {
+        if (generation == 0) return;
+        auto previous = helperRetired_.load();
+        while (previous < generation) {
+            if (helperRetired_.compare_exchange_weak(previous, generation)) return;
+        }
+    }
+    // True once the helper has proven retirement either by a matching CANCELLED frame or by
+    // local retirement after EOF.
+    [[nodiscard]] bool helperRetired(uint32_t generation) const noexcept {
+        return generation == 0 || acknowledged_.load() >= generation || helperRetired_.load() >= generation;
+    }
 
 private:
     friend class StartupController;
@@ -77,6 +97,7 @@ private:
     std::atomic<uint32_t> acknowledged_{0};
     std::atomic<bool> pipeV2StrictAck_{false};
     std::atomic<uint32_t> hostRetired_{0};
+    std::atomic<uint32_t> helperRetired_{0};
 };
 
 using HandoffNonce = std::array<uint8_t, 16>;
@@ -108,9 +129,10 @@ public:
         return false;
     }
     // The host reports whether it has established its own protected staging/lease custody for
-    // the offer before the controller accepts the matching READY_CONSUMED. Uncertain custody
-    // bars launch and faults the consume.
-    [[nodiscard]] virtual bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept { return true; }
+    // the offer before the controller accepts the matching READY_CONSUMED. Custody defaults to
+    // unproven: the adapter must explicitly affirm custody, otherwise launch is barred and the
+    // consume faults.
+    [[nodiscard]] virtual bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept { return false; }
     // Enqueue the single provider LAUNCH_OUTCOME after the corresponding local Runtime V1
     // readiness/failure result has been correlated. Never waits for pipe I/O.
     [[nodiscard]] virtual bool enqueueLaunchOutcome(uint32_t, uint8_t) noexcept { return false; }
@@ -192,9 +214,10 @@ public:
         : provider_(provider), clock_(clock), launch_(launch) {}
     ~StartupController();
     // Host arms this at suspension and checks hostOutcome on its own deadline scheduler.
-    // Both functions are thread-safe. hostOutcome() commits the single host-owned terminal
-    // transition: deadline expiry falls back to Continue without Motchi unless an explicit
-    // abort was requested. All other state and transitions belong to the UI thread.
+    // Both functions are thread-safe. hostOutcome() owns the single terminal transition: a
+    // provisional readiness claim is finalized, or at deadline expiry is fenced and downgraded to
+    // the V2 fallback (Continue without Motchi). All other state and transitions belong to the UI
+    // thread.
     uint64_t armHostDeadline() noexcept;
     [[nodiscard]] HostOutcome hostOutcome() noexcept;
     [[nodiscard]] bool begin() noexcept;
@@ -233,11 +256,11 @@ public:
     [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_ == HostOutcome::Pending; }
     [[nodiscard]] uint64_t remainingMs() const noexcept;
     [[nodiscard]] bool awaitingCleanup() const noexcept { return cleanupGeneration_ != 0; }
-    // Retry is offered only when both owners have proven retirement and no cleanup failure
-    // quarantined the attempt. Mirrors the preconditions retry() enforces.
+    // Retry is offered only when the retryable error state is visible and both owners have
+    // proven retirement of the previous generation. Mirrors the preconditions retry() enforces.
     [[nodiscard]] bool retryAvailable() const noexcept {
-        if (view_ != View::Error || awaitingCleanup() || cleanupFailed_) return false;
-        if (v2Flow_) return error_.retryable && cancellation_->retiredByHost(retirementGeneration_);
+        if (view_ != View::Error || awaitingCleanup()) return false;
+        if (v2Flow_) return error_.retryable && bothOwnersRetired();
         return true;
     }
     // Give adapters their own reference before beginning startup.
@@ -245,6 +268,11 @@ public:
     void protocolViolation() noexcept;
 
 private:
+    // Single host-owned decision register. `ReadyClaimed` is a provisional readiness claim that a
+    // retiring decision (Continue/Abort) or the deadline fallback supersedes in the same atomic
+    // transition; `ReadyCommitted` is final and never downgraded.
+    enum class Decision : uint8_t { Pending, ReadyClaimed, ReadyCommitted, Continue, Abort };
+    [[nodiscard]] static HostOutcome toHostOutcome(Decision decision) noexcept;
     [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
     [[nodiscard]] EventResult classify(uint32_t generation) noexcept;
     [[nodiscard]] bool startAuthentication(bool keepSelection = false) noexcept;
@@ -252,11 +280,17 @@ private:
                                                     bool deviceSession) noexcept;
     [[nodiscard]] bool validHandoff(const VerifiedHandoff& handoff) const noexcept;
     [[nodiscard]] bool startProvisioning(uint8_t channel) noexcept;
+    [[nodiscard]] bool bothOwnersRetired() const noexcept {
+        return cancellation_->retiredByHost(retirementGeneration_) &&
+               cancellation_->helperRetired(retirementGeneration_);
+    }
     void failLocally() noexcept;
     void terminal(HostOutcome outcome) noexcept;
     [[nodiscard]] bool beforeDeadline() noexcept;
+    void applyOutcome(Decision committed) noexcept;
     void requestCleanup(bool retireConnection = false) noexcept;
     void pollCleanup() noexcept;
+    void publishRetirementFence() noexcept;
     void retireExpiredOffer() noexcept;
     void recordCleanupFailure(Error error) noexcept;
     void emitLaunchOutcome() noexcept;
@@ -266,8 +300,8 @@ private:
     const std::shared_ptr<Cancellation> cancellation_ = std::make_shared<Cancellation>();
     VerifiedLaunchAdapter* const launch_;
     std::atomic<uint64_t> deadlineMs_{0};
-    std::atomic<HostOutcome> hostOutcome_{HostOutcome::Pending};
-    std::atomic<HostOutcome> requestedOutcome_{HostOutcome::Pending};
+    std::atomic<Decision> decision_{Decision::Pending};
+    std::atomic<uint32_t> fenceGeneration_{0};
     View view_ = View::Dormant;
     Operation operation_ = Operation::Authentication;
     Operation failedOperation_ = Operation::Authentication;
@@ -297,8 +331,7 @@ private:
     uint64_t cleanupDeadlineMs_ = 0;
     // Generation whose retirement must be proven before V2 Retry (0 = none outstanding).
     uint32_t retirementGeneration_ = 0;
-    bool cleanupFailed_ = false;
-    bool launchOutcomeSent_ = false;
+    std::atomic<bool> launchOutcomeSent_{false};
     std::array<HandoffNonce, 64> usedNonces_{};
     size_t usedNonceCount_ = 0;
 };

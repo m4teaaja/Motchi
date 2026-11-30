@@ -166,7 +166,12 @@ void update(HWND window) {
     } else {
         setStatus(window, L"Startup has ended.");
     }
-    SendMessageW(GetDlgItem(window, kRetry), BM_SETSTYLE, error ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
+    // The default-button styling must agree with keyboard routing (DM_GETDEFID) and focus: the
+    // enabled Retry is default on a retryable error, otherwise Continue is the default action.
+    const bool retryDefault = error && controller.retryAvailable();
+    SendMessageW(GetDlgItem(window, kRetry), BM_SETSTYLE, retryDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
+    SendMessageW(GetDlgItem(window, kContinue), BM_SETSTYLE,
+                 error && !retryDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
     SendMessageW(GetDlgItem(window, kPrimary), BM_SETSTYLE, (selecting || dormant) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
     SetWindowTextW(GetDlgItem(window, kPrimary), selecting ? L"Start fresh build" : L"Continue securely");
     if (error && state->lastView != View::Error)
@@ -266,8 +271,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (lParam == 0 || reinterpret_cast<HWND>(lParam) != GetDlgItem(window, id)) return 0;
         if (id == kExit && controller.view() == View::Error) { finishWindow(window, controller); return 0; }
         if (id == kRetry) {
-            if (state->events && controller.generation() != UINT32_MAX)
-                state->events->setGenerationFloor(controller.generation() + 1);
+            // settleWindow() advances the generation floor only after Retry is admitted, so a
+            // rejected Retry never drops the current generation's cleanup traffic.
             (void)controller.retry();
         }
         else if (id == kContinue) (void)controller.continueWithoutMotchi();
@@ -280,11 +285,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const LRESULT selected = SendMessageW(GetDlgItem(window, kChannel), CB_GETCURSEL, 0, 0);
             const LRESULT channel = selected >= 0 ? SendMessageW(GetDlgItem(window, kChannel), CB_GETITEMDATA,
                                                                   static_cast<WPARAM>(selected), 0) : CB_ERR;
-            if (channel != CB_ERR) {
-                if (state->events && controller.generation() != UINT32_MAX)
-                    state->events->setGenerationFloor(controller.generation() + 1);
-                (void)controller.selectBuild(static_cast<uint8_t>(channel));
-            }
+            if (channel != CB_ERR) (void)controller.selectBuild(static_cast<uint8_t>(channel));
         } else return 0;
         settleWindow(window, controller);
         return 0;

@@ -1,8 +1,14 @@
+#include <algorithm>
 #include <array>
 #include <cwchar>
 #include <iterator>
 #include <string>
 #include <utility>
+#include <vector>
+
+#include <oleacc.h>
+#include <oleauto.h>
+#include <objbase.h>
 
 #include "motchi/startup/window.h"
 #include <commctrl.h>
@@ -30,6 +36,7 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         return true;
     }
     bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
+    bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept override { return true; }
     bool selectBuild(uint32_t, uint8_t channel) noexcept override { selected = channel; return true; }
 };
 
@@ -141,6 +148,29 @@ HWND makeErrorWindow(StartupController& controller, int code = MOTCHI_STARTUP_ER
     refreshStartupWindow(window);
     pumpMessages(window);
     return window;
+}
+
+// Resolves the accessible name of a standard control through the Microsoft Active Accessibility
+// (MSAA) provider, the same source a screen reader uses.
+std::wstring accessibleName(HWND window) {
+    IAccessible* accessible = nullptr;
+    VARIANT child{};
+    child.vt = VT_I4;
+    child.lVal = CHILDID_SELF;
+    if (FAILED(AccessibleObjectFromWindow(window, OBJID_CLIENT, IID_IAccessible,
+                                          reinterpret_cast<void**>(&accessible))) ||
+        !accessible)
+        return {};
+    BSTR name = nullptr;
+    accessible->get_accName(child, &name);
+    std::wstring result = name ? name : L"";
+    if (name) SysFreeString(name);
+    accessible->Release();
+    return result;
+}
+
+bool isDefaultButton(HWND window) {
+    return (GetWindowLongPtrW(window, GWL_STYLE) & BS_DEFPUSHBUTTON) != 0;
 }
 }  // namespace
 
@@ -414,10 +444,10 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         CHECK(provider.launches == (expired ? 0u : 1u));
         CHECK(controller.cancellation()->requestedGeneration() == (expired ? generation : 0));
         if (expired) {
-            CHECK(IsWindow(window));
+            // At deadline equality the cleanup window is already exhausted, so the HWND closes
+            // before the late ACK can be observed. Assert closure, late-ACK rejection and no launch.
+            CHECK(!IsWindow(window));
             CHECK(controller.cancelled(generation) == EventResult::Late);
-            refreshStartupWindow(window);
-            pumpMessages(window);
         }
         CHECK(!IsWindow(window));
     }
@@ -527,6 +557,64 @@ TEST_CASE("startup UI: injected handoff secrets never appear in window text") {
         CHECK(text.find(L"3c3c") == std::wstring::npos);
     }
     DestroyWindow(window);
+}
+
+TEST_CASE("startup UI: accessible names, tab order, and default styling agree through MSAA") {
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    // Non-retryable error: Retry is disabled and Continue is the default action.
+    {
+        FakeProvider provider;
+        now = 0;
+        StartupController controller(provider, fakeClock, &provider);
+        HWND window = makeErrorWindow(controller, MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION, false);
+        CHECK(window != nullptr);
+        const HWND retry = button(window, L"Retry");
+        const HWND cont = button(window, L"Continue without Motchi");
+        const HWND exit = button(window, L"Exit");
+        CHECK(retry && cont && exit);
+        CHECK(accessibleName(retry) == L"Retry");
+        CHECK(accessibleName(cont) == L"Continue without Motchi");
+        CHECK(accessibleName(exit) == L"Exit");
+        CHECK(!IsWindowEnabled(retry));
+        CHECK(isDefaultButton(cont));
+        CHECK(!isDefaultButton(retry));
+        const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
+        CHECK(HIWORD(defid) == DC_HASDEFID);
+        CHECK(LOWORD(defid) == GetDlgCtrlID(cont));
+        std::vector<int> order;
+        for (HWND item = GetNextDlgTabItem(window, nullptr, FALSE); item && order.size() < 16;
+             item = GetNextDlgTabItem(window, item, FALSE))
+            order.push_back(GetDlgCtrlID(item));
+        CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(cont)) != order.end());
+        CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(exit)) != order.end());
+        DestroyWindow(window);
+    }
+    // Retryable error: Retry is the default action, and a DPI change keeps names and styling.
+    {
+        FakeProvider provider;
+        now = 0;
+        StartupController controller(provider, fakeClock, &provider);
+        HWND window = makeErrorWindow(controller);
+        CHECK(window != nullptr);
+        const HWND retry = button(window, L"Retry");
+        const HWND cont = button(window, L"Continue without Motchi");
+        CHECK(retry && cont);
+        CHECK(IsWindowEnabled(retry));
+        CHECK(isDefaultButton(retry));
+        CHECK(!isDefaultButton(cont));
+        const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
+        CHECK(LOWORD(defid) == GetDlgCtrlID(retry));
+        const UINT dpi = static_cast<UINT>(GetDpiForWindow(window));
+        RECT suggested{0, 0, MulDiv(400, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
+                       MulDiv(420, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI)};
+        SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+        pumpMessages(window);
+        CHECK(accessibleName(retry) == L"Retry");
+        CHECK(accessibleName(cont) == L"Continue without Motchi");
+        CHECK(isDefaultButton(retry));
+        DestroyWindow(window);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 MOTCHI_TEST_MAIN()
