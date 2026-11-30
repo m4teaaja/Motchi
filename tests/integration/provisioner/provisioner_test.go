@@ -47,6 +47,7 @@ type fakeTarget struct {
 func (v fakeTarget) TargetIdentity() policy.TargetIdentity { return v.id }
 func (v fakeTarget) TargetChannel() provisioner.Channel    { return v.channel }
 func (v fakeTarget) ExpiresAt() time.Time                  { return v.expires }
+func (v fakeTarget) ApplicabilityExpiresAt() time.Time     { return v.expires }
 func (v fakeTarget) Commit(context.Context) (time.Time, error) {
 	if v.commit != nil {
 		return fixtureNow, v.commit()
@@ -59,7 +60,7 @@ func (v fakeTarget) VerifyPayload(b []byte) error {
 	}
 	return nil
 }
-func (v fakeTarget) Revalidate(now time.Time) error {
+func (v fakeTarget) Revalidate(_ context.Context, now time.Time) error {
 	if v.revalidate != nil {
 		return v.revalidate(now)
 	}
@@ -413,7 +414,7 @@ func TestTrustRevalidatedAtPublicationAndClaim(t *testing.T) {
 		staged, err := c.Provision(ctx, 2, provisioner.Stable, target, nil)
 		must(t, err)
 		rotated = true
-		_, err = staged.Claim()
+		_, err = staged.Claim(ctx)
 		code(t, err, provisioner.CodeStartFailed)
 		must(t, staged.Close())
 		emptyStage(t, root)

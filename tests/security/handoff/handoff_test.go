@@ -47,6 +47,7 @@ func (service) Download(_ context.Context, _ provisioner.Session, _ string, _ in
 func (service) Revoke(context.Context, provisioner.Session) error { return nil }
 
 func (v verified) ExpiresAt() time.Time                      { return v.expires }
+func (v verified) ApplicabilityExpiresAt() time.Time         { return v.expires }
 func (v verified) Commit(context.Context) (time.Time, error) { return time.Time{}, nil }
 
 func TestHandoffIsSingleUseAcrossCopiesAndExpiresAtSignedBoundary(t *testing.T) {
@@ -81,11 +82,11 @@ func TestHandoffIsSingleUseAcrossCopiesAndExpiresAtSignedBoundary(t *testing.T) 
 		t.Fatalf("validity=%s", a.Handoff().ValidFor)
 	}
 	copy := *a
-	if _, err := a.Claim(); err != nil {
+	if _, err := a.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for _, other := range []*provisioner.StagedArtifact{a, &copy, {}, nil} {
-		if _, err := other.Claim(); err == nil {
+		if _, err := other.Claim(ctx); err == nil {
 			t.Fatal("replayed or forged handoff accepted")
 		}
 	}
@@ -94,7 +95,7 @@ func TestHandoffIsSingleUseAcrossCopiesAndExpiresAtSignedBoundary(t *testing.T) 
 	}
 	a = provision(3)
 	now = expires
-	if _, err := a.Claim(); err == nil {
+	if _, err := a.Claim(ctx); err == nil {
 		t.Fatal("handoff survived earliest signed expiry")
 	}
 	if err := a.Close(); err != nil {

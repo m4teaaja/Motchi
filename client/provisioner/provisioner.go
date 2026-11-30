@@ -83,6 +83,10 @@ type Failure struct {
 	// already committed, so it is a typed post-rotation outcome (e.g. a
 	// protected /v2/me 302), never an ambiguous rotation mapped to 301.
 	sessionEstablished bool
+	// refreshClearPending marks a session-expired outcome whose owned
+	// refresh-store clear failed and must be retried during cancellation
+	// settlement, where a still-failing clear suppresses CANCELLED.
+	refreshClearPending bool
 }
 
 func (f *Failure) Error() string { return "provisioning failed" }
@@ -229,6 +233,9 @@ type Coordinator struct {
 	lease    func() error
 	staged   *stagedFile
 	closeRun *closeRun
+	// refreshClearPending records that authentication reported a session-expired
+	// outcome whose owned refresh-store clear failed; settlement retries it.
+	refreshClearPending bool
 }
 
 // New binds the approved standalone shell configuration to S05. The service
@@ -358,7 +365,13 @@ func (c *Coordinator) commitAuth(ctx context.Context, op *operation, token Sessi
 		return classify(StageAuthenticate, ctx.Err())
 	}
 	if err != nil {
-		return classify(StageAuthenticate, err)
+		f := classify(StageAuthenticate, err)
+		var orig *Failure
+		if errors.As(err, &orig) && orig.refreshClearPending {
+			f.refreshClearPending = true
+			c.refreshClearPending = true
+		}
+		return f
 	}
 	if len(token) == 0 || len(token) > 4096 || !validChannels(channels) {
 		return failure(StageAuthenticate, CodeProtocolViolation, errors.New("invalid session response"))
@@ -501,21 +514,24 @@ func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *st
 	}
 	now := c.now()
 	// Carry the earliest authenticated expiry: the signed release-applicability
-	// bound and the TUF role-chain expiry, so a later pipe conversion cannot
-	// re-anchor validity beyond either cutoff.
+	// bound and the TUF role-chain expiry. V2 publication requires authenticated
+	// applicability evidence; without it a TUF-valid offer could outlive the
+	// release's applicability, so publication fails closed (zero offers).
+	app, ok := verified.(ApplicabilityTarget)
+	if !ok || app.ApplicabilityExpiresAt().IsZero() {
+		return nil, failure(StageVerifyArtifact, CodeMetadataInvalid, errors.New("release lacks authenticated applicability expiry"))
+	}
 	expires := verified.ExpiresAt()
-	if app, ok := verified.(ApplicabilityTarget); ok {
-		if ae := app.ApplicabilityExpiresAt(); !ae.IsZero() && ae.Before(expires) {
-			expires = ae
-		}
+	if ae := app.ApplicabilityExpiresAt(); ae.Before(expires) {
+		expires = ae
 	}
 	if !now.Before(expires) {
 		return nil, releaseFailure(policy.ErrExpired)
 	}
-	var revalidate func(time.Time) error
+	var revalidate func(context.Context, time.Time) error
 	if current, ok := verified.(CurrentTarget); ok {
 		revalidate = current.Revalidate
-		if err := revalidate(now); err != nil {
+		if err := revalidate(ctx, now); err != nil {
 			return nil, releaseFailure(err)
 		}
 	} else if _, production := c.verifier.(releaseVerifier); production {
@@ -620,6 +636,31 @@ func (c *Coordinator) revoke(token Session) error {
 	return nil
 }
 
+// clearRefresh retries the owned refresh-store clear that authentication
+// reported as pending. A still-failing clear returns its fault so settlement
+// can suppress CANCELLED while owned refresh material remains uncleared.
+func (c *Coordinator) clearRefresh() error {
+	c.mu.Lock()
+	pending := c.refreshClearPending
+	c.mu.Unlock()
+	if !pending {
+		return nil
+	}
+	cleaner, ok := c.auth.(AuthenticationCommitCleaner)
+	if !ok {
+		return nil
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	if err := cleaner.AuthenticationCommitFailed(ctx); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.refreshClearPending = false
+	c.mu.Unlock()
+	return nil
+}
+
 // Cancel signals only the live generation. The worker owns cleanup and
 // acknowledgement. A caller that already dropped the generation discards Ready.
 func (c *Coordinator) Cancel(generation uint32) {
@@ -647,6 +688,9 @@ func (c *Coordinator) settleCancellation(ctx context.Context, generation uint32,
 		}
 	}
 	err := c.revoke(c.takeSession())
+	// Retry owned refresh-material cleanup so a session-expired outcome that
+	// left refresh material behind cannot acknowledge CANCELLED.
+	err = errors.Join(err, c.clearRefresh())
 	// Settle the coordinator's actual staging custody. A nil artifact must not
 	// mask a stage that a failed cleanup left pinned behind the coordinator.
 	c.mu.Lock()
@@ -696,6 +740,7 @@ func (c *Coordinator) drain(op *operation, run *closeRun) {
 		<-op.done
 	}
 	err := c.revoke(c.takeSession())
+	err = errors.Join(err, c.clearRefresh())
 	c.mu.Lock()
 	staged := c.staged
 	c.mu.Unlock()

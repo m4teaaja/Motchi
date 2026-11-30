@@ -18,7 +18,7 @@ type stagedFile struct {
 	unpinDir, unpinRoot func()
 	ready               Ready
 	readyAt, expires    time.Time
-	revalidate          func(time.Time) error
+	revalidate          func(context.Context, time.Time) error
 	now                 func() time.Time
 	closed, consumed    bool
 }
@@ -122,19 +122,27 @@ func (a *StagedArtifact) Handoff() Ready {
 	return a.state.ready
 }
 
-func (a *StagedArtifact) Claim() (Ready, error) {
-	if a != nil && a.state != nil {
-		a.owner.mu.Lock()
-		defer a.owner.mu.Unlock()
-		s := a.state
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		now := s.now()
-		valid := s.revalidate == nil || s.revalidate(now) == nil
-		if !a.owner.closed && !s.closed && !s.consumed && valid && now.Before(s.expires) {
-			s.consumed = true
-			return s.ready, nil
+func (a *StagedArtifact) Claim(ctx context.Context) (Ready, error) {
+	if a == nil || a.state == nil {
+		return Ready{}, failure(StageVerifyArtifact, CodeStartFailed, errors.New("handoff unavailable"))
+	}
+	s := a.state
+	// Revalidate before taking the coordinator lock, with the caller's bounded
+	// context, so a blocked or slow trusted-store snapshot cannot hold the
+	// coordinator hostage while a cancellation waits for the lock.
+	if s.revalidate != nil {
+		if err := s.revalidate(ctx, s.now()); err != nil {
+			return Ready{}, failure(StageVerifyArtifact, CodeStartFailed, err)
 		}
+	}
+	a.owner.mu.Lock()
+	defer a.owner.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if !a.owner.closed && !s.closed && !s.consumed && now.Before(s.expires) {
+		s.consumed = true
+		return s.ready, nil
 	}
 	return Ready{}, failure(StageVerifyArtifact, CodeStartFailed, errors.New("handoff unavailable"))
 }

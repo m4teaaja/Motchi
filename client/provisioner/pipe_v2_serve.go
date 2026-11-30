@@ -24,9 +24,22 @@ type v2Result struct {
 	channels []Channel
 	err      error
 }
+
+// v2ConsumeResult carries the outcome of an asynchronous consume so the actor
+// stays responsive to CANCEL while custody confirmation is in flight.
+type v2ConsumeResult struct {
+	ack      pipeV2Frame
+	deadline time.Time
+	err      error
+}
 type v2Writer struct {
 	conn net.Conn
 	seq  uint32
+	// genFrames points at the shared combined per-generation frame budget;
+	// generation selects which generation the budget currently accounts for.
+	// HELLO_ACK and other generation-0 frames never count against it.
+	genFrames  *uint32
+	generation uint32
 }
 
 func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
@@ -40,6 +53,9 @@ func (w *v2Writer) sendBy(kind uint16, g uint32, p []byte, deadline time.Time) e
 		return pipeFault("bad_sequence")
 	}
 	w.seq++
+	if err := w.countFrame(g); err != nil {
+		return err
+	}
 	raw, err := encodePipeV2Frame(pipeV2Frame{kind: kind, seq: w.seq, generation: g, payload: p})
 	if err != nil {
 		return err
@@ -56,6 +72,26 @@ func (w *v2Writer) sendBy(kind uint16, g uint32, p []byte, deadline time.Time) e
 			return io.ErrShortWrite
 		}
 		raw = raw[n:]
+	}
+	return nil
+}
+
+// countFrame charges one egress frame against the active generation's combined
+// budget and faults on overflow. Generation-0 control frames are not counted.
+func (w *v2Writer) countFrame(g uint32) error {
+	return chargeFrame(w.genFrames, w.generation, g)
+}
+
+// chargeFrame bills one ingress or egress frame of generation g against the
+// active generation's combined budget and faults on overflow. A nil counter,
+// a generation-0 control frame, or a frame for another generation is not billed.
+func chargeFrame(frames *uint32, generation, g uint32) error {
+	if frames == nil || g == 0 || g != generation {
+		return nil
+	}
+	*frames = *frames + 1
+	if *frames > pipeV2MaxFramesPerGeneration {
+		return pipeFault("frame_budget")
 	}
 	return nil
 }
@@ -151,11 +187,13 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	if connection == 0 {
 		connection = 1
 	}
-	w := v2Writer{conn: conn}
+	var genFrames uint32
+	w := v2Writer{conn: conn, genFrames: &genFrames}
 	var inSeq, lastGen, activeGen uint32
 	var cancelOp context.CancelFunc
 	var events *Events
 	var result <-chan v2Result
+	var consumeCh <-chan v2ConsumeResult
 	var offer *pendingOffer
 	var authMode byte
 	var consumed, cancelling, cancelled bool
@@ -251,6 +289,13 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				wipe(f.payload)
 				continue
 			}
+			// Charge the ingress frame against the active generation's combined
+			// budget; the frame that opens a new generation resets and counts
+			// itself inside its case below.
+			if err := chargeFrame(&genFrames, activeGen, f.generation); err != nil {
+				wipe(f.payload)
+				return err
+			}
 			switch f.kind {
 			case p2DeviceAuth:
 				if activeGen != 0 || offer != nil || f.generation <= lastGen {
@@ -262,6 +307,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				cancelled = false
 				sessionExpired = false
 				lastGen, activeGen = f.generation, f.generation
+				genFrames, w.generation = 1, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
 				events = NewEvents()
@@ -283,6 +329,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				cancelled = false
 				sessionExpired = false
 				lastGen, activeGen = f.generation, f.generation
+				genFrames, w.generation = 1, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
 				events = NewEvents()
@@ -324,19 +371,24 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 					}
 				}
 			case p2ConsumeReady:
-				if offer == nil || cancelling || consumed {
+				if offer == nil || cancelling || consumed || consumeCh != nil {
 					wipe(f.payload)
 					return pipeFault("unexpected_type")
 				}
-				ack, ackDeadline, e := offer.consume(connection, f.generation, f.payload, clock, custody, w.seq+1)
+				nonce := append([]byte(nil), f.payload...)
 				wipe(f.payload)
-				if e != nil {
-					return e
-				}
-				if e = w.sendBy(ack.kind, ack.generation, ack.payload, ackDeadline); e != nil {
-					return e
-				}
-				consumed = true
+				// Capture the offer and generation by value: the actor reassigns
+				// offer on cancellation, and the goroutine must observe the offer
+				// that admitted this consume, never a later nil.
+				o, g := offer, f.generation
+				seq := w.seq + 1
+				ch := make(chan v2ConsumeResult, 1)
+				consumeCh = ch
+				go func() {
+					ack, deadline, e := o.consume(connection, g, nonce, clock, custody, seq)
+					wipe(nonce)
+					ch <- v2ConsumeResult{ack: ack, deadline: deadline, err: e}
+				}()
 			case p2Outcome:
 				outcome := f.payload[0]
 				wipe(f.payload)
@@ -457,6 +509,29 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			activeGen = 0
 			events = nil
 			result = nil
+		case cr := <-consumeCh:
+			consumeCh = nil
+			if cr.err != nil {
+				if cancelling || cancelled {
+					// Cancellation won while custody was in flight: quarantine
+					// the failed consume and keep the cancellation settlement.
+					continue
+				}
+				return cr.err
+			}
+			if cancelling || cancelled {
+				// The consume completed but CANCEL already entered: discard the
+				// ACK so a superseded offer can never authorize launch.
+				continue
+			}
+			deadline := cr.deadline
+			if deadline.After(hostDeadline) {
+				deadline = hostDeadline
+			}
+			if e := w.sendBy(cr.ack.kind, cr.ack.generation, cr.ack.payload, deadline); e != nil {
+				return e
+			}
+			consumed = true
 		}
 	}
 }

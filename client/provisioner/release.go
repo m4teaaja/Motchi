@@ -44,18 +44,21 @@ type VerifiedTarget interface {
 // CurrentTarget is implemented by the S05 verifier result so the helper can
 // recheck trusted time, root identity and accepted floors at publication and
 // nonce claim. Test verifiers may omit it; production construction may not.
+// The context bounds the snapshot so a blocked store cannot hold custody or
+// cancellation hostage; it carries the offer's remaining-validity deadline.
 type CurrentTarget interface {
-	Revalidate(time.Time) error
+	Revalidate(context.Context, time.Time) error
 }
 
 // ApplicabilityTarget is implemented by verifiers that authenticate a distinct
 // signed release-applicability expiry in addition to the TUF role-chain expiry.
-// The coordinator carries the earliest of the two into the pending offer. The
-// production S05 verifier (releaseTarget) intentionally does NOT implement it:
-// it has no separately authenticated applicability, so claiming the TUF expiry
-// as applicability would let an earlier signed applicability lapse while an
-// offer stays valid. Until S07 supplies signed evidence expiry, the offer is
-// bounded by the authenticated TUF role-chain expiry alone.
+// V2 publication requires it: commitReady carries the earliest of the two into
+// the pending offer and rejects a verifier result without authenticated
+// applicability (zero offers). The production S05 verifier (releaseTarget)
+// intentionally does NOT implement it: it has no separately authenticated
+// applicability, so claiming the TUF expiry as applicability would let an
+// earlier signed applicability lapse while an offer stays valid. Until S07
+// supplies signed evidence expiry, production publication fails closed.
 type ApplicabilityTarget interface {
 	ApplicabilityExpiresAt() time.Time
 }
@@ -134,8 +137,8 @@ func (v releaseTarget) Commit(ctx context.Context) (time.Time, error) {
 	return v.store.ClockPolicy.Check(v.store.Clock.Now(), state.LastTrustedNano)
 }
 
-func (v releaseTarget) Revalidate(sample time.Time) error {
-	state, err := v.store.Snapshot(context.Background())
+func (v releaseTarget) Revalidate(ctx context.Context, sample time.Time) error {
+	state, err := v.store.Snapshot(ctx)
 	if err != nil {
 		return err
 	}

@@ -17,6 +17,7 @@ const (
 	reparsePoint     = 0x00000400
 	backupSemantics  = 0x02000000
 	readAttributes   = 0x00000080
+	listDirectory    = 0x00000001 // FILE_LIST_DIRECTORY
 )
 
 var (
@@ -120,14 +121,18 @@ func pinStageDir(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	// A read-attribute handle opened without FILE_SHARE_DELETE enforces delete
-	// sharing: any rename or delete of the directory requests DELETE access and
-	// fails with a sharing violation while this handle is held. Requesting only
-	// FILE_READ_ATTRIBUTES (never DELETE) keeps the guard openable under
-	// ordinary user ACLs, so the host can acquire an equivalent guard without
-	// DELETE permission on ancestors. An access-denied ancestor is rejected,
-	// never bypassed, so staging fails closed.
-	h, err := syscall.CreateFile(name, readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+	// A directory handle opened for listing with read sharing but no delete
+	// sharing enforces delete sharing: any rename or delete of the directory
+	// requests DELETE access and fails with a sharing violation while this
+	// handle is held. FILE_LIST_DIRECTORY is the share-enforcing read right for
+	// a directory; FILE_READ_ATTRIBUTES alone is metadata-only and does not
+	// participate in delete-share enforcement, so an ancestor could be moved
+	// while the helper believes it is pinned. Requesting
+	// FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES (never DELETE) keeps the guard
+	// openable under ordinary user ACLs, so the host can acquire an equivalent
+	// guard without DELETE permission on ancestors. An access-denied ancestor
+	// is rejected, never bypassed, so staging fails closed.
+	h, err := syscall.CreateFile(name, listDirectory|readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
 		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
 	if err != nil {
 		return nil, err

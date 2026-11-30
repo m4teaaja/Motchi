@@ -185,6 +185,7 @@ type pipeTestVerified struct {
 func (v pipeTestVerified) TargetIdentity() policy.TargetIdentity     { return v.id }
 func (v pipeTestVerified) TargetChannel() Channel                    { return v.channel }
 func (v pipeTestVerified) ExpiresAt() time.Time                      { return v.expiry }
+func (v pipeTestVerified) ApplicabilityExpiresAt() time.Time         { return v.expiry }
 func (v pipeTestVerified) Commit(context.Context) (time.Time, error) { return time.Now(), nil }
 func (v pipeTestVerified) VerifyPayload(b []byte) error {
 	if string(b) != string(v.bytes) {
@@ -228,13 +229,19 @@ func readProvider(c net.Conn) ([]byte, error) {
 	return append(out, p...), nil
 }
 
-type stallingService struct{ target string }
+type stallingService struct {
+	target  string
+	entered chan struct{}
+	release chan struct{}
+}
 
 func (s *stallingService) AuthorizeTarget(context.Context, Session, Channel, string) (Authorization, error) {
 	return Authorization{TargetName: s.target, Bundle: MetadataBundle{}}, nil
 }
 func (s *stallingService) Download(context.Context, Session, string, int64, io.Writer) error {
-	select {} // ignore cancellation and stall indefinitely
+	close(s.entered)
+	<-s.release
+	return context.Canceled
 }
 func (s *stallingService) Revoke(context.Context, Session) error { return nil }
 
@@ -259,7 +266,9 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
 	}
 	now := time.Now().UTC()
-	c := &Coordinator{service: &stallingService{target: target}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	entered, release := make(chan struct{}), make(chan struct{})
+	svc := &stallingService{target: target, entered: entered, release: release}
+	c := &Coordinator{service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -293,6 +302,14 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
 		t.Fatal(err)
 	}
+	// Entry barrier: prove Download actually entered before sending CANCEL, so
+	// the worker is guaranteed stalled and the cancellation path (not a clean
+	// early-cancel) is what the assertion observes.
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("worker never entered Download")
+	}
 	if err := writeController(client, p2Cancel, 2, 4, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -307,6 +324,9 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("stalled worker held the connection past the cancellation deadline")
 	}
+	// Teardown release: let the quarantined worker retire so it cannot leak the
+	// stage or its goroutine after the test.
+	close(release)
 }
 
 func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {
@@ -354,6 +374,19 @@ func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {
 	if _, err := readProvider(client); err != nil {
 		t.Fatal(err)
 	}
+	authGen := func(gen, seq uint32) {
+		t.Helper()
+		if err := writeController(client, p2DeviceAuth, gen, seq, []byte{1, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		f, e := readProvider(client)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if binary.LittleEndian.Uint16(f[6:8]) != p2Entitlements {
+			t.Fatalf("expected DEVICE_ENTITLEMENTS, got %x", f)
+		}
+	}
 	consumeOffer := func(gen, seq uint32) {
 		t.Helper()
 		if err := writeController(client, p2Select, gen, seq, []byte{1, 0, 0, 0}); err != nil {
@@ -365,8 +398,13 @@ func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			if binary.LittleEndian.Uint16(f[6:8]) == p2ArtifactReady {
+			switch binary.LittleEndian.Uint16(f[6:8]) {
+			case p2ArtifactReady:
 				ready = f
+			case p2Error:
+				t.Fatalf("unexpected provider ERROR while awaiting offer: %x", f)
+			}
+			if ready != nil {
 				break
 			}
 		}
@@ -395,8 +433,12 @@ func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {
 	if binary.LittleEndian.Uint16(cancelled[6:8]) != p2Cancelled {
 		t.Fatalf("expected CANCELLED, got %x", cancelled)
 	}
-	consumeOffer(3, 6)
-	if err := writeController(client, p2Shutdown, 0, 8, nil); err != nil {
+	// Retry requires fresh authentication: the cancelled generation revoked its
+	// session, so selecting again without re-auth would return 302. Authenticate
+	// a new generation first, then select and consume it.
+	authGen(3, 6)
+	consumeOffer(4, 7)
+	if err := writeController(client, p2Shutdown, 0, 9, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {

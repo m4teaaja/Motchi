@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -45,9 +46,10 @@ func (k memoryV2Keys) Load(context.Context) (provisioner.DeviceKey, error) {
 func (k memoryV2Keys) Create(context.Context) (provisioner.DeviceKey, error) { return k.key, nil }
 
 type memoryRefresh struct {
-	mu     sync.Mutex
-	token  []byte
-	clears int
+	mu       sync.Mutex
+	token    []byte
+	clears   int
+	clearErr error
 }
 
 type capturePresenter struct {
@@ -94,6 +96,9 @@ func (s *memoryRefresh) Rotate(_ context.Context, predecessor, successor []byte)
 func (s *memoryRefresh) Clear(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.clearErr != nil {
+		return s.clearErr
+	}
 	for i := range s.token {
 		s.token[i] = 0
 	}
@@ -475,6 +480,42 @@ func TestHTTPV2RotationSuccessThenProtectedMe401Preserves302(t *testing.T) {
 	if !cleared {
 		t.Fatal("expired successor preserved the remembered refresh token")
 	}
+}
+
+func TestHTTPV2RefreshClearFailurePreserves302(t *testing.T) {
+	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+	private := ed25519.NewKeyFromSeed(seed[:])
+	predecessor := []byte(strings.Repeat("j", 32))
+	store := &memoryRefresh{token: predecessor, clearErr: errors.New("refresh-store failure")}
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/device/challenges":
+			responseHeaders(w, "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-30T12:02:00Z"}`)
+		case "/v2/sessions/refresh":
+			responseHeaders(w, "application/json")
+			_, _ = io.WriteString(w, `{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable"],"expiresAt":"2026-11-30T12:02:00Z","refreshToken":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"}`)
+		case "/v2/me":
+			responseHeaders(w, "application/json")
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthenticated","requestId":"`+requestID+`"}`)
+		case "/v2/sessions/current":
+			responseHeaders(w, "")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected V2 route %s", r.URL.Path)
+		}
+	}))
+	defer s.Close()
+	client := tlsClient(t, s, true)
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Now: func() time.Time { return fixtureNow }})
+	must(t, err)
+	// A failed refresh-store clear must not replace the correlated 302 with an
+	// ambiguous 803: the protected /v2/me 302 is preserved.
+	_, _, err = auth.Authenticate(bounded(t), provisioner.DeviceCredential{2, 0})
+	code(t, err, provisioner.CodeSessionExpired)
 }
 
 type clockPresenter struct {

@@ -233,6 +233,13 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 		return nil, nil, failure(StageAuthenticate, CodeInternal, err)
 	}
 	defer wipe(proof)
+	// Recheck the qualified trusted UTC and the original monotonic deadline at
+	// dispatch, after signing: signing cost must not push dispatch past either
+	// cutoff, and equality with a cutoff fails closed.
+	expiry, err := time.Parse("2006-01-02T15:04:05Z", challenge.ExpiresAt)
+	if err != nil || !a.cfg.Now().Before(expiry) || !time.Now().Before(deadline) {
+		return nil, nil, failure(StageAuthenticate, CodeTimeout, nil)
+	}
 	body := map[string]string{"refreshToken": enc64(predecessor), "challengeId": challenge.ID, "state": challenge.State, "deviceProof": enc64(proof)}
 	var out v2Session
 	err = a.v2Request(ctx, http.MethodPost, "/v2/sessions/refresh", nil, body, 200, &out, true)
@@ -424,11 +431,25 @@ func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, 
 		a.revokeAccess(access)
 		wipe(access)
 		if clearErr := a.clearRemembered(ctx); clearErr != nil {
-			return nil, nil, withSessionEstablished(clearErr)
+			// Preserve the correlated 302 and carry the clear fault so
+			// cancellation settlement retries it and suppresses CANCELLED,
+			// instead of replacing the 302 with an ambiguous 803.
+			return nil, nil, withSessionEstablished(markRefreshClearPending(err))
 		}
 		return nil, nil, withSessionEstablished(err)
 	}
 	return Session(access), grants, nil
+}
+
+// markRefreshClearPending flags a session-expired outcome whose owned
+// refresh-store clear failed, so cancellation settlement retries it and
+// suppresses CANCELLED until the clear succeeds.
+func markRefreshClearPending(err error) error {
+	var f *Failure
+	if errors.As(err, &f) {
+		f.refreshClearPending = true
+	}
+	return err
 }
 
 // withSessionEstablished marks a post-rotation failure so refresh preserves its

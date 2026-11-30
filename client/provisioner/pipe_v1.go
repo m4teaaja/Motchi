@@ -385,7 +385,7 @@ func servePipeV1(parent context.Context, conn net.Conn, c *Coordinator, signIn a
 					}
 				case result.artifact != nil:
 					staged, readyGeneration = result.artifact, op.generation
-					ready, claimErr := staged.Claim()
+					ready, claimErr := staged.Claim(ctx)
 					if claimErr != nil {
 						return claimErr
 					}

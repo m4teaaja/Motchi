@@ -15,6 +15,9 @@ const (
 	pipeV2Minor      = 0
 	pipeV2Header     = 24
 	pipeV2MaxPayload = 96
+	// pipeV2MaxFramesPerGeneration bounds the combined ingress and egress
+	// frames of a single generation; exceeding it faults the connection.
+	pipeV2MaxFramesPerGeneration = 1024
 	p2Hello          = 0x0001
 	p2Select         = 0x0003
 	p2Cancel         = 0x0004
@@ -322,42 +325,57 @@ func (o *pendingOffer) offerFrame(seq uint32) (pipeV2Frame, error) {
 }
 
 func (o *pendingOffer) consume(connection uint64, generation uint32, nonce []byte, clock PipeV2Clock, custody V2Custody, seq uint32) (pipeV2Frame, time.Time, error) {
+	// Spend the nonce and validate the binding atomically before any blocking
+	// custody work, so a racing cancellation cannot observe an un-spent offer.
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.settled || o.cancelled || o.spent || connection != o.connection || generation != o.generation || len(nonce) != 16 || !equalBytes(nonce, o.ready.Nonce[:]) {
+	if o.settled || o.cancelled || o.spent || connection != o.connection || generation != o.generation ||
+		len(nonce) != 16 || !equalBytes(nonce, o.ready.Nonce[:]) {
+		o.mu.Unlock()
 		return pipeV2Frame{}, time.Time{}, pipeFault("invalid_consume")
 	}
+	o.spent = true
+	ready := o.ready
+	host := o.host
+	o.mu.Unlock()
+
+	// Derive the ACK write deadline from a conservative local sample taken at
+	// or before the monotonic sample: a later wall-clock read must never extend
+	// the cutoff by the sampling delay.
+	wallNow := time.Now()
 	utc, mono, _, err := clock.Sample()
 	if err != nil || utc.IsZero() {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeMetadataInvalid, err)
 	}
-	cutoff := offerCutoff(o.ready, o.host)
-	if mono >= cutoff || !utc.Before(time.UnixMilli(int64(o.ready.SignedExpiryUnixMS))) {
+	cutoff := offerCutoff(ready, host)
+	if mono >= cutoff || !utc.Before(time.UnixMilli(int64(ready.SignedExpiryUnixMS))) {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
-	// The earliest remaining validity bounds both custody confirmation and the
-	// READY_CONSUMED write, so neither can outlast the signed deadline, the TTL
-	// anchor or the host deadline.
-	ackDeadline := time.Now().Add(time.Duration(cutoff-mono) * time.Millisecond)
-	o.spent = true
-	if _, err := o.artifact.Claim(); err != nil {
+	// The earliest remaining validity bounds custody confirmation, claim
+	// revalidation and the READY_CONSUMED write, so none can outlast the signed
+	// deadline, the TTL anchor or the host deadline.
+	ackDeadline := wallNow.Add(time.Duration(cutoff-mono) * time.Millisecond)
+	cctx, cancel := context.WithDeadline(context.Background(), ackDeadline)
+	defer cancel()
+	if _, err := o.artifact.Claim(cctx); err != nil {
 		return pipeV2Frame{}, time.Time{}, err
 	}
 	if custody == nil {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeStaging, errors.New("custody confirmation unavailable"))
 	}
-	cctx, cancel := context.WithDeadline(context.Background(), ackDeadline)
-	err = custody.Confirm(cctx, o.artifact, o.ready)
-	cancel()
-	if err != nil {
+	if err := custody.Confirm(cctx, o.artifact, ready); err != nil {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeStaging, err)
 	}
-	// A delayed custody callback must never yield READY_CONSUMED after expiry:
-	// recheck every cutoff after custody confirmation before acknowledging.
-	if !validOfferAt(o.ready, clock, o.host) {
+	// Recheck every cutoff after custody and quarantine a cancellation that won
+	// the race while the callback was in flight.
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.cancelled || o.settled {
+		return pipeV2Frame{}, time.Time{}, failure(StageCancelled, CodeCancelled, errors.New("consume superseded by cancellation"))
+	}
+	if !validOfferAt(ready, clock, host) {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
-	return pipeV2Frame{kind: p2ReadyConsumed, seq: seq, generation: o.generation, payload: append([]byte(nil), o.ready.Nonce[:]...)}, ackDeadline, nil
+	return pipeV2Frame{kind: p2ReadyConsumed, seq: seq, generation: o.generation, payload: append([]byte(nil), ready.Nonce[:]...)}, ackDeadline, nil
 }
 
 func (o *pendingOffer) cancel() error {

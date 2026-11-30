@@ -232,8 +232,9 @@ func (v v2RevalidateTarget) TargetIdentity() policy.TargetIdentity     { return 
 func (v v2RevalidateTarget) TargetChannel() Channel                    { return Stable }
 func (v v2RevalidateTarget) VerifyPayload([]byte) error                { return nil }
 func (v v2RevalidateTarget) ExpiresAt() time.Time                      { return v.expires }
+func (v v2RevalidateTarget) ApplicabilityExpiresAt() time.Time         { return v.expires }
 func (v v2RevalidateTarget) Commit(context.Context) (time.Time, error) { return time.Now(), nil }
-func (v v2RevalidateTarget) Revalidate(time.Time) error                { return v.err }
+func (v v2RevalidateTarget) Revalidate(context.Context, time.Time) error { return v.err }
 
 func TestReleaseClockAndRootAreRecheckedAtPublicationAndClaim(t *testing.T) {
 	now := time.Now().UTC()
@@ -246,13 +247,13 @@ func TestReleaseClockAndRootAreRecheckedAtPublicationAndClaim(t *testing.T) {
 		t.Fatalf("clock regression published offer: %v", err)
 	}
 	owner := &Coordinator{now: func() time.Time { return now }}
-	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: [32]byte{1}, Nonce: [16]byte{1}, ValidFor: time.Minute}, now: func() time.Time { return now }, expires: now.Add(time.Minute), revalidate: func(time.Time) error { return policy.ErrRollback }}
-	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(); !errors.As(err, &f) || f.Code != CodeStartFailed {
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: [32]byte{1}, Nonce: [16]byte{1}, ValidFor: time.Minute}, now: func() time.Time { return now }, expires: now.Add(time.Minute), revalidate: func(context.Context, time.Time) error { return policy.ErrRollback }}
+	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(context.Background()); !errors.As(err, &f) || f.Code != CodeStartFailed {
 		t.Fatalf("root rotation at claim was accepted: %v", err)
 	}
 	s.revalidate = nil
 	s.now = func() time.Time { return s.expires }
-	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(); !errors.As(err, &f) || f.Code != CodeStartFailed {
+	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(context.Background()); !errors.As(err, &f) || f.Code != CodeStartFailed {
 		t.Fatalf("expiry equality at claim was accepted: %v", err)
 	}
 }
@@ -313,7 +314,7 @@ func (v applicabilityTarget) VerifyPayload([]byte) error                { return
 func (v applicabilityTarget) ExpiresAt() time.Time                      { return v.expires }
 func (v applicabilityTarget) ApplicabilityExpiresAt() time.Time         { return v.applicable }
 func (v applicabilityTarget) Commit(context.Context) (time.Time, error) { return v.expires, nil }
-func (v applicabilityTarget) Revalidate(time.Time) error                { return nil }
+func (v applicabilityTarget) Revalidate(context.Context, time.Time) error { return nil }
 
 func TestCommitReadyCarriesEarliestApplicabilityExpiry(t *testing.T) {
 	now := time.Now().UTC()
@@ -342,5 +343,92 @@ func TestProductionVerifierDoesNotFakeApplicability(t *testing.T) {
 	// earlier signed applicability lapse while an offer stays valid.
 	if _, ok := any(releaseTarget{}).(ApplicabilityTarget); ok {
 		t.Fatal("production verifier claims unauthenticated applicability")
+	}
+}
+
+type noApplicabilityTarget struct{ expires time.Time }
+
+func (v noApplicabilityTarget) TargetIdentity() policy.TargetIdentity     { return policy.TargetIdentity{} }
+func (v noApplicabilityTarget) TargetChannel() Channel                    { return Stable }
+func (v noApplicabilityTarget) VerifyPayload([]byte) error                { return nil }
+func (v noApplicabilityTarget) ExpiresAt() time.Time                      { return v.expires }
+func (v noApplicabilityTarget) Commit(context.Context) (time.Time, error) { return v.expires, nil }
+
+func TestCommitReadyRejectsMissingApplicability(t *testing.T) {
+	now := time.Now().UTC()
+	op := &operation{generation: 2}
+	c := &Coordinator{now: func() time.Time { return now }, active: op}
+	staged := &stagedFile{}
+	// A verifier result with no authenticated applicability must produce zero
+	// offers, and a zero applicability expiry is likewise missing evidence.
+	if _, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
+		noApplicabilityTarget{expires: now.Add(time.Hour)}, now, nil); err == nil {
+		t.Fatal("publication without authenticated applicability produced an offer")
+	}
+	if _, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
+		applicabilityTarget{expires: now.Add(time.Hour), applicable: time.Time{}}, now, nil); err == nil {
+		t.Fatal("zero applicability expiry produced an offer")
+	}
+}
+
+func TestPipeV2FrameBudgetFaultsOnOverflow(t *testing.T) {
+	var frames uint32 = pipeV2MaxFramesPerGeneration
+	// At the combined budget, a further ingress or egress frame faults.
+	if err := chargeFrame(&frames, 2, 2); err == nil {
+		t.Fatal("frame at the generation budget was accepted")
+	}
+	// Generation-0 control frames and frames for another generation are not billed.
+	if err := chargeFrame(&frames, 2, 0); err != nil {
+		t.Fatalf("generation-0 frame billed against the budget: %v", err)
+	}
+	if err := chargeFrame(&frames, 2, 3); err != nil {
+		t.Fatalf("frame for another generation billed against the budget: %v", err)
+	}
+	// Below the budget, frames are accepted and advance the counter.
+	var under uint32 = pipeV2MaxFramesPerGeneration - 1
+	if err := chargeFrame(&under, 2, 2); err != nil {
+		t.Fatalf("frame under the budget faulted: %v", err)
+	}
+	if under != pipeV2MaxFramesPerGeneration {
+		t.Fatalf("counter did not advance to the budget: %d", under)
+	}
+}
+
+func TestPipeV2BlockedAckCannotCompleteAtCutoff(t *testing.T) {
+	now := time.Now()
+	owner := &Coordinator{now: func() time.Time { return now }}
+	var digest [32]byte
+	digest[0] = 1
+	var nonce [16]byte
+	nonce[0] = 2
+	// A short offer so the consume yields a near-future write deadline.
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: digest, Nonce: nonce,
+		ValidFor: 100 * time.Millisecond, SignedExpiryUnixMS: uint64(now.Add(100 * time.Millisecond).UnixMilli())},
+		now: func() time.Time { return now }, expires: now.Add(100 * time.Millisecond)}
+	a := &StagedArtifact{state: s, owner: owner}
+	clock := &fixedV2Clock{utc: now, mono: 1000, host: 120000}
+	offer, err := newPendingOffer(a, 7, 2, clock, 120000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, deadline, err := offer.consume(7, 2, nonce[:], clock, &okCustody{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack.kind != p2ReadyConsumed || deadline.IsZero() {
+		t.Fatal("consume did not yield a READY_CONSUMED ACK with a deadline")
+	}
+	// Wire-level evidence: write the ACK over a blocked connection with no peer
+	// reader. The write must fail at the cutoff rather than complete after it.
+	server, client := net.Pipe()
+	defer client.Close()
+	w := v2Writer{conn: server}
+	start := time.Now()
+	err = w.sendBy(ack.kind, ack.generation, ack.payload, deadline)
+	if err == nil {
+		t.Fatal("blocked ACK completed after the cutoff")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("blocked ACK write was not bounded by the deadline: %v", elapsed)
 	}
 }

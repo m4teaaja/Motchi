@@ -7,8 +7,29 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"unsafe"
 )
+
+// requireNTFS skips staging pin tests when the temp directory is not on a
+// fixed NTFS volume: share-enforcing delete denial is an NTFS guarantee, and
+// the production staging root already enforces the same volume requirement.
+func requireNTFS(t *testing.T, path string) {
+	t.Helper()
+	volume := filepath.VolumeName(path) + `\`
+	name, err := syscall.UTF16PtrFromString(volume)
+	if err != nil {
+		t.Skipf("cannot resolve volume name: %v", err)
+	}
+	kind, _, _ := driveType.Call(uintptr(unsafe.Pointer(name)))
+	var fs [32]uint16
+	ok, _, _ := volumeInfo.Call(uintptr(unsafe.Pointer(name)), 0, 0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&fs[0])), uintptr(len(fs)))
+	if kind != 3 || ok == 0 || syscall.UTF16ToString(fs[:]) != "NTFS" {
+		t.Skip("staging pin tests require a fixed NTFS volume")
+	}
+}
 
 func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 	root := filepath.Join(os.TempDir(), "Motchi-pin-test", "child")
@@ -33,6 +54,7 @@ func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 
 func TestWindowsStageDirPinAllowsOverlappingGuards(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "pinned")
+	requireNTFS(t, dir)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +87,7 @@ func TestWindowsStageDirPinAllowsOverlappingGuards(t *testing.T) {
 
 func TestWindowsStageDirPinDeniesRenameBeforeArtifactOpen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "pinned")
+	requireNTFS(t, dir)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}

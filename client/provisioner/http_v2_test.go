@@ -79,6 +79,35 @@ func TestHTTPV2RefreshStoreErrorIsSanitized(t *testing.T) {
 	}
 }
 
+type failingClearCleaner struct{ err error }
+
+func (f failingClearCleaner) Authenticate(context.Context, DeviceCredential) (Session, []Channel, error) {
+	return nil, nil, nil
+}
+func (f failingClearCleaner) AuthenticationCommitFailed(context.Context) error { return f.err }
+
+func TestCommitAuthCarriesRefreshClearFaultIntoClearRefresh(t *testing.T) {
+	auth := failingClearCleaner{err: errors.New("refresh-store failure")}
+	c := &Coordinator{auth: auth}
+	err := c.commitAuth(context.Background(), &operation{generation: 1}, nil, nil,
+		withSessionEstablished(markRefreshClearPending(failure(StageAuthenticate, CodeSessionExpired, nil))), nil)
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeSessionExpired || !f.refreshClearPending {
+		t.Fatalf("correlated 302 or refresh clear fault lost: %v", err)
+	}
+	c.mu.Lock()
+	pending := c.refreshClearPending
+	c.mu.Unlock()
+	if !pending {
+		t.Fatal("coordinator did not record the pending refresh clear")
+	}
+	// Settlement retries the owned clear and surfaces a still-failing fault so
+	// CANCELLED is suppressed.
+	if e := c.clearRefresh(); e == nil {
+		t.Fatal("failing refresh clear retry did not surface its fault")
+	}
+}
+
 func TestHTTPV2StrictJSONRejectsDuplicatesAndExcessDepth(t *testing.T) {
 	var out struct {
 		Error string `json:"error"`
