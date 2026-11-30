@@ -105,6 +105,8 @@ class StartupEventQueue final {
 public:
     static constexpr size_t kCapacity = 16;
     [[nodiscard]] bool attach(HWND window) noexcept;
+    // Called on the UI thread whenever retry advances the controller generation.
+    void setGenerationFloor(uint32_t generation) noexcept;
     void detach() noexcept;
     [[nodiscard]] bool post(const ProviderEvent& event) noexcept;
     [[nodiscard]] bool postRuntimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept;
@@ -122,6 +124,7 @@ private:
     size_t count_ = 0;
     bool fault_ = false;
     bool wakePending_ = false;
+    uint32_t generationFloor_ = 0;
     HWND window_ = nullptr;
 };
 
@@ -170,7 +173,7 @@ public:
 private:
     [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
     [[nodiscard]] EventResult classify(uint32_t generation) noexcept;
-    [[nodiscard]] bool startAuthentication() noexcept;
+    [[nodiscard]] bool startAuthentication(bool keepSelection = false) noexcept;
     [[nodiscard]] bool startProvisioning(uint8_t channel) noexcept;
     void failLocally() noexcept;
     void terminal(HostOutcome outcome) noexcept;
@@ -184,6 +187,7 @@ private:
     VerifiedLaunchAdapter* const launch_;
     std::atomic<uint64_t> deadlineMs_{0};
     std::atomic<HostOutcome> hostOutcome_{HostOutcome::Pending};
+    std::atomic<HostOutcome> requestedOutcome_{HostOutcome::Pending};
     View view_ = View::Dormant;
     Operation operation_ = Operation::Authentication;
     Operation failedOperation_ = Operation::Authentication;
@@ -198,6 +202,7 @@ private:
     bool generationTerminal_ = false;
     bool operationActive_ = false;
     bool sessionOpen_ = false;
+    bool retrySelectionAfterAuthentication_ = false;
     uint32_t cleanupGeneration_ = 0;
     uint64_t cleanupStartedMs_ = 0;
     std::array<HandoffNonce, 64> usedNonces_{};

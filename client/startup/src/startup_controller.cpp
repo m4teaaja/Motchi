@@ -53,6 +53,11 @@ bool StartupEventQueue::attach(HWND window) noexcept {
     return true;
 }
 
+void StartupEventQueue::setGenerationFloor(uint32_t generation) noexcept {
+    std::lock_guard lock(mutex_);
+    if (generation > generationFloor_) generationFloor_ = generation;
+}
+
 bool Cancellation::acknowledge(uint32_t generation) noexcept {
     if (generation == 0 || requested_.load() != generation) return false;
     auto previous = acknowledged_.load();
@@ -68,6 +73,7 @@ void StartupEventQueue::detach() noexcept {
     count_ = 0;
     fault_ = false;
     wakePending_ = false;
+    generationFloor_ = 0;
 }
 
 bool StartupEventQueue::post(const ProviderEvent& event) noexcept {
@@ -89,6 +95,7 @@ bool StartupEventQueue::enqueue(const ProviderEvent& event, bool fromRuntime) no
     const bool malformed = event.generation == 0 ||
         (fromRuntime ? event.kind != EventKind::RuntimeResult : event.kind > EventKind::Failed) ||
         (event.kind == EventKind::Authenticated && event.channelCount > MOTCHI_STARTUP_MAX_CHANNELS);
+    if (!malformed && event.generation < generationFloor_) return true;
     const auto& incoming = event.progress;
     auto* last = count_ == 0 ? nullptr : &queue_[count_ - 1];
     const bool coalesce = last && event.kind == EventKind::Progress && last->first.kind == EventKind::Progress &&
@@ -114,6 +121,7 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
     bool fault = false;
     {
         std::lock_guard lock(mutex_);
+        if (controller.generation() > generationFloor_) generationFloor_ = controller.generation();
         count = count_;
         std::copy_n(queue_.begin(), count, batch.begin());
         fault = fault_;
@@ -187,15 +195,32 @@ HostOutcome StartupController::hostOutcome() noexcept {
     if (deadline != 0 && clock_() >= deadline) {
         auto pending = HostOutcome::Pending;
         (void)hostOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
+    } else if (hostOutcome_.load() == HostOutcome::Pending) {
+        const auto requested = requestedOutcome_.load();
+        if (requested != HostOutcome::Pending) {
+            auto pending = HostOutcome::Pending;
+            (void)hostOutcome_.compare_exchange_strong(pending, requested);
+        }
     }
     return hostOutcome_.load();
 }
 
 bool StartupController::beforeDeadline() noexcept {
     if (outcome_ != HostOutcome::Pending) return false;
-    if (hostOutcome() == HostOutcome::Pending) return true;
-    terminal(HostOutcome::AbortMinecraftStartup);
-    return false;
+    const auto committed = hostOutcome_.load();
+    if (committed != HostOutcome::Pending) {
+        outcome_ = committed;
+        if (committed == HostOutcome::AbortMinecraftStartup) requestCleanup();
+        view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
+        return false;
+    }
+    const auto deadline = deadlineMs_.load();
+    if (deadline != 0 && clock_() >= deadline) {
+        auto pending = HostOutcome::Pending;
+        (void)requestedOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
+        return false;
+    }
+    return true;
 }
 
 bool StartupController::begin() noexcept {
@@ -207,8 +232,8 @@ bool StartupController::begin() noexcept {
     return startAuthentication();
 }
 
-bool StartupController::startAuthentication() noexcept {
-    if (!nextGeneration()) return false;
+bool StartupController::startAuthentication(bool keepSelection) noexcept {
+    if (!nextGeneration(keepSelection)) return false;
     operation_ = Operation::Authentication;
     channelCount_ = 0;
     deviceSession_ = false;
@@ -236,14 +261,18 @@ bool StartupController::selectBuild(uint8_t channel) noexcept {
 }
 
 bool StartupController::retry() noexcept {
-    if (!beforeDeadline() || view_ != View::Error) return false;
-    return failedOperation_ == Operation::Authentication ? startAuthentication() : startProvisioning(selected_);
+    if (!beforeDeadline() || view_ != View::Error || awaitingCleanup()) return false;
+    if (failedOperation_ == Operation::Authentication || retrySelectionAfterAuthentication_)
+        return startAuthentication(retrySelectionAfterAuthentication_);
+    return startProvisioning(selected_);
 }
 
 bool StartupController::continueWithoutMotchi() noexcept {
     if (!beforeDeadline() || view_ != View::Error) return false;
     terminal(HostOutcome::ContinueWithoutMotchi);
-    return outcome_ == HostOutcome::ContinueWithoutMotchi;
+    return hostOutcome_.load() == HostOutcome::Pending &&
+        (requestedOutcome_.load() == HostOutcome::ContinueWithoutMotchi ||
+         hostOutcome_.load() == HostOutcome::ContinueWithoutMotchi);
 }
 
 bool StartupController::exit() noexcept {
@@ -254,9 +283,8 @@ bool StartupController::exit() noexcept {
 
 void StartupController::terminal(HostOutcome value) noexcept {
     requestCleanup();
-    auto pending = hostOutcome();
-    if (pending == HostOutcome::Pending) (void)hostOutcome_.compare_exchange_strong(pending, value);
-    outcome_ = hostOutcome_.load();
+    auto pending = HostOutcome::Pending;
+    (void)requestedOutcome_.compare_exchange_strong(pending, value);
     view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
 }
 
@@ -293,12 +321,18 @@ void StartupController::protocolViolation() noexcept {
 void StartupController::failLocally() noexcept {
     error_ = {MOTCHI_STARTUP_ERR_INTERNAL, false, Stage::None};
     failedOperation_ = operation_;
-    view_ = View::Error;
+    view_ = awaitingCleanup() ? View::Cancelling : View::Error;
     generationTerminal_ = true;
 }
 
 EventResult StartupController::poll() noexcept {
     pollCleanup();
+    const auto committed = hostOutcome_.load();
+    if (committed != HostOutcome::Pending) {
+        outcome_ = committed;
+        view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
+        if (committed == HostOutcome::AbortMinecraftStartup) requestCleanup();
+    }
     if (outcome_ != HostOutcome::Pending) return EventResult::Late;
     if (beforeDeadline() && view_ == View::Dormant) return EventResult::Invalid;
     return EventResult::Applied;
@@ -333,6 +367,19 @@ EventResult StartupController::authenticated(uint32_t generation, std::span<cons
     std::copy(channels.begin(), channels.end(), channels_.begin());
     channelCount_ = static_cast<uint8_t>(channels.size());
     deviceSession_ = deviceSession;
+    if (retrySelectionAfterAuthentication_) {
+        retrySelectionAfterAuthentication_ = false;
+        if (std::find(channels_.begin(), channels_.begin() + channelCount_, selected_) ==
+            channels_.begin() + channelCount_) {
+            error_ = {MOTCHI_STARTUP_ERR_NOT_ENTITLED, false, Stage::None};
+            failedOperation_ = Operation::Authentication;
+            view_ = View::Error;
+            generationTerminal_ = true;
+            return EventResult::Applied;
+        }
+        (void)startProvisioning(selected_);
+        return EventResult::Applied;
+    }
     view_ = View::SelectBuild;
     generationTerminal_ = true;
     return EventResult::Applied;
@@ -389,12 +436,8 @@ EventResult StartupController::runtimeResult(uint32_t generation, const HandoffN
         view_ = View::Cancelling;
         return EventResult::Applied;
     }
-    auto pending = hostOutcome();
-    if (pending == HostOutcome::Pending &&
-        hostOutcome_.compare_exchange_strong(pending, HostOutcome::MotchiReady)) {
-        operationActive_ = false;
-        sessionOpen_ = false;
-    }
+    operationActive_ = false;
+    sessionOpen_ = false;
     terminal(HostOutcome::MotchiReady);
     return EventResult::Applied;
 }
@@ -406,7 +449,13 @@ EventResult StartupController::failed(uint32_t generation, Error error) noexcept
     error_ = error;
     operationActive_ = false;
     failedOperation_ = operation_;
-    view_ = View::Error;
+    if (error.code == MOTCHI_STARTUP_ERR_SESSION_EXPIRED && operation_ == Operation::Provisioning) {
+        sessionOpen_ = false;
+        deviceSession_ = false;
+        retrySelectionAfterAuthentication_ = true;
+        requestCleanup(true);
+    }
+    view_ = awaitingCleanup() ? View::Cancelling : View::Error;
     generationTerminal_ = true;
     return EventResult::Applied;
 }

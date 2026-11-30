@@ -74,6 +74,12 @@ void pumpMessages(HWND window) {
     }
 }
 
+void arbitrateHostAndRefresh(HWND window, StartupController& controller) {
+    (void)controller.hostOutcome();
+    refreshStartupWindow(window);
+    pumpMessages(window);
+}
+
 HWND button(HWND window, const wchar_t* name) {
     for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         wchar_t caption[64]{};
@@ -128,6 +134,7 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     CHECK(SendMessageW(lookup.found, CB_GETITEMDATA, 0, 0) == MOTCHI_STARTUP_CHANNEL_STABLE);
     CHECK(SendMessageW(lookup.found, CB_GETITEMDATA, 1, 0) == MOTCHI_STARTUP_CHANNEL_DEV);
     SendMessageW(window, WM_CLOSE, 0, 0);
+    arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
     CHECK(controller.cancellation()->acknowledge(controller.generation()));
     refreshStartupWindow(window);
@@ -150,6 +157,7 @@ TEST_CASE("startup UI: error state exposes exactly the three named actions, no c
     CHECK(controls.visibleEdits == 0);
     CHECK(controls.countdown);
     SendMessageW(window, WM_CLOSE, 0, 0);
+    arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
 }
 
@@ -160,6 +168,7 @@ TEST_CASE("startup UI: Continue without Motchi maps to normal-host continuation"
     HWND window = makeErrorWindow(controller);
     CHECK(window != nullptr);
     click(window, L"Continue without Motchi");
+    arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(!IsWindow(window));
 }
@@ -171,6 +180,7 @@ TEST_CASE("startup UI: Escape maps to abort rather than leaving the host wait op
     HWND window = makeErrorWindow(controller);
     CHECK(window != nullptr);
     SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+    arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
     CHECK(!IsWindow(window));
 }
@@ -216,6 +226,7 @@ TEST_CASE("startup UI: a Continue click at the deadline aborts before a timer is
     CHECK(window != nullptr);
     now = kOverallStartupDeadlineMs;
     click(window, L"Continue without Motchi");
+    arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
     CHECK(!IsWindow(window));
 }
@@ -293,6 +304,7 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         CHECK(events->postRuntimeResult(generation, handoff.nonce, true));
         now = kOverallStartupDeadlineMs - (expired ? 0u : 1u);
         pumpMessages(window);
+        arbitrateHostAndRefresh(window, controller);
         CHECK(controller.outcome() == (expired ? HostOutcome::AbortMinecraftStartup : HostOutcome::MotchiReady));
         CHECK(provider.launches == 1);
         CHECK(controller.cancellation()->requestedGeneration() == (expired ? generation : 0));

@@ -189,6 +189,8 @@ void layoutControls(HWND window, UINT dpi, WindowState& state) noexcept {
 }
 
 void settleWindow(HWND window, StartupController& controller) {
+    auto* state = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (state && state->events) state->events->setGenerationFloor(controller.generation());
     (void)controller.poll();
     if (!controller.jvmWaiting() && !controller.awaitingCleanup()) DestroyWindow(window);
     else update(window);
@@ -237,7 +239,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (id == IDCANCEL && lParam == 0) { finishWindow(window, controller); return 0; }
         if (lParam == 0 || reinterpret_cast<HWND>(lParam) != GetDlgItem(window, id)) return 0;
         if (id == kExit && controller.view() == View::Error) { finishWindow(window, controller); return 0; }
-        if (id == kRetry) (void)controller.retry();
+        if (id == kRetry) {
+            if (state->events && controller.generation() != UINT32_MAX)
+                state->events->setGenerationFloor(controller.generation() + 1);
+            (void)controller.retry();
+        }
         else if (id == kContinue) (void)controller.continueWithoutMotchi();
         else if (id == kPrimary && controller.view() == View::SelectBuild) {
             const LRESULT selected = SendMessageW(GetDlgItem(window, kChannel), CB_GETCURSEL, 0, 0);
