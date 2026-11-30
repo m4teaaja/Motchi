@@ -20,7 +20,8 @@ const (
 	startPath            = "/v2/sessions/discord/start"
 	confirmPath          = "/v2/sessions/discord/confirm"
 	refreshPath          = "/v2/sessions/refresh"
-	browserCSP           = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	startCSP             = "default-src 'none'; form-action 'self' https://discord.com; frame-ancestors 'none'; base-uri 'none'"
+	confirmCSP           = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 	formMime             = "application/x-www-form-urlencoded"
 	browserFixtureOrigin = "https://motchi.example"
 	providerLocation     = "https://discord.com/oauth2/authorize?client_id=123456789012345678&code_challenge=JiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiY&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmotchi.example%2Fv2%2Fsessions%2Fdiscord%2Fcallback&response_type=code&scope=identify&state=IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM"
@@ -100,7 +101,11 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		r = obj(t, obj(t, components["responses"], "responses")[ref], "error response")
 	}
 	if browser {
-		if v.Headers["Referrer-Policy"] != "no-referrer" {
+		wantReferrer := "no-referrer"
+		if v.Status == 200 {
+			wantReferrer = "same-origin"
+		}
+		if v.Headers["Referrer-Policy"] != wantReferrer {
 			return "headers"
 		}
 		switch v.Diagnostic {
@@ -167,14 +172,16 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	}
 	if browser && v.Status == 200 {
 		want := callbackHTML
+		wantCSP := confirmCSP
 		if v.Path == startPath {
 			want = startHTML
+			wantCSP = startCSP
 		}
 		if v.Target != "" && v.Target != v.Path || v.Body != want ||
 			v.Request != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
 			return "callback_response"
 		}
-		if h["Content-Type"] != "text/html; charset=utf-8" || h["Content-Security-Policy"] != browserCSP {
+		if h["Content-Type"] != "text/html; charset=utf-8" || h["Content-Security-Policy"] != wantCSP {
 			return "headers"
 		}
 		return ""

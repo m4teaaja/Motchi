@@ -187,6 +187,7 @@ func TestV2ProofGoldens(t *testing.T) {
 
 type callbackStep struct {
 	Event, Phase, Code, ClaimedCode, Source, Browser, LocalCode string
+	OAuthError                                                  string `json:"error"`
 	Status, UTC, Mono                                           int
 	WrongState, BadProof, ExchangeFailure                       bool
 }
@@ -226,8 +227,11 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 		tx.browser = s.Browser
 		return 303
 	case "callback":
+		if s.Code == "" && s.OAuthError != "access_denied" || s.Code != "" && s.OAuthError != "" {
+			return 400
+		}
 		if !s.WrongState && tx.browser != "" && s.Browser == tx.browser && tx.phase == "pending" {
-			if s.Code == "access_denied" {
+			if s.OAuthError == "access_denied" {
 				tx.phase, tx.browser = "denied", ""
 			} else {
 				tx.phase, tx.unclaimed = "staged", s.Code

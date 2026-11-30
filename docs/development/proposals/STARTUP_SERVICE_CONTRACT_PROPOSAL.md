@@ -1,6 +1,6 @@
 # Startup / Service contract proposal and decision record
 
-**Disposition** · Third-pass REWORK corrections in the owned standalone QA contract draft, 2026-11-30. The independent review must be renewed on this revision before integration. Exact-image launch, authenticated pairing, live Discord/PostgreSQL composition and canonical distribution remain gated. Existing Startup/Pipe V1, HTTP V1 and Runtime V1 bytes and corpora are frozen. Runtime ABI 1.0 continues with its errata. [ADR-004](../../architecture/decisions/ADR-004-loader.md) · [ADR-006](../../architecture/decisions/ADR-006-backend.md) · [ADR-007](../../architecture/decisions/ADR-007-startup.md)
+**Disposition** · Fourth-pass REWORK corrections in the owned standalone QA contract draft, 2026-11-30. The independent review must be renewed on this revision before integration. Exact-image launch, authenticated pairing, live Discord/PostgreSQL composition and canonical distribution remain gated. Existing Startup/Pipe V1, HTTP V1 and Runtime V1 bytes and corpora are frozen. Runtime ABI 1.0 continues with its errata. [ADR-004](../../architecture/decisions/ADR-004-loader.md) · [ADR-006](../../architecture/decisions/ADR-006-backend.md) · [ADR-007](../../architecture/decisions/ADR-007-startup.md)
 
 | Topic | Status | Disposition |
 | --- | --- | --- |
@@ -50,6 +50,14 @@ All rows are **DECIDED** for this QA contract version.
 | Reject a stale admission reservation at dispatch before work starts with 503 and Retry-After. Apply a bounded source cursor before per-source account preference. | DECIDED | A stale reservation cannot fund new-window work. Rejection keeps debits atomic. A sustained source cannot be bypassed because another source has newer accounts. |
 | Match the nullable V1 assignment tag name to the evidence tag name. Verify the exact evidence digest held by the signed role to authenticate the tag object. | DECIDED | V1 assigns a name, and the authenticated evidence supplies the immutable object without a lookup through a mutable ref. |
 
+## Fourth-pass decisions
+
+| Choice | Status | Rationale |
+| --- | --- | --- |
+| Serve both query-free forms with `same-origin` and require the exact Motchi Origin on both POSTs. Keep `no-referrer` on both redirects. Permit the enrolled Discord origin in the start page CSP and keep completion `form-action` same-origin. | DECIDED | The browser sends the required Origin on form submission and can follow the start redirect without forwarding a referrer. |
+| Pin Discord calls to the exact enrolled HTTPS endpoints. Refuse server-side redirects, use form-encoded token redemption and suppress credential-bearing diagnostics on success and failure. | DECIDED | Credentials stay within the enrolled exchange and diagnostics retain only bounded outcome data. |
+| Model callback `code` and `error` as distinct alternatives. Stage and claim `code=access_denied` as opaque input. | DECIDED | Only the provider's `error=access_denied` alternative represents denial. |
+
 ## Provider and consumer handoff
 
 - S06 wires helper-owned auth, Startup/Pipe V2 transfer, pairing and exact-image proof. The draft closes staged work on CANCEL without acknowledgement and rejects started. V2 requires cleanup ACK and accepts a correlated started outcome.
@@ -57,9 +65,10 @@ All rows are **DECIDED** for this QA contract version.
 - S08 adopts the four-byte request and typed result, awaits consume off the UI thread, correlates instance readiness and preserves the explicit recovery actions. The frozen V1 post-CANCEL rule remains confined to V1.
 - Renew the checklist on the exact corrected Git commit SHA when authorized maintainers record it. Each reviewer records the same full SHA, verdict and evidence. Prior feedback and passing goldens do not satisfy these gates.
   - [ ] **S06 helper/provider · BLOCKED.** Review local code display and cleanup, proof-bound polling, authoritative refresh results versus lost/gateway responses, interactive recovery and custody.
-  - [ ] **S07 service/provider · BLOCKED.** Review bound browser and forwarded-link rejection, provider-side S256 downgrade tests, commit/rollback and gateway behavior, dispatch rollover and sustained source fairness, durable audit and tagged inventory joins.
+  - [ ] **S07 service/provider · BLOCKED.** Review bound browser and forwarded-link rejection, enrolled provider exchange and diagnostic suppression, provider-side S256 downgrade tests, commit/rollback and gateway behavior, dispatch rollover and sustained source fairness, durable audit and tagged inventory joins.
   - [ ] **S08 Startup consumer · BLOCKED.** Review off-thread browser confirmation, refresh 301/602 recovery with explicit Retry, protected-302 cleanup, first CANCEL deadline and Retry quarantine.
   - [ ] **Independent review · BLOCKED.** Verify the corrected SHA, new goldens, V1 byte identity and evidence for the owned standalone QA scope.
 - S09 independently validates the composed owned fixture before acceptance. Exact image and paired-process clock/lease evidence, browser redirect and OAuth composition, PostgreSQL recovery, and trusted ingress/scale-out remain open technical gates.
+- **Live S07 real-browser gate · NOT_RUN.** Submit both forms in a real browser, including Chromium. Verify the exact Origin on both POSTs, the Discord navigation under the start CSP without a Referer, query and referrer suppression on the callback 303, and the confirmation 204 with cookie clearance. Record redacted evidence on the composed S07 revision.
 
 [Startup V2 and Pipe binding](../../../contracts/startup/STARTUP_V2.md) · [HTTP V2 and goldens](../../../contracts/http/HTTP_V2.md)

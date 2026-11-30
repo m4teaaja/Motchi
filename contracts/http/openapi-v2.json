@@ -75,6 +75,7 @@
       "post": {
         "operationId": "discordExchange",
         "security": [],
+        "description": "After atomic claim, redeem server-side with an HTTPS POST to the exact enrolled Discord token endpoint. Send application/x-www-form-urlencoded with grant_type=authorization_code, code, code_verifier, the exact enrolled redirect_uri, client_id and client_secret. Use only the exact enrolled HTTPS endpoints for token, identity and bot membership/roles requests, verify TLS identity and refuse all 3xx. Suppress credential-bearing URLs, queries, headers, bodies and raw provider or transport errors in all diagnostics, including failures.",
         "requestBody": {
           "required": true,
           "content": {
@@ -167,7 +168,7 @@
         "description": "Fixed query-free browser entry point opened by the helper.",
         "responses": {
           "200": {
-            "description": "Static same-origin start form.",
+            "description": "Static query-free form posting to the same origin. Its CSP permits the resulting 303 navigation to the enrolled Discord authorization origin.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -179,10 +180,10 @@
                 "$ref": "#/components/headers/NoSniff"
               },
               "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
+                "$ref": "#/components/headers/SameOriginReferrer"
               },
               "Content-Security-Policy": {
-                "$ref": "#/components/headers/BrowserFormCsp"
+                "$ref": "#/components/headers/BrowserStartFormCsp"
               }
             },
             "content": {
@@ -231,7 +232,7 @@
             "name": "Origin",
             "in": "header",
             "required": true,
-            "description": "Exactly the configured HTTPS public origin.",
+            "description": "Exactly one header equal to the canonical HTTPS origin in MOTCHI_PUBLIC_URL. Missing, duplicate, null or mismatched Origin returns 400. No Referer fallback.",
             "schema": {
               "type": "string",
               "format": "uri"
@@ -323,7 +324,7 @@
       "get": {
         "operationId": "discordBrowserCallback",
         "security": [],
-        "description": "Browser only. Query-free GET serves the static local-device confirmation form. A query requires exactly one state, iss and one of code or error after strict single form decoding. Only the same browser cookie may stage the code or deny the challenge. Binding is independent of source IP. Never capture the query.",
+        "description": "Browser only, no Origin header required. Query-free GET serves the static, same-origin local-device confirmation form. A query requires exactly one state, iss and one of code or error after strict single form decoding. Only the same browser cookie may stage the code or deny the challenge. Binding is independent of source IP. Never capture the query.",
         "x-motchi-query-sets": [
           [],
           [
@@ -348,7 +349,7 @@
               "minLength": 1,
               "x-max-utf8-bytes": 2048
             },
-            "description": "Opaque once decoded."
+            "description": "Opaque once decoded, including the value access_denied."
           },
           {
             "name": "state",
@@ -379,7 +380,7 @@
               "type": "string",
               "const": "access_denied"
             },
-            "description": "In place of code."
+            "description": "Denial alternative. Mutually exclusive with code."
           },
           {
             "name": "__Host-motchi-discord",
@@ -407,10 +408,10 @@
                 "$ref": "#/components/headers/NoSniff"
               },
               "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
+                "$ref": "#/components/headers/SameOriginReferrer"
               },
               "Content-Security-Policy": {
-                "$ref": "#/components/headers/BrowserFormCsp"
+                "$ref": "#/components/headers/BrowserConfirmFormCsp"
               }
             },
             "content": {
@@ -481,7 +482,7 @@
             "name": "Origin",
             "in": "header",
             "required": true,
-            "description": "Exactly the configured HTTPS public origin.",
+            "description": "Exactly one header equal to the canonical HTTPS origin in MOTCHI_PUBLIC_URL. Missing, duplicate, null or mismatched Origin returns 400. No Referer fallback.",
             "schema": {
               "type": "string",
               "format": "uri"
@@ -1531,6 +1532,13 @@
           "const": "no-referrer"
         }
       },
+      "SameOriginReferrer": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "same-origin"
+        }
+      },
       "CallbackLocation": {
         "required": true,
         "schema": {
@@ -1538,7 +1546,14 @@
           "const": "/v2/sessions/discord/callback"
         }
       },
-      "BrowserFormCsp": {
+      "BrowserStartFormCsp": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "default-src 'none'; form-action 'self' https://discord.com; frame-ancestors 'none'; base-uri 'none'"
+        }
+      },
+      "BrowserConfirmFormCsp": {
         "required": true,
         "schema": {
           "type": "string",

@@ -312,6 +312,13 @@ func TestV2CallbackSchema(t *testing.T) {
 	callbackResponses := obj(t, browser["responses"], "callback responses")
 	redirect := obj(t, callbackResponses["303"], "callback redirect")
 	page := obj(t, callbackResponses["200"], "completion page")
+	start := obj(t, paths[startPath], "start")
+	startGet := obj(t, start["get"], "start GET")
+	startPage := obj(t, obj(t, startGet["responses"], "start GET responses")["200"], "start page")
+	startPost := obj(t, start["post"], "start POST")
+	startRedirect := obj(t, obj(t, startPost["responses"], "start POST responses")["303"], "start redirect")
+	confirm := obj(t, obj(t, paths[confirmPath], "confirm")["post"], "confirm POST")
+	confirmed := obj(t, obj(t, confirm["responses"], "confirm responses")["204"], "confirmed")
 	if pending["content"] != nil || redirect["content"] != nil ||
 		obj(t, page["content"], "completion content")["text/html; charset=utf-8"] == nil {
 		t.Fatal("unexpected content on callback or poll response")
@@ -322,7 +329,10 @@ func TestV2CallbackSchema(t *testing.T) {
 		response     map[string]any
 		header, want string
 	}{{pending, "Retry-After", "10"}, {redirect, "Location", callbackPath},
-		{redirect, "Referrer-Policy", "no-referrer"}, {page, "Referrer-Policy", "no-referrer"}} {
+		{redirect, "Referrer-Policy", "no-referrer"}, {startRedirect, "Referrer-Policy", "no-referrer"},
+		{confirmed, "Referrer-Policy", "no-referrer"},
+		{page, "Referrer-Policy", "same-origin"}, {page, "Content-Security-Policy", confirmCSP},
+		{startPage, "Referrer-Policy", "same-origin"}, {startPage, "Content-Security-Policy", startCSP}} {
 		ref := refName(obj(t, check.response["headers"], "response headers")[check.header])
 		h := obj(t, headers[ref], check.header)
 		if h["required"] != true || obj(t, h["schema"], "header schema")["const"] != check.want {
@@ -366,8 +376,11 @@ func TestV2BrowserFormsSchema(t *testing.T) {
 			t.Fatalf("%s form does not require one canonical code", check.path)
 		}
 		params := op["parameters"].([]any)
-		if len(params) != check.parameterCount || obj(t, params[0], "origin")["name"] != "Origin" ||
-			obj(t, params[0], "origin")["required"] != true {
+		if len(params) != check.parameterCount {
+			t.Fatalf("%s has %d parameters, want %d", check.path, len(params), check.parameterCount)
+		}
+		origin := obj(t, params[0], "origin")
+		if origin["name"] != "Origin" || origin["in"] != "header" || origin["required"] != true {
 			t.Fatalf("%s lacks required Origin", check.path)
 		}
 		if check.path == confirmPath {
