@@ -108,8 +108,8 @@ func TestLateRefundDoesNotDebitNewAdmissionWindow(t *testing.T) {
 	if !ok {
 		t.Fatal("new window reservation refused")
 	}
-	if !old.RefundUnstarted() {
-		t.Fatal("old unstarted reservation was not settled")
+	if old.RefundUnstarted() || old.Start() {
+		t.Fatal("old reservation was not terminally expired")
 	}
 	if _, ok = a.Reserve("same", "same", "source"); ok {
 		t.Fatal("late refund incorrectly restored capacity in the new window")

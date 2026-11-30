@@ -47,6 +47,7 @@ type ServerConfig struct {
 	RequestTimeout                                     time.Duration
 	SpoolDirectory                                     string
 	LoginIngress, ProtectedIngress, DeliveryIngress    *Admission
+	BearerMissIngress                                  *Admission
 	LoginInFlight, ProtectedInFlight, DeliveryInFlight int
 	// Telemetry receives bounded, best-effort events. Keep it open while serving.
 	Telemetry chan<- RequestEvent
@@ -57,13 +58,14 @@ type RequestEvent struct {
 	Status    int
 }
 type Server struct {
-	Identity                                  *IdentityService
-	Admin                                     AdminCommands
-	Repo                                      Repository
-	Inventory                                 Inventory
-	Config                                    ServerConfig
-	initOnce                                  sync.Once
-	loginSlots, protectedSlots, deliverySlots chan struct{}
+	Identity                           *IdentityService
+	Admin                              AdminCommands
+	Repo                               Repository
+	Inventory                          Inventory
+	Config                             ServerConfig
+	initOnce                           sync.Once
+	protectedSlots                     chan struct{}
+	authLane, lookupLane, deliveryLane *ConcurrencyLane
 	// V1LoginFixture is only consulted by FixtureHandler for synthetic V1
 	// consumer tests. Production identity is Discord.
 	V1LoginFixture V1LoginFixture
@@ -72,17 +74,29 @@ type Server struct {
 func (s *Server) init() {
 	s.initOnce.Do(func() {
 		if s.Config.LoginIngress == nil {
-			s.Config.LoginIngress = NewAdmission(AdmissionConfig{PerAlias: 80, PerAccount: 80, PerSource: 120, Shared: 1000, MaxBuckets: 8192}, nil)
+			s.Config.LoginIngress = NewAdmission(AdmissionConfig{PerAlias: 80, PerAccount: 80, PerSource: 12, Shared: 120, MaxBuckets: 8192}, nil)
 		}
 		if s.Config.ProtectedIngress == nil {
 			s.Config.ProtectedIngress = NewAdmission(AdmissionConfig{PerAlias: 240, PerAccount: 240, PerSource: 400, Shared: 4000, MaxBuckets: 8192}, nil)
 		}
 		if s.Config.DeliveryIngress == nil {
-			s.Config.DeliveryIngress = NewAdmission(AdmissionConfig{PerAccount: 32, PerSource: 96, Shared: 512, MaxBuckets: 8192}, nil)
+			s.Config.DeliveryIngress = NewAdmission(AdmissionConfig{PerAccount: 32, PerDevice: 32, PerSource: 96, Shared: 512, MaxBuckets: 8192}, nil)
 		}
-		s.loginSlots = slots(s.Config.LoginInFlight, 8)
+		if s.Config.BearerMissIngress == nil {
+			s.Config.BearerMissIngress = NewAdmission(AdmissionConfig{PerSource: 96, Shared: 512, MaxBuckets: 8192}, nil)
+		}
 		s.protectedSlots = slots(s.Config.ProtectedInFlight, 16)
-		s.deliverySlots = slots(s.Config.DeliveryInFlight, 8)
+		authShared := s.Config.LoginInFlight
+		if authShared <= 0 {
+			authShared = 8
+		}
+		deliveryShared := s.Config.DeliveryInFlight
+		if deliveryShared <= 0 {
+			deliveryShared = 8
+		}
+		s.authLane = NewConcurrencyLane(LaneCaps{Shared: authShared, Source: 2, Account: 1})
+		s.lookupLane = NewConcurrencyLane(LaneCaps{Shared: 8, Source: 2})
+		s.deliveryLane = NewConcurrencyLane(LaneCaps{Shared: deliveryShared, Source: 2, Account: 2})
 		if s.Config.RequestTimeout <= 0 {
 			s.Config.RequestTimeout = 15 * time.Second
 		}
@@ -169,32 +183,42 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		fail(w, 405, "method_not_allowed", 0)
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, id), s.Config.RequestTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
 	lane := s.Config.ProtectedIngress
 	work := s.protectedSlots
-	delivery := strings.HasPrefix(path, "/v1/releases/")
+	delivery := isDeliveryPath(path)
 	if delivery {
 		lane = s.Config.DeliveryIngress
-		work = s.deliverySlots
 	}
 	switch path {
 	case "/v1/sessions", "/v2/sessions/discord", "/v2/device/challenges", "/v2/sessions/refresh":
 		lane = s.Config.LoginIngress
-		work = s.loginSlots
 	}
-	select {
-	case work <- struct{}{}:
-		defer func() { <-work }()
-	default:
-		fail(w, 503, "not_ready", 1)
-		return
+	metered := path == "/v2/me" || strings.HasPrefix(path, "/v1/releases/")
+	authRequest := path == "/v1/sessions" || path == "/v2/sessions/discord" || path == "/v2/device/challenges" || path == "/v2/sessions/refresh"
+	if !metered {
+		if authRequest {
+			if !s.authLane.Acquire(ctx, LaneRequest{ID: id + "-auth", Source: clientSource(r)}) {
+				fail(w, 503, "not_ready", 1)
+				return
+			}
+			defer s.authLane.ReleaseAndDispatch(id + "-auth")
+		} else {
+			select {
+			case work <- struct{}{}:
+				defer func() { <-work }()
+			default:
+				fail(w, 503, "not_ready", 1)
+				return
+			}
+		}
+		if res, ok := lane.reserve("", "", clientSource(r), true); !ok || !res.Start() {
+			fail(w, 429, "rate_limited", 1)
+			return
+		}
 	}
-	if res, ok := lane.reserve("", "", clientSource(r), !delivery); !ok || !res.Start() {
-		fail(w, 429, "rate_limited", 1)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, id), s.Config.RequestTimeout)
-	defer cancel()
-	r = r.WithContext(ctx)
 	controller := http.NewResponseController(w)
 	deadline, _ := ctx.Deadline()
 	_ = controller.SetReadDeadline(deadline)
@@ -204,6 +228,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		s.loginV1(w, r, fixture)
 	case path == "/v1/me":
 		s.me(w, r)
+	case path == "/v2/me":
+		s.meV2(w, r)
 	case path == "/v2/device/challenges":
 		s.challenge(w, r)
 	case path == "/v2/sessions/discord":
@@ -229,7 +255,7 @@ func routeMethod(path string, fixture bool) string {
 		return http.MethodPost
 	case path == "/v1/sessions/current":
 		return http.MethodDelete
-	case path == "/v1/me", strings.HasPrefix(path, "/v1/releases/metadata/"), strings.HasPrefix(path, "/v1/releases/targets/"):
+	case path == "/v1/me", path == "/v2/me", strings.HasPrefix(path, "/v1/releases/metadata/"), strings.HasPrefix(path, "/v1/releases/targets/"):
 		return http.MethodGet
 	case !fixture:
 		return ""
@@ -253,6 +279,10 @@ func routeMethod(path string, fixture bool) string {
 	}
 	return ""
 }
+
+func isDeliveryPath(path string) bool {
+	return path == "/v2/me" || strings.HasPrefix(path, "/v1/releases/metadata/") || strings.HasPrefix(path, "/v1/releases/targets/")
+}
 func (s *Server) challenge(w http.ResponseWriter, r *http.Request) {
 	if !emptyBody(r) {
 		fail(w, 400, "invalid_request", 0)
@@ -272,6 +302,12 @@ type V1LoginFixture interface {
 
 type V1Me struct {
 	Account      string    `json:"account"`
+	Entitlements []Channel `json:"entitlements"`
+	ExpiresAt    time.Time `json:"expiresAt"`
+}
+type V2Me struct {
+	Account      string    `json:"account"`
+	Device       string    `json:"device"`
 	Entitlements []Channel `json:"entitlements"`
 	ExpiresAt    time.Time `json:"expiresAt"`
 }
@@ -323,6 +359,15 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, V1Me{Account: auth.account.DiscordID, Entitlements: auth.channels, ExpiresAt: auth.session.ExpiresAt.UTC()})
+}
+func (s *Server) meV2(w http.ResponseWriter, r *http.Request) {
+	auth, _, release, e := s.admitDelivery(r)
+	if e != nil {
+		fromErr(w, e)
+		return
+	}
+	defer release()
+	writeJSON(w, 200, V2Me{Account: auth.account.DiscordID, Device: auth.device.ID, Entitlements: auth.channels, ExpiresAt: auth.session.ExpiresAt.UTC()})
 }
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
@@ -395,11 +440,12 @@ func (s *Server) startupCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"account": a.DiscordID, "device": d.ID, "channel": channel, "authorized": true})
 }
 func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
-	auth, token, e := s.admitDelivery(r)
+	auth, token, release, e := s.admitDelivery(r)
 	if e != nil {
 		fromErr(w, e)
 		return
 	}
+	defer release()
 	key := strings.TrimPrefix(r.URL.Path, "/v1/releases/metadata/")
 	if !metadataName.MatchString(key) {
 		fail(w, 404, "not_found", 0)
@@ -418,11 +464,12 @@ func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
 	s.deliver(w, r, snapshot, b, maxMetadata, "application/json", auth, token, nil)
 }
 func (s *Server) target(w http.ResponseWriter, r *http.Request) {
-	auth, token, e := s.admitDelivery(r)
+	auth, token, release, e := s.admitDelivery(r)
 	if e != nil {
 		fromErr(w, e)
 		return
 	}
+	defer release()
 	key := strings.TrimPrefix(r.URL.Path, "/v1/releases/targets/")
 	if !targetName.MatchString(key) {
 		fail(w, 404, "not_found", 0)
@@ -449,20 +496,42 @@ func (s *Server) target(w http.ResponseWriter, r *http.Request) {
 	s.deliver(w, r, snapshot, b, maxTarget, "application/octet-stream", auth, token, &c)
 }
 
-func (s *Server) admitDelivery(r *http.Request) (authorization, string, error) {
+func (s *Server) admitDelivery(r *http.Request) (authorization, string, func(), error) {
 	token, e := bearer(r)
 	if e != nil {
-		return authorization{}, "", e
+		return authorization{}, "", func() {}, e
+	}
+	source := clientSource(r)
+	id := RequestIDFromContext(r.Context())
+	if !s.lookupLane.Acquire(r.Context(), LaneRequest{ID: id + "-lookup", Source: source}) {
+		return authorization{}, "", func() {}, ErrUnavailable
 	}
 	auth, e := s.Identity.localSession(r.Context(), token)
+	s.lookupLane.ReleaseAndDispatch(id + "-lookup")
 	if e != nil {
-		return authorization{}, "", e
+		if miss, ok := s.Config.BearerMissIngress.reserve("", "", source, true); !ok || !miss.Start() {
+			return authorization{}, "", func() {}, ErrCapacity
+		}
+		return authorization{}, "", func() {}, e
 	}
-	if res, ok := s.Config.DeliveryIngress.reserve("", auth.account.ID, "", true); !ok || !res.Start() {
-		return authorization{}, "", ErrCapacity
+	quota, ok := s.Config.DeliveryIngress.ReserveDelivery(auth.account.ID, auth.device.ID, source)
+	if !ok {
+		return authorization{}, "", func() {}, ErrCapacity
+	}
+	if !s.deliveryLane.Acquire(r.Context(), LaneRequest{ID: id + "-delivery", Source: source, Account: auth.account.ID}) {
+		quota.RefundUnstarted()
+		return authorization{}, "", func() {}, ErrUnavailable
+	}
+	if !quota.Start() {
+		s.deliveryLane.ReleaseAndDispatch(id + "-delivery")
+		return authorization{}, "", func() {}, ErrUnavailable
 	}
 	auth, e = s.Identity.authorizeKnown(r.Context(), token, auth, nil, false)
-	return auth, token, e
+	if e != nil {
+		s.deliveryLane.ReleaseAndDispatch(id + "-delivery")
+		return authorization{}, "", func() {}, e
+	}
+	return auth, token, func() { s.deliveryLane.ReleaseAndDispatch(id + "-delivery") }, nil
 }
 
 func (s *Server) deliverySnapshot(ctx context.Context) (InventorySnapshot, error) {

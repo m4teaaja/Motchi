@@ -176,7 +176,8 @@ func TestColdTUFRefreshSurvivesConcurrentSourceAndAccountPressure(t *testing.T) 
 	for i := 0; i < 96; i++ {
 		expectStatus(t, request(t.Context(), h, "GET", target, "", "", "198.51.100.4"), 401)
 	}
-	expectStatus(t, request(t.Context(), h, "GET", target, "", cold.AccessToken, "198.51.100.4"), 429)
+	// Bearer-miss exhaustion does not debit the successful delivery buckets.
+	expectStatus(t, request(t.Context(), h, "GET", target, "", cold.AccessToken, "198.51.100.4"), 200)
 	for _, name := range []string{"2.root.json", "timestamp.json", "2.snapshot.json", "2.targets.json", "2.beta.json"} {
 		w := request(t.Context(), h, "GET", "/v1/releases/metadata/"+name, "", cold.AccessToken, "198.51.100.1")
 		expectStatus(t, w, 200)
@@ -578,7 +579,9 @@ func TestOneCPUConcurrentLoginQuotaOverloadAndRecovery(t *testing.T) {
 		bodyDone <- w.Code
 	}()
 	receive(t, slowBody.entered)
-	overloaded := request(t.Context(), h, "POST", "/v2/device/challenges", "", "", hot)
+	overloadCtx, cancelOverload := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelOverload()
+	overloaded := request(overloadCtx, h, "POST", "/v2/device/challenges", "", "", hot)
 	expectStatus(t, overloaded, 503)
 	if overloaded.Header().Get("Retry-After") == "" {
 		t.Fatal("capacity overload lacked Retry-After")
@@ -641,7 +644,7 @@ func TestSlowProviderOpenReadAndConsumerReleaseDeliverySlot(t *testing.T) {
 			inv := &inventory{channel: svc.Beta}
 			inv.makeBlob("verified artifact")
 			dir := t.TempDir()
-			app := &svc.Server{Identity: f.identity, Inventory: inv, Config: svc.ServerConfig{DeliveryInFlight: 1, SpoolDirectory: dir}}
+			app := &svc.Server{Identity: f.identity, Inventory: inv, Config: svc.ServerConfig{DeliveryInFlight: 1, RequestTimeout: 200 * time.Millisecond, SpoolDirectory: dir}}
 			h := app.Handler()
 			target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 			started := make(chan struct{})
@@ -676,7 +679,9 @@ func TestSlowProviderOpenReadAndConsumerReleaseDeliverySlot(t *testing.T) {
 				h.ServeHTTP(response, r)
 			}()
 			receive(t, started)
-			expectStatus(t, request(t.Context(), h, "GET", target, "", live.AccessToken, "198.51.100.33"), 503)
+			overloadCtx, stopOverload := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			expectStatus(t, request(overloadCtx, h, "GET", target, "", live.AccessToken, "198.51.100.33"), 503)
+			stopOverload()
 			cancel()
 			receive(t, done)
 			if stage == "consumer" {
@@ -779,7 +784,7 @@ func TestBlobSizeAndProgressFailuresReturnNoProtectedBytes(t *testing.T) {
 
 func TestAppParserBoundaryAndRecoveryMatrix(t *testing.T) {
 	f := setup(t)
-	app := &svc.Server{Identity: f.identity}
+	app := &svc.Server{Identity: f.identity, Config: svc.ServerConfig{LoginIngress: svc.NewAdmission(svc.AdmissionConfig{PerSource: 100, Shared: 1000}, nil)}}
 	h := app.FixtureHandler()
 	c := httpChallenge(t, h, "198.51.100.40")
 	valid := httpLoginBody(t, c, f.private, "valid-code", false)
