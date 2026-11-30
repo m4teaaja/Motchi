@@ -19,6 +19,7 @@ constexpr int kRetry = 105;
 constexpr int kContinue = 106;
 constexpr int kExit = 107;
 constexpr int kHeading = 108;
+constexpr int kRemember = 109;
 constexpr DWORD kWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 constexpr DWORD kWindowExStyle = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
 constexpr int kClientWidth = 400;
@@ -46,8 +47,9 @@ void setStatus(HWND window, const wchar_t* value) {
 const wchar_t* errorMessage(uint16_t code) noexcept {
     switch (code) {
         case MOTCHI_STARTUP_ERR_AUTHENTICATION_FAILED:
-        case MOTCHI_STARTUP_ERR_SESSION_EXPIRED:
             return L"Discord sign-in or device authorization failed.";
+        case MOTCHI_STARTUP_ERR_SESSION_EXPIRED:
+            return L"Discord authorization expired. Startup will clean up before fresh sign-in.";
         case MOTCHI_STARTUP_ERR_NOT_ENTITLED:
         case MOTCHI_STARTUP_ERR_ENTITLEMENT_WITHDRAWN:
             return L"Your current Discord role or device does not authorize a Motchi build.";
@@ -56,6 +58,10 @@ const wchar_t* errorMessage(uint16_t code) noexcept {
         case MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE:
         case MOTCHI_STARTUP_ERR_RATE_LIMITED:
             return L"Motchi could not connect. Check your connection and retry.";
+        case MOTCHI_STARTUP_ERR_VERSION_UNSUPPORTED:
+            return L"This startup helper version is not supported. Restart and try again.";
+        case MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION:
+            return L"The startup helper returned an invalid response. The attempt was stopped.";
         case MOTCHI_STARTUP_ERR_TLS_IDENTITY:
         case MOTCHI_STARTUP_ERR_METADATA_INVALID:
         case MOTCHI_STARTUP_ERR_METADATA_EXPIRED:
@@ -85,23 +91,31 @@ void update(HWND window) {
     StartupController& controller = *state->controller;
     const View view = controller.view();
     const bool selecting = view == View::SelectBuild;
+    const bool dormant = view == View::Dormant;
     const bool error = view == View::Error;
     ShowWindow(GetDlgItem(window, kChannelLabel), selecting ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kChannel), selecting ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kProgress), view == View::Progress ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, kPrimary), selecting ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, kPrimary), (selecting || dormant) ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, kRemember), dormant &&
+        controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kRetry), error ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kContinue), error ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kExit), error ? SW_SHOW : SW_HIDE);
-    EnableWindow(GetDlgItem(window, kPrimary), selecting);
+    EnableWindow(GetDlgItem(window, kPrimary), selecting || dormant);
+    EnableWindow(GetDlgItem(window, kRetry), error && controller.currentError().retryable);
 
     if (view == View::Dormant) {
-        setStatus(window, L"Starting Discord authorization…");
+        setStatus(window, L"Choose whether this device may be remembered, then continue to secure authorization.");
     } else if (view == View::Authenticating) {
-        setStatus(window, L"Checking secure Discord device authorization. If needed, your system browser will open.");
+        setStatus(window, controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered ?
+            L"Checking secure remembered authorization for this device." :
+            L"Preparing secure Discord authorization. The helper handles any browser step.");
+    } else if (view == View::DiscordLogin) {
+        setStatus(window, L"Complete Discord authorization in the browser opened by the helper.");
     } else if (selecting) {
-        setStatus(window, controller.usedDeviceSession() ?
-            L"Discord device session verified. Choose an authorized build." :
+        setStatus(window, controller.authenticationResultMode() == AuthenticationResultMode::ExistingDeviceSession ?
+            L"Remembered device authorization verified. Choose an authorized build." :
             L"Discord authorization complete. Choose an authorized build.");
         HWND combo = GetDlgItem(window, kChannel);
         std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels{};
@@ -135,6 +149,10 @@ void update(HWND window) {
         }
     } else if (view == View::Starting) {
         setStatus(window, L"Starting the verified Motchi runtime…");
+    } else if (view == View::OfferPending) {
+        setStatus(window, L"Verified build offer received. Waiting for startup custody checks.");
+    } else if (view == View::ConsumePending) {
+        setStatus(window, L"Confirming the verified build handoff with the startup host.");
     } else if (error) {
         const uint64_t remaining = controller.remainingMs();
         const auto seconds = static_cast<unsigned long long>((remaining + 999) / 1000);
@@ -149,8 +167,11 @@ void update(HWND window) {
         setStatus(window, L"Startup has ended.");
     }
     SendMessageW(GetDlgItem(window, kRetry), BM_SETSTYLE, error ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
-    SendMessageW(GetDlgItem(window, kPrimary), BM_SETSTYLE, selecting ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
-    if (error && state->lastView != View::Error) SetFocus(GetDlgItem(window, kRetry));
+    SendMessageW(GetDlgItem(window, kPrimary), BM_SETSTYLE, (selecting || dormant) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
+    SetWindowTextW(GetDlgItem(window, kPrimary), selecting ? L"Start fresh build" : L"Continue securely");
+    if (error && state->lastView != View::Error)
+        SetFocus(GetDlgItem(window, kRetry) && IsWindowEnabled(GetDlgItem(window, kRetry)) ?
+            GetDlgItem(window, kRetry) : GetDlgItem(window, kContinue));
     if (selecting && state->lastView != View::SelectBuild) SetFocus(GetDlgItem(window, kChannel));
     state->lastView = view;
 }
@@ -167,6 +188,7 @@ void layoutControls(HWND window, UINT dpi, WindowState& state) noexcept {
     constexpr Placement placements[] = {
         {kHeading, 28, 18, 344, 24}, {kChannelLabel, 28, 120, 344, 20}, {kChannel, 28, 144, 344, 180},
         {kStatus, 28, 40, 344, 68}, {kProgress, 28, 102, 344, 14},
+        {kRemember, 28, 144, 220, 24},
         {kPrimary, 188, 356, 184, 36}, {kRetry, 28, 356, 104, 36},
         {kContinue, 140, 356, 152, 36}, {kExit, 300, 356, 72, 36},
     };
@@ -212,6 +234,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         createControl(window, L"STATIC", L"Authorized build channel", SS_LEFT, kChannelLabel, 28, 120, 344, 20);
         createControl(window, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                       kChannel, 28, 144, 344, 180);
+        createControl(window, L"BUTTON", L"Remember Me on this device", WS_TABSTOP | BS_AUTOCHECKBOX,
+                      kRemember, 28, 144, 220, 24);
         createControl(window, L"BUTTON", L"Start fresh build", WS_TABSTOP | BS_DEFPUSHBUTTON,
                       kPrimary, 188, 356, 184, 36);
         createControl(window, L"BUTTON", L"Retry", WS_TABSTOP | BS_PUSHBUTTON, kRetry, 28, 356, 104, 36);
@@ -229,6 +253,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (message == DM_GETDEFID) {
+        if (controller.view() == View::Dormant) return MAKELRESULT(kPrimary, DC_HASDEFID);
         if (controller.view() == View::SelectBuild) return MAKELRESULT(kPrimary, DC_HASDEFID);
         if (controller.view() == View::Error) return MAKELRESULT(kRetry, DC_HASDEFID);
         return 0;
@@ -245,6 +270,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             (void)controller.retry();
         }
         else if (id == kContinue) (void)controller.continueWithoutMotchi();
+        else if (id == kPrimary && controller.view() == View::Dormant) {
+            const bool remember = SendMessageW(GetDlgItem(window, kRemember), BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, remember))
+                (void)controller.begin();
+        }
         else if (id == kPrimary && controller.view() == View::SelectBuild) {
             const LRESULT selected = SendMessageW(GetDlgItem(window, kChannel), CB_GETCURSEL, 0, 0);
             const LRESULT channel = selected >= 0 ? SendMessageW(GetDlgItem(window, kChannel), CB_GETITEMDATA,
@@ -320,7 +350,10 @@ HWND createStartupWindow(HINSTANCE instance, StartupController* controller, HWND
     }
     auto* attached = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     attached->events = std::move(events);
-    if (controller->view() == View::Dormant) (void)controller->begin();
+    if (controller->view() == View::Dormant) {
+        (void)controller->armHostDeadline();
+        if (controller->hasAuthenticationRequest()) (void)controller->begin();
+    }
     update(window);
     if (show) {
         ShowWindow(window, SW_SHOWNORMAL);

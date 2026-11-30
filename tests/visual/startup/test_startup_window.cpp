@@ -2,6 +2,7 @@
 #include <cwchar>
 #include <iterator>
 #include <string>
+#include <utility>
 
 #include "motchi/startup/window.h"
 #include <commctrl.h>
@@ -16,11 +17,19 @@ uint64_t fakeClock() noexcept { return now; }
 struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     uint8_t selected = 0;
     unsigned launches = 0;
+    bool remember = false;
+    AuthenticationRequestMode authMode = AuthenticationRequestMode::Interactive;
     bool enqueueVerifiedLaunch(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override {
         ++launches;
         return true;
     }
     bool beginAuthentication(uint32_t) noexcept override { return true; }
+    bool authenticateDevice(uint32_t, AuthenticationRequestMode mode, bool rememberMe) noexcept override {
+        authMode = mode;
+        remember = rememberMe;
+        return true;
+    }
+    bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
     bool selectBuild(uint32_t, uint8_t channel) noexcept override { selected = channel; return true; }
 };
 
@@ -95,13 +104,38 @@ void click(HWND window, const wchar_t* name) {
                  reinterpret_cast<LPARAM>(control));
 }
 
-HWND makeErrorWindow(StartupController& controller) {
+void startInteractive(HWND window, bool remember = false) {
+    const HWND checkbox = button(window, L"Remember Me on this device");
+    if (checkbox && remember) SendMessageW(checkbox, BM_SETCHECK, BST_CHECKED, 0);
+    click(window, L"Continue securely");
+}
+
+VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonce = 1) {
+    VerifiedHandoff handoff{1, channel, 200};
+    handoff.digest.fill(0x23);
+    handoff.nonce.fill(0x45);
+    handoff.nonce[0] = nonce;
+    handoff.receivedMs = published;
+    handoff.validForMs = 60'000;
+    handoff.signedExpiryUnixMs = 1'796'070'000'000ULL;
+    handoff.publishedMs = published;
+    handoff.signedDeadlineMs = published + handoff.validForMs;
+    return handoff;
+}
+
+HWND makeErrorWindow(StartupController& controller, int code = MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE,
+                     bool retryable = true) {
     HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, nullptr, false);
     if (!window) return nullptr;
+    startInteractive(window);
     if (controller.failed(controller.generation(),
-        {MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE, true, Stage::None}) != EventResult::Applied) {
+        {static_cast<uint16_t>(code), retryable, Stage::None}) != EventResult::Applied) {
         DestroyWindow(window);
         return nullptr;
+    }
+    if (controller.awaitingCleanup()) {
+        (void)controller.cancelled(controller.generation());
+        (void)controller.poll();
     }
     refreshStartupWindow(window);
     pumpMessages(window);
@@ -113,16 +147,17 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     FakeProvider provider;
     now = 0;
     StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Remembered, false));
     auto events = std::make_shared<StartupEventQueue>();
     HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, events, false);
     CHECK(window != nullptr);
     ProviderEvent authenticated;
-    authenticated.kind = EventKind::Authenticated;
+    authenticated.kind = EventKind::DeviceAuthenticated;
     authenticated.generation = controller.generation();
     authenticated.channels[0] = MOTCHI_STARTUP_CHANNEL_STABLE;
     authenticated.channels[1] = MOTCHI_STARTUP_CHANNEL_DEV;
     authenticated.channelCount = 2;
-    authenticated.deviceSession = true;
+    authenticated.authenticationMode = AuthenticationResultMode::ExistingDeviceSession;
     CHECK(events->post(authenticated));
     pumpMessages(window);
     CHECK(controller.view() == View::SelectBuild);
@@ -136,10 +171,31 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     SendMessageW(window, WM_CLOSE, 0, 0);
     arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
-    CHECK(controller.cancellation()->acknowledge(controller.generation()));
+    CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
     refreshStartupWindow(window);
     pumpMessages(window);
     CHECK(!IsWindow(window));
+}
+
+TEST_CASE("startup UI: Remember Me defaults off and an explicit choice is sent as typed auth data") {
+    FakeProvider provider;
+    now = 0;
+    StartupController controller(provider, fakeClock, &provider);
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    CHECK(controller.view() == View::Dormant);
+    CHECK(!controller.rememberRequested());
+    startInteractive(window, true);
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive);
+    CHECK(controller.rememberRequested());
+    CHECK(provider.authMode == AuthenticationRequestMode::Interactive);
+    CHECK(provider.remember);
+    SendMessageW(window, WM_CLOSE, 0, 0);
+    arbitrateHostAndRefresh(window, controller);
+    CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+    refreshStartupWindow(window);
+    pumpMessages(window);
 }
 
 TEST_CASE("startup UI: error state exposes exactly the three named actions, no credential controls, and countdown") {
@@ -185,15 +241,52 @@ TEST_CASE("startup UI: Escape maps to abort rather than leaving the host wait op
     CHECK(!IsWindow(window));
 }
 
+TEST_CASE("startup UI: every V2 error class exposes only the three actions and sanitized text") {
+    constexpr std::array<std::pair<int, bool>, 28> errors{{
+        {101, false}, {102, false}, {201, false}, {301, true}, {302, true}, {401, false}, {402, false},
+        {501, true}, {502, false}, {503, true}, {504, false}, {505, false}, {506, true}, {601, true},
+        {602, true}, {603, false}, {701, false}, {702, false}, {703, false}, {704, false}, {801, true},
+        {802, true}, {803, true}, {901, true}, {902, false}, {903, true}, {904, true}, {1001, false},
+    }};
+    for (const auto [code, retryable] : errors) {
+        FakeProvider provider;
+        now = 1;
+        StartupController controller(provider, fakeClock, &provider);
+        HWND window = makeErrorWindow(controller, code, retryable);
+        CHECK(window != nullptr);
+        if (!window) continue;
+        Controls controls;
+        EnumChildWindows(window, inspect, reinterpret_cast<LPARAM>(&controls));
+        CHECK(controls.visibleButtons == 3);
+        CHECK(controls.retry && controls.continueWithout && controls.exit);
+        CHECK(controls.visibleEdits == 0);
+        CHECK((IsWindowEnabled(button(window, L"Retry")) != FALSE) == retryable);
+        for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            wchar_t caption[256]{};
+            GetWindowTextW(child, caption, static_cast<int>(std::size(caption)));
+            const std::wstring text(caption);
+            CHECK(text.find(L"token") == std::wstring::npos);
+            CHECK(text.find(L"oauth") == std::wstring::npos);
+            CHECK(text.find(L"nonce") == std::wstring::npos);
+            CHECK(text.find(L"proof") == std::wstring::npos);
+            CHECK(text.find(L"code=") == std::wstring::npos);
+        }
+        SendMessageW(window, WM_CLOSE, 0, 0);
+        arbitrateHostAndRefresh(window, controller);
+    }
+}
+
 TEST_CASE("startup UI: opening the combo preserves selection across refresh and Enter submits it") {
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, true);
     CHECK(window != nullptr);
+    startInteractive(window);
     if (!window) return;
     constexpr std::array<uint8_t, 2> channels{MOTCHI_STARTUP_CHANNEL_STABLE, MOTCHI_STARTUP_CHANNEL_DEV};
-    CHECK(controller.authenticated(controller.generation(), channels, true) == EventResult::Applied);
+    CHECK(controller.deviceAuthenticated(controller.generation(), channels,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
     refreshStartupWindow(window);
     pumpMessages(window);
     ChildLookup combo{L"ComboBox"};
@@ -233,7 +326,7 @@ TEST_CASE("startup UI: a Continue click at the deadline aborts before a timer is
 
 TEST_CASE("startup UI: destruction cancels and detaches while the adapter still owns cleanup") {
     for (const bool destroyOwner : {false, true}) {
-        now = 0;
+        now = 1;
         FakeProvider provider;
         auto events = std::make_shared<StartupEventQueue>();
         std::shared_ptr<Cancellation> cancel;
@@ -245,6 +338,7 @@ TEST_CASE("startup UI: destruction cancels and detaches while the adapter still 
             cancel = controller.cancellation();
             HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, owner, events, false);
             CHECK(window != nullptr);
+            startInteractive(window);
             event.generation = controller.generation();
             CHECK(events->post(event));
             CHECK(DestroyWindow(destroyOwner ? owner : window));
@@ -254,7 +348,7 @@ TEST_CASE("startup UI: destruction cancels and detaches while the adapter still 
             CHECK(cancel->requestedGeneration() == event.generation);
             CHECK(!events->post(event));
         }
-        CHECK(cancel->acknowledge(event.generation));
+        CHECK(!cancel->acknowledge(event.generation));
     }
 }
 
@@ -265,12 +359,13 @@ TEST_CASE("startup UI: close waits for matching cleanup or the bounded deadline"
         StartupController controller(provider, fakeClock);
         HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
         CHECK(window != nullptr);
+        startInteractive(window);
         SendMessageW(window, WM_CLOSE, 0, 0);
         CHECK(IsWindow(window));
         CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
         if (acknowledge) {
-            CHECK(!controller.cancellation()->acknowledge(controller.generation() + 1));
-            CHECK(controller.cancellation()->acknowledge(controller.generation()));
+            CHECK(controller.cancelled(controller.generation() + 1) == EventResult::Invalid);
+            CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
         } else {
             now = kCleanupDeadlineMs - 1;
             refreshStartupWindow(window);
@@ -286,32 +381,40 @@ TEST_CASE("startup UI: close waits for matching cleanup or the bounded deadline"
 
 TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on timely success") {
     for (const bool expired : {false, true}) {
-        now = 0;
+        now = 1;
         FakeProvider provider;
         StartupController controller(provider, fakeClock, &provider);
         auto events = std::make_shared<StartupEventQueue>();
         HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, events, false);
         CHECK(window != nullptr);
+        startInteractive(window);
         constexpr std::array<uint8_t, 1> channels{MOTCHI_STARTUP_CHANNEL_STABLE};
-        CHECK(controller.authenticated(controller.generation(), channels, true) == EventResult::Applied);
+        CHECK(controller.deviceAuthenticated(controller.generation(), channels,
+            AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
         CHECK(controller.selectBuild(channels[0]));
         const auto generation = controller.generation();
         events->setGenerationFloor(generation);
         CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
         CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
         CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-        VerifiedHandoff handoff{1, channels[0], 1, {1}, {1}, now, 60'000};
+        now = 60'001;
+        VerifiedHandoff handoff = validV2Handoff(channels[0], now, 41);
         CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+        ProviderEvent consumed;
+        consumed.kind = EventKind::ReadyConsumed;
+        consumed.generation = generation;
+        consumed.nonce = handoff.nonce;
+        CHECK(events->post(consumed));
         CHECK(events->postRuntimeResult(generation, handoff.nonce, true));
-        now = kOverallStartupDeadlineMs - (expired ? 0u : 1u);
+        now = 1 + kOverallStartupDeadlineMs - (expired ? 0u : 1u);
         pumpMessages(window);
         arbitrateHostAndRefresh(window, controller);
         CHECK(controller.outcome() == (expired ? HostOutcome::AbortMinecraftStartup : HostOutcome::MotchiReady));
-        CHECK(provider.launches == 1);
+        CHECK(provider.launches == (expired ? 0u : 1u));
         CHECK(controller.cancellation()->requestedGeneration() == (expired ? generation : 0));
         if (expired) {
             CHECK(IsWindow(window));
-            CHECK(controller.cancellation()->acknowledge(generation));
+            CHECK(controller.cancelled(generation) == EventResult::Late);
             refreshStartupWindow(window);
             pumpMessages(window);
         }
@@ -325,6 +428,7 @@ TEST_CASE("startup UI: initial DPI client area fits actions and huge downloads r
     StartupController controller(provider, fakeClock);
     HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
     CHECK(window != nullptr);
+    startInteractive(window);
     RECT client{};
     CHECK(GetClientRect(window, &client));
     const int dpi = static_cast<int>(GetDpiForWindow(window));
@@ -336,7 +440,8 @@ TEST_CASE("startup UI: initial DPI client area fits actions and huge downloads r
     CHECK(action.right <= client.right);
     CHECK(action.bottom <= client.bottom);
     constexpr std::array<uint8_t, 1> channels{MOTCHI_STARTUP_CHANNEL_STABLE};
-    CHECK(controller.authenticated(controller.generation(), channels, true) == EventResult::Applied);
+    CHECK(controller.deviceAuthenticated(controller.generation(), channels,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
     CHECK(controller.selectBuild(channels[0]));
     const auto generation = controller.generation();
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);

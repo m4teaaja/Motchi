@@ -10,14 +10,20 @@
 
 #include "motchi/platform/win32.h"
 #include "motchi/startup_v1.h"
+#include "motchi/startup_v2.h"
 
 namespace motchi::startup {
 
-enum class View : uint8_t { Dormant, Authenticating, SelectBuild, Progress, Starting, Error, Cancelling, Terminal };
+enum class View : uint8_t { Dormant, Authenticating, DiscordLogin, SelectBuild, Progress, OfferPending,
+                            ConsumePending, Starting, Error, Cancelling, Terminal };
 enum class Stage : uint8_t { None, VerifyMetadata, Download, VerifyArtifact };
 enum class EventResult : uint8_t { Applied, Late, Invalid };
 enum class HostOutcome : uint8_t { Pending, MotchiReady, ContinueWithoutMotchi, AbortMinecraftStartup };
 enum class Operation : uint8_t { Authentication, Provisioning };
+enum class AuthenticationRequestMode : uint8_t { Interactive = MOTCHI_STARTUP_V2_REQUEST_INTERACTIVE,
+                                                  Remembered = MOTCHI_STARTUP_V2_REQUEST_REMEMBERED };
+enum class AuthenticationResultMode : uint8_t { ExistingDeviceSession = MOTCHI_STARTUP_V2_RESULT_EXISTING_DEVICE_SESSION,
+                                                  BrowserFlowCompleted = MOTCHI_STARTUP_V2_RESULT_BROWSER_FLOW_COMPLETED };
 inline constexpr uint64_t kOverallStartupDeadlineMs = 120'000;
 inline constexpr uint64_t kCleanupDeadlineMs = 2'000;
 using MonotonicClock = uint64_t (*)() noexcept;
@@ -42,13 +48,16 @@ public:
     // A request retires the attempt and its provider connection. The adapter sends CANCEL for
     // outstanding work and completes connection cleanup before acknowledging.
     [[nodiscard]] uint32_t requestedGeneration() const noexcept { return requested_.load(); }
-    // Report only after provider cleanup and, when applicable, retirement of an owned launch.
+    // Legacy V1/local fixture acknowledgement only. V2 rejects this shortcut; its controller
+    // accepts a matching CANCELLED event through StartupEventQueue::drain.
     [[nodiscard]] bool acknowledge(uint32_t generation) noexcept;
 
 private:
     friend class StartupController;
+    [[nodiscard]] bool acceptCancelledFrame(uint32_t generation) noexcept;
     std::atomic<uint32_t> requested_{0};
     std::atomic<uint32_t> acknowledged_{0};
+    std::atomic<bool> pipeV2StrictAck_{false};
 };
 
 using HandoffNonce = std::array<uint8_t, 16>;
@@ -61,6 +70,9 @@ struct VerifiedHandoff final {
     // Adapter stamps receipt using the same monotonic clock, before enqueueing.
     uint64_t receivedMs = 0;
     uint32_t validForMs = 0;
+    uint64_t signedExpiryUnixMs = 0;
+    uint64_t signedDeadlineMs = 0;
+    uint64_t publishedMs = 0;
 };
 
 class VerifiedLaunchAdapter {
@@ -71,6 +83,14 @@ public:
     // produce readiness. The adapter owns launch and retirement, including its worker lifetimes.
     [[nodiscard]] virtual bool enqueueVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff,
                                                      uint64_t expiresMs) noexcept = 0;
+    // Enqueue CONSUME_READY and wait for READY_CONSUMED on an adapter-owned worker. The host
+    // arbitrates its absolute deadline before accepting the ACK; this call must return promptly.
+    [[nodiscard]] virtual bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept {
+        return false;
+    }
+    // Enqueue the single provider LAUNCH_OUTCOME after the corresponding local Runtime V1
+    // readiness/failure result has been correlated. Never waits for pipe I/O.
+    [[nodiscard]] virtual bool enqueueLaunchOutcome(uint32_t, uint8_t) noexcept { return false; }
 };
 
 // Provider owns OAuth/device-session handling, including opening the system browser with its
@@ -81,11 +101,18 @@ public:
     // Check the device-bound server session and current Discord roles. If no valid session exists,
     // begin Discord browser authentication. Return promptly; report the result through the queue.
     [[nodiscard]] virtual bool beginAuthentication(uint32_t generation) noexcept = 0;
+    [[nodiscard]] virtual bool authenticateDevice(uint32_t generation, AuthenticationRequestMode,
+                                                  bool remember) noexcept {
+        (void)generation;
+        (void)remember;
+        return false;
+    }
     // Recheck current server authorization and freshly download/verify the selected build every run.
     [[nodiscard]] virtual bool selectBuild(uint32_t generation, uint8_t channel) noexcept = 0;
 };
 
-enum class EventKind : uint8_t { Authenticated, Progress, ArtifactVerified, Failed, RuntimeResult };
+enum class EventKind : uint8_t { Authenticated, Progress, ArtifactVerified, Failed, RuntimeResult,
+                                 DeviceAuthenticated, Cancelled, ReadyConsumed };
 class StartupController;
 struct ProviderEvent final {
     EventKind kind = EventKind::Failed;
@@ -93,6 +120,7 @@ struct ProviderEvent final {
     std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels{};
     uint8_t channelCount = 0;
     bool deviceSession = false;
+    AuthenticationResultMode authenticationMode = AuthenticationResultMode::BrowserFlowCompleted;
     Progress progress{};
     Error error{};
     VerifiedHandoff handoff{};
@@ -143,6 +171,7 @@ public:
     uint64_t armHostDeadline() noexcept;
     [[nodiscard]] HostOutcome hostOutcome() noexcept;
     [[nodiscard]] bool begin() noexcept;
+    [[nodiscard]] bool setAuthenticationRequest(AuthenticationRequestMode mode, bool remember) noexcept;
     [[nodiscard]] bool selectBuild(uint8_t channel) noexcept;
     [[nodiscard]] bool retry() noexcept;
     [[nodiscard]] bool continueWithoutMotchi() noexcept;
@@ -151,8 +180,13 @@ public:
 
     [[nodiscard]] EventResult authenticated(uint32_t generation, std::span<const uint8_t> channels,
                                             bool deviceSession) noexcept;
+    [[nodiscard]] EventResult deviceAuthenticated(uint32_t generation, std::span<const uint8_t> channels,
+                                                  AuthenticationResultMode mode) noexcept;
     [[nodiscard]] EventResult progress(uint32_t generation, Progress value) noexcept;
     [[nodiscard]] EventResult artifactVerified(uint32_t generation, const VerifiedHandoff& handoff) noexcept;
+    [[nodiscard]] EventResult artifactOffered(uint32_t generation, const VerifiedHandoff& handoff) noexcept;
+    [[nodiscard]] EventResult readyConsumed(uint32_t generation, const HandoffNonce& nonce) noexcept;
+    [[nodiscard]] EventResult cancelled(uint32_t generation) noexcept;
     [[nodiscard]] EventResult runtimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept;
     [[nodiscard]] EventResult failed(uint32_t generation, Error error) noexcept;
 
@@ -164,6 +198,10 @@ public:
     [[nodiscard]] Error currentError() const noexcept { return error_; }
     [[nodiscard]] Operation failedOperation() const noexcept { return failedOperation_; }
     [[nodiscard]] bool usedDeviceSession() const noexcept { return deviceSession_; }
+    [[nodiscard]] AuthenticationRequestMode authenticationRequestMode() const noexcept { return authRequestMode_; }
+    [[nodiscard]] bool rememberRequested() const noexcept { return rememberRequested_; }
+    [[nodiscard]] bool hasAuthenticationRequest() const noexcept { return authRequestConfigured_; }
+    [[nodiscard]] AuthenticationResultMode authenticationResultMode() const noexcept { return authResultMode_; }
     [[nodiscard]] HostOutcome outcome() const noexcept { return outcome_; }
     [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_ == HostOutcome::Pending; }
     [[nodiscard]] uint64_t remainingMs() const noexcept;
@@ -176,6 +214,9 @@ private:
     [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
     [[nodiscard]] EventResult classify(uint32_t generation) noexcept;
     [[nodiscard]] bool startAuthentication(bool keepSelection = false) noexcept;
+    [[nodiscard]] EventResult authenticatedInternal(uint32_t generation, std::span<const uint8_t> channels,
+                                                    bool deviceSession) noexcept;
+    [[nodiscard]] bool validHandoff(const VerifiedHandoff& handoff) const noexcept;
     [[nodiscard]] bool startProvisioning(uint8_t channel) noexcept;
     void failLocally() noexcept;
     void terminal(HostOutcome outcome) noexcept;
@@ -201,12 +242,22 @@ private:
     Progress progress_{};
     Error error_{};
     bool deviceSession_ = false;
+    AuthenticationRequestMode authRequestMode_ = AuthenticationRequestMode::Interactive;
+    bool rememberRequested_ = false;
+    bool authRequestConfigured_ = false;
+    AuthenticationResultMode authResultMode_ = AuthenticationResultMode::BrowserFlowCompleted;
+    bool v2Flow_ = false;
+    bool consumedAckAccepted_ = false;
+    VerifiedHandoff pendingHandoff_{};
+    uint64_t pendingHandoffExpiryMs_ = 0;
     bool generationTerminal_ = false;
     bool operationActive_ = false;
     bool sessionOpen_ = false;
     bool retrySelectionAfterAuthentication_ = false;
+    uint8_t retryChannel_ = 0;
     uint32_t cleanupGeneration_ = 0;
     uint64_t cleanupStartedMs_ = 0;
+    uint64_t cleanupDeadlineMs_ = 0;
     std::array<HandoffNonce, 64> usedNonces_{};
     size_t usedNonceCount_ = 0;
 };
