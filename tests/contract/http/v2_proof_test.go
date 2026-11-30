@@ -48,6 +48,7 @@ func proofContext(t *testing.T, p proofV2) string {
 }
 
 func TestV2ProofGoldens(t *testing.T) {
+	type browserCommitments struct{ Start, Confirm string }
 	var fixtures struct {
 		Golden []proofV2
 		Tests  []struct {
@@ -58,10 +59,11 @@ func TestV2ProofGoldens(t *testing.T) {
 				Resign   bool
 			}
 		}
-		BrowserCommitments struct{ Start, Confirm string }
+		BrowserCommitments browserCommitments
 		Callbacks          []struct {
-			Name  string
-			Steps []callbackStep
+			Name             string
+			Steps            []callbackStep
+			ClaimCommitments map[string]browserCommitments
 		}
 	}
 	v2Fixtures(t, "proofs", &fixtures)
@@ -171,12 +173,32 @@ func TestV2ProofGoldens(t *testing.T) {
 	}
 	for _, v := range fixtures.Callbacks {
 		t.Run(v.Name, func(t *testing.T) {
-			tx := callbackTransaction{phase: "pending", start: fixtures.BrowserCommitments.Start, confirm: fixtures.BrowserCommitments.Confirm}
+			claims := make(map[string]*callbackTransaction)
+			var browserCookie string
 			for i, step := range v.Steps {
-				tx.retryAfter, tx.shownAccount, tx.boundAccount, tx.issuedAccount = 0, "", "", ""
-				if status := tx.apply(step); status != step.Status || tx.phase != step.Phase ||
+				tx := claims[step.Claim]
+				if tx == nil {
+					commitments, ok := v.ClaimCommitments[step.Claim]
+					if !ok {
+						commitments = fixtures.BrowserCommitments
+					}
+					tx = &callbackTransaction{phase: "pending", start: commitments.Start, confirm: commitments.Confirm}
+					claims[step.Claim] = tx
+				}
+				if step.UseCurrentCookie {
+					step.Browser = browserCookie
+				}
+				tx.retryAfter, tx.shownAccount, tx.shownClaimToken, tx.boundAccount, tx.issuedAccount = 0, "", "", "", ""
+				status := tx.apply(step)
+				if step.Event == "bind" && status == 303 {
+					browserCookie = step.Browser
+				} else if status == 204 {
+					browserCookie = ""
+				}
+				if status != step.Status || tx.phase != step.Phase ||
 					step.ClaimedCode != tx.claimed && step.Event == "poll" && status == 0 ||
-					step.ShownAccount != tx.shownAccount || step.BoundAccount != tx.boundAccount || step.IssuedAccount != tx.issuedAccount ||
+					step.ShownAccount != tx.shownAccount || step.ShownClaimToken != tx.shownClaimToken ||
+					step.BoundAccount != tx.boundAccount || step.IssuedAccount != tx.issuedAccount ||
 					step.ProviderOutcome != "" && step.RetryAfter != tx.retryAfter {
 					t.Fatalf("step %d %s: status %d, phase %s, claimed %q, shown %q, bound %q, issued %q, retry hint %d",
 						i+1, step.Event, status, tx.phase, tx.claimed, tx.shownAccount, tx.boundAccount, tx.issuedAccount, tx.retryAfter)
@@ -186,6 +208,9 @@ func TestV2ProofGoldens(t *testing.T) {
 				}
 				if tx.oauthToken != (tx.phase == "identifying") {
 					t.Fatalf("step %d has unexpected OAuth token custody in phase %s", i+1, tx.phase)
+				}
+				if (tx.claimToken != "") != (tx.phase == "awaiting_approval") {
+					t.Fatalf("step %d has unexpected decision token custody in phase %s", i+1, tx.phase)
 				}
 				if (tx.phase == "spent" || tx.phase == "denied" || tx.phase == "expired") && (tx.browser != "" || tx.account != "") {
 					t.Fatalf("step %d retained browser binding or identity in terminal phase %s", i+1, tx.phase)
@@ -199,14 +224,16 @@ type callbackStep struct {
 	Event, Phase, Code, ClaimedCode, Source, Browser, LocalCode         string
 	OAuthError                                                          string `json:"error"`
 	Account, ShownAccount, BoundAccount, IssuedAccount, ProviderOutcome string
+	Claim, ClaimToken, ShownClaimToken                                  string
 	Status, UTC, Mono, RetryAfter                                       int
-	WrongState, BadProof                                                bool
+	WrongState, BadProof, UseCurrentCookie                              bool
 }
 
 type callbackTransaction struct {
 	phase, browser, unclaimed, claimed                 string
 	start, confirm                                     string
 	account, shownAccount, boundAccount, issuedAccount string
+	claimToken, shownClaimToken                        string
 	retryAfter                                         int
 	oauthToken                                         bool
 }
@@ -219,12 +246,13 @@ func matchesBrowserCommitment(domain, code, commitment string) bool {
 
 func (tx *callbackTransaction) terminate(phase string) {
 	tx.phase, tx.browser, tx.unclaimed, tx.claimed, tx.account = phase, "", "", "", ""
+	tx.claimToken = ""
 	tx.oauthToken = false
 }
 
 func providerFailureStatus(outcome string) (status, retryAfter int) {
 	switch outcome {
-	case "timeout", "rate_limited", "server_error":
+	case "timeout", "dns_failure", "tls_failure", "connection_reset", "truncated_body", "rate_limited", "server_error":
 		return 503, 10
 	case "refused_redirect", "malformed_response", "denied":
 		return 401, 0
@@ -287,11 +315,14 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 		return 200
 	case "view":
 		if tx.phase == "awaiting_approval" && tx.browser == s.Browser {
-			tx.shownAccount = tx.account
+			tx.shownAccount, tx.shownClaimToken = tx.account, tx.claimToken
 		}
 		return 200
 	case "approve", "reject":
 		if tx.phase != "awaiting_approval" || tx.browser != s.Browser {
+			return 401
+		}
+		if subtle.ConstantTimeCompare([]byte(s.ClaimToken), []byte(tx.claimToken)) != 1 {
 			return 401
 		}
 		if tx.account != s.Account {
@@ -302,7 +333,7 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 			tx.terminate("spent")
 			return 204
 		}
-		tx.phase, tx.browser = "approved", ""
+		tx.phase, tx.browser, tx.claimToken = "approved", "", ""
 		return 204
 	case "poll":
 		if s.BadProof || expired {
@@ -339,7 +370,11 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 		if !validDiscordID(s.Account) {
 			return tx.failProvider("malformed_response")
 		}
+		if !canonicalBrowserToken(s.ClaimToken) {
+			return -1
+		}
 		tx.phase, tx.oauthToken, tx.account = "awaiting_approval", false, s.Account
+		tx.claimToken = s.ClaimToken
 		return 202
 	case "finish":
 		if tx.phase != "issuing" {

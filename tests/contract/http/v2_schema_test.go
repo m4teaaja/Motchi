@@ -378,11 +378,16 @@ func TestV2BrowserFormsSchema(t *testing.T) {
 			for i, action := range []string{"approve", "reject"} {
 				decision := obj(t, variants[i+1], action)
 				fields := obj(t, decision["properties"], "decision fields")
-				if decision["additionalProperties"] != false || len(fields) != 1 ||
-					!reflect.DeepEqual(names(decision["required"]), []string{action}) ||
-					refName(fields[action]) != "DiscordId" {
-					t.Fatalf("%s must submit exactly one canonical Discord ID", action)
+				if decision["additionalProperties"] != false || len(fields) != 2 ||
+					!reflect.DeepEqual(names(decision["required"]), []string{"claimToken", action}) ||
+					refName(fields["claimToken"]) != "DiscordClaimToken" || refName(fields[action]) != "DiscordId" {
+					t.Fatalf("%s must submit exactly one claim token and canonical Discord ID", action)
 				}
+			}
+			components := obj(t, api["components"], "components")
+			token := obj(t, obj(t, components["schemas"], "schemas")["DiscordClaimToken"], "claim token")
+			if token["type"] != "string" || token["pattern"] != "^[A-Za-z0-9_-]{43}$" || integer(token, "x-decoded-bytes") != 32 {
+				t.Fatal("claim token must be 32 bytes in canonical unpadded base64url")
 			}
 			schema = obj(t, variants[0], "local code")
 		}
