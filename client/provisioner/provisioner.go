@@ -201,13 +201,20 @@ func (r Ready) Valid() bool {
 func (r Ready) Digest() string { return hex.EncodeToString(r.SHA256[:]) }
 
 type operation struct {
-	generation uint32
-	cancel     context.CancelFunc
-	done       chan struct{}
-	terminal   bool
+	generation   uint32
+	cancel       context.CancelFunc
+	done         chan struct{}
+	terminal     bool
+	cleaner      AuthenticationCommitCleaner
+	authOwnerSet bool
 }
 
 type closeRun struct {
+	done chan struct{}
+	err  error
+}
+
+type refreshClearRun struct {
 	done chan struct{}
 	err  error
 }
@@ -236,6 +243,9 @@ type Coordinator struct {
 	// refreshClearPending records that authentication reported a session-expired
 	// outcome whose owned refresh-store clear failed; settlement retries it.
 	refreshClearPending bool
+	refreshClearOwner   AuthenticationCommitCleaner
+	refreshClearRun     *refreshClearRun
+	quarantined         bool
 }
 
 // New binds the approved standalone shell configuration to S05. The service
@@ -255,6 +265,14 @@ func New(service SessionService, auth DeviceAuthenticator, trust ShellTrust) (*C
 	if transport, ok := service.(*HTTPClient); ok {
 		// Session expiry must use the same enrolled clock as release policy.
 		transport.now = trust.Store.Clock.Now
+	}
+	if v2, ok := auth.(*HTTPV2Authenticator); ok {
+		// Authenticator construction can precede New. Rebind its own expiry
+		// clock at composition, alongside the transport clock.
+		v2.cfg.Now = trust.Store.Clock.Now
+		if v2.cfg.HTTP != nil {
+			v2.cfg.HTTP.now = trust.Store.Clock.Now
+		}
 	}
 	v := releaseVerifier{root: trust.Root, rootBytes: append([]byte(nil), trust.RootBytes...), store: trust.Store}
 	return newCoordinator(service, auth, v, trust.Host, trust.StagingRoot, trust.Store.Clock.Now)
@@ -289,17 +307,19 @@ func (c *Coordinator) Authenticate(ctx context.Context, generation uint32, crede
 	}
 	owned := append(DeviceCredential(nil), credential...)
 	wipe(credential)
-	return c.authenticate(ctx, generation, owned, c.auth.Authenticate, events)
+	return c.authenticate(ctx, generation, owned, c.auth.Authenticate, c.auth, events)
 }
 
 type authFunc func(context.Context, DeviceCredential) (Session, []Channel, error)
 
-func (c *Coordinator) authenticate(parent context.Context, generation uint32, owned DeviceCredential, auth authFunc, events *Events) ([]Channel, error) {
+func (c *Coordinator) authenticate(parent context.Context, generation uint32, owned DeviceCredential, auth authFunc, cleaner AuthenticationCommitCleaner, events *Events) ([]Channel, error) {
 	ctx, op, err := c.begin(parent, generation)
 	if err != nil {
 		wipe(owned)
 		return nil, err
 	}
+	op.cleaner = cleaner
+	op.authOwnerSet = true
 	type result struct {
 		channels []Channel
 		err      error
@@ -323,8 +343,14 @@ func (c *Coordinator) authenticate(parent context.Context, generation uint32, ow
 		} else {
 			out.err = errors.Join(out.err, c.revoke(token))
 			if len(token) != 0 {
-				if cleaner, ok := c.auth.(AuthenticationCommitCleaner); ok {
-					out.err = errors.Join(out.err, cleaner.AuthenticationCommitFailed(ctx))
+				if op.cleaner != nil {
+					if clearErr := op.cleaner.AuthenticationCommitFailed(ctx); clearErr != nil {
+						out.err = markRefreshClearPending(errors.Join(out.err, clearErr))
+						c.mu.Lock()
+						c.refreshClearPending = true
+						c.refreshClearOwner = op.cleaner
+						c.mu.Unlock()
+					}
 				}
 			}
 		}
@@ -361,17 +387,22 @@ func (c *Coordinator) authenticate(parent context.Context, generation uint32, ow
 func (c *Coordinator) commitAuth(ctx context.Context, op *operation, token Session, channels []Channel, err error, events *Events) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if ctx.Err() != nil {
-		return classify(StageAuthenticate, ctx.Err())
-	}
 	if err != nil {
 		f := classify(StageAuthenticate, err)
 		var orig *Failure
 		if errors.As(err, &orig) && orig.refreshClearPending {
 			f.refreshClearPending = true
 			c.refreshClearPending = true
+			owner := op.cleaner
+			if !op.authOwnerSet {
+				owner, _ = c.auth.(AuthenticationCommitCleaner)
+			}
+			c.refreshClearOwner = owner
 		}
 		return f
+	}
+	if ctx.Err() != nil {
+		return classify(StageAuthenticate, ctx.Err())
 	}
 	if len(token) == 0 || len(token) > 4096 || !validChannels(channels) {
 		return failure(StageAuthenticate, CodeProtocolViolation, errors.New("invalid session response"))
@@ -387,6 +418,16 @@ func (c *Coordinator) commitAuth(ctx context.Context, op *operation, token Sessi
 // Provision selects a requested target, or the single eligible channel
 // candidate for V1's channel-only selection. Every call needs a new session.
 func (c *Coordinator) Provision(parent context.Context, generation uint32, channel Channel, target string, events *Events) (artifact *StagedArtifact, err error) {
+	return c.provision(parent, generation, channel, target, false, events)
+}
+
+// ProvisionV2 applies the stronger V2 applicability gate. V1 remains a frozen
+// compatibility fixture and keeps its original TUF-only publication behavior.
+func (c *Coordinator) ProvisionV2(parent context.Context, generation uint32, channel Channel, target string, events *Events) (*StagedArtifact, error) {
+	return c.provision(parent, generation, channel, target, true, events)
+}
+
+func (c *Coordinator) provision(parent context.Context, generation uint32, channel Channel, target string, requireApplicability bool, events *Events) (artifact *StagedArtifact, err error) {
 	if !validChannel(channel) || target != "" && !validTargetName(target) {
 		return nil, failure(StageVerifyMetadata, CodeInvalidInput, errors.New("invalid selection"))
 	}
@@ -500,11 +541,11 @@ func (c *Coordinator) Provision(parent context.Context, generation uint32, chann
 	if err != nil {
 		return nil, err
 	}
-	return c.commitReady(ctx, op, staged, id.Length, [32]byte(digest), channel, verified, effective, events)
+	return c.commitReady(ctx, op, staged, id.Length, [32]byte(digest), channel, verified, effective, requireApplicability, events)
 }
 
 func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *stagedFile, size int64, digest [32]byte,
-	channel Channel, verified VerifiedTarget, effective time.Time, events *Events) (*StagedArtifact, error) {
+	channel Channel, verified VerifiedTarget, effective time.Time, requireApplicability bool, events *Events) (*StagedArtifact, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, failure(StageVerifyArtifact, CodeInternal, err)
@@ -513,17 +554,18 @@ func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *st
 		return nil, classify(StageVerifyArtifact, ctx.Err())
 	}
 	now := c.now()
-	// Carry the earliest authenticated expiry: the signed release-applicability
-	// bound and the TUF role-chain expiry. V2 publication requires authenticated
-	// applicability evidence; without it a TUF-valid offer could outlive the
-	// release's applicability, so publication fails closed (zero offers).
+	// V2 carries the earliest authenticated applicability and TUF expiries. V1's
+	// frozen fixture has no applicability field and retains its original path.
 	app, ok := verified.(ApplicabilityTarget)
-	if !ok || app.ApplicabilityExpiresAt().IsZero() {
+	if requireApplicability && (!ok || app.ApplicabilityExpiresAt().IsZero()) {
 		return nil, failure(StageVerifyArtifact, CodeMetadataInvalid, errors.New("release lacks authenticated applicability expiry"))
 	}
+	if requireApplicability && (app.ApplicabilityIdentity() != verified.TargetIdentity() || app.ApplicabilityChannel() != channel) {
+		return nil, failure(StageVerifyArtifact, CodeMetadataInvalid, errors.New("applicability binding mismatch"))
+	}
 	expires := verified.ExpiresAt()
-	if ae := app.ApplicabilityExpiresAt(); ae.Before(expires) {
-		expires = ae
+	if ok && !app.ApplicabilityExpiresAt().IsZero() && app.ApplicabilityExpiresAt().Before(expires) {
+		expires = app.ApplicabilityExpiresAt()
 	}
 	if !now.Before(expires) {
 		return nil, releaseFailure(policy.ErrExpired)
@@ -573,6 +615,9 @@ func (c *Coordinator) begin(parent context.Context, generation uint32) (context.
 	defer c.mu.Unlock()
 	if c.closed {
 		return nil, nil, failure(stage, CodeCancelled, nil)
+	}
+	if c.refreshClearPending {
+		return nil, failure(StageAuthenticate, CodeStaging, errors.New("refresh credential retirement pending"))
 	}
 	if generation <= c.last {
 		return nil, nil, failure(stage, CodeProtocolViolation, nil)
@@ -641,24 +686,35 @@ func (c *Coordinator) revoke(token Session) error {
 // can suppress CANCELLED while owned refresh material remains uncleared.
 func (c *Coordinator) clearRefresh() error {
 	c.mu.Lock()
-	pending := c.refreshClearPending
+	if !c.refreshClearPending {
+		c.mu.Unlock()
+		return nil
+	}
+	if run := c.refreshClearRun; run != nil {
+		c.mu.Unlock()
+		<-run.done
+		return run.err
+	}
+	cleaner := c.refreshClearOwner
+	if cleaner == nil {
+		c.mu.Unlock()
+		return failure(StageCancelled, CodeStaging, errors.New("refresh credential cleaner unavailable"))
+	}
+	run := &refreshClearRun{done: make(chan struct{})}
+	c.refreshClearRun = run
 	c.mu.Unlock()
-	if !pending {
-		return nil
-	}
-	cleaner, ok := c.auth.(AuthenticationCommitCleaner)
-	if !ok {
-		return nil
-	}
 	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
 	defer stop()
-	if err := cleaner.AuthenticationCommitFailed(ctx); err != nil {
-		return err
-	}
+	run.err = cleaner.AuthenticationCommitFailed(ctx)
 	c.mu.Lock()
-	c.refreshClearPending = false
+	if run.err == nil {
+		c.refreshClearPending = false
+		c.refreshClearOwner = nil
+	}
+	c.refreshClearRun = nil
+	close(run.done)
 	c.mu.Unlock()
-	return nil
+	return run.err
 }
 
 // Cancel signals only the live generation. The worker owns cleanup and
@@ -764,6 +820,12 @@ func (c *Coordinator) closeStage(s *stagedFile) error {
 	if s == nil {
 		return nil
 	}
+	c.mu.Lock()
+	quarantined := c.quarantined
+	c.mu.Unlock()
+	if quarantined {
+		return &CleanupFailure{Err: errors.New("staging custody quarantined")}
+	}
 	if err := s.close(); err != nil {
 		return &CleanupFailure{Err: err}
 	}
@@ -776,6 +838,15 @@ func (c *Coordinator) closeStage(s *stagedFile) error {
 	return nil
 }
 
+// quarantine preserves the stage and profile lease when an external custody
+// callback outlives its cancellation deadline. Only process retirement can
+// safely release that resource after the worker's ownership is uncertain.
+func (c *Coordinator) quarantine() {
+	c.mu.Lock()
+	c.quarantined = true
+	c.mu.Unlock()
+}
+
 type boundedWriter struct {
 	mu           sync.Mutex
 	w            io.Writer
@@ -785,6 +856,7 @@ type boundedWriter struct {
 	ctx          context.Context
 	err          error
 	finished     bool
+	nextProgress int64
 }
 
 func (w *boundedWriter) Write(p []byte) (int, error) {
@@ -813,8 +885,19 @@ func (w *boundedWriter) Write(p []byte) (int, error) {
 		w.err = failure(StageDownload, CodeStaging, err)
 		return n, w.err
 	}
-	if n > 0 {
+	// At most 128 progress frames per generation, regardless of how finely the
+	// transport chunks a valid 128 MiB transfer. Control frames retain room in
+	// the shared pipe frame budget.
+	step := (w.limit + 127) / 128
+	if step < 1 {
+		step = 1
+	}
+	if w.nextProgress == 0 {
+		w.nextProgress = step
+	}
+	if n > 0 && (w.count == w.limit || w.count >= w.nextProgress) {
 		w.err = w.events.publish(Event{Generation: w.generation, Kind: EventProgress, Stage: StageDownload, Done: uint64(w.count), Total: uint64(w.limit)})
+		w.nextProgress = (w.count/step + 1) * step
 	}
 	return n, w.err
 }

@@ -29,7 +29,29 @@ func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 
 type pipeTestCustody struct{ calls int }
 
-func (c *pipeTestCustody) Confirm(context.Context, *StagedArtifact, Ready) error { c.calls++; return nil }
+func (c *pipeTestCustody) Confirm(context.Context, *StagedArtifact, Ready) error {
+	c.calls++
+	return nil
+}
+
+type advancePipeClockCustody struct{ clock *pipeTestClock }
+
+func (c advancePipeClockCustody) Confirm(_ context.Context, _ *StagedArtifact, r Ready) error {
+	c.clock.mono = r.PublicationAnchorMS + uint64(r.ValidFor/time.Millisecond)
+	c.clock.utc = time.UnixMilli(int64(r.SignedExpiryUnixMS)).Add(-time.Second)
+	return nil
+}
+
+type blockingCustody struct {
+	started, release chan struct{}
+	once             sync.Once
+}
+
+func (c *blockingCustody) Confirm(ctx context.Context, _ *StagedArtifact, _ Ready) error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return nil
+}
 
 type gateWriteConn struct {
 	net.Conn
@@ -182,11 +204,13 @@ type pipeTestVerified struct {
 	bytes   []byte
 }
 
-func (v pipeTestVerified) TargetIdentity() policy.TargetIdentity     { return v.id }
-func (v pipeTestVerified) TargetChannel() Channel                    { return v.channel }
-func (v pipeTestVerified) ExpiresAt() time.Time                      { return v.expiry }
-func (v pipeTestVerified) ApplicabilityExpiresAt() time.Time         { return v.expiry }
-func (v pipeTestVerified) Commit(context.Context) (time.Time, error) { return time.Now(), nil }
+func (v pipeTestVerified) TargetIdentity() policy.TargetIdentity        { return v.id }
+func (v pipeTestVerified) TargetChannel() Channel                       { return v.channel }
+func (v pipeTestVerified) ApplicabilityIdentity() policy.TargetIdentity { return v.id }
+func (v pipeTestVerified) ApplicabilityChannel() Channel                { return v.channel }
+func (v pipeTestVerified) ExpiresAt() time.Time                         { return v.expiry }
+func (v pipeTestVerified) ApplicabilityExpiresAt() time.Time            { return v.expiry }
+func (v pipeTestVerified) Commit(context.Context) (time.Time, error)    { return time.Now(), nil }
 func (v pipeTestVerified) VerifyPayload(b []byte) error {
 	if string(b) != string(v.bytes) {
 		return errors.New("bytes changed")
@@ -267,6 +291,9 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	}
 	now := time.Now().UTC()
 	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseWorker)
 	svc := &stallingService{target: target, entered: entered, release: release}
 	c := &Coordinator{service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	server, client := net.Pipe()
@@ -326,7 +353,190 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	}
 	// Teardown release: let the quarantined worker retire so it cannot leak the
 	// stage or its goroutine after the test.
-	close(release)
+	releaseWorker()
+}
+
+func TestPipeV2LiveConsumeRejectsAckAtActorCutoffEquality(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	target := digest + ".exe"
+	root := t.TempDir()
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
+		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root,
+		now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	clock := &pipeTestClock{utc: now, mono: 100, host: 120000}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, clock, advancePipeClockCustody{clock}, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(f[6:8]) != p2Entitlements {
+		t.Fatalf("entitlements: %v", err)
+	}
+	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var ready []byte
+	for ready == nil {
+		f, err := readProvider(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint16(f[6:8]) == p2ArtifactReady {
+			ready = f
+		}
+	}
+	if err := writeController(client, p2ConsumeReady, 2, 4, ready[24+48:24+64]); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readProvider(client); err == nil {
+		if binary.LittleEndian.Uint16(f[6:8]) == p2ReadyConsumed {
+			t.Fatal("actor acknowledged consume at cutoff equality")
+		}
+	}
+	var failureResult *Failure
+	select {
+	case err := <-done:
+		if !errors.As(err, &failureResult) || failureResult.Code != CodeMetadataExpired {
+			t.Fatalf("live consume result = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("actor did not settle cutoff-equality consume")
+	}
+}
+
+func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	target := hex.EncodeToString(sum[:]) + ".exe"
+	root := t.TempDir()
+	var stagePath string
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		stagePath = path
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
+		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root,
+		now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseWorker)
+	custody := &blockingCustody{started: make(chan struct{}), release: release}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, custody, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var ready []byte
+	for ready == nil {
+		f, err := readProvider(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint16(f[6:8]) == p2ArtifactReady {
+			ready = f
+		}
+	}
+	if err := writeController(client, p2ConsumeReady, 2, 4, ready[24+48:24+64]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-custody.started:
+	case <-ctx.Done():
+		t.Fatal("custody callback did not start")
+	}
+	if err := writeController(client, p2Cancel, 2, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2Cancel, 2, 6, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("provider settled CANCEL while custody remained active: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseWorker()
+	var cancelled bool
+	for !cancelled {
+		f, err := readProvider(client)
+		if err != nil {
+			t.Fatalf("provider closed before settled CANCELLED: %v", err)
+		}
+		cancelled = binary.LittleEndian.Uint16(f[6:8]) == p2Cancelled
+	}
+	if _, err := os.Stat(stagePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("CANCELLED before stage cleanup: %v", err)
+	}
+	if err := writeController(client, p2Shutdown, 0, 7, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {

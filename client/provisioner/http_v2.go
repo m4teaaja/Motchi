@@ -489,7 +489,7 @@ func (a *HTTPV2Authenticator) clearRemembered(_ context.Context) error {
 	cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := a.cfg.Remembered.Clear(cleanup); err != nil {
-		return failure(StageAuthenticate, CodeStaging, nil)
+		return markRefreshClearPending(failure(StageAuthenticate, CodeStaging, nil))
 	}
 	return nil
 }

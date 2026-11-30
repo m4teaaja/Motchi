@@ -44,10 +44,12 @@ type fakeTarget struct {
 	revalidate func(time.Time) error
 }
 
-func (v fakeTarget) TargetIdentity() policy.TargetIdentity { return v.id }
-func (v fakeTarget) TargetChannel() provisioner.Channel    { return v.channel }
-func (v fakeTarget) ExpiresAt() time.Time                  { return v.expires }
-func (v fakeTarget) ApplicabilityExpiresAt() time.Time     { return v.expires }
+func (v fakeTarget) TargetIdentity() policy.TargetIdentity        { return v.id }
+func (v fakeTarget) TargetChannel() provisioner.Channel           { return v.channel }
+func (v fakeTarget) ExpiresAt() time.Time                         { return v.expires }
+func (v fakeTarget) ApplicabilityExpiresAt() time.Time            { return v.expires }
+func (v fakeTarget) ApplicabilityIdentity() policy.TargetIdentity { return v.id }
+func (v fakeTarget) ApplicabilityChannel() provisioner.Channel    { return v.channel }
 func (v fakeTarget) Commit(context.Context) (time.Time, error) {
 	if v.commit != nil {
 		return fixtureNow, v.commit()

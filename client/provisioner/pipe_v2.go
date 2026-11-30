@@ -18,21 +18,21 @@ const (
 	// pipeV2MaxFramesPerGeneration bounds the combined ingress and egress
 	// frames of a single generation; exceeding it faults the connection.
 	pipeV2MaxFramesPerGeneration = 1024
-	p2Hello          = 0x0001
-	p2Select         = 0x0003
-	p2Cancel         = 0x0004
-	p2Outcome        = 0x0005
-	p2Shutdown       = 0x0006
-	p2DeviceAuth     = 0x0007
-	p2ConsumeReady   = 0x0008
-	p2HelloAck       = 0x8001
-	p2State          = 0x8002
-	p2Progress       = 0x8004
-	p2Error          = 0x8005
-	p2ArtifactReady  = 0x8006
-	p2Cancelled      = 0x8007
-	p2Entitlements   = 0x8008
-	p2ReadyConsumed  = 0x8009
+	p2Hello                      = 0x0001
+	p2Select                     = 0x0003
+	p2Cancel                     = 0x0004
+	p2Outcome                    = 0x0005
+	p2Shutdown                   = 0x0006
+	p2DeviceAuth                 = 0x0007
+	p2ConsumeReady               = 0x0008
+	p2HelloAck                   = 0x8001
+	p2State                      = 0x8002
+	p2Progress                   = 0x8004
+	p2Error                      = 0x8005
+	p2ArtifactReady              = 0x8006
+	p2Cancelled                  = 0x8007
+	p2Entitlements               = 0x8008
+	p2ReadyConsumed              = 0x8009
 )
 
 type pipeV2Frame struct {
@@ -324,7 +324,10 @@ func (o *pendingOffer) offerFrame(seq uint32) (pipeV2Frame, error) {
 	return pipeV2Frame{kind: p2ArtifactReady, seq: seq, generation: o.generation, payload: p}, err
 }
 
-func (o *pendingOffer) consume(connection uint64, generation uint32, nonce []byte, clock PipeV2Clock, custody V2Custody, seq uint32) (pipeV2Frame, time.Time, error) {
+func (o *pendingOffer) consume(parent context.Context, connection uint64, generation uint32, nonce []byte, clock PipeV2Clock, custody V2Custody, seq uint32) (pipeV2Frame, time.Time, error) {
+	if parent == nil {
+		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeInvalidInput, nil)
+	}
 	// Spend the nonce and validate the binding atomically before any blocking
 	// custody work, so a racing cancellation cannot observe an un-spent offer.
 	o.mu.Lock()
@@ -354,7 +357,7 @@ func (o *pendingOffer) consume(connection uint64, generation uint32, nonce []byt
 	// revalidation and the READY_CONSUMED write, so none can outlast the signed
 	// deadline, the TTL anchor or the host deadline.
 	ackDeadline := wallNow.Add(time.Duration(cutoff-mono) * time.Millisecond)
-	cctx, cancel := context.WithDeadline(context.Background(), ackDeadline)
+	cctx, cancel := context.WithDeadline(parent, ackDeadline)
 	defer cancel()
 	if _, err := o.artifact.Claim(cctx); err != nil {
 		return pipeV2Frame{}, time.Time{}, err

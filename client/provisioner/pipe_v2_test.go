@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -143,7 +144,7 @@ func TestPipeV2LostAckAndReplayedNonceFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	custody := &okCustody{}
-	ack, ackDeadline, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
+	ack, ackDeadline, err := offer.consume(context.Background(), 7, 2, nonce[:], clock, custody, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +155,7 @@ func TestPipeV2LostAckAndReplayedNonceFailClosed(t *testing.T) {
 		t.Fatal("consume did not yield a future ACK write deadline")
 	}
 	// Simulate a lost ACK: provider must not replay it or permit a second claim.
-	if _, _, err = offer.consume(7, 2, nonce[:], clock, custody, 4); err == nil {
+	if _, _, err = offer.consume(context.Background(), 7, 2, nonce[:], clock, custody, 4); err == nil {
 		t.Fatal("replayed nonce produced another ACK")
 	}
 	if custody.calls != 1 {
@@ -228,20 +229,22 @@ type v2RevalidateTarget struct {
 	err     error
 }
 
-func (v v2RevalidateTarget) TargetIdentity() policy.TargetIdentity     { return policy.TargetIdentity{} }
-func (v v2RevalidateTarget) TargetChannel() Channel                    { return Stable }
-func (v v2RevalidateTarget) VerifyPayload([]byte) error                { return nil }
-func (v v2RevalidateTarget) ExpiresAt() time.Time                      { return v.expires }
-func (v v2RevalidateTarget) ApplicabilityExpiresAt() time.Time         { return v.expires }
-func (v v2RevalidateTarget) Commit(context.Context) (time.Time, error) { return time.Now(), nil }
-func (v v2RevalidateTarget) Revalidate(context.Context, time.Time) error { return v.err }
+func (v v2RevalidateTarget) TargetIdentity() policy.TargetIdentity        { return policy.TargetIdentity{} }
+func (v v2RevalidateTarget) TargetChannel() Channel                       { return Stable }
+func (v v2RevalidateTarget) VerifyPayload([]byte) error                   { return nil }
+func (v v2RevalidateTarget) ExpiresAt() time.Time                         { return v.expires }
+func (v v2RevalidateTarget) ApplicabilityExpiresAt() time.Time            { return v.expires }
+func (v v2RevalidateTarget) ApplicabilityIdentity() policy.TargetIdentity { return v.TargetIdentity() }
+func (v v2RevalidateTarget) ApplicabilityChannel() Channel                { return v.TargetChannel() }
+func (v v2RevalidateTarget) Commit(context.Context) (time.Time, error)    { return time.Now(), nil }
+func (v v2RevalidateTarget) Revalidate(context.Context, time.Time) error  { return v.err }
 
 func TestReleaseClockAndRootAreRecheckedAtPublicationAndClaim(t *testing.T) {
 	now := time.Now().UTC()
 	op := &operation{generation: 2}
 	c := &Coordinator{now: func() time.Time { return now }}
 	staged := &stagedFile{}
-	_, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable, v2RevalidateTarget{expires: now.Add(time.Minute), err: policy.ErrClock}, now, nil)
+	_, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable, v2RevalidateTarget{expires: now.Add(time.Minute), err: policy.ErrClock}, now, true, nil)
 	var f *Failure
 	if !errors.As(err, &f) || f.Code != CodeMetadataInvalid {
 		t.Fatalf("clock regression published offer: %v", err)
@@ -294,7 +297,7 @@ func TestPipeV2DelayedCustodyDoesNotAckAfterExpiry(t *testing.T) {
 	// The custody callback advances the clock past the offer's TTL window. The
 	// provider must not emit READY_CONSUMED after that recheck.
 	custody := &delayingCustody{clock: clock, delay: 2 * time.Second}
-	ack, _, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
+	ack, _, err := offer.consume(context.Background(), 7, 2, nonce[:], clock, custody, 3)
 	if err == nil || ack.kind != 0 {
 		t.Fatalf("delayed custody yielded an ACK after expiry: %v", err)
 	}
@@ -308,13 +311,21 @@ type applicabilityTarget struct {
 	expires, applicable time.Time
 }
 
-func (v applicabilityTarget) TargetIdentity() policy.TargetIdentity     { return policy.TargetIdentity{} }
-func (v applicabilityTarget) TargetChannel() Channel                    { return Stable }
-func (v applicabilityTarget) VerifyPayload([]byte) error                { return nil }
-func (v applicabilityTarget) ExpiresAt() time.Time                      { return v.expires }
-func (v applicabilityTarget) ApplicabilityExpiresAt() time.Time         { return v.applicable }
-func (v applicabilityTarget) Commit(context.Context) (time.Time, error) { return v.expires, nil }
-func (v applicabilityTarget) Revalidate(context.Context, time.Time) error { return nil }
+type wrongApplicabilityBinding struct{ applicabilityTarget }
+
+func (v wrongApplicabilityBinding) ApplicabilityIdentity() policy.TargetIdentity {
+	return policy.TargetIdentity{Name: "other-target"}
+}
+
+func (v applicabilityTarget) TargetIdentity() policy.TargetIdentity        { return policy.TargetIdentity{} }
+func (v applicabilityTarget) TargetChannel() Channel                       { return Stable }
+func (v applicabilityTarget) VerifyPayload([]byte) error                   { return nil }
+func (v applicabilityTarget) ExpiresAt() time.Time                         { return v.expires }
+func (v applicabilityTarget) ApplicabilityExpiresAt() time.Time            { return v.applicable }
+func (v applicabilityTarget) ApplicabilityIdentity() policy.TargetIdentity { return v.TargetIdentity() }
+func (v applicabilityTarget) ApplicabilityChannel() Channel                { return v.TargetChannel() }
+func (v applicabilityTarget) Commit(context.Context) (time.Time, error)    { return v.expires, nil }
+func (v applicabilityTarget) Revalidate(context.Context, time.Time) error  { return nil }
 
 func TestCommitReadyCarriesEarliestApplicabilityExpiry(t *testing.T) {
 	now := time.Now().UTC()
@@ -324,7 +335,7 @@ func TestCommitReadyCarriesEarliestApplicabilityExpiry(t *testing.T) {
 	tuf := now.Add(time.Hour)
 	app := now.Add(2 * time.Second)
 	artifact, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
-		applicabilityTarget{expires: tuf, applicable: app}, now, nil)
+		applicabilityTarget{expires: tuf, applicable: app}, now, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,12 +373,16 @@ func TestCommitReadyRejectsMissingApplicability(t *testing.T) {
 	// A verifier result with no authenticated applicability must produce zero
 	// offers, and a zero applicability expiry is likewise missing evidence.
 	if _, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
-		noApplicabilityTarget{expires: now.Add(time.Hour)}, now, nil); err == nil {
+		noApplicabilityTarget{expires: now.Add(time.Hour)}, now, true, nil); err == nil {
 		t.Fatal("publication without authenticated applicability produced an offer")
 	}
 	if _, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
-		applicabilityTarget{expires: now.Add(time.Hour), applicable: time.Time{}}, now, nil); err == nil {
+		applicabilityTarget{expires: now.Add(time.Hour), applicable: time.Time{}}, now, true, nil); err == nil {
 		t.Fatal("zero applicability expiry produced an offer")
+	}
+	if _, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
+		wrongApplicabilityBinding{applicabilityTarget{expires: now.Add(time.Hour), applicable: now.Add(time.Minute)}}, now, true, nil); err == nil {
+		t.Fatal("applicability for a different target produced an offer")
 	}
 }
 
@@ -394,6 +409,62 @@ func TestPipeV2FrameBudgetFaultsOnOverflow(t *testing.T) {
 	}
 }
 
+func TestQuarantinedStageCannotBeReleased(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "owned-stage")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &stagedFile{path: path, unpinDir: func() {}, unpinRoot: func() {}}
+	c := &Coordinator{staged: s, lease: func() error { t.Fatal("quarantined lease released"); return nil }}
+	c.quarantine()
+	if err := c.closeStage(s); err == nil {
+		t.Fatal("quarantined stage was treated as settled")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("quarantined custody was destroyed: %v", err)
+	}
+}
+
+func TestBoundedWriterCoalescesProgressForLargeTransfers(t *testing.T) {
+	events := NewEvents()
+	// Retain every attempted progress frame so the assertion measures the
+	// writer's generation budget rather than mailbox backpressure.
+	events.queue = make(chan Event, 4096)
+	stop := make(chan struct{})
+	reached := make(chan struct{})
+	count := make(chan int, 1)
+	go func() {
+		n := 0
+		for {
+			select {
+			case e := <-events.Receive():
+				if e.Kind == EventProgress {
+					n++
+					if e.Done == MaxArtifactBytes {
+						close(reached)
+					}
+				}
+			case <-stop:
+				count <- n
+				return
+			}
+		}
+	}()
+	const total = MaxArtifactBytes
+	w := &boundedWriter{w: io.Discard, limit: total, events: events, generation: 1, ctx: context.Background()}
+	chunk := make([]byte, total/2048)
+	for i := 0; i < 2048; i++ {
+		if n, err := w.Write(chunk); err != nil || n != len(chunk) {
+			t.Fatalf("write %d: %d %v", i, n, err)
+		}
+	}
+	<-reached
+	close(stop)
+	if got := <-count; got > 128 {
+		t.Fatalf("large transfer emitted %d progress frames, want at most 128", got)
+	}
+}
+
 func TestPipeV2BlockedAckCannotCompleteAtCutoff(t *testing.T) {
 	now := time.Now()
 	owner := &Coordinator{now: func() time.Time { return now }}
@@ -411,7 +482,7 @@ func TestPipeV2BlockedAckCannotCompleteAtCutoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ack, deadline, err := offer.consume(7, 2, nonce[:], clock, &okCustody{}, 1)
+	ack, deadline, err := offer.consume(context.Background(), 7, 2, nonce[:], clock, &okCustody{}, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -157,10 +157,9 @@ func TestS05IndependentTrustSignedExpiryAndDurableRollback(t *testing.T) {
 		{"expired", expired, provisioner.CodeMetadataExpired, 0},
 		{"mixed", mixed, provisioner.CodeMetadataInvalid, 0},
 		{"tampered", tampered, provisioner.CodeMetadataInvalid, 0},
-		// A fully valid S05 release still fails closed at publication because
-		// the S05 verifier carries no authenticated release-applicability expiry:
-		// the offer must be bounded by it, so missing evidence produces zero offers.
-		{"valid", current, provisioner.CodeMetadataInvalid, 1},
+		// V1 is the frozen TUF fixture path. It must still publish the valid S05
+		// target; V2 applicability remains separately gated in its own path.
+		{"valid", current, 0, 1},
 		{"rollback roles and ordinal after restart", older, provisioner.CodeRollback, 1},
 		{"rollback ordinal with newer roles", f.bundle(t, 4, 3, expiry), provisioner.CodeRollback, 1},
 	} {

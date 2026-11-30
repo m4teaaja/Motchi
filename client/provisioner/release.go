@@ -51,7 +51,7 @@ type CurrentTarget interface {
 }
 
 // ApplicabilityTarget is implemented by verifiers that authenticate a distinct
-// signed release-applicability expiry in addition to the TUF role-chain expiry.
+// signed release-applicability expiry bound to the exact target and channel.
 // V2 publication requires it: commitReady carries the earliest of the two into
 // the pending offer and rejects a verifier result without authenticated
 // applicability (zero offers). The production S05 verifier (releaseTarget)
@@ -61,6 +61,8 @@ type CurrentTarget interface {
 // supplies signed evidence expiry, production publication fails closed.
 type ApplicabilityTarget interface {
 	ApplicabilityExpiresAt() time.Time
+	ApplicabilityIdentity() policy.TargetIdentity
+	ApplicabilityChannel() Channel
 }
 
 type releaseVerifier struct {
