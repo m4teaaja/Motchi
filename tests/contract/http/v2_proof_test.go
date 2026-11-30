@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -57,7 +58,8 @@ func TestV2ProofGoldens(t *testing.T) {
 				Resign   bool
 			}
 		}
-		Callbacks []struct {
+		BrowserCommitments struct{ Start, Confirm string }
+		Callbacks          []struct {
 			Name  string
 			Steps []callbackStep
 		}
@@ -169,13 +171,13 @@ func TestV2ProofGoldens(t *testing.T) {
 	}
 	for _, v := range fixtures.Callbacks {
 		t.Run(v.Name, func(t *testing.T) {
-			tx := callbackTransaction{phase: "pending"}
+			tx := callbackTransaction{phase: "pending", start: fixtures.BrowserCommitments.Start, confirm: fixtures.BrowserCommitments.Confirm}
 			for i, step := range v.Steps {
 				if status := tx.apply(step); status != step.Status || tx.phase != step.Phase ||
 					step.ClaimedCode != tx.claimed && step.Event == "poll" && status == 0 {
 					t.Fatalf("step %d %s: status %d, phase %s, claimed %q", i+1, step.Event, status, tx.phase, tx.claimed)
 				}
-				if tx.phase != "available" && tx.unclaimed != "" || tx.phase != "claimed" && tx.claimed != "" {
+				if tx.phase != "staged" && tx.phase != "available" && tx.unclaimed != "" || tx.phase != "claimed" && tx.claimed != "" {
 					t.Fatalf("step %d retained code in phase %s", i+1, tx.phase)
 				}
 			}
@@ -184,25 +186,32 @@ func TestV2ProofGoldens(t *testing.T) {
 }
 
 type callbackStep struct {
-	Event, Phase, Code, ClaimedCode, Source string
-	Status, UTC, Mono                       int
-	WrongState, BadProof, ExchangeFailure   bool
+	Event, Phase, Code, ClaimedCode, Source, Browser, LocalCode string
+	Status, UTC, Mono                                           int
+	WrongState, BadProof, ExchangeFailure                       bool
 }
 
 type callbackTransaction struct {
-	phase, unclaimed, claimed string
+	phase, browser, unclaimed, claimed string
+	start, confirm                     string
+}
+
+func matchesBrowserCommitment(domain, code, commitment string) bool {
+	digest := sha256.Sum256([]byte(domain + code))
+	got := base64.RawURLEncoding.EncodeToString(digest[:])
+	return subtle.ConstantTimeCompare([]byte(got), []byte(commitment)) == 1
 }
 
 func (tx *callbackTransaction) apply(s callbackStep) int {
 	expired := s.UTC >= 120 || s.Mono >= 120
 	if s.Event == "restart" {
-		tx.phase, tx.unclaimed, tx.claimed = "expired", "", ""
+		tx.phase, tx.browser, tx.unclaimed, tx.claimed = "expired", "", "", ""
 		return 0
 	}
 	if expired {
 		switch tx.phase {
-		case "pending", "available":
-			tx.phase, tx.unclaimed = "expired", ""
+		case "pending", "staged", "available":
+			tx.phase, tx.browser, tx.unclaimed = "expired", "", ""
 		case "claimed":
 			tx.phase, tx.claimed = "spent", ""
 		}
@@ -210,21 +219,38 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 	switch s.Event {
 	case "tick":
 		return 0
+	case "bind":
+		if tx.phase != "pending" || tx.browser != "" || s.Browser == "" || !matchesBrowserCommitment("MOTCHI-DISCORD-START-V2:", s.LocalCode, tx.start) {
+			return 401
+		}
+		tx.browser = s.Browser
+		return 303
 	case "callback":
-		if !s.WrongState && tx.phase == "pending" {
+		if !s.WrongState && tx.browser != "" && s.Browser == tx.browser && tx.phase == "pending" {
 			if s.Code == "access_denied" {
-				tx.phase = "denied"
+				tx.phase, tx.browser = "denied", ""
 			} else {
-				tx.phase, tx.unclaimed = "available", s.Code
+				tx.phase, tx.unclaimed = "staged", s.Code
 			}
 		}
 		return 303
+	case "confirm":
+		if tx.phase != "staged" || s.Browser != tx.browser {
+			return 401
+		}
+		tx.browser = ""
+		if !matchesBrowserCommitment("MOTCHI-DISCORD-CONFIRM-V2:", s.LocalCode, tx.confirm) {
+			tx.phase, tx.unclaimed = "denied", ""
+			return 401
+		}
+		tx.phase = "available"
+		return 204
 	case "poll":
 		if s.BadProof || expired {
 			return 401
 		}
 		switch tx.phase {
-		case "pending":
+		case "pending", "staged":
 			return 202
 		case "available":
 			tx.phase, tx.claimed, tx.unclaimed = "claimed", tx.unclaimed, ""

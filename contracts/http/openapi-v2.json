@@ -108,7 +108,7 @@
             }
           },
           "202": {
-            "description": "Live proof-bound transaction awaiting browser callback. Empty body, no content type or Location. Challenge remains unspent.",
+            "description": "Live proof-bound transaction awaiting browser callback or local-device confirmation. Empty, no content type or Location. Challenge remains unspent.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -160,11 +160,170 @@
         }
       }
     },
+    "/v2/sessions/discord/start": {
+      "get": {
+        "operationId": "discordBrowserStartPage",
+        "security": [],
+        "description": "Fixed query-free browser entry point opened by the helper.",
+        "responses": {
+          "200": {
+            "description": "Static same-origin start form.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/NoSniff"
+              },
+              "Referrer-Policy": {
+                "$ref": "#/components/headers/NoReferrer"
+              },
+              "Content-Security-Policy": {
+                "$ref": "#/components/headers/BrowserFormCsp"
+              }
+            },
+            "content": {
+              "text/html; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BrowserInvalidRequest"
+          },
+          "404": {
+            "$ref": "#/components/responses/BrowserNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/BrowserMethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/BrowserRequestTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/BrowserUnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/BrowserRateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/BrowserHeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/BrowserInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/BrowserNotReady"
+          }
+        }
+      },
+      "post": {
+        "operationId": "discordBrowserBind",
+        "security": [],
+        "description": "Spend a live start commitment and bind a new browser cookie. Only this operation redirects to the enrolled Discord S256 authorization endpoint.",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "description": "Exactly the configured HTTPS public origin.",
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "303": {
+            "description": "Empty. Location uses the enrolled Discord endpoint and only the server-generated OAuth query. Set the binding cookie for at most the remaining lifetime.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/NoSniff"
+              },
+              "Referrer-Policy": {
+                "$ref": "#/components/headers/NoReferrer"
+              },
+              "Location": {
+                "required": true,
+                "schema": {
+                  "type": "string",
+                  "format": "uri"
+                }
+              },
+              "Set-Cookie": {
+                "$ref": "#/components/headers/BrowserBindingCookie"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BrowserInvalidRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/BrowserAuthenticationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/BrowserNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/BrowserMethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/BrowserRequestTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/BrowserUnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/BrowserRateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/BrowserHeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/BrowserInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/BrowserNotReady"
+          }
+        }
+      }
+    },
     "/v2/sessions/discord/callback": {
       "get": {
         "operationId": "discordBrowserCallback",
         "security": [],
-        "description": "Browser only. Query-free GET serves fixed completion HTML. A query requires exactly one state, iss and one of code or error after single strict form decoding. Reject duplicates, other fields, and credential headers. No state is bound to the browser source. Never capture the query in diagnostics.",
+        "description": "Browser only. Query-free GET serves the static local-device confirmation form. A query requires exactly one state, iss and one of code or error after strict single form decoding. Only the same browser cookie may stage the code or deny the challenge. Binding is independent of source IP. Never capture the query.",
         "x-motchi-query-sets": [
           [],
           [
@@ -221,11 +380,22 @@
               "const": "access_denied"
             },
             "description": "In place of code."
+          },
+          {
+            "name": "__Host-motchi-discord",
+            "in": "cookie",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$",
+              "x-decoded-bytes": 32
+            },
+            "description": "Required to change transaction state. Missing or different canonical cookie leaves state unchanged."
           }
         ],
         "responses": {
           "200": {
-            "description": "Query-free static completion HTML without external assets or dynamic fields.",
+            "description": "Query-free static local-device confirmation form.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -238,6 +408,9 @@
               },
               "Referrer-Policy": {
                 "$ref": "#/components/headers/NoReferrer"
+              },
+              "Content-Security-Policy": {
+                "$ref": "#/components/headers/BrowserFormCsp"
               }
             },
             "content": {
@@ -269,197 +442,85 @@
             }
           },
           "400": {
-            "description": "invalid_request",
-            "x-error": "invalid_request",
-            "x-startup-code": 603,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserInvalidRequest"
           },
           "404": {
-            "description": "not_found",
-            "x-error": "not_found",
-            "x-startup-code": 603,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserNotFound"
           },
           "405": {
-            "description": "method_not_allowed",
-            "x-error": "method_not_allowed",
-            "x-startup-code": 603,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Allow": {
-                "$ref": "#/components/headers/Allow"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserMethodNotAllowed"
           },
           "413": {
-            "description": "request_too_large",
-            "x-error": "request_too_large",
-            "x-startup-code": 603,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserRequestTooLarge"
           },
           "415": {
-            "description": "unsupported_media_type",
-            "x-error": "unsupported_media_type",
-            "x-startup-code": 603,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserUnsupportedMediaType"
           },
           "429": {
-            "description": "rate_limited",
-            "x-error": "rate_limited",
-            "x-startup-code": 601,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Retry-After": {
-                "$ref": "#/components/headers/RetryAfter"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserRateLimited"
           },
           "431": {
-            "description": "headers_too_large",
-            "x-error": "headers_too_large",
-            "x-startup-code": 603,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserHeadersTooLarge"
           },
           "500": {
-            "description": "internal_error",
-            "x-error": "internal_error",
-            "x-startup-code": 603,
+            "$ref": "#/components/responses/BrowserInternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/BrowserNotReady"
+          }
+        }
+      }
+    },
+    "/v2/sessions/discord/confirm": {
+      "post": {
+        "operationId": "discordBrowserConfirm",
+        "security": [],
+        "description": "Require the bound browser cookie and independent local confirmation code after callback. A match makes the staged code claimable exactly once.",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "description": "Exactly the configured HTTPS public origin.",
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            }
+          },
+          {
+            "name": "__Host-motchi-discord",
+            "in": "cookie",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{43}$",
+              "x-decoded-bytes": 32
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "pattern": "^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Empty. Successful local confirmation spends the binding and clears its cookie.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -472,44 +533,41 @@
               },
               "Referrer-Policy": {
                 "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
+              },
+              "Set-Cookie": {
+                "$ref": "#/components/headers/ClearBrowserBindingCookie"
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BrowserInvalidRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/BrowserAuthenticationFailed"
+          },
+          "404": {
+            "$ref": "#/components/responses/BrowserNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/BrowserMethodNotAllowed"
+          },
+          "413": {
+            "$ref": "#/components/responses/BrowserRequestTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/BrowserUnsupportedMediaType"
+          },
+          "429": {
+            "$ref": "#/components/responses/BrowserRateLimited"
+          },
+          "431": {
+            "$ref": "#/components/responses/BrowserHeadersTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/BrowserInternalError"
+          },
           "503": {
-            "description": "not_ready",
-            "x-error": "not_ready",
-            "x-startup-code": 602,
-            "headers": {
-              "X-Request-ID": {
-                "$ref": "#/components/headers/RequestId"
-              },
-              "Cache-Control": {
-                "$ref": "#/components/headers/NoStore"
-              },
-              "X-Content-Type-Options": {
-                "$ref": "#/components/headers/NoSniff"
-              },
-              "Retry-After": {
-                "$ref": "#/components/headers/RetryAfter"
-              },
-              "Referrer-Policy": {
-                "$ref": "#/components/headers/NoReferrer"
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
+            "$ref": "#/components/responses/BrowserNotReady"
           }
         }
       }
@@ -578,10 +636,10 @@
             "$ref": "#/components/responses/HeadersTooLarge"
           },
           "500": {
-            "$ref": "#/components/responses/InternalError"
+            "$ref": "#/components/responses/RefreshOutcomeUnknown"
           },
           "503": {
-            "$ref": "#/components/responses/NotReady"
+            "$ref": "#/components/responses/RefreshNotCommitted"
           }
         }
       }
@@ -1033,7 +1091,9 @@
               "rate_limited",
               "headers_too_large",
               "internal_error",
-              "not_ready"
+              "not_ready",
+              "refresh_outcome_unknown",
+              "refresh_not_committed"
             ]
           },
           "requestId": {
@@ -1078,7 +1138,9 @@
             "required": [
               "operation",
               "devicePublicKey",
-              "pkceChallenge"
+              "pkceChallenge",
+              "browserStartCommitment",
+              "browserConfirmCommitment"
             ],
             "properties": {
               "operation": {
@@ -1096,6 +1158,18 @@
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]{43}$",
                 "x-decoded-bytes": 32
+              },
+              "browserStartCommitment": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "x-decoded-bytes": 32,
+                "description": "SHA-256 of ASCII MOTCHI-DISCORD-START-V2: followed by the helper start code."
+              },
+              "browserConfirmCommitment": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{43}$",
+                "x-decoded-bytes": 32,
+                "description": "SHA-256 of ASCII MOTCHI-DISCORD-CONFIRM-V2: followed by the separate helper confirmation code."
               }
             }
           },
@@ -1463,6 +1537,27 @@
           "type": "string",
           "const": "/v2/sessions/discord/callback"
         }
+      },
+      "BrowserFormCsp": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        }
+      },
+      "BrowserBindingCookie": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^__Host-motchi-discord=[A-Za-z0-9_-]{43}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=[1-9][0-9]{0,2}$"
+        }
+      },
+      "ClearBrowserBindingCookie": {
+        "required": true,
+        "schema": {
+          "type": "string",
+          "const": "__Host-motchi-discord=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+        }
       }
     },
     "responses": {
@@ -1753,6 +1848,324 @@
             }
           }
         }
+      },
+      "RefreshOutcomeUnknown": {
+        "description": "Commit may have occurred. Discard the predecessor and re-authenticate interactively.",
+        "x-error": "refresh_outcome_unknown",
+        "x-startup-code": 301,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "RefreshNotCommitted": {
+        "description": "Origin can prove no rotation or retirement committed. Explicit Retry may obtain a fresh challenge.",
+        "x-error": "refresh_not_committed",
+        "x-startup-code": 602,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserInvalidRequest": {
+        "description": "invalid_request",
+        "x-error": "invalid_request",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserAuthenticationFailed": {
+        "description": "authentication_failed",
+        "x-error": "authentication_failed",
+        "x-startup-code": 301,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserNotFound": {
+        "description": "not_found",
+        "x-error": "not_found",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserMethodNotAllowed": {
+        "description": "method_not_allowed",
+        "x-error": "method_not_allowed",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Allow": {
+            "$ref": "#/components/headers/Allow"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserRequestTooLarge": {
+        "description": "request_too_large",
+        "x-error": "request_too_large",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserUnsupportedMediaType": {
+        "description": "unsupported_media_type",
+        "x-error": "unsupported_media_type",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserRateLimited": {
+        "description": "rate_limited",
+        "x-error": "rate_limited",
+        "x-startup-code": 601,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserHeadersTooLarge": {
+        "description": "headers_too_large",
+        "x-error": "headers_too_large",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserInternalError": {
+        "description": "internal_error",
+        "x-error": "internal_error",
+        "x-startup-code": 603,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BrowserNotReady": {
+        "description": "not_ready",
+        "x-error": "not_ready",
+        "x-startup-code": 602,
+        "headers": {
+          "X-Request-ID": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Cache-Control": {
+            "$ref": "#/components/headers/NoStore"
+          },
+          "X-Content-Type-Options": {
+            "$ref": "#/components/headers/NoSniff"
+          },
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          },
+          "Referrer-Policy": {
+            "$ref": "#/components/headers/NoReferrer"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
       }
     },
     "securitySchemes": {
@@ -1843,7 +2256,8 @@
       "trusted_source": 2,
       "unresolved_source": 1,
       "account": 1
-    }
+    },
+    "browser_form_bytes": 17
   },
   "x-motchi-version-isolation": {
     "retained_v1_release_auth": "v2_only",

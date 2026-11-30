@@ -383,470 +383,223 @@
       ]
     }
   ],
+  "browserCommitments": {"start":"VWOSw2XRNcWSqncduHLlD9vyk6JS0ddVNuHDRnEUmEU","confirm":"IkWg5wjK49IadKP3EyH0FsE6MJ8m-UOyTBVrHN8L1zY"},
   "callbacks": [
     {
       "name": "pending-keeps-proof-live-first-callback-wins",
       "steps": [
-        {
-          "event": "poll",
-          "status": 202,
-          "phase": "pending"
-        },
-        {
-          "event": "poll",
-          "status": 202,
-          "phase": "pending"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first",
-          "source": "browser"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "second",
-          "source": "other"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "source": "helper",
-          "claimedCode": "first"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "claimed"
-        },
-        {
-          "event": "finish",
-          "status": 201,
-          "phase": "spent"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "spent"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "spent",
-          "code": "late"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"poll","status":202,"phase":"pending"},
+        {"event":"poll","status":202,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","source":"browser","browser":"local"},
+        {"event":"callback","status":303,"phase":"staged","code":"second","source":"other","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","source":"helper","claimedCode":"first"},
+        {"event":"poll","status":401,"phase":"claimed"},
+        {"event":"finish","status":201,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"},
+        {"event":"callback","status":303,"phase":"spent","code":"late","browser":"local"}
       ]
     },
     {
       "name": "access-denied-terminates-and-replay-cannot-revive",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "denied",
-          "code": "access_denied"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "denied",
-          "code": "late"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "denied"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"denied","code":"access_denied","browser":"local"},
+        {"event":"callback","status":303,"phase":"denied","code":"late","browser":"local"},
+        {"event":"poll","status":401,"phase":"denied"}
       ]
     },
     {
       "name": "late-denial-cannot-overwrite-code",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "access_denied"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first"
-        },
-        {
-          "event": "finish",
-          "status": 201,
-          "phase": "spent"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"callback","status":303,"phase":"staged","code":"access_denied","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"finish","status":201,"phase":"spent"}
       ]
     },
     {
       "name": "wrong-state-cannot-write-or-deny",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "pending",
-          "code": "wrong",
-          "wrongState": true
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "pending",
-          "code": "access_denied",
-          "wrongState": true
-        },
-        {
-          "event": "poll",
-          "status": 202,
-          "phase": "pending"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "right"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "right"
-        },
-        {
-          "event": "finish",
-          "status": 201,
-          "phase": "spent"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"pending","code":"wrong","wrongState":true,"browser":"local"},
+        {"event":"callback","status":303,"phase":"pending","code":"access_denied","wrongState":true,"browser":"local"},
+        {"event":"poll","status":202,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"right","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"right"},
+        {"event":"finish","status":201,"phase":"spent"}
       ]
     },
     {
-      "name": "bad-proof-while-pending-and-available",
+      "name": "bad-proof-while-pending-and-staged",
       "steps": [
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "pending",
-          "badProof": true
-        },
-        {
-          "event": "poll",
-          "status": 202,
-          "phase": "pending"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "available",
-          "badProof": true
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first"
-        },
-        {
-          "event": "finish",
-          "status": 201,
-          "phase": "spent"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"poll","status":401,"phase":"pending","badProof":true},
+        {"event":"poll","status":202,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"poll","status":401,"phase":"staged","badProof":true},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"finish","status":201,"phase":"spent"}
       ]
     },
     {
       "name": "utc-callback-equality",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "expired",
-          "utc": 120,
-          "mono": 119,
-          "code": "too-late"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "expired",
-          "utc": 120,
-          "mono": 119
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"expired","utc":120,"mono":119,"code":"too-late","browser":"local"},
+        {"event":"poll","status":401,"phase":"expired","utc":120,"mono":119}
       ]
     },
     {
       "name": "monotonic-callback-equality",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "expired",
-          "utc": 119,
-          "mono": 120,
-          "code": "too-late"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "expired",
-          "utc": 119,
-          "mono": 120
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"expired","utc":119,"mono":120,"code":"too-late","browser":"local"},
+        {"event":"poll","status":401,"phase":"expired","utc":119,"mono":120}
       ]
     },
     {
       "name": "poll-equality-erases-code",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "expired",
-          "utc": 120,
-          "mono": 119
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"poll","status":401,"phase":"expired","utc":120,"mono":119}
       ]
     },
     {
       "name": "commit-misses-utc-deadline",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first",
-          "utc": 119,
-          "mono": 119
-        },
-        {
-          "event": "finish",
-          "status": 401,
-          "phase": "spent",
-          "utc": 120,
-          "mono": 119
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","utc":119,"mono":119},
+        {"event":"finish","status":401,"phase":"spent","utc":120,"mono":119}
       ]
     },
     {
       "name": "commit-misses-monotonic-deadline",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first",
-          "utc": 119,
-          "mono": 119
-        },
-        {
-          "event": "finish",
-          "status": 401,
-          "phase": "spent",
-          "utc": 119,
-          "mono": 120
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","utc":119,"mono":119},
+        {"event":"finish","status":401,"phase":"spent","utc":119,"mono":120}
       ]
     },
     {
       "name": "commit-just-before-both-cutoffs",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first",
-          "utc": 119,
-          "mono": 119
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first",
-          "utc": 119,
-          "mono": 119
-        },
-        {
-          "event": "finish",
-          "status": 201,
-          "phase": "spent",
-          "utc": 119,
-          "mono": 119
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","utc":119,"mono":119,"browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","utc":119,"mono":119},
+        {"event":"finish","status":201,"phase":"spent","utc":119,"mono":119}
       ]
     },
     {
       "name": "exchange-failure-spends-and-erases",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first"
-        },
-        {
-          "event": "finish",
-          "status": 401,
-          "phase": "spent",
-          "exchangeFailure": true
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "spent"
-        },
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "spent",
-          "code": "second"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"finish","status":401,"phase":"spent","exchangeFailure":true},
+        {"event":"poll","status":401,"phase":"spent"},
+        {"event":"callback","status":303,"phase":"spent","code":"second","browser":"local"}
       ]
     },
     {
       "name": "lost-success-has-no-token-recovery",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "status": 0,
-          "phase": "claimed",
-          "claimedCode": "first"
-        },
-        {
-          "event": "finish",
-          "status": 201,
-          "phase": "spent"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "spent"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"finish","status":201,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
       ]
     },
     {
       "name": "restart-invalidates-and-erases-pending-code",
       "steps": [
-        {
-          "event": "callback",
-          "status": 303,
-          "phase": "available",
-          "code": "first"
-        },
-        {
-          "event": "restart",
-          "status": 0,
-          "phase": "expired"
-        },
-        {
-          "event": "poll",
-          "status": 401,
-          "phase": "expired"
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
+        {"event":"restart","status":0,"phase":"expired"},
+        {"event":"poll","status":401,"phase":"expired"}
       ]
     },
     {
       "name": "expiry-erases-inflight-code",
       "steps": [
-        {
-          "event": "callback",
-          "phase": "available",
-          "status": 303,
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "phase": "claimed",
-          "status": 0,
-          "claimedCode": "first"
-        },
-        {
-          "event": "tick",
-          "phase": "spent",
-          "status": 0,
-          "utc": 119,
-          "mono": 120
-        },
-        {
-          "event": "finish",
-          "phase": "spent",
-          "status": 401,
-          "utc": 119,
-          "mono": 120
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","phase":"staged","status":303,"code":"first","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","phase":"claimed","status":0,"claimedCode":"first"},
+        {"event":"tick","phase":"spent","status":0,"utc":119,"mono":120},
+        {"event":"finish","phase":"spent","status":401,"utc":119,"mono":120}
       ]
     },
     {
       "name": "restart-erases-inflight-code",
       "steps": [
-        {
-          "event": "callback",
-          "phase": "available",
-          "status": 303,
-          "code": "first"
-        },
-        {
-          "event": "poll",
-          "phase": "claimed",
-          "status": 0,
-          "claimedCode": "first"
-        },
-        {
-          "event": "restart",
-          "phase": "expired",
-          "status": 0
-        },
-        {
-          "event": "finish",
-          "phase": "expired",
-          "status": 401
-        }
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","phase":"staged","status":303,"code":"first","browser":"local"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"poll","phase":"claimed","status":0,"claimedCode":"first"},
+        {"event":"restart","phase":"expired","status":0},
+        {"event":"finish","phase":"expired","status":401}
+      ]
+    },
+    {
+      "name": "forwarded-authorization-link-cannot-bind-victim-to-remote-key",
+      "steps": [
+        {"event":"bind","browser":"initiator","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"victim","code":"victim-oauth-code","status":303,"phase":"pending"},
+        {"event":"callback","browser":"victim","code":"access_denied","status":303,"phase":"pending"},
+        {"event":"callback","browser":"","code":"no-binding-code","status":303,"phase":"pending"},
+        {"event":"confirm","browser":"victim","localCode":"CDEFGHJKMNPQ","status":401,"phase":"pending"},
+        {"event":"poll","status":202,"phase":"pending"},
+        {"event":"finish","status":401,"phase":"pending"}
+      ]
+    },
+    {
+      "name": "callback-needs-separate-local-confirmation-from-same-browser",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"owner-code","status":303,"phase":"staged"},
+        {"event":"poll","status":202,"phase":"staged"},
+        {"event":"confirm","browser":"other","localCode":"CDEFGHJKMNPQ","status":401,"phase":"staged"},
+        {"event":"poll","status":202,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":401,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"owner-code"},
+        {"event":"finish","status":201,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "start-code-cannot-confirm-and-wrong-code-erases-staged-oauth",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"CDEFGHJKMNPQ","status":401,"phase":"pending"},
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"bind","browser":"other","localCode":"0123456789AB","status":401,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"owner-code","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"0123456789AB","status":401,"phase":"denied"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":401,"phase":"denied"},
+        {"event":"poll","status":401,"phase":"denied"}
+      ]
+    },
+    {
+      "name": "local-confirmation-at-cutoff-cannot-make-code-claimable",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"owner-code","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":401,"phase":"expired","mono":120},
+        {"event":"poll","status":401,"phase":"expired"}
       ]
     }
   ]

@@ -3,8 +3,10 @@ package http_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,6 +76,9 @@ func (l *quotaLedger) apply(s quotaStep, index int) string {
 			r.state = "refunded"
 		}
 		l.reservations[id] = r
+		if s.Action == "start" && r.state == "expired" {
+			return "503"
+		}
 		return r.state
 	case "counts":
 		return fmt.Sprintf("%d/%d/%d/%d", l.used[keys[0]], l.used[keys[1]], l.used[keys[2]], l.used[keys[3]])
@@ -291,7 +296,8 @@ type laneCaps struct{ shared, source, account int }
 type admissionLane struct {
 	caps           laneCaps
 	active, queued []admissionRequest
-	lastSource     string
+	sourceRing     []string
+	lastServed     string
 	lastAccount    map[string]string
 }
 
@@ -311,6 +317,13 @@ func (l *admissionLane) enqueue(r admissionRequest) string {
 	if onSource >= 2 {
 		return "503"
 	}
+	if onSource == 0 {
+		tail := len(l.sourceRing)
+		if tail > 0 && l.sourceRing[tail-1] == l.lastServed {
+			tail--
+		}
+		l.sourceRing = slices.Insert(l.sourceRing, tail, r.source)
+	}
 	l.queued = append(l.queued, r)
 	return "queued"
 }
@@ -319,40 +332,55 @@ func (l *admissionLane) dispatch() string {
 	if len(l.active) == l.caps.shared {
 		return "blocked"
 	}
-	best, rank := -1, 4
-	for n, candidate := range l.queued {
-		source, account := 0, 0
-		for _, a := range l.active {
-			if a.source == candidate.source {
-				source++
+	for cursor, source := range l.sourceRing {
+		best := -1
+		for n, candidate := range l.queued {
+			if candidate.source != source || !l.eligible(candidate) {
+				continue
 			}
-			if a.account == candidate.account {
-				account++
+			if best < 0 {
+				best = n
+				if candidate.account == "" || candidate.account != l.lastAccount[source] {
+					break
+				}
+				continue
+			}
+			if candidate.account != "" && candidate.account != l.lastAccount[source] {
+				best = n
+				break
 			}
 		}
-		if source >= l.caps.source || candidate.account != "" && account >= l.caps.account {
+		if best < 0 {
 			continue
 		}
-		// Favor the next eligible source and then a different known account.
-		priority := 0
-		if candidate.source == l.lastSource {
-			priority += 2
+		r := l.queued[best]
+		l.queued = slices.Delete(l.queued, best, best+1)
+		l.active = append(l.active, r)
+		if r.account != "" {
+			l.lastAccount[source] = r.account
 		}
-		if candidate.account != "" && candidate.account == l.lastAccount[candidate.source] {
-			priority++
+		// Advance the cursor past the served source before choosing an account again.
+		l.lastServed = source
+		l.sourceRing = slices.Concat(l.sourceRing[cursor+1:], l.sourceRing[:cursor])
+		if slices.ContainsFunc(l.queued, func(q admissionRequest) bool { return q.source == source }) {
+			l.sourceRing = append(l.sourceRing, source)
 		}
-		if priority < rank {
-			best, rank = n, priority
+		return r.id
+	}
+	return "blocked"
+}
+
+func (l *admissionLane) eligible(r admissionRequest) bool {
+	source, account := 0, 0
+	for _, a := range l.active {
+		if a.source == r.source {
+			source++
+		}
+		if a.account == r.account {
+			account++
 		}
 	}
-	if best < 0 {
-		return "blocked"
-	}
-	r := l.queued[best]
-	l.queued = append(l.queued[:best], l.queued[best+1:]...)
-	l.active = append(l.active, r)
-	l.lastSource, l.lastAccount[r.source] = r.source, r.account
-	return r.id
+	return source < l.caps.source && (r.account == "" || account < l.caps.account)
 }
 
 func TestV2AdmissionGoldens(t *testing.T) {
@@ -548,18 +576,46 @@ type observedInventory struct {
 	assignment, target                                                           inventoryJoin
 	requestKey, assignmentKey                                                    string
 	role, roleVersion, assignmentVersion                                         string
-	evidenceHash, signedEvidenceHash, evidenceSource, artifactTag, evidenceTag   string
+	signedEvidenceHash, evidenceSource, assignmentTag                            string
+	evidenceTag                                                                  *inventoryTag
 	artifactName, artifactDigest, artifactLength, artifactKind, artifactPlatform string
 	targetKind, targetPlatform                                                   string
 	streamLimit                                                                  int
+}
+
+type inventoryTag struct {
+	Name   string `json:"name"`
+	Object string `json:"object"`
+}
+
+func (i observedInventory) evidenceDigest() string {
+	// Hash the exact bytes of the test model's evidence record, including the tag object.
+	raw, err := json.Marshal(struct {
+		Commit string        `json:"commit"`
+		Tag    *inventoryTag `json:"tag"`
+	}{i.evidenceSource, i.evidenceTag})
+	if err != nil {
+		panic(err)
+	}
+	digest := sha256.Sum256(raw)
+	return hex.EncodeToString(digest[:])
+}
+
+var evidenceTagObject = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+func (i observedInventory) matchesEvidenceTag() bool {
+	if i.evidenceTag == nil {
+		return i.assignmentTag == ""
+	}
+	return i.assignmentTag != "" && i.assignmentTag == i.evidenceTag.Name && evidenceTagObject.MatchString(i.evidenceTag.Object)
 }
 
 func (i observedInventory) signedJoin() bool {
 	return i.assigned && i.evidence && i.supported && i.assignment == i.target &&
 		i.role == i.assignment.channel && i.roleVersion == i.assignmentVersion &&
 		i.requestKey == i.assignmentKey && i.assignmentKey == i.target.digest+"."+i.target.name &&
-		i.evidenceHash == i.signedEvidenceHash && i.evidenceSource == i.assignment.source &&
-		i.artifactTag == i.evidenceTag && i.artifactName == i.target.name &&
+		i.evidenceDigest() == i.signedEvidenceHash && i.evidenceSource == i.assignment.source &&
+		i.matchesEvidenceTag() && i.artifactName == i.target.name &&
 		i.artifactDigest == i.target.digest && i.artifactLength == i.target.length &&
 		i.artifactKind == i.targetKind && i.artifactPlatform == i.targetPlatform
 }
@@ -599,10 +655,11 @@ func TestV2InventoryGoldens(t *testing.T) {
 				bearer: true, grant: true, object: "file17", streamObject: "file17", streamLimit: len(exact),
 				assignment: target, target: target, role: "dev", roleVersion: "4", assignmentVersion: "4",
 				requestKey: target.digest + "." + target.name, assignmentKey: target.digest + "." + target.name,
-				evidenceHash: "evidence-sha", signedEvidenceHash: "evidence-sha", evidenceSource: target.source,
-				artifactTag: "tag-and-object", evidenceTag: "tag-and-object", artifactName: target.name,
+				evidenceSource: target.source, assignmentTag: "v0.1.0-dev.1",
+				evidenceTag: &inventoryTag{"v0.1.0-dev.1", "0123456789abcdef0123456789abcdef01234567"}, artifactName: target.name,
 				artifactDigest: target.digest, artifactLength: target.length, artifactKind: "standalone-runtime-exe",
 				artifactPlatform: "windows-x64", targetKind: "standalone-runtime-exe", targetPlatform: "windows-x64"}
+			in.signedEvidenceHash = in.evidenceDigest()
 			// A path replacement must never select the stream source.
 			pathIdentity := in.object
 			switch f.Change {
@@ -631,11 +688,24 @@ func TestV2InventoryGoldens(t *testing.T) {
 			case "source":
 				in.assignment.source = "other"
 			case "evidence-digest":
-				in.evidenceHash = "different-evidence-sha"
+				in.signedEvidenceHash = strings.Repeat("0", 64)
 			case "evidence-source":
 				in.evidenceSource = "other"
-			case "evidence-tag":
-				in.evidenceTag = "same-tag-new-object"
+				in.signedEvidenceHash = in.evidenceDigest()
+			case "evidence-tag-name":
+				in.evidenceTag.Name = "v0.1.0-dev.2"
+				in.signedEvidenceHash = in.evidenceDigest()
+			case "evidence-tag-object":
+				in.evidenceTag.Object = "fedcba9876543210fedcba9876543210fedcba98"
+			case "evidence-tag-malformed-object":
+				in.evidenceTag.Object = "refs/tags/v0.1.0-dev.1"
+				in.signedEvidenceHash = in.evidenceDigest()
+			case "evidence-tag-missing":
+				in.evidenceTag = nil
+				in.signedEvidenceHash = in.evidenceDigest()
+			case "untagged":
+				in.assignmentTag, in.evidenceTag = "", nil
+				in.signedEvidenceHash = in.evidenceDigest()
 			case "evidence-artifact":
 				in.artifactDigest = "different-artifact"
 			case "evidence-platform":

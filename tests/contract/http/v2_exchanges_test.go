@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,10 +16,29 @@ import (
 )
 
 const callbackPath = "/v2/sessions/discord/callback"
-const callbackHTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Motchi sign-in</title><p>Return to Motchi to continue.</p></html>"
+const (
+	startPath            = "/v2/sessions/discord/start"
+	confirmPath          = "/v2/sessions/discord/confirm"
+	refreshPath          = "/v2/sessions/refresh"
+	browserCSP           = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	formMime             = "application/x-www-form-urlencoded"
+	browserFixtureOrigin = "https://motchi.example"
+	providerLocation     = "https://discord.com/oauth2/authorize?client_id=123456789012345678&code_challenge=JiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiY&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmotchi.example%2Fv2%2Fsessions%2Fdiscord%2Fcallback&response_type=code&scope=identify&state=IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM"
+	startHTML            = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Motchi sign-in</title><form method=\"post\" action=\"/v2/sessions/discord/start\"><label>Enter the start code shown in Motchi on this computer <input name=\"code\" autocomplete=\"off\" required></label><button>Open Discord</button></form></html>"
+	callbackHTML         = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Confirm Motchi sign-in</title><form method=\"post\" action=\"/v2/sessions/discord/confirm\"><p>Continue only if you started this sign-in in Motchi on this computer. Use the confirmation code displayed in that helper.</p><label>Confirmation code <input name=\"code\" autocomplete=\"off\" required></label><button>Confirm this device</button></form></html>"
+)
+
+var browserForm = regexp.MustCompile(`^code=[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$`)
+var settingBinding = regexp.MustCompile(`^__Host-motchi-discord=([A-Za-z0-9_-]{43}); Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=([1-9][0-9]{0,2})$`)
+
+const clearBinding = "__Host-motchi-discord=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+
+func browserRoute(path string) bool {
+	return path == callbackPath || path == startPath || path == confirmPath
+}
 
 type exchangeV2 struct {
-	Target, Diagnostic                       string
+	Target, Diagnostic, RefreshRetry         string
 	Name, Method, Path, Request, Body, Error string
 	Status, Startup, ArtifactBytes           int
 	Headers                                  map[string]string
@@ -33,10 +53,11 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	t.Helper()
 	spec := api
 	callback := v.Path == callbackPath
+	browser := browserRoute(v.Path)
 	if strings.HasPrefix(v.Path, "/v1/") {
 		spec = legacy
 	}
-	if !callback && v.Status >= 300 && v.Status < 400 {
+	if !browser && v.Status >= 300 && v.Status < 400 {
 		if v.Startup != 504 {
 			return "mapping"
 		}
@@ -65,6 +86,9 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	op := obj(t, item[method], method)
 	responses := obj(t, op["responses"], "responses")
 	rawResponse := responses[strconv.Itoa(v.Status)]
+	if rawResponse == nil && v.Path == refreshPath {
+		return "refresh_ambiguous"
+	}
 	if rawResponse == nil && v.Status == 405 && strings.HasPrefix(v.Path, "/v1/") {
 		// For unsupported methods, the frozen V1 compatibility document
 		// defines a router response outside the OpenAPI GET operation.
@@ -75,12 +99,12 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	if ref := refName(r); ref != "" {
 		r = obj(t, obj(t, components["responses"], "responses")[ref], "error response")
 	}
-	if callback {
+	if browser {
 		if v.Headers["Referrer-Policy"] != "no-referrer" {
 			return "headers"
 		}
 		switch v.Diagnostic {
-		case "", callbackPath + " accepted", callbackPath + " completed", callbackPath + " completion", callbackPath + " malformed":
+		case "", v.Path + " accepted", v.Path + " completed", v.Path + " completion", v.Path + " malformed":
 		default:
 			return "callback_log"
 		}
@@ -111,7 +135,24 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	} else if challenge {
 		return "headers"
 	}
-	if v.Status == 303 {
+	if v.Status == 303 && v.Path == startPath && v.Method == "POST" {
+		if h["Location"] != providerLocation || h["Content-Type"] != "" {
+			return "headers"
+		}
+		binding := settingBinding.FindStringSubmatch(h["Set-Cookie"])
+		if len(binding) != 3 {
+			return "headers"
+		}
+		age, _ := strconv.Atoi(binding[2])
+		if !canonicalBrowserCookie(binding[1]) || age > 120 {
+			return "headers"
+		}
+		if !browserForm.MatchString(v.Request) || v.Body != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
+			return "browser_form"
+		}
+		return ""
+	}
+	if v.Status == 303 && callback {
 		if h["Location"] != callbackPath || h["Content-Type"] != "" {
 			return "headers"
 		}
@@ -124,13 +165,27 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	if _, has := h["Location"]; has {
 		return "headers"
 	}
-	if callback && v.Status == 200 {
-		if v.Target != "" && v.Target != callbackPath || v.Body != callbackHTML ||
+	if browser && v.Status == 200 {
+		want := callbackHTML
+		if v.Path == startPath {
+			want = startHTML
+		}
+		if v.Target != "" && v.Target != v.Path || v.Body != want ||
 			v.Request != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
 			return "callback_response"
 		}
-		if h["Content-Type"] != "text/html; charset=utf-8" {
+		if h["Content-Type"] != "text/html; charset=utf-8" || h["Content-Security-Policy"] != browserCSP {
 			return "headers"
+		}
+		return ""
+	}
+
+	if v.Path == confirmPath && v.Status == 204 {
+		if h["Set-Cookie"] != clearBinding || h["Content-Type"] != "" {
+			return "headers"
+		}
+		if !browserForm.MatchString(v.Request) || v.Body != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
+			return "browser_form"
 		}
 		return ""
 	}
@@ -154,7 +209,7 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		if body["requestId"] != h["X-Request-ID"] {
 			return "request_id"
 		}
-		mapping := map[string]int{"invalid_credentials": 301, "authentication_failed": 301, "unauthenticated": 302, "forbidden": 401, "rate_limited": 601, "not_ready": 602}
+		mapping := map[string]int{"invalid_credentials": 301, "authentication_failed": 301, "unauthenticated": 302, "forbidden": 401, "rate_limited": 601, "not_ready": 602, "refresh_not_committed": 602, "refresh_outcome_unknown": 301}
 		startup := mapping[r["x-error"].(string)]
 		if startup == 0 {
 			startup = 603
@@ -216,21 +271,47 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	return ""
 }
 
+func canonicalBrowserCookie(value string) bool {
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	return err == nil && len(raw) == 32 && base64.RawURLEncoding.EncodeToString(raw) == value
+}
+
+func refreshRetry(status int, wireResult string) string {
+	if wireResult != "" {
+		return "interactive"
+	}
+	switch status {
+	case 200:
+		return "rotated"
+	case 403:
+		return "denied"
+	case 429, 503:
+		return "remembered"
+	default:
+		return "interactive"
+	}
+}
+
 func TestV2ExchangesGoldens(t *testing.T) {
 	api, legacy, schemas := load(t, "openapi-v2.json"), load(t, "openapi-v1.json"), schemasV2(t)
 	var fixtures []exchangeV2
 	v2Fixtures(t, "exchanges", &fixtures)
 	for _, f := range fixtures {
 		t.Run(f.Name, func(t *testing.T) {
-			if got := checkExchange(t, f, api, legacy, schemas); got != f.Error {
+			got := checkExchange(t, f, api, legacy, schemas)
+			if got != f.Error {
 				t.Fatalf("got %q, want %q", got, f.Error)
+			}
+			if f.Path == refreshPath && refreshRetry(f.Status, got) != f.RefreshRetry {
+				t.Errorf("refresh recovery: got %s, want %s", refreshRetry(f.Status, got), f.RefreshRetry)
 			}
 		})
 	}
 }
 
 type ingressV2 struct {
-	Name, Expected                                                       string
+	Name, Expected, Origin, BrowserCookie, FormBody                      string
+	CookieFields, OriginFields                                           int
 	TLS                                                                  bool
 	Method, Target, ContentType, ContentEncoding                         string
 	Version, Hosts, AuthFields, Line, HeaderBytes, FieldCount, BodyBytes int
@@ -269,10 +350,11 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 			return "400"
 		}
 	}
+	if browserRoute(path) && (r.AuthFields != 0 || r.CookieFields > 1 ||
+		r.CookieFields == 1 && !canonicalBrowserCookie(r.BrowserCookie)) {
+		return "400"
+	}
 	if callback {
-		if r.AuthFields != 0 {
-			return "400"
-		}
 		if hasQuery {
 			if _, ok := callbackFields(query, integer(limits, "callback_decoded_code_bytes")); !ok {
 				return "400"
@@ -296,6 +378,18 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 	}
 	if _, ok := item[strings.ToLower(r.Method)]; !ok {
 		return "405"
+	}
+	if browserRoute(path) && r.Method == "POST" {
+		if r.BodyBytes > integer(limits, "browser_form_bytes") {
+			return "413"
+		}
+		if r.ContentEncoding != "" || r.ContentType != formMime {
+			return "415"
+		}
+		if r.OriginFields != 1 || r.Origin != browserFixtureOrigin || r.BodyBytes != len(r.FormBody) || !browserForm.MatchString(r.FormBody) {
+			return "400"
+		}
+		return "admitted"
 	}
 	if r.BodyBytes > integer(limits, "request_json_bytes") {
 		return "413"
@@ -345,7 +439,7 @@ func TestV2IngressGoldens(t *testing.T) {
 	rawLimits := obj(t, api["x-motchi-limits"], "limits")
 	for name, want := range map[string]int{"request_line_bytes": 256, "request_header_bytes": 16384, "request_header_count": 64,
 		"request_json_bytes": 16384, "response_json_bytes": 4096, "error_body_bytes": 1024, "json_max_depth": 12,
-		"callback_request_line_bytes": 8192, "callback_decoded_code_bytes": 2048, "discord_poll_seconds": 10} {
+		"callback_request_line_bytes": 8192, "callback_decoded_code_bytes": 2048, "discord_poll_seconds": 10, "browser_form_bytes": 17} {
 		if got := integer(rawLimits, name); got != want {
 			t.Fatalf("%s: got %d want %d", name, got, want)
 		}

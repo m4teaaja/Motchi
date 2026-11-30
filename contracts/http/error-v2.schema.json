@@ -22,7 +22,9 @@
         "rate_limited",
         "headers_too_large",
         "internal_error",
-        "not_ready"
+        "not_ready",
+        "refresh_outcome_unknown",
+        "refresh_not_committed"
       ]
     },
     "requestId": {
