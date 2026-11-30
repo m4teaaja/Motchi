@@ -58,3 +58,9 @@ None yet.
 ## Blockers
 
 None needing the owner. OD-01 stays technically unresolved until the supported startup flow is demonstrated (S13a/S13). Live Discord needs the owner's login; until then the fake client is used.
+
+## PAUSE (owner, 2026-11-30 ~13:40)
+
+The owner paused the campaign: Claude weekly usage 95% (reset 2026-12-04 19:00), GPT weekly 53% left. All scheduled Codex jobs (16:15 chain: Sol reviews of S06 and S08) were cancelled to preserve the GPT weekly budget. Three DeepSeek agents (opencode, deepseek-v4-pro) were left to finish their current runs in their worktrees (S07 review fixes in `feature-SVC-01-03-service`, S02 idle-wakeup investigation in `fix-S02-idle-wakeup`, S09a composed slice in `feature-INT-09a-slice`); their results are UNREVIEWED and must be reviewed by GPT before any acceptance. Nothing was committed by them (commit as WIP checkpoints first).
+
+Resume order of work: (1) commit DeepSeek outputs as WIP checkpoints per worktree (check `git status` counts and exclude `**/out/`); (2) Sol review of S06 and S08 (`order-rv-s06full.md`, `order-rv-s08full.md` in the lead scratchpad; recreate from the templates `rereview.ps1`/`run-adhoc.ps1` if the scratchpad is gone); (3) GPT review of the DeepSeek S07 fixes, then of S02 idle and S09a; (4) fixes, lead verification (`lead-verify3.cmd` plus foreground `ctest -L gpu-hw`), CI on the exact SHA (`ci-status.ps1`), merge one by one; (5) S09a findings, then S09 matrix, S10/S11, S12, S13 (needs S13a experiments), S14, final merge to main (owner decision A) and branch cleanup (C). Local-only branches with history issues: `feature/SVC-01-03-service` (contains cache files, never pushed; superseded by `feature/SVC-01-03-service-v2`, keep until final cleanup, then delete).
