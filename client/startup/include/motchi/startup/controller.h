@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <span>
+#include <thread>
 
 #include "motchi/platform/win32.h"
 #include "motchi/startup_v1.h"
@@ -65,8 +67,10 @@ public:
     // Host-owned retirement proof. The trusted launch/host adapter records that it has fully
     // retired its owned attempt and custody for `generation`. The controller blocks Retry until
     // this matches the generation whose retirement is outstanding.
-    void recordHostRetirement(uint32_t generation) noexcept {
+    void recordHostRetirement(uint32_t generation, uint64_t atMs = UINT64_MAX) noexcept {
         if (generation == 0) return;
+        if (atMs == UINT64_MAX) atMs = clockNow();
+        hostRetiredMs_.store(atMs);
         auto previous = hostRetired_.load();
         while (previous < generation) {
             if (hostRetired_.compare_exchange_weak(previous, generation)) return;
@@ -77,8 +81,10 @@ public:
     }
     // Helper-owned local retirement proof after a closed transport (EOF), where no wire CANCELLED
     // can arrive. Counts the same as a matching CANCELLED for recovery.
-    void recordHelperRetirement(uint32_t generation) noexcept {
+    void recordHelperRetirement(uint32_t generation, uint64_t atMs = UINT64_MAX) noexcept {
         if (generation == 0) return;
+        if (atMs == UINT64_MAX) atMs = clockNow();
+        helperRetiredMs_.store(atMs);
         auto previous = helperRetired_.load();
         while (previous < generation) {
             if (helperRetired_.compare_exchange_weak(previous, generation)) return;
@@ -89,18 +95,40 @@ public:
     [[nodiscard]] bool helperRetired(uint32_t generation) const noexcept {
         return generation == 0 || acknowledged_.load() >= generation || helperRetired_.load() >= generation;
     }
+    [[nodiscard]] bool helperRetiredBefore(uint32_t generation, uint64_t deadline) const noexcept {
+        if (generation == 0) return true;
+        if (acknowledged_.load() >= generation) return acknowledgedMs_.load() < deadline;
+        return helperRetired_.load() >= generation && helperRetiredMs_.load() < deadline;
+    }
+    [[nodiscard]] bool hostRetiredBefore(uint32_t generation, uint64_t deadline) const noexcept {
+        return generation == 0 || (hostRetired_.load() >= generation && hostRetiredMs_.load() < deadline);
+    }
 
 private:
     friend class StartupController;
-    [[nodiscard]] bool acceptCancelledFrame(uint32_t generation) noexcept;
+    [[nodiscard]] bool acceptCancelledFrame(uint32_t generation, uint64_t atMs) noexcept;
+    [[nodiscard]] uint64_t clockNow() const noexcept { return clockFn_ ? clockFn_() : startupMonotonicMs(); }
+    void setClock(MonotonicClock clock) noexcept { clockFn_ = clock; }
+    MonotonicClock clockFn_ = startupMonotonicMs;
     std::atomic<uint32_t> requested_{0};
     std::atomic<uint32_t> acknowledged_{0};
     std::atomic<bool> pipeV2StrictAck_{false};
     std::atomic<uint32_t> hostRetired_{0};
     std::atomic<uint32_t> helperRetired_{0};
+    std::atomic<uint64_t> acknowledgedMs_{0};
+    std::atomic<uint64_t> hostRetiredMs_{0};
+    std::atomic<uint64_t> helperRetiredMs_{0};
 };
 
 using HandoffNonce = std::array<uint8_t, 16>;
+struct CustodyReceipt final {
+    uint32_t generation = 0;
+    HandoffNonce nonce{};
+    uint64_t leaseId = 0;
+    [[nodiscard]] bool matches(uint32_t expectedGeneration, const HandoffNonce& expectedNonce) const noexcept {
+        return generation == expectedGeneration && nonce == expectedNonce && leaseId != 0;
+    }
+};
 struct VerifiedHandoff final {
     uint32_t profile = 0;
     uint8_t channel = 0;
@@ -128,11 +156,9 @@ public:
     [[nodiscard]] virtual bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept {
         return false;
     }
-    // The host reports whether it has established its own protected staging/lease custody for
-    // the offer before the controller accepts the matching READY_CONSUMED. Custody defaults to
-    // unproven: the adapter must explicitly affirm custody, otherwise launch is barred and the
-    // consume faults.
-    [[nodiscard]] virtual bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept { return false; }
+    // Called after a started outcome cannot be enqueued. The adapter must retire the pair so a
+    // helper cannot remain in custody waiting for a terminal wire outcome.
+    virtual void retireTransportAfterOutcomeRejection(uint32_t) noexcept {}
     // Enqueue the single provider LAUNCH_OUTCOME after the corresponding local Runtime V1
     // readiness/failure result has been correlated. Never waits for pipe I/O.
     [[nodiscard]] virtual bool enqueueLaunchOutcome(uint32_t, uint8_t) noexcept { return false; }
@@ -171,6 +197,9 @@ struct ProviderEvent final {
     VerifiedHandoff handoff{};
     HandoffNonce nonce{};
     bool runtimeReady = false;
+    CustodyReceipt custody{};
+    uint64_t receivedMs = 0;  // Local monotonic receipt time; never serialized onto the pipe.
+    uint8_t protocolState = 0;  // Decoded V2 STATE for errors, preserving wire-stage identity.
 };
 
 // Fixed-capacity cross-thread mailbox. Producers carry sanitized contract events only.
@@ -178,6 +207,7 @@ class StartupEventQueue final {
 public:
     static constexpr size_t kCapacity = 16;
     [[nodiscard]] bool attach(HWND window) noexcept;
+    void setClock(MonotonicClock clock) noexcept { clock_ = clock; }
     // Called before a UI action admits the next generation. Purges older queued events; each
     // surviving event retains this admission ceiling so later transitions cannot validate it retroactively.
     void setGenerationFloor(uint32_t generation) noexcept;
@@ -201,6 +231,7 @@ private:
     bool wakePending_ = false;
     uint32_t generationFloor_ = 1;
     HWND window_ = nullptr;
+    MonotonicClock clock_ = startupMonotonicMs;
 };
 
 // UI-thread-owned controller. Never waits for the provider. `jvmWaiting()` exposes the suspended
@@ -211,7 +242,7 @@ class StartupController final {
 public:
     explicit StartupController(Provider& provider, MonotonicClock clock = startupMonotonicMs,
                                VerifiedLaunchAdapter* launch = nullptr)
-        : provider_(provider), clock_(clock), launch_(launch) {}
+        : provider_(provider), clock_(clock), launch_(launch) { cancellation_->setClock(clock_); }
     ~StartupController();
     // Host arms this at suspension and checks hostOutcome on its own deadline scheduler.
     // Both functions are thread-safe. hostOutcome() owns the single terminal transition: a
@@ -221,6 +252,12 @@ public:
     uint64_t armHostDeadline() noexcept;
     [[nodiscard]] HostOutcome hostOutcome() noexcept;
     [[nodiscard]] bool begin() noexcept;
+    // The window binds its mailbox before admitting the first generation. nextGeneration()
+    // advances and purges the mailbox floor before invoking an adapter that may reply inline.
+    void bindEventQueue(StartupEventQueue* events) noexcept {
+        events_ = events;
+        if (events_) events_->setClock(clock_);
+    }
     [[nodiscard]] bool setAuthenticationRequest(AuthenticationRequestMode mode, bool remember) noexcept;
     [[nodiscard]] bool selectBuild(uint8_t channel) noexcept;
     [[nodiscard]] bool retry() noexcept;
@@ -236,9 +273,12 @@ public:
     [[nodiscard]] EventResult artifactVerified(uint32_t generation, const VerifiedHandoff& handoff) noexcept;
     [[nodiscard]] EventResult artifactOffered(uint32_t generation, const VerifiedHandoff& handoff) noexcept;
     [[nodiscard]] EventResult readyConsumed(uint32_t generation, const HandoffNonce& nonce) noexcept;
+    [[nodiscard]] EventResult readyConsumed(uint32_t generation, const HandoffNonce& nonce,
+                                            const CustodyReceipt& custody) noexcept;
     [[nodiscard]] EventResult cancelled(uint32_t generation) noexcept;
+    [[nodiscard]] EventResult cancelled(uint32_t generation, uint64_t receivedMs) noexcept;
     [[nodiscard]] EventResult runtimeResult(uint32_t generation, const HandoffNonce& nonce, bool ready) noexcept;
-    [[nodiscard]] EventResult failed(uint32_t generation, Error error) noexcept;
+    [[nodiscard]] EventResult failed(uint32_t generation, Error error, uint8_t protocolState = 0) noexcept;
 
     [[nodiscard]] View view() const noexcept { return view_; }
     [[nodiscard]] uint32_t generation() const noexcept { return generation_; }
@@ -252,8 +292,8 @@ public:
     [[nodiscard]] bool rememberRequested() const noexcept { return rememberRequested_; }
     [[nodiscard]] bool hasAuthenticationRequest() const noexcept { return authRequestConfigured_; }
     [[nodiscard]] AuthenticationResultMode authenticationResultMode() const noexcept { return authResultMode_; }
-    [[nodiscard]] HostOutcome outcome() const noexcept { return outcome_; }
-    [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_ == HostOutcome::Pending; }
+    [[nodiscard]] HostOutcome outcome() const noexcept { return outcome_.load(); }
+    [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_.load() == HostOutcome::Pending; }
     [[nodiscard]] uint64_t remainingMs() const noexcept;
     [[nodiscard]] bool awaitingCleanup() const noexcept { return cleanupGeneration_ != 0; }
     // Retry is offered only when the retryable error state is visible and both owners have
@@ -271,7 +311,8 @@ private:
     // Single host-owned decision register. `ReadyClaimed` is a provisional readiness claim that a
     // retiring decision (Continue/Abort) or the deadline fallback supersedes in the same atomic
     // transition; `ReadyCommitted` is final and never downgraded.
-    enum class Decision : uint8_t { Pending, ReadyClaimed, ReadyCommitted, Continue, Abort };
+    enum class Decision : uint8_t { Pending, ReadyClaimed, ContinueRequested, AbortRequested,
+                                    ReadyCommitted, Continue, Abort };
     [[nodiscard]] static HostOutcome toHostOutcome(Decision decision) noexcept;
     [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
     [[nodiscard]] EventResult classify(uint32_t generation) noexcept;
@@ -299,13 +340,19 @@ private:
     const MonotonicClock clock_;
     const std::shared_ptr<Cancellation> cancellation_ = std::make_shared<Cancellation>();
     VerifiedLaunchAdapter* const launch_;
+    StartupEventQueue* events_ = nullptr;  // UI-thread-owned; unbound before window detach.
     std::atomic<uint64_t> deadlineMs_{0};
     std::atomic<Decision> decision_{Decision::Pending};
+    std::mutex arbiterMutex_;
+    std::condition_variable arbiterWake_;
+    bool stopArbiter_ = false;
+    std::thread arbiterThread_;
     std::atomic<uint32_t> fenceGeneration_{0};
     View view_ = View::Dormant;
     Operation operation_ = Operation::Authentication;
     Operation failedOperation_ = Operation::Authentication;
-    HostOutcome outcome_ = HostOutcome::Pending;
+    std::atomic<HostOutcome> outcome_{HostOutcome::Pending};
+    bool outcomeApplied_ = false;  // UI-thread lifecycle snapshot; host outcome is atomic above.
     uint32_t generation_ = 0;
     uint8_t selected_ = 0;
     std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels_{};

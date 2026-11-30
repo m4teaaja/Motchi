@@ -53,14 +53,15 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         return accept;
     }
     unsigned launchOutcomes = 0;
+    unsigned retiredOutcomeTransports = 0;
     uint8_t lastOutcome = 0;
-    bool custody = true;
+    bool acceptOutcome = true;
     bool enqueueLaunchOutcome(uint32_t, uint8_t outcome) noexcept override {
         ++launchOutcomes;
         lastOutcome = outcome;
-        return true;
+        return acceptOutcome;
     }
-    bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept override { return custody; }
+    void retireTransportAfterOutcomeRejection(uint32_t) noexcept override { ++retiredOutcomeTransports; }
     std::array<uint32_t, 8> authGenerations{};
     std::array<uint32_t, 8> selectionGenerations{};
     std::array<uint8_t, 8> selections{};
@@ -183,7 +184,7 @@ TEST_CASE("startup V2: artifact offer waits asynchronously for host-arbitrated c
     CHECK(provider.consumes == 1);
     CHECK(provider.launches == 0);
     CHECK(controller.readyConsumed(generation - 1, handoff.nonce) == EventResult::Late);
-    CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce, {generation, handoff.nonce, 1}) == EventResult::Applied);
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Invalid);
     CHECK(controller.view() == View::Starting);
     CHECK(provider.launches == 1);
@@ -226,6 +227,7 @@ TEST_CASE("startup V2: matching cancellation ACK is single-use and stale/future 
     CHECK(controller.retry());
     const auto cancelledGeneration = controller.generation();
     CHECK(controller.exit());
+    (void)controller.poll();
     CHECK(controller.cancelled(staleGeneration) == EventResult::Late);
     CHECK(controller.cancelled(cancelledGeneration + 1) == EventResult::Invalid);
     CHECK(controller.cancelled(cancelledGeneration) == EventResult::Applied);
@@ -241,6 +243,7 @@ TEST_CASE("startup V2: cancellation ACK at the cleanup boundary cannot complete 
     CHECK(controller.begin());
     const auto generation = controller.generation();
     CHECK(controller.exit());
+    (void)controller.poll();
     CHECK(!controller.cancellation()->acknowledge(generation));
     now = kCleanupDeadlineMs;
     CHECK(controller.cancelled(generation) == EventResult::Late);
@@ -256,6 +259,7 @@ TEST_CASE("startup V2: future consume ACK faults the active connection") {
     CHECK(events.attach(window));
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
+    controller.bindEventQueue(&events);
     constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
     now = 75;
     CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
@@ -306,9 +310,13 @@ TEST_CASE("startup V2: cancel racing an outstanding consume fences the late cons
     const auto handoff = validV2Handoff(stable[0], now, 23);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.exit());
+    (void)controller.poll();
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Late);
     CHECK(provider.launches == 0);
     CHECK(controller.cancelled(generation) == EventResult::Applied);
+    CHECK(controller.awaitingCleanup());
+    controller.cancellation()->recordHostRetirement(generation);
+    (void)controller.poll();
     CHECK(!controller.awaitingCleanup());
 }
 
@@ -497,6 +505,7 @@ TEST_CASE("startup: expired provisioning session reauthenticates and refreshes e
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
+    controller.bindEventQueue(&events);
     CHECK(controller.begin());
     constexpr std::array<uint8_t, 1> beta{MOTCHI_STARTUP_CHANNEL_BETA};
     ProviderEvent event;
@@ -573,6 +582,7 @@ TEST_CASE("startup: future mailbox event cannot become valid during expiry recov
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
+    controller.bindEventQueue(&events);
     CHECK(controller.begin());
     constexpr std::array<uint8_t, 1> beta{MOTCHI_STARTUP_CHANNEL_BETA};
     ProviderEvent event;
@@ -995,6 +1005,7 @@ TEST_CASE("startup: mailbox drops stale generations before capacity and preserve
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
+    controller.bindEventQueue(&events);
     CHECK(controller.begin());
     const auto oldGeneration = controller.generation();
     CHECK(controller.failed(oldGeneration,
@@ -1114,14 +1125,16 @@ TEST_CASE("startup V2: a protected-302 cleanup timeout records 803 and quarantin
     CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED, true, Stage::Download}) ==
           EventResult::Applied);
     CHECK(controller.view() == View::Cancelling);
-    // No helper ACK arrives; the bounded cleanup window elapses.
+    // Both owners report retirement at equality before the next poll; neither proof can
+    // retroactively turn an expired cleanup into a successful 302 recovery.
     now = kCleanupDeadlineMs;
+    controller.cancellation()->recordHelperRetirement(failed);
+    controller.cancellation()->recordHostRetirement(failed);
     (void)controller.poll();
     CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
     CHECK(controller.view() == View::Error);
-    CHECK(!controller.retryAvailable());
-    CHECK(!controller.retry());
-    // Continue and Exit remain available; the deadline fallback is still the terminal action.
+    CHECK(controller.retryAvailable());
+    // Continue remains a separate terminal action even after the owners have retired.
     CHECK(controller.continueWithoutMotchi());
     CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
 }
@@ -1141,12 +1154,32 @@ TEST_CASE("startup V2: a cancellation-stage 803 is preserved as the cleanup caus
           EventResult::Applied);
     CHECK(controller.view() == View::Cancelling);
     // The helper reports 803 during cancellation instead of a matching CANCELLED.
-    CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::None}) ==
+    CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::None},
+                            MOTCHI_STARTUP_V2_STATE_CANCELLING) ==
           EventResult::Applied);
     CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
     CHECK(controller.view() == View::Error);
     CHECK(!controller.retryAvailable());
     CHECK(!controller.retry());
+}
+
+TEST_CASE("startup V2: ordinary staging 803 cannot masquerade as cancellation cleanup") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.failed(generation, {MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED, true, Stage::Download}) ==
+          EventResult::Applied);
+    CHECK(controller.failed(generation, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::Download},
+                            MOTCHI_STARTUP_V2_STATE_DOWNLOAD) == EventResult::Invalid);
+    CHECK(controller.view() == View::Cancelling);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
 }
 
 TEST_CASE("startup V2: Retry admits after host retirement in either order") {
@@ -1196,7 +1229,6 @@ TEST_CASE("startup V2: an expired offer is retired by a late ACK instead of leav
 
 TEST_CASE("startup V2: READY_CONSUMED without host custody bars launch and faults the consume") {
     FakeProvider provider;
-    provider.custody = false;
     StartupController controller(provider, fakeClock, &provider);
     now = 100;
     CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
@@ -1219,17 +1251,20 @@ TEST_CASE("startup V2: READY_CONSUMED without host custody bars launch and fault
 TEST_CASE("startup: the started launch outcome is emitted exactly once after host commitment") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
-    now = 0;
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
     CHECK(controller.begin());
     constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
-    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.deviceAuthenticated(controller.generation(), allowed,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
     CHECK(controller.selectBuild(allowed[0]));
     const auto generation = controller.generation();
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validHandoff(allowed[0]);
-    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+    const auto handoff = validV2Handoff(allowed[0], now);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce, {generation, handoff.nonce, 77}) == EventResult::Applied);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
     (void)controller.poll();
@@ -1237,6 +1272,30 @@ TEST_CASE("startup: the started launch outcome is emitted exactly once after hos
     CHECK(provider.lastOutcome == kLaunchOutcomeStarted);
     (void)controller.poll();
     CHECK(provider.launchOutcomes == 1);
+}
+
+TEST_CASE("startup V2: rejected started outcome explicitly retires the transport") {
+    FakeProvider provider;
+    provider.acceptOutcome = false;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce, {generation, handoff.nonce, 78}) == EventResult::Applied);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+    CHECK(provider.launchOutcomes == 1);
+    CHECK(provider.retiredOutcomeTransports == 1);
 }
 
 TEST_CASE("startup: a V1-only provider starts through its beginAuthentication entry point") {
@@ -1299,7 +1358,7 @@ TEST_CASE("startup: the abort decision resolves before the cancellation fence is
     CHECK(controller.cancellation()->requestedGeneration() == generation);
 }
 
-TEST_CASE("startup V2: Ready and a duplicate consume ACK in one mailbox batch commit once") {
+TEST_CASE("startup V2: a duplicate consume ACK in the readiness batch fences Ready") {
     HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
                                   nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     CHECK(window != nullptr);
@@ -1325,14 +1384,16 @@ TEST_CASE("startup V2: Ready and a duplicate consume ACK in one mailbox batch co
     ack.kind = EventKind::ReadyConsumed;
     ack.generation = generation;
     ack.nonce = handoff.nonce;
+    ack.custody = {generation, handoff.nonce, 17};
     CHECK(events.post(ack));
     CHECK(events.postRuntimeResult(generation, handoff.nonce, true));
     CHECK(events.post(ack));  // duplicate ACK in the same batch
     CHECK(events.drain(controller) == 3);
-    CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::MotchiReady);
-    CHECK(provider.launches == 1);
+    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    CHECK(provider.launchOutcomes == 0);
     events.detach();
     DestroyWindow(window);
 }
@@ -1428,6 +1489,7 @@ TEST_CASE("startup: a wrong-mode auth result does not advance the floor past the
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
+    controller.bindEventQueue(&events);
     CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Remembered, false));
     CHECK(controller.begin());
     const auto generation = controller.generation();

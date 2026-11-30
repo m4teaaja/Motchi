@@ -36,7 +36,6 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         return true;
     }
     bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
-    bool hasConsumeCustody(uint32_t, const HandoffNonce&) noexcept override { return true; }
     bool selectBuild(uint32_t, uint8_t channel) noexcept override { selected = channel; return true; }
 };
 
@@ -157,7 +156,7 @@ std::wstring accessibleName(HWND window) {
     VARIANT child{};
     child.vt = VT_I4;
     child.lVal = CHILDID_SELF;
-    if (FAILED(AccessibleObjectFromWindow(window, OBJID_CLIENT, IID_IAccessible,
+    if (FAILED(AccessibleObjectFromWindow(window, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible,
                                           reinterpret_cast<void**>(&accessible))) ||
         !accessible)
         return {};
@@ -203,6 +202,8 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
     CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+    controller.cancellation()->recordHostRetirement(controller.generation());
+    (void)controller.poll();
     refreshStartupWindow(window);
     pumpMessages(window);
     CHECK(!IsWindow(window));
@@ -585,8 +586,10 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
         for (HWND item = GetNextDlgTabItem(window, nullptr, FALSE); item && order.size() < 16;
              item = GetNextDlgTabItem(window, item, FALSE))
             order.push_back(GetDlgCtrlID(item));
-        CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(cont)) != order.end());
-        CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(exit)) != order.end());
+        const std::vector<int> expectedOrder{GetDlgCtrlID(cont), GetDlgCtrlID(exit)};
+        CHECK(order.size() == expectedOrder.size());
+        if (order.size() == expectedOrder.size()) CHECK(order == expectedOrder);
+        CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(retry)) == order.end());
         DestroyWindow(window);
     }
     // Retryable error: Retry is the default action, and a DPI change keeps names and styling.
@@ -604,14 +607,17 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
         CHECK(!isDefaultButton(cont));
         const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
         CHECK(LOWORD(defid) == GetDlgCtrlID(retry));
-        const UINT dpi = static_cast<UINT>(GetDpiForWindow(window));
-        RECT suggested{0, 0, MulDiv(400, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
-                       MulDiv(420, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI)};
+        constexpr UINT dpi = 144;
+        RECT suggested{0, 0, MulDiv(600, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
+                       MulDiv(630, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI)};
         SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
         pumpMessages(window);
         CHECK(accessibleName(retry) == L"Retry");
         CHECK(accessibleName(cont) == L"Continue without Motchi");
         CHECK(isDefaultButton(retry));
+        RECT retryRect{};
+        GetWindowRect(retry, &retryRect);
+        CHECK((retryRect.right - retryRect.left) == MulDiv(104, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI));
         DestroyWindow(window);
     }
     if (SUCCEEDED(com)) CoUninitialize();

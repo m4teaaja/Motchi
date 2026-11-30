@@ -103,7 +103,12 @@ void update(HWND window) {
     ShowWindow(GetDlgItem(window, kContinue), error ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kExit), error ? SW_SHOW : SW_HIDE);
     EnableWindow(GetDlgItem(window, kPrimary), selecting || dormant);
-    EnableWindow(GetDlgItem(window, kRetry), error && controller.retryAvailable());
+    HWND retryButton = GetDlgItem(window, kRetry);
+    const bool retryEnabled = error && controller.retryAvailable();
+    EnableWindow(retryButton, retryEnabled);
+    LONG_PTR retryStyle = GetWindowLongPtrW(retryButton, GWL_STYLE);
+    retryStyle = retryEnabled ? (retryStyle | WS_TABSTOP) : (retryStyle & ~static_cast<LONG_PTR>(WS_TABSTOP));
+    SetWindowLongPtrW(retryButton, GWL_STYLE, retryStyle);
 
     if (view == View::Dormant) {
         setStatus(window, L"Choose whether this device may be remembered, then continue to secure authorization.");
@@ -307,6 +312,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     }
     if (message == WM_NCDESTROY) {
         (void)controller.exit();
+        controller.bindEventQueue(nullptr);
         if (state->events) state->events->detach();
         if (state->font) DeleteObject(state->font);
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -352,6 +358,7 @@ HWND createStartupWindow(HINSTANCE instance, StartupController* controller, HWND
     }
     auto* attached = reinterpret_cast<WindowState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     attached->events = std::move(events);
+    controller->bindEventQueue(attached->events.get());
     if (controller->view() == View::Dormant) {
         (void)controller->armHostDeadline();
         if (controller->hasAuthenticationRequest()) (void)controller->begin();

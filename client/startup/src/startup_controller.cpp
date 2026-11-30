@@ -1,6 +1,7 @@
 #include "motchi/startup/controller.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace motchi::startup {
 namespace {
@@ -68,11 +69,12 @@ void StartupEventQueue::setGenerationFloor(uint32_t generation) noexcept {
 
 bool Cancellation::acknowledge(uint32_t generation) noexcept {
     if (pipeV2StrictAck_.load()) return false;
-    return acceptCancelledFrame(generation);
+    return acceptCancelledFrame(generation, clockNow());
 }
 
-bool Cancellation::acceptCancelledFrame(uint32_t generation) noexcept {
+bool Cancellation::acceptCancelledFrame(uint32_t generation, uint64_t atMs) noexcept {
     if (generation == 0 || requested_.load() != generation) return false;
+    acknowledgedMs_.store(atMs);
     auto previous = acknowledged_.load();
     while (previous < generation) {
         if (acknowledged_.compare_exchange_weak(previous, generation)) return true;
@@ -105,16 +107,18 @@ bool StartupEventQueue::postRuntimeResult(uint32_t generation, const HandoffNonc
 bool StartupEventQueue::enqueue(const ProviderEvent& event, bool fromRuntime) noexcept {
     std::lock_guard lock(mutex_);
     if (!window_ || fault_) return false;
-    const bool malformed = event.generation == 0 ||
-        (fromRuntime ? event.kind != EventKind::RuntimeResult :
-            (event.kind == EventKind::RuntimeResult || event.kind > EventKind::ReadyConsumed)) ||
-        ((event.kind == EventKind::Authenticated || event.kind == EventKind::DeviceAuthenticated) &&
-         event.channelCount > MOTCHI_STARTUP_MAX_CHANNELS);
-    if (!malformed && event.generation < generationFloor_) return true;
-    const auto& incoming = event.progress;
+    ProviderEvent admitted = event;
+    if (admitted.receivedMs == 0) admitted.receivedMs = clock_();
+    const bool malformed = admitted.generation == 0 ||
+        (fromRuntime ? admitted.kind != EventKind::RuntimeResult :
+            (admitted.kind == EventKind::RuntimeResult || admitted.kind > EventKind::ReadyConsumed)) ||
+        ((admitted.kind == EventKind::Authenticated || admitted.kind == EventKind::DeviceAuthenticated) &&
+         admitted.channelCount > MOTCHI_STARTUP_MAX_CHANNELS);
+    if (!malformed && admitted.generation < generationFloor_) return true;
+    const auto& incoming = admitted.progress;
         auto* last = count_ == 0 ? nullptr : &queue_[count_ - 1];
-    const bool coalesce = last && event.kind == EventKind::Progress && last->first.kind == EventKind::Progress &&
-        last->first.generation == event.generation && last->latest.stage == incoming.stage &&
+    const bool coalesce = last && admitted.kind == EventKind::Progress && last->first.kind == EventKind::Progress &&
+        last->first.generation == admitted.generation && last->latest.stage == incoming.stage &&
         (last->latest.total == 0 || last->latest.done <= last->latest.total) &&
         incoming.done >= last->latest.done && (incoming.total == 0 || incoming.done <= incoming.total) &&
         (last->latest.total == 0 || incoming.total == last->latest.total);
@@ -123,7 +127,7 @@ bool StartupEventQueue::enqueue(const ProviderEvent& event, bool fromRuntime) no
     else if (coalesce) {
         last->latest = incoming;
         last->coalesced = true;
-    } else queue_[count_++] = {event, incoming, false, generationFloor_};
+    } else queue_[count_++] = {admitted, incoming, false, generationFloor_};
 
     if (!wakePending_) wakePending_ = PostMessageW(window_, kProviderEventMessage, 0, 0) != FALSE;
     // The periodic timer also drains the mailbox if posting a wake message fails.
@@ -151,16 +155,21 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
         fault_ = false;
         wakePending_ = false;
     }
-    (void)controller.poll();
     if (fault) {
         controller.protocolViolation();
+        (void)controller.poll();
         return count;
     }
-    for (size_t i = 0; i < count; ++i) {
+    // Runtime readiness can claim Ready. Validate the rest of this dispatch snapshot first,
+    // so a duplicate or invalid tail faults before the candidate reaches the host arbiter.
+    bool batchFault = false;
+    for (size_t pass = 0; pass < 2 && !batchFault; ++pass) for (size_t i = 0; i < count; ++i) {
         const auto& entry = batch[i];
         const auto& event = entry.first;
+        if ((event.kind == EventKind::RuntimeResult) != (pass == 1)) continue;
         if (event.generation > entry.admittedGeneration) {
             controller.protocolViolation();
+            batchFault = true;
             break;
         }
         EventResult result = EventResult::Invalid;
@@ -181,26 +190,37 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
                 break;
             case EventKind::ArtifactVerified: result = controller.artifactVerified(event.generation, event.handoff); break;
             case EventKind::RuntimeResult: result = controller.runtimeResult(event.generation, event.nonce, event.runtimeReady); break;
-            case EventKind::ReadyConsumed: result = controller.readyConsumed(event.generation, event.nonce); break;
-            case EventKind::Cancelled: result = controller.cancelled(event.generation); break;
-            case EventKind::Failed: result = controller.failed(event.generation, event.error); break;
+            case EventKind::ReadyConsumed:
+                result = controller.readyConsumed(event.generation, event.nonce, event.custody);
+                break;
+            case EventKind::Cancelled: result = controller.cancelled(event.generation, event.receivedMs); break;
+            case EventKind::Failed: result = controller.failed(event.generation, event.error, event.protocolState); break;
         }
         if (result == EventResult::Invalid) {
             controller.protocolViolation();
+            batchFault = true;
             break;
         }
         setGenerationFloor(controller.generation());
     }
+    (void)controller.poll();
     return count;
 }
 StartupController::~StartupController() {
     (void)exit();
+    {
+        std::lock_guard lock(arbiterMutex_);
+        stopArbiter_ = true;
+    }
+    arbiterWake_.notify_all();
+    if (arbiterThread_.joinable()) arbiterThread_.join();
 }
 
 bool StartupController::nextGeneration(bool keepSelection) noexcept {
     if (outcome_ != HostOutcome::Pending || generation_ == UINT32_MAX) return false;
     ++generation_;
     fenceGeneration_.store(generation_);
+    if (events_) events_->setGenerationFloor(generation_);
     progress_ = {};
     error_ = {};
     generationTerminal_ = false;
@@ -223,41 +243,63 @@ uint64_t StartupController::armHostDeadline() noexcept {
     const auto deadline = now > UINT64_MAX - kOverallStartupDeadlineMs ? UINT64_MAX :
         now + kOverallStartupDeadlineMs;
     uint64_t unarmed = 0;
-    return deadlineMs_.compare_exchange_strong(unarmed, deadline) ? deadline : unarmed;
+    const bool armed = deadlineMs_.compare_exchange_strong(unarmed, deadline);
+    if (armed && clock_ == startupMonotonicMs && !arbiterThread_.joinable()) {
+        try {
+            arbiterThread_ = std::thread([this] {
+                std::unique_lock lock(arbiterMutex_);
+                while (!stopArbiter_) {
+                    arbiterWake_.wait_for(lock, std::chrono::milliseconds(10));
+                    if (stopArbiter_) break;
+                    lock.unlock();
+                    (void)hostOutcome();
+                    lock.lock();
+                }
+            });
+        } catch (...) {
+            // The caller can still drive the same arbiter. The host can inspect this state and
+            // keep its JVM suspension scheduler alive if thread creation is unavailable.
+        }
+    }
+    return armed ? deadline : unarmed;
 }
 
 HostOutcome StartupController::hostOutcome() noexcept {
     const auto deadline = deadlineMs_.load();
     for (;;) {
-        // Sample time, then read the candidate. A provisional readiness claim is re-validated
-        // against a fresh clock sample immediately before commitment, so an arbiter paused after
-        // its last sample can never accept a later Ready on stale time.
+        // Read a candidate first, then sample the clock. Commit only if that exact candidate is
+        // still current; equality belongs to the deadline fallback.
+        const Decision candidate = decision_.load();
+        if (candidate == Decision::Continue || candidate == Decision::Abort || candidate == Decision::ReadyCommitted)
+            return toHostOutcome(candidate);
         const bool expired = deadline != 0 && clock_() >= deadline;
         Decision state = decision_.load();
-        if (state == Decision::Continue || state == Decision::Abort || state == Decision::ReadyCommitted)
-            return toHostOutcome(state);
+        // A request that arrives during the clock sample needs a fresh candidate and sample.
+        if (state != candidate) continue;
         if (expired) {
-            // Deadline expiry fences work and applies the V2 fallback (Continue without Motchi).
-            // A provisional Ready claim is downgraded; a committed abort is preserved above.
             if (decision_.compare_exchange_strong(state, Decision::Continue)) {
+                outcome_.store(HostOutcome::ContinueWithoutMotchi);
                 publishRetirementFence();
                 return HostOutcome::ContinueWithoutMotchi;
             }
             continue;
         }
         if (state == Decision::ReadyClaimed) {
-            // Re-sample the clock immediately before committing readiness, so a claim that
-            // straddles the deadline falls back rather than being committed late.
-            if (deadline != 0 && clock_() >= deadline) {
-                if (decision_.compare_exchange_strong(state, Decision::Continue)) {
-                    publishRetirementFence();
-                    return HostOutcome::ContinueWithoutMotchi;
-                }
-                continue;
-            }
-            if (decision_.compare_exchange_strong(state, Decision::ReadyCommitted)) {
+            Decision expected = state;
+            if (decision_.compare_exchange_strong(expected, Decision::ReadyCommitted)) {
+                outcome_.store(HostOutcome::MotchiReady);
                 emitLaunchOutcome();
                 return HostOutcome::MotchiReady;
+            }
+            continue;
+        }
+        if (state == Decision::ContinueRequested || state == Decision::AbortRequested) {
+            const Decision target = state == Decision::ContinueRequested ? Decision::Continue : Decision::Abort;
+            Decision expected = state;
+            if (decision_.compare_exchange_strong(expected, target)) {
+                outcome_.store(toHostOutcome(target));
+                publishRetirementFence();
+                return toHostOutcome(target);
             }
             continue;
         }
@@ -267,15 +309,16 @@ HostOutcome StartupController::hostOutcome() noexcept {
 
 bool StartupController::beforeDeadline() noexcept {
     if (outcome_ != HostOutcome::Pending) return false;
-    // Drive the host-owned arbiter so the deadline fallback is settled before any state change.
-    (void)hostOutcome();
-    const Decision committed = decision_.load();
-    if (committed == Decision::Continue || committed == Decision::Abort ||
-        committed == Decision::ReadyCommitted) {
-        applyOutcome(committed);
-        return false;
-    }
-    return true;
+    // Injected clocks have no independent scheduler; unit and visual fixtures explicitly drive
+    // the same arbiter from their deterministic polling point. Production uses the host worker.
+    if (clock_ != startupMonotonicMs) (void)hostOutcome();
+    const Decision candidate = decision_.load();
+    if (candidate == Decision::Continue || candidate == Decision::Abort ||
+        candidate == Decision::ReadyCommitted || candidate == Decision::ContinueRequested ||
+        candidate == Decision::AbortRequested) return false;
+    const uint64_t deadline = deadlineMs_.load();
+    if (deadline != 0 && clock_() >= deadline) return false;
+    return decision_.load() == candidate;
 }
 
 bool StartupController::begin() noexcept {
@@ -353,7 +396,8 @@ bool StartupController::retry() noexcept {
 bool StartupController::continueWithoutMotchi() noexcept {
     if (!beforeDeadline() || view_ != View::Error) return false;
     terminal(HostOutcome::ContinueWithoutMotchi);
-    return decision_.load() == Decision::Continue;
+    const auto state = decision_.load();
+    return state == Decision::ContinueRequested || state == Decision::Continue;
 }
 
 bool StartupController::exit() noexcept {
@@ -362,7 +406,8 @@ bool StartupController::exit() noexcept {
     const Decision current = decision_.load();
     if (current == Decision::Continue || current == Decision::ReadyCommitted) return false;
     terminal(HostOutcome::AbortMinecraftStartup);
-    return true;
+    const auto state = decision_.load();
+    return state == Decision::AbortRequested || state == Decision::Abort;
 }
 
 void StartupController::terminal(HostOutcome value) noexcept {
@@ -373,16 +418,17 @@ void StartupController::terminal(HostOutcome value) noexcept {
         (void)decision_.compare_exchange_strong(expected, Decision::ReadyClaimed);
         return;
     }
-    const Decision target = value == HostOutcome::AbortMinecraftStartup ? Decision::Abort : Decision::Continue;
-    // A retiring decision supersedes a provisional Ready claim; the first retiring decision wins
-    // among themselves. The decision resolves atomically before the cancellation fence publishes,
-    // so the host can never report Ready while the worker retires the runtime.
+    const Decision target = value == HostOutcome::AbortMinecraftStartup ? Decision::AbortRequested : Decision::ContinueRequested;
+    // UI actions only publish an intent. The host arbiter is the sole writer of the committed
+    // outcome and publishes the retirement fence only after its winning transition.
     auto expected = decision_.load();
+    bool accepted = expected == target;
     while (expected == Decision::Pending || expected == Decision::ReadyClaimed) {
-        if (decision_.compare_exchange_weak(expected, target)) break;
+        if (decision_.compare_exchange_weak(expected, target)) { accepted = true; break; }
     }
-    requestCleanup();
-    view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
+    if (!accepted) return;
+    view_ = View::Cancelling;
+    arbiterWake_.notify_one();
 }
 
 void StartupController::requestCleanup(bool retireConnection) noexcept {
@@ -402,8 +448,8 @@ void StartupController::requestCleanup(bool retireConnection) noexcept {
 void StartupController::pollCleanup() noexcept {
     if (!awaitingCleanup()) return;
     const uint32_t generation = cleanupGeneration_;
-    const bool helperDone = cancellation_->helperRetired(generation);
-    const bool hostDone = cancellation_->retiredByHost(generation);
+    const bool helperDone = cancellation_->helperRetiredBefore(generation, cleanupDeadlineMs_);
+    const bool hostDone = cancellation_->hostRetiredBefore(generation, cleanupDeadlineMs_);
     // V2 recovery requires both owners to prove retirement; V1 legacy completes on the helper ACK.
     if (helperDone && (!v2Flow_ || hostDone)) {
         cleanupGeneration_ = 0;
@@ -420,15 +466,15 @@ void StartupController::pollCleanup() noexcept {
 
 void StartupController::protocolViolation() noexcept {
     if (view_ == View::Cancelling) {
-        error_ = {MOTCHI_STARTUP_V2_ERR_PROTOCOL_VIOLATION, false, Stage::None};
-        failedOperation_ = operation_;
+        if (error_.code == MOTCHI_STARTUP_V2_ERR_INTERNAL)
+            error_ = {MOTCHI_STARTUP_V2_ERR_PROTOCOL_VIOLATION, false, Stage::None};
         return;
     }
     if (!beforeDeadline()) return;
     requestCleanup(true);
     error_ = {MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION, false, Stage::None};
     failedOperation_ = Operation::Authentication;
-    view_ = awaitingCleanup() ? View::Cancelling : View::Error;
+    view_ = View::Cancelling;
 }
 
 void StartupController::failLocally() noexcept {
@@ -439,12 +485,11 @@ void StartupController::failLocally() noexcept {
 }
 
 EventResult StartupController::poll() noexcept {
-    pollCleanup();
-    // Drive the host-owned arbiter here too, so the deadline fallback still applies when the
-    // host scheduler is the UI message loop and the window has already been torn down.
-    (void)hostOutcome();
+    if (clock_ != startupMonotonicMs) (void)hostOutcome();
     const Decision committed = decision_.load();
-    if (committed != Decision::Pending && committed != Decision::ReadyClaimed) applyOutcome(committed);
+    if (committed == Decision::Continue || committed == Decision::Abort ||
+        committed == Decision::ReadyCommitted) applyOutcome(committed);
+    pollCleanup();
     if (outcome_ != HostOutcome::Pending) return EventResult::Late;
     if (beforeDeadline() && view_ == View::Dormant) return EventResult::Invalid;
     // Retire a pending offer whose lease expired without a matching ACK.
@@ -622,6 +667,11 @@ EventResult StartupController::artifactOffered(uint32_t generation, const Verifi
 }
 
 EventResult StartupController::readyConsumed(uint32_t generation, const HandoffNonce& nonce) noexcept {
+    return readyConsumed(generation, nonce, {});
+}
+
+EventResult StartupController::readyConsumed(uint32_t generation, const HandoffNonce& nonce,
+                                             const CustodyReceipt& custody) noexcept {
     if (const auto result = classify(generation); result != EventResult::Applied) return result;
     if (view_ != View::ConsumePending) {
         // A READY_CONSUMED outside the awaiting window, including a duplicate for an already
@@ -634,9 +684,7 @@ EventResult StartupController::readyConsumed(uint32_t generation, const HandoffN
         retireExpiredOffer();
         return EventResult::Late;
     }
-    // The host must have established its own protected staging/lease custody before the ACK is
-    // accepted; uncertain custody bars launch and faults the consume.
-    if (launch_ && !launch_->hasConsumeCustody(generation, nonce)) return EventResult::Invalid;
+    if (!custody.matches(generation, nonce)) return EventResult::Invalid;
     consumedAckAccepted_ = true;
     if (!launch_ || !launch_->enqueueVerifiedLaunch(generation, pendingHandoff_, pendingHandoffExpiryMs_)) {
         requestCleanup();
@@ -650,6 +698,10 @@ EventResult StartupController::readyConsumed(uint32_t generation, const HandoffN
 }
 
 EventResult StartupController::cancelled(uint32_t generation) noexcept {
+    return cancelled(generation, clock_());
+}
+
+EventResult StartupController::cancelled(uint32_t generation, uint64_t receivedMs) noexcept {
     if (generation == 0 || generation > generation_) return EventResult::Invalid;
     if (generation < generation_) return EventResult::Late;
     if (cleanupGeneration_ == 0) {
@@ -659,11 +711,11 @@ EventResult StartupController::cancelled(uint32_t generation) noexcept {
     }
     if (generation != cleanupGeneration_ || cancellation_->acknowledged_.load() == generation)
         return EventResult::Late;
-    if (clock_() >= cleanupDeadlineMs_) {
+    if (receivedMs >= cleanupDeadlineMs_) {
         pollCleanup();
         return EventResult::Late;
     }
-    if (!cancellation_->acceptCancelledFrame(generation)) return EventResult::Late;
+    if (!cancellation_->acceptCancelledFrame(generation, receivedMs)) return EventResult::Late;
     pollCleanup();
     return EventResult::Applied;
 }
@@ -682,11 +734,12 @@ EventResult StartupController::runtimeResult(uint32_t generation, const HandoffN
     return EventResult::Applied;
 }
 
-EventResult StartupController::failed(uint32_t generation, Error error) noexcept {
+EventResult StartupController::failed(uint32_t generation, Error error, uint8_t protocolState) noexcept {
     // A matching cancellation-stage 803 is the cleanup-failure cause; it is preserved and
     // quarantines the unretired work instead of being dropped as late work.
-    const bool cleanupStage803 = cleanupGeneration_ != 0 && generation == cleanupGeneration_ &&
-        error.code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED && view_ == View::Cancelling;
+    const bool staging803 = error.code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED && view_ == View::Cancelling;
+    if (staging803 && protocolState != MOTCHI_STARTUP_V2_STATE_CANCELLING) return EventResult::Invalid;
+    const bool cleanupStage803 = cleanupGeneration_ != 0 && generation == cleanupGeneration_ && staging803;
     if (cleanupStage803) {
         if (!validError(error) || error.retryable != retryable(error.code)) return EventResult::Invalid;
         recordCleanupFailure(error);
@@ -749,8 +802,9 @@ void StartupController::publishRetirementFence() noexcept {
 }
 
 void StartupController::applyOutcome(Decision committed) noexcept {
-    if (outcome_ != HostOutcome::Pending) return;
-    outcome_ = toHostOutcome(committed);
+    if (outcomeApplied_) return;
+    outcome_.store(toHostOutcome(committed));
+    outcomeApplied_ = true;
     if (committed == Decision::Continue || committed == Decision::Abort) {
         requestCleanup();
     } else {  // Decision::ReadyCommitted
@@ -772,7 +826,10 @@ HostOutcome StartupController::toHostOutcome(Decision decision) noexcept {
 void StartupController::emitLaunchOutcome() noexcept {
     bool expected = false;
     if (!launchOutcomeSent_.compare_exchange_strong(expected, true)) return;
-    if (launch_) (void)launch_->enqueueLaunchOutcome(fenceGeneration_.load(), kLaunchOutcomeStarted);
+    if (!launch_) return;
+    const uint32_t generation = fenceGeneration_.load();
+    if (!launch_->enqueueLaunchOutcome(generation, kLaunchOutcomeStarted))
+        launch_->retireTransportAfterOutcomeRejection(generation);
 }
 
 }  // namespace motchi::startup
