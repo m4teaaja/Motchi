@@ -132,7 +132,7 @@ func TestV2RefreshConcurrentPredecessorHasOneWinner(t *testing.T) {
 	requestFirst, wFirst := h.req("POST", qaRefresh, first, "", nil)
 	requestOther, wOther := h.req("POST", qaRefresh, other, "", nil)
 	done := make(chan *httptest.ResponseRecorder, 2)
-	handler := h.server.Handler()
+	handler := h.server.QAHandler()
 	go func() { handler.ServeHTTP(wFirst, requestFirst); done <- wFirst }()
 	receive(t, inProvider)
 	receive(t, h.repo.v2Spent)
@@ -255,15 +255,15 @@ func TestV2ResetRequiresVerifiedSupportDecision(t *testing.T) {
 // decisionVerifier is a scripted SupportDecisionVerifier for the reset gate
 // tests, giving precise control over empty, expired and reused decisions.
 type decisionVerifier struct {
-	verify  func(context.Context, string) (svc.SupportDecision, error)
-	consume func(context.Context, svc.SupportDecision) error
+	verify  func(context.Context, string, uint64) (svc.SupportDecision, error)
+	consume func(context.Context, svc.SupportDecision, uint64) error
 }
 
-func (v decisionVerifier) Verify(ctx context.Context, s string) (svc.SupportDecision, error) {
-	return v.verify(ctx, s)
+func (v decisionVerifier) Verify(ctx context.Context, s string, g uint64) (svc.SupportDecision, error) {
+	return v.verify(ctx, s, g)
 }
-func (v decisionVerifier) Consume(ctx context.Context, d svc.SupportDecision) error {
-	return v.consume(ctx, d)
+func (v decisionVerifier) Consume(ctx context.Context, d svc.SupportDecision, g uint64) error {
+	return v.consume(ctx, d, g)
 }
 
 func TestV2ResetRejectsEmptyExpiredAndReusedDecision(t *testing.T) {
@@ -273,12 +273,29 @@ func TestV2ResetRejectsEmptyExpiredAndReusedDecision(t *testing.T) {
 		admin := h.issueSession(false, "admin").AccessToken
 		before := h.repo.v2[qaAccount].DeviceEpoch
 		h.server.SupportVerifier = decisionVerifier{
-			verify:  func(context.Context, string) (svc.SupportDecision, error) { return svc.SupportDecision{}, nil },
-			consume: func(context.Context, svc.SupportDecision) error { return nil },
+			verify:  func(context.Context, string, uint64) (svc.SupportDecision, error) { return svc.SupportDecision{}, nil },
+			consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
 		}
 		checkV2Wire(t, h.protected("POST", qaAdmin+"devices/hwid-reset", qaReason, admin), 403, "forbidden", 401)
 		if h.repo.v2[qaAccount].DeviceEpoch != before || h.repo.v2[qaAccount].Device.HWIDResetPending {
 			t.Fatal("reset proceeded with an empty decision reference")
+		}
+	})
+	t.Run("empty-reference-valid-expiry", func(t *testing.T) {
+		// A nonempty expiry must not mask a missing reference.
+		h := newAuthTest(t)
+		h.issueSession(true, "new")
+		admin := h.issueSession(false, "admin").AccessToken
+		before := h.repo.v2[qaAccount].DeviceEpoch
+		h.server.SupportVerifier = decisionVerifier{
+			verify: func(context.Context, string, uint64) (svc.SupportDecision, error) {
+				return svc.SupportDecision{ExpiresAt: time.Now().Add(time.Minute)}, nil
+			},
+			consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
+		}
+		checkV2Wire(t, h.protected("POST", qaAdmin+"devices/hwid-reset", qaReason, admin), 403, "forbidden", 401)
+		if h.repo.v2[qaAccount].DeviceEpoch != before || h.repo.v2[qaAccount].Device.HWIDResetPending {
+			t.Fatal("reset proceeded with a missing decision reference")
 		}
 	})
 	t.Run("expired", func(t *testing.T) {
@@ -287,31 +304,78 @@ func TestV2ResetRejectsEmptyExpiredAndReusedDecision(t *testing.T) {
 		admin := h.issueSession(false, "admin").AccessToken
 		before := h.repo.v2[qaAccount].DeviceEpoch
 		h.server.SupportVerifier = decisionVerifier{
-			verify: func(context.Context, string) (svc.SupportDecision, error) {
+			verify: func(context.Context, string, uint64) (svc.SupportDecision, error) {
 				return svc.SupportDecision{Reference: strings.Repeat("ab", 16), ExpiresAt: time.Now().Add(-time.Minute)}, nil
 			},
-			consume: func(context.Context, svc.SupportDecision) error { return nil },
+			consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
 		}
 		checkV2Wire(t, h.protected("POST", qaAdmin+"devices/hwid-reset", qaReason, admin), 403, "forbidden", 401)
 		if h.repo.v2[qaAccount].DeviceEpoch != before || h.repo.v2[qaAccount].Device.HWIDResetPending {
 			t.Fatal("reset proceeded with an expired decision")
 		}
 	})
+	t.Run("stale-generation", func(t *testing.T) {
+		// A decision bound to an earlier device generation is rejected once the
+		// device generation has advanced.
+		h := newAuthTest(t)
+		h.issueSession(true, "new")
+		admin := h.issueSession(false, "admin").AccessToken
+		before := h.repo.v2[qaAccount].DeviceEpoch
+		v := &svc.StaticSupportVerifier{Allowed: map[string]bool{qaAccount: true}}
+		stale, err := v.Verify(context.Background(), qaAccount, before-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.server.SupportVerifier = decisionVerifier{
+			verify: func(context.Context, string, uint64) (svc.SupportDecision, error) { return stale, nil },
+			consume: func(ctx context.Context, d svc.SupportDecision, g uint64) error { return v.Consume(ctx, d, g) },
+		}
+		checkV2Wire(t, h.protected("POST", qaAdmin+"devices/hwid-reset", qaReason, admin), 403, "forbidden", 401)
+		if h.repo.v2[qaAccount].DeviceEpoch != before || h.repo.v2[qaAccount].Device.HWIDResetPending {
+			t.Fatal("reset proceeded with a stale-generation decision")
+		}
+	})
 	t.Run("reused", func(t *testing.T) {
 		// A reference is single-use: the second consume of the same reference is
 		// rejected, so a replayed decision cannot reset again.
 		v := &svc.StaticSupportVerifier{Allowed: map[string]bool{qaAccount: true}}
-		d, err := v.Verify(context.Background(), qaAccount)
+		d, err := v.Verify(context.Background(), qaAccount, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := v.Consume(context.Background(), d); err != nil {
+		if err := v.Consume(context.Background(), d, 1); err != nil {
 			t.Fatal(err)
 		}
-		if err := v.Consume(context.Background(), d); !errors.Is(err, svc.ErrForbidden) {
+		if err := v.Consume(context.Background(), d, 1); !errors.Is(err, svc.ErrForbidden) {
 			t.Fatalf("reused decision consumed twice: %v", err)
 		}
 	})
+}
+
+// TestV2ResetRejectsReplayedDecisionAtRoute verifies the route consumes a
+// decision reference so a replayed reference cannot reset the device a second
+// time, and that a decision bound to the pre-reset generation is rejected.
+func TestV2ResetRejectsReplayedDecisionAtRoute(t *testing.T) {
+	h := newAuthTest(t)
+	h.issueSession(true, "new")
+	admin := h.issueSession(false, "admin").AccessToken
+	path := qaAdmin + "devices/hwid-reset"
+	v := &svc.StaticSupportVerifier{Allowed: map[string]bool{qaAccount: true}}
+	first, err := v.Verify(context.Background(), qaAccount, h.repo.v2[qaAccount].DeviceEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.server.SupportVerifier = decisionVerifier{
+		verify:  func(context.Context, string, uint64) (svc.SupportDecision, error) { return first, nil },
+		consume: func(ctx context.Context, d svc.SupportDecision, g uint64) error { return v.Consume(ctx, d, g) },
+	}
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 204, "", 0)
+	if !h.repo.v2[qaAccount].Device.HWIDResetPending {
+		t.Fatal("first reset did not clear the binding")
+	}
+	// The device generation advanced and the reference is single-use: the same
+	// reference must now be rejected.
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 403, "forbidden", 401)
 }
 
 func TestV2CredentialNamespacesAreIsolated(t *testing.T) {

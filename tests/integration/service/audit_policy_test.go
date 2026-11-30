@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -268,7 +269,7 @@ func TestRoutineTelemetryCompletesWhileAuditCommitStalled(t *testing.T) {
 	}
 	finished := make(chan []int, 1)
 	// Build requests in the test goroutine. The worker uses public HTTP only.
-	handler := h.server.Handler()
+	handler := h.server.QAHandler()
 	var work []*http.Request
 	for _, r := range requests {
 		req, _ := h.req(r.method, r.path, r.body, "", nil)
@@ -420,4 +421,91 @@ func TestRepoLockCtxCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("LockCtx did not observe cancellation")
 	}
+}
+
+// TestRestoreBarrierWaitsForInflightDenial verifies Restore cannot reopen
+// admission while a reserved denial is still in flight to the journal: it waits
+// on the ordered writer's drain before reading the journal.
+func TestRestoreBarrierWaitsForInflightDenial(t *testing.T) {
+	stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(8), entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, stalled)
+	initial := audit.Image()
+	audit.SetUnavailable(true)
+	deny := auditFixture(qaUTC, "deny")
+	preserved := make(chan error, 1)
+	go func() { preserved <- audit.PreserveDenials([]svc.DiscordAudit{deny}) }()
+	select {
+	case <-stalled.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("denial journal sync did not begin")
+	}
+	releaseMust(t, <-preserved)
+	restored := make(chan error, 1)
+	go func() { restored <- audit.Restore(initial, initial.Checkpoint()) }()
+	select {
+	case err := <-restored:
+		t.Fatalf("restore reopened before the in-flight denial landed: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(stalled.release)
+	releaseMust(t, <-restored)
+	if image := audit.Image(); len(image.Records) != 1 || image.Records[0].DiscordAudit != deny {
+		t.Fatal("restored ledger lost the in-flight denial")
+	}
+}
+
+// TestOrderedDenialWriterPreservesIDOrder verifies concurrent denial
+// reservations reach the journal in monotonic ID order through the single
+// ordered writer, so a strict journal never fences on an out-of-order append.
+func TestOrderedDenialWriterPreservesIDOrder(t *testing.T) {
+	journal := &strictOrderJournal{journal: svc.NewMemoryDenialJournal(128)}
+	audit := svc.NewMemoryAudit(128, journal)
+	audit.SetUnavailable(true)
+	errs := make(chan error, 64)
+	var wg sync.WaitGroup
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")})
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	audit.Flush()
+	if audit.AdmissionClosed() {
+		t.Fatal("ordered writer fenced on an out-of-order append")
+	}
+	entries, err := journal.Entries()
+	releaseMust(t, err)
+	if len(entries) != 64 {
+		t.Fatalf("expected 64 ordered denials, got %d", len(entries))
+	}
+}
+
+// strictOrderJournal rejects an append whose ID does not exceed the previous
+// one, so an out-of-order reservation reaching the journal is observable.
+type strictOrderJournal struct {
+	journal *svc.MemoryDenialJournal
+	mu      sync.Mutex
+	last    uint64
+}
+
+func (j *strictOrderJournal) Append(e svc.AuditEvent) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if e.ID <= j.last {
+		return svc.ErrUnavailable
+	}
+	j.last = e.ID
+	return j.journal.Append(e)
+}
+func (j *strictOrderJournal) Entries() ([]svc.AuditEvent, error) { return j.journal.Entries() }
+func (j *strictOrderJournal) Retire(entries []svc.AuditEvent) error {
+	return j.journal.Retire(entries)
 }

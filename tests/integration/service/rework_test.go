@@ -292,7 +292,7 @@ func TestHWIDOmissionAndWrongKeyCannotConsumeAdminReset(t *testing.T) {
 	if _, err := f.identity.Login(ctx, loginRequest(issueChallenge(t, f), f.private, "")); err != svc.ErrForbidden {
 		t.Fatalf("omitted registered signal: %v", err)
 	}
-	if err := f.repository.ResetHWID(ctx, live.Account, "fixture-admin", "approved device reset"); err != nil {
+	if err := f.repository.ResetHWID(ctx, live.Account, "fixture-admin", "approved device reset", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := f.identity.Authorize(ctx, live.AccessToken, nil); err != svc.ErrUnauth {

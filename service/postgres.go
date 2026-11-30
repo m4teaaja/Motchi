@@ -303,7 +303,7 @@ func (p *PostgresStore) ListDevices(ctx context.Context, account string) ([]Devi
 	}
 	return out, rows.Err()
 }
-func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason string) error {
+func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason, decision string) error {
 	tx, e := p.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return e
@@ -324,7 +324,9 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 	if e = revokeDeviceTokens(ctx, tx, device); e != nil {
 		return e
 	}
-	if e = appendAudit(ctx, tx, actor, "device.hwid_reset", "success", "account="+account+";device="+device+";reason="+reason); e != nil {
+	// The opaque decision reference is audited alongside the reset so the
+	// authorizing support decision is part of the durable audit chain.
+	if e = appendAudit(ctx, tx, actor, "device.hwid_reset", "success", "account="+account+";device="+device+";reason="+reason+";decision="+decision); e != nil {
 		return e
 	}
 	return tx.Commit()

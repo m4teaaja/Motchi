@@ -255,7 +255,7 @@ func observeArtifact(h *authTest, path, token string, hook func(*httptest.Respon
 			aborted = true
 		}
 	}()
-	h.server.Handler().ServeHTTP(out, r)
+	h.server.QAHandler().ServeHTTP(out, r)
 	return w, false
 }
 

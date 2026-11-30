@@ -58,7 +58,7 @@ func TestV2RefreshUsesQualifiedUpperClockBoundAfterRestart(t *testing.T) {
 	}
 	const thirtyDays = 30 * 24 * time.Hour
 	lower, upper := qaUTC.Add(thirtyDays-time.Second), qaUTC.Add(thirtyDays)
-	flow, err := svc.NewDiscordV2WithTime(h.cfg, h.repo, h.discord, h.transport, func() (time.Time, time.Time, time.Duration, bool) {
+	flow, err := svc.NewDiscordV2QAWithTime(h.cfg, h.repo, h.discord, h.transport, func() (time.Time, time.Time, time.Duration, bool) {
 		return lower, upper, 0, true
 	})
 	if err != nil {

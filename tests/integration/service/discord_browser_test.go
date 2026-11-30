@@ -249,7 +249,7 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 
 func (h *browserTest) start() {
 	h.t.Helper()
-	flow, err := svc.NewDiscordV2(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
+	flow, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func (h *browserTest) request(method, path, body, cookie string, customize ...fu
 		change = customize[0]
 	}
 	r, w := h.req(method, path, body, cookie, change)
-	h.server.Handler().ServeHTTP(w, r)
+	h.server.QAHandler().ServeHTTP(w, r)
 	return w
 }
 
@@ -563,7 +563,7 @@ func replayBrowserLifecycle(t *testing.T, steps []browserStep) {
 			done := make(chan *httptest.ResponseRecorder, 1)
 			r, w := h.req("POST", qaPoll, body, "", nil)
 			server := h.server
-			go func() { server.Handler().ServeHTTP(w, r); done <- w }()
+			go func() { server.QAHandler().ServeHTTP(w, r); done <- w }()
 			pending = done
 			if step.Phase == "claimed" {
 				call = receiveBrowser(t, h.token)

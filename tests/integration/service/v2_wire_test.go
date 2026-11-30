@@ -334,7 +334,7 @@ func TestV2RemainingIngressGoldens(t *testing.T) {
 					want = 201
 				}
 			}
-			h.server.Handler().ServeHTTP(w, r)
+			h.server.QAHandler().ServeHTTP(w, r)
 			checkV2Wire(t, w, want, "", 0)
 		})
 	}

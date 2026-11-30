@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -205,7 +206,7 @@ func (h *authTest) restart(seconds int, known bool) {
 		h.start()
 		return
 	}
-	flow, err := svc.NewDiscordV2WithTime(h.cfg, h.repo, h.discord, h.transport, func() (time.Time, time.Time, time.Duration, bool) {
+	flow, err := svc.NewDiscordV2QAWithTime(h.cfg, h.repo, h.discord, h.transport, func() (time.Time, time.Time, time.Duration, bool) {
 		return time.Time{}, time.Time{}, 0, false
 	})
 	if err != nil {
@@ -221,7 +222,7 @@ func TestV2CompositionFailsClosedWithoutQAAcknowledgement(t *testing.T) {
 	// plus the explicit QA acknowledgement. Remove both and rebuild the flow.
 	h.cfg.Environment = "production"
 	h.cfg.V2QARepository = false
-	flow, err := svc.NewDiscordV2(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
+	flow, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,13 +255,42 @@ func TestV2CompositionRequiresDurableOrExplicitQAWiring(t *testing.T) {
 			h.cfg.Environment = tc.env
 			h.cfg.V2QARepository = tc.qaFlag
 			h.server.Config.V2QA = tc.serverQA
-			flow, err := svc.NewDiscordV2(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
+			flow, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
 			if err != nil {
 				t.Fatal(err)
 			}
 			h.server.DiscordV2 = flow
 			checkV2Wire(t, h.protected("GET", qaMe, "", ""), tc.status, tc.errCode, tc.startup)
 		})
+	}
+}
+
+// TestV2PublicHandlerRequiresDurability verifies the public production handler
+// never honors the QA wiring: a non-durable repository is fenced (including the
+// V1 release delivery surface) even when V2QA, MOTCHI_ENV=development and
+// MOTCHI_V2_QA_REPOSITORY=1 all hold.
+func TestV2PublicHandlerRequiresDurability(t *testing.T) {
+	h := newAuthTest(t) // non-durable repo, V2QA=true, development, flag=true
+	for _, path := range []string{qaMe, "/v1/releases/metadata/timestamp.json"} {
+		r, w := h.req("GET", path, "", "", nil)
+		h.server.Handler().ServeHTTP(w, r)
+		checkV2Wire(t, w, 404, "not_found", 603)
+	}
+}
+
+// TestV2ProductionConstructorRequiresDurability verifies the production
+// constructor rejects a non-durable repository, and that the QA constructor
+// never supplies live Discord defaults for a missing REST adapter or transport.
+func TestV2ProductionConstructorRequiresDurability(t *testing.T) {
+	h := newAuthTest(t)
+	if _, err := svc.NewDiscordV2(h.cfg, h.repo, h.discord, h.transport, h.clock.now); !errors.Is(err, svc.ErrUnavailable) {
+		t.Fatalf("production constructor accepted a non-durable repository: %v", err)
+	}
+	if _, err := svc.NewDiscordV2QA(h.cfg, h.repo, nil, h.transport, h.clock.now); !errors.Is(err, svc.ErrInvalid) {
+		t.Fatalf("QA constructor supplied a live REST adapter for nil: %v", err)
+	}
+	if _, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, nil, h.clock.now); !errors.Is(err, svc.ErrInvalid) {
+		t.Fatalf("QA constructor supplied a live transport for nil: %v", err)
 	}
 }
 

@@ -60,24 +60,29 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 		return err
 	}
 	// The legacy command is gated by a verified, expiring, single-use support
-	// decision just like the V2 route. An admin bearer alone never suffices.
+	// decision bound to the account generation, just like the V2 route. An
+	// admin bearer alone never suffices.
 	if a.SupportVerifier == nil {
 		return ErrUnavailable
 	}
-	decision, err := a.SupportVerifier.Verify(ctx, discordID)
+	generation := uint64(account.Epoch)
+	decision, err := a.SupportVerifier.Verify(ctx, discordID, generation)
 	if err != nil {
 		return err
 	}
-	if decision.Reference == "" || decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(time.Now()) {
+	if decision.Reference == "" {
 		return ErrForbidden
 	}
-	if err := a.SupportVerifier.Consume(ctx, decision); err != nil {
+	if decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(time.Now()) {
+		return ErrForbidden
+	}
+	if err := a.SupportVerifier.Consume(ctx, decision, generation); err != nil {
 		return err
 	}
 	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
 	}
-	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason)
+	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason, decision.Reference)
 }
 func (a *AdminService) RevokeAccountDevice(ctx context.Context, token, discordID, reason string) error {
 	actor, err := a.authorize(ctx, token)

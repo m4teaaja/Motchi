@@ -135,14 +135,24 @@ func slots(limit, fallback int) chan struct{} {
 	}
 	return make(chan struct{}, limit)
 }
-func (s *Server) Handler() http.Handler { return s.handler(false) }
+// Handler is the public production listener. It serves V2 routes only for a
+// durable V2 repository and never honors the QA wiring (ServerConfig.V2QA), so
+// a non-durable repository fails closed regardless of environment or flags.
+func (s *Server) Handler() http.Handler { return s.handler(false, false) }
 
-// FixtureHandler includes the proposed Discord HTTP routes for isolated QA.
-func (s *Server) FixtureHandler() http.Handler { return s.handler(true) }
+// FixtureHandler is the isolated V1 fixture listener. It serves the synthetic
+// V1 login fixture and never serves V2 routes.
+func (s *Server) FixtureHandler() http.Handler { return s.handler(true, false) }
 
-func (s *Server) handler(fixture bool) http.Handler {
+// QAHandler is the isolated QA wiring for a non-durable in-memory V2
+// repository. It is the only surface that honors ServerConfig.V2QA, which is
+// itself honored only together with MOTCHI_ENV=development and
+// MOTCHI_V2_QA_REPOSITORY=1.
+func (s *Server) QAHandler() http.Handler { return s.handler(false, s.Config.V2QA) }
+
+func (s *Server) handler(fixture, qa bool) http.Handler {
 	s.init()
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, fixture) })
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, fixture, qa) })
 }
 func (s *Server) HTTPServer(address string) *http.Server {
 	handler := s.Handler()
@@ -180,9 +190,9 @@ func (s *Server) InternalHandler() http.Handler {
 func (s *Server) InternalHTTPServer(address string) *http.Server {
 	return &http.Server{Addr: address, Handler: s.InternalHandler(), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, MaxHeaderBytes: 2048}
 }
-func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture, qa bool) {
 	path := r.URL.Path
-	v2 := s.DiscordV2 != nil && !fixture && s.DiscordV2.RepositoryAuthorized(s.Config.V2QA)
+	v2 := s.DiscordV2 != nil && !fixture && s.DiscordV2.RepositoryAuthorized(qa)
 	browser := v2 && browserPath(path)
 	interactive := v2 && v2AuthPath(path)
 	lineOK := withinLimits(r)
@@ -220,6 +230,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 	}
 	if len(r.Header.Values("Range")) != 0 || len(r.TransferEncoding) > 0 || !v2 && len(r.Header.Values("Content-Encoding")) != 0 {
 		fail(w, 400, "invalid_request", 0)
+		return
+	}
+	if !fixture && s.DiscordV2 != nil && !v2 {
+		// A configured V2 composition that is not authorized fences the whole
+		// origin: no legacy V1 route (including V1 release authorization) may
+		// fall through to the legacy identity system.
+		fail(w, 404, "not_found", 0)
 		return
 	}
 	method := routeMethod(path, fixture)

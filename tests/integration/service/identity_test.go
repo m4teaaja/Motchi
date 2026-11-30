@@ -209,7 +209,7 @@ func (r *repo) ListDevices(_ context.Context, id string) ([]svc.Device, error) {
 	}
 	return []svc.Device{d}, nil
 }
-func (r *repo) ResetHWID(ctx context.Context, id, actor, reason string) error {
+func (r *repo) ResetHWID(ctx context.Context, id, actor, reason, decision string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.devices[id]
@@ -223,7 +223,7 @@ func (r *repo) ResetHWID(ctx context.Context, id, actor, reason string) error {
 	a.Epoch++
 	r.accounts[id] = a
 	r.revokeTokens(id)
-	r.audits = append(r.audits, "hwid-reset:"+actor+":"+reason)
+	r.audits = append(r.audits, "hwid-reset:"+actor+":"+reason+":"+decision)
 	r.auditIDs = append(r.auditIDs, svc.RequestIDFromContext(ctx))
 	return nil
 }
@@ -735,5 +735,54 @@ func TestAdminOnlyHWIDResetAndDeviceRevocation(t *testing.T) {
 	}
 	if _, _, _, err = f.identity.Authorize(context.Background(), adminToken, nil); err != svc.ErrUnauth {
 		t.Fatalf("disabled account authorization=%v", err)
+	}
+}
+
+// TestLegacyHWIDResetRequiresSupportDecision verifies the legacy admin command
+// fails closed without a support verifier, refuses an admin without a verified
+// decision, and audits the opaque decision reference on success.
+func TestLegacyHWIDResetRequiresSupportDecision(t *testing.T) {
+	f := setup(t)
+	user := f.login(t, false)
+	adminAccount := svc.Account{ID: "admin-user", DiscordID: "admin-user", Epoch: 1}
+	f.repository.accounts[adminAccount.ID] = adminAccount
+	f.provider.mu.Lock()
+	f.provider.members[adminAccount.DiscordID] = true
+	f.provider.roles[adminAccount.DiscordID] = []string{"admin-role"}
+	f.provider.mu.Unlock()
+	adminPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	adminHash := sha256.Sum256(adminPub)
+	adminDevice := svc.Device{ID: hex.EncodeToString(adminHash[:16]), AccountID: adminAccount.ID, PublicKey: adminPub, HWIDSignal: strings.Repeat("a", 64), RegisteredAt: f.time.Now()}
+	if err := f.repository.RegisterDevice(context.Background(), adminDevice); err != nil {
+		t.Fatal(err)
+	}
+	adminRaw := make([]byte, 32)
+	if _, err := rand.Read(adminRaw); err != nil {
+		t.Fatal(err)
+	}
+	adminDigest := sha256.Sum256(adminRaw)
+	if err := f.repository.Issue(context.Background(), svc.Session{Digest: adminDigest[:], AccountID: adminAccount.ID, DeviceID: adminDevice.ID, Epoch: 1, ExpiresAt: f.time.Now().Add(time.Minute)}, nil, nil, 3); err != nil {
+		t.Fatal(err)
+	}
+	adminToken := base64.RawURLEncoding.EncodeToString(adminRaw)
+	// A nil verifier fails the reset closed.
+	noVerifier := &svc.AdminService{Identity: f.identity, Repo: f.repository}
+	if err := noVerifier.ResetDeviceHWID(context.Background(), adminToken, user.Account, "approved owner request"); err != svc.ErrUnavailable {
+		t.Fatalf("reset with no verifier=%v", err)
+	}
+	// An admin bearer without a verified decision is refused.
+	refused := &svc.AdminService{Identity: f.identity, Repo: f.repository, SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{}}}
+	if err := refused.ResetDeviceHWID(context.Background(), adminToken, user.Account, "approved owner request"); err != svc.ErrForbidden {
+		t.Fatalf("reset with refused decision=%v", err)
+	}
+	// A verified decision succeeds and records the opaque decision reference.
+	admins := &svc.AdminService{Identity: f.identity, Repo: f.repository, SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{"discord-user-1": true}}}
+	if err := admins.ResetDeviceHWID(context.Background(), adminToken, user.Account, "approved owner request"); err != nil {
+		t.Fatal(err)
+	}
+	audit := f.repository.audits[len(f.repository.audits)-1]
+	const prefix = "hwid-reset:admin-user:approved owner request:"
+	if !strings.HasPrefix(audit, prefix) || len(audit) != len(prefix)+32 {
+		t.Fatalf("reset audit omitted the decision reference: %q", audit)
 	}
 }

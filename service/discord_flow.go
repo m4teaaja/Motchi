@@ -46,15 +46,21 @@ type DiscordV2 struct {
 	fences        map[string]struct{}
 }
 
-// NewDiscordV2 wires the enrolled Discord profile. Nil transport and REST use
-// the actual TLS transport and REST adapter. Overrides are for owned QA fixtures.
+// NewDiscordV2 wires the enrolled Discord profile for the production origin.
+// It requires a durable V2 repository (DurableV2Repository); a non-durable
+// in-memory QA repository must use NewDiscordV2QA. Nil transport and REST use
+// the live enrolled TLS transport and REST adapter, which only the durable
+// production composition may reach.
 func NewDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock DiscordClock) (*DiscordV2, error) {
+	if _, ok := store.(DurableV2Repository); !ok {
+		return nil, ErrUnavailable
+	}
 	if clock == nil {
 		anchor := time.Now()
 		return newDiscordV2(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
 			now := time.Now()
 			return now.UTC(), now.UTC(), now.Sub(anchor), true
-		}, false)
+		}, false, true)
 	}
 	return NewDiscordV2WithTime(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
 		utc, mono := clock()
@@ -69,10 +75,42 @@ func NewDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 type V2Clock func() (lower, upper time.Time, elapsed time.Duration, ok bool)
 
 func NewDiscordV2WithTime(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock) (*DiscordV2, error) {
-	return newDiscordV2(cfg, store, rest, transport, clock, true)
+	if _, ok := store.(DurableV2Repository); !ok {
+		return nil, ErrUnavailable
+	}
+	return newDiscordV2(cfg, store, rest, transport, clock, true, true)
 }
 
-func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock, crossEpoch bool) (*DiscordV2, error) {
+// NewDiscordV2QA wires a non-durable in-memory V2 repository for owned QA
+// fixtures. Unlike the production constructor it requires an explicit REST
+// adapter and transport so a QA fixture can never fall back to the live
+// enrolled Discord endpoints, and it does not require durability.
+func NewDiscordV2QA(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock DiscordClock) (*DiscordV2, error) {
+	if rest == nil || transport == nil {
+		return nil, ErrInvalid
+	}
+	if clock == nil {
+		anchor := time.Now()
+		return newDiscordV2(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
+			now := time.Now()
+			return now.UTC(), now.UTC(), now.Sub(anchor), true
+		}, false, false)
+	}
+	return NewDiscordV2QAWithTime(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
+		utc, mono := clock()
+		return utc, utc, mono, true
+	})
+}
+
+// NewDiscordV2QAWithTime is the QA analogue of NewDiscordV2WithTime.
+func NewDiscordV2QAWithTime(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock) (*DiscordV2, error) {
+	if rest == nil || transport == nil {
+		return nil, ErrInvalid
+	}
+	return newDiscordV2(cfg, store, rest, transport, clock, true, false)
+}
+
+func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock, crossEpoch, live bool) (*DiscordV2, error) {
 	if store == nil || clock == nil || !validPublicOrigin(cfg.PublicURL) || cfg.DiscordRedirectURI != cfg.PublicURL+discordCallback ||
 		!validDiscordID(cfg.DiscordClientID) || !validDiscordID(cfg.DiscordGuildID) || !validProviderCredential(cfg.DiscordClientSecret) ||
 		!validProviderCredential(cfg.DiscordBotToken) || !proofIdentifier.MatchString(cfg.ProofIssuer) || !proofIdentifier.MatchString(cfg.ProofAudience) {
@@ -87,10 +125,16 @@ func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 		seen[id] = true
 	}
 	if transport == nil {
+		if !live {
+			return nil, ErrInvalid
+		}
 		transport = &http.Transport{DisableKeepAlives: true}
 	}
 	p := discordProvider{config: cfg, http: &http.Client{Transport: discordTransport{transport}, CheckRedirect: refuseDiscordRedirect}}
 	if rest == nil {
+		if !live {
+			return nil, ErrInvalid
+		}
 		rest = p
 	}
 	epoch, err := randomToken()

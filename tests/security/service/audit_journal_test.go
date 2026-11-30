@@ -2,6 +2,9 @@ package service_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -40,6 +43,9 @@ func TestDenialJournalSurvivesPrimaryAndProcessOutage(t *testing.T) {
 	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() { t.Fatal("committed during outage") }); !errors.Is(err, svc.ErrUnavailable) {
 		t.Fatal(err)
 	}
+	// The denial is enqueued to the ordered writer; wait for it to reach the
+	// journal before closing the store.
+	audit.Flush()
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -330,5 +336,194 @@ func TestDenialJournalRejectsHeadRollback(t *testing.T) {
 			_ = j.Close()
 		}
 		t.Fatalf("rolled-back checkpoint reopened: %v", err)
+	}
+}
+
+// TestDenialJournalRejectsForgedCheckpointPrefix forges the retained checkpoint
+// digest in an ahead-journal state (more frames than the checkpoint). The
+// recovery must authenticate the retained prefix at its exact sequence position
+// and fence reopen instead of re-syncing the head forward.
+func TestDenialJournalRejectsForgedCheckpointPrefix(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	headAfterFirst, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Forge the checkpoint: keep sequence and event ID, corrupt the digest.
+	var rec map[string]any
+	if err = json.Unmarshal(headAfterFirst, &rec); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := hex.DecodeString(rec["d"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest[0] ^= 0xff
+	rec["d"] = hex.EncodeToString(digest)
+	forged, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", forged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("forged checkpoint prefix was accepted: %v", err)
+	}
+}
+
+// TestDenialJournalRejectsTornHeadWrite leaves a truncated, non-parseable
+// checkpoint and verifies reopen fences rather than treating it as a fresh
+// provision.
+func TestDenialJournalRejectsTornHeadWrite(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", []byte(`{"g":0,"s":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("torn head write reopened: %v", err)
+	}
+}
+
+// TestDenialJournalRecoveryResyncsHeadImmediately verifies the ahead-journal
+// recovery rewrites the retained head on reopen, rather than relying on the
+// next append to do so. Removing the recovery head rewrite makes this fail.
+func TestDenialJournalRecoveryResyncsHeadImmediately(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	headAfterFirst, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted append: the journal is ahead of the head.
+	if err = os.WriteFile(file+".head", headAfterFirst, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err = svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatalf("interrupted append fenced restart: %v", err)
+	}
+	defer j.Close()
+	rehead, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec struct {
+		Sequence uint64 `json:"s"`
+		EventID  uint64 `json:"e"`
+	}
+	if err = json.Unmarshal(rehead, &rec); err != nil || rec.Sequence != 2 || rec.EventID != 2 {
+		t.Fatalf("recovery did not re-sync the head forward: %s", rehead)
+	}
+}
+
+// TestDenialJournalMigratesParentFormat verifies the reader accepts a
+// parent-format (flat AuditRecord frame, {Sequence,EventID,Digest} head) file
+// pair written before the generation envelope, and continues in the current
+// format.
+func TestDenialJournalMigratesParentFormat(t *testing.T) {
+	file := newJournalFiles(t)
+	at := time.Unix(20, 0).UTC()
+	event := svc.DiscordAudit{At: at, Action: "device.proof", Outcome: "deny", Reason: "bad_proof"}
+	// The parent serialized Decision unconditionally (before omitempty).
+	type legacyEvent struct {
+		ID                        uint64
+		At                        time.Time
+		RequestID, Actor, Subject string
+		Action, Outcome, Reason   string
+		Release                   [3]svc.AuditRelease
+		Decision                  string
+	}
+	eventJSON, err := json.Marshal(legacyEvent{ID: 1, At: at, RequestID: event.RequestID,
+		Actor: event.Actor, Subject: event.Subject, Action: event.Action, Outcome: event.Outcome,
+		Reason: event.Reason, Decision: event.Decision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("motchi.audit.v2\x00"))
+	_, _ = h.Write(make([]byte, 32))
+	_, _ = h.Write(eventJSON)
+	var hash [32]byte
+	copy(hash[:], h.Sum(nil))
+	type legacyRecord struct {
+		legacyEvent
+		Previous, Hash [32]byte
+	}
+	recordJSON, err := json.Marshal(legacyRecord{
+		legacyEvent: legacyEvent{ID: 1, At: at, RequestID: event.RequestID, Actor: event.Actor,
+			Subject: event.Subject, Action: event.Action, Outcome: event.Outcome, Reason: event.Reason,
+			Decision: event.Decision},
+		Previous: [32]byte{}, Hash: hash,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file, append(recordJSON, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	headJSON, err := json.Marshal(struct {
+		Sequence, EventID uint64
+		Digest            string
+	}{1, 1, hex.EncodeToString(hash[:])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", headJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatalf("parent-format journal rejected: %v", err)
+	}
+	defer j.Close()
+	entries, err := j.Entries()
+	if err != nil || len(entries) != 1 || entries[0].DiscordAudit != event {
+		t.Fatalf("migrated entries differ: %v, %d", err, len(entries))
+	}
+	// A subsequent append uses the current format and remains recoverable.
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatalf("append after migration failed: %v", err)
 	}
 }
