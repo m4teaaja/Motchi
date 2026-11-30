@@ -1,0 +1,65 @@
+{
+  "quota": [
+    {"name":"normal-cold-startup","steps":[{"action":"reserve","want":"started","route":"/v2/me"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/timestamp.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/1.snapshot.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/1.targets.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/1.beta.json"},{"action":"reserve","want":"started","route":"/v1/releases/targets/1212121212121212121212121212121212121212121212121212121212121212.motchi-standalone-windows-x64.exe"}]},
+    {"name":"separate-root-rotation-startup","steps":[{"action":"reserve","want":"started","route":"/v2/me"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/2.root.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/timestamp.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/1.snapshot.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/1.targets.json"},{"action":"reserve","want":"started","route":"/v1/releases/metadata/1.beta.json"},{"action":"reserve","want":"started","route":"/v1/releases/targets/1212121212121212121212121212121212121212121212121212121212121212.motchi-standalone-windows-x64.exe"}]},
+    {"name":"account-cap-and-unrelated-isolation","steps":[{"action":"reserve","want":"started","repeat":32},{"action":"reserve","want":"429","device":"d2","source":"s2"},{"action":"reserve","want":"started","account":"a2","device":"d2","source":"s2"},{"action":"counts","want":"32/32/32/33"}]},
+    {"name":"device-isolation","steps":[{"action":"reserve","want":"started","repeat":32},{"action":"reserve","want":"429","account":"a2","source":"s2"},{"action":"counts","want":"0/32/0/32","account":"a2","source":"s2"}]},
+    {"name":"trusted-source-isolation","steps":[{"action":"reserve","want":"started","repeat":96,"unique":true},{"action":"reserve","want":"429","account":"other","device":"other"},{"action":"counts","want":"0/0/96/96","account":"other","device":"other"},{"action":"reserve","want":"started","account":"other","device":"other","source":"s2"}]},
+    {"name":"shared-cap","steps":[{"action":"reserve","want":"started","repeat":512,"unique":true,"uniqueSource":true},{"action":"reserve","want":"429"},{"action":"counts","want":"0/0/0/512"}]},
+    {"name":"unstarted-refund-once","steps":[{"action":"reserve","want":"reserved","id":"one"},{"action":"refund","want":"refunded","id":"one"},{"action":"refund","want":"ignored","id":"one"},{"action":"start","want":"ignored","id":"one"},{"action":"counts","want":"0/0/0/0"}]},
+    {"name":"started-debit-once","steps":[{"action":"reserve","want":"reserved","id":"one"},{"action":"start","want":"started","id":"one"},{"action":"start","want":"ignored","id":"one"},{"action":"refund","want":"ignored","id":"one"},{"action":"counts","want":"1/1/1/1"}]},
+    {"name":"rollover-refund-cannot-mint","steps":[{"action":"reserve","want":"reserved","id":"old","now":59999},{"action":"reserve","want":"started","now":60000},{"action":"refund","want":"expired","id":"old","now":60000},{"action":"refund","want":"ignored","id":"old","now":60000},{"action":"counts","want":"1/1/1/1","now":60000}]},
+    {"name":"last-unit-reserved-atomically","steps":[{"action":"reserve","want":"started","repeat":31},{"action":"reserve","want":"reserved","id":"last"},{"action":"reserve","want":"429"},{"action":"refund","want":"refunded","id":"last"},{"action":"reserve","want":"started"},{"action":"counts","want":"32/32/32/32"}]},
+    {"name":"start-after-window-rollover","steps":[{"action":"reserve","want":"reserved","id":"old"},{"action":"start","want":"expired","id":"old","now":60000},{"action":"counts","want":"0/0/0/0","now":60000}]},
+    {"name":"unselected-startup-probe-no-quota","steps":[{"action":"reserve","want":"404","route":"/v2/startup/check/beta"},{"action":"counts","want":"0/0/0/0"}]}
+  ],
+  "auth": [
+    {"name":"remembered-rotation-one-winner","steps":[["interactive-on","new",201],["refresh","r1",200],["refresh","r1",401],["refresh","r2",200]]},
+    {"name":"rotation-retires-associated-access","steps":[["interactive-on","new",201],["refresh","r1",200],["me","a1",401],["me","a2",200]]},
+    {"name":"remembered-family-expiry-equality","steps":[["interactive-on","new",201],["set-time","2591999",0],["refresh","r1",200],["set-time","2592000",0],["refresh","r2",401]]},
+    {"name":"access-expiry-equality","steps":[["interactive-off","new",201],["set-time","299",0],["me","a1",200],["set-time","300",0],["me","a1",401]]},
+    {"name":"interactive-off-retires-family","steps":[["interactive-on","new",201],["interactive-off","new",201],["refresh","r1",401],["me","a2",200]]},
+    {"name":"revoke-current-access-only","steps":[["interactive-on","new",201],["revoke","a1",204],["me","a1",401],["refresh","r1",200],["me","a2",200]]},
+    {"name":"role-withdrawal-valid-bearer","steps":[["interactive-on","new",201],["grant","off",0],["me","a1",403],["grant","on",0],["me","a1",200]]},
+    {"name":"device-reset-revokes-access-and-refresh","steps":[["interactive-on","new",201],["reset","nonadmin",403],["me","a1",200],["reset","admin",204],["me","a1",401],["refresh","r1",401],["interactive-on","wrong-key",401]]},
+    {"name":"access-capacity","steps":[["interactive-off","new",201],["interactive-off","new",201],["interactive-off","new",201],["interactive-off","new",503],["revoke","a2",204],["interactive-off","new",201]]}
+  ],
+  "audit": [
+    {"name":"mandatory-admin-allow","action":"mutate","primary":true,"journal":true,"status":204,"mutations":1,"events":1,"spooled":0,"closed":false},
+    {"name":"mandatory-admin-deny","action":"deny","primary":true,"journal":true,"status":403,"mutations":0,"events":1,"spooled":0,"closed":false},
+    {"name":"audit-mutation-outage","action":"mutate","primary":false,"journal":true,"status":503,"mutations":0,"events":0,"spooled":0,"closed":false},
+    {"name":"denial-preserved-during-outage","action":"deny","primary":false,"journal":true,"status":503,"mutations":0,"events":0,"spooled":1,"closed":false},
+    {"name":"unavailable-denial-journal-fences-admission","action":"deny","primary":false,"journal":false,"status":503,"mutations":0,"events":0,"spooled":0,"closed":true},
+    {"name":"routine-telemetry-full-nonblocking","action":"routine","primary":false,"journal":false,"status":200,"mutations":0,"events":0,"spooled":0,"closed":false},
+    {"name":"release-mutation-and-audit","action":"activate","primary":true,"journal":true,"status":204,"mutations":1,"events":1,"spooled":0,"closed":false},
+    {"name":"rotation-unavailable-audit","action":"rotate","primary":false,"journal":true,"status":503,"mutations":0,"events":0,"spooled":0,"closed":false}
+  ],
+  "restore": [
+    {"name":"verified-retention-boundary","days":90,"change":"","accepted":true},
+    {"name":"retention-89-days","days":89,"change":"","accepted":false},
+    {"name":"ledger-tamper","days":90,"change":"record","accepted":false},
+    {"name":"checkpoint-tamper","days":90,"change":"checkpoint","accepted":false},
+    {"name":"verified-restore","days":365,"change":"","accepted":true},
+    {"name":"missing-checkpoint","days":365,"change":"missing","accepted":false},
+    {"name":"spooled-denial-dedupe","days":90,"change":"duplicate","accepted":true},
+    {"name":"conflicting-denial-record","days":90,"change":"conflicting-duplicate","accepted":false}
+  ],
+  "inventory": [
+    {"name":"exact-spooled-image","change":"","status":200,"bytes":12,"aborted":false},
+    {"name":"unsigned-assignment","change":"assignment","status":503,"bytes":0,"aborted":false},
+    {"name":"invalid-signed-evidence","change":"evidence","status":503,"bytes":0,"aborted":false},
+    {"name":"wrong-profile","change":"profile","status":503,"bytes":0,"aborted":false},
+    {"name":"inventory-substitution","change":"digest","status":503,"bytes":0,"aborted":false},
+    {"name":"inventory-truncation-before-headers","change":"length","status":503,"bytes":0,"aborted":false},
+    {"name":"object-identity-mismatch","change":"identity","status":503,"bytes":0,"aborted":false},
+    {"name":"in-place-mutation-before-headers","change":"mutated","status":503,"bytes":0,"aborted":false},
+    {"name":"replacement-pinned-through-response","change":"replace-path","status":200,"bytes":12,"aborted":false},
+    {"name":"active-snapshot-swap-before-headers","change":"snapshot","status":503,"bytes":0,"aborted":false},
+    {"name":"grant-withdrawn-before-headers","change":"grant","status":403,"bytes":0,"aborted":false},
+    {"name":"bearer-invalidated-before-headers","change":"bearer","status":401,"bytes":0,"aborted":false},
+    {"name":"post-header-read-failure","change":"stream","status":200,"bytes":5,"aborted":true},
+    {"name":"post-header-truncation","change":"truncate-stream","status":200,"bytes":5,"aborted":true},
+    {"name":"post-header-identity-failure","change":"stream-swap","status":200,"bytes":5,"aborted":true},
+    {"name":"spool-required-without-proof","change":"spool-missing","status":503,"bytes":0,"aborted":false}
+  ]
+}

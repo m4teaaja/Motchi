@@ -1,0 +1,236 @@
+{
+  "golden": [
+    {
+      "audience": "qa.audience",
+      "context": "ZtNPunH49FD35FWYhT5Tv8I7vRKQJ8uxMaL0_9eHjNA",
+      "expiry": "2026-11-30T12:02:00Z",
+      "id": "ISEhISEhISEhISEhISEhIQ",
+      "issuer": "qa.issuer",
+      "ed25519Public": "XkSa1vpLLWV0bozU-WjjjFqWefhJXbEU7gYxf3L3F9s",
+      "nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "operation": "discord",
+      "signature": "SZg3n8iUl8Wx4dwb0XJvneL8A-ZtzniCMo4wnNVCbge_OUqEHjVDUVlkW5UzmEi8zo-OLR12Bl6n413myYlFAg",
+      "state": "IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM",
+      "transcript": "00164d4f544348492d4445564943452d50524f4f462d5632000971612e697373756572000b71612e61756469656e63650007646973636f726400102121212121212121212121212121212100202222222222222222222222222222222222222222222222222222222222222222002023232323232323232323232323232323232323232323232323232323232323230014323032362d31312d33305431323a30323a30305a00205e449ad6fa4b2d65746e8cd4f968e38c5a9679f8495db114ee06317f72f717db002066d34fba71f8f450f7e45598853e53bfc23bbd129027cbb131a2f4ffd7878cd0",
+      "verifier": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "audience": "qa.audience",
+      "context": "TOZekVgqRIGcjxff5SJeO3kmnsGtkt_vMTe5iiv_9VE",
+      "expiry": "2026-11-30T12:02:00Z",
+      "id": "ISEhISEhISEhISEhISEhIQ",
+      "issuer": "qa.issuer",
+      "ed25519Public": "XkSa1vpLLWV0bozU-WjjjFqWefhJXbEU7gYxf3L3F9s",
+      "nonce": "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI",
+      "operation": "refresh",
+      "predecessor": "JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc",
+      "signature": "qHuDVZavOGxbaD4BWgcATO4qxf65gs0ekxLZ7SawPohN7EQDoPaLrAT50wNO-T7Fn2_WL7xUqP4-Hp3PBmXSCA",
+      "state": "IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM",
+      "transcript": "00164d4f544348492d4445564943452d50524f4f462d5632000971612e697373756572000b71612e61756469656e636500077265667265736800102121212121212121212121212121212100202222222222222222222222222222222222222222222222222222222222222222002023232323232323232323232323232323232323232323232323232323232323230014323032362d31312d33305431323a30323a30305a00205e449ad6fa4b2d65746e8cd4f968e38c5a9679f8495db114ee06317f72f717db00204ce65e91582a44819c8f17dfe5225e3b79269ec1ad92dfef3137b98a2bfff551"
+    }
+  ],
+  "tests": [
+    {
+      "name": "discord-pkce-and-proof",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "refresh-registered-key-proof",
+      "operation": "refresh",
+      "checks": [
+        {
+          "mutation": "accept",
+          "status": 200
+        }
+      ]
+    },
+    {
+      "name": "discord-replay",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "accept",
+          "status": 201
+        },
+        {
+          "mutation": "replay",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "refresh-challenge-replay",
+      "operation": "refresh",
+      "checks": [
+        {
+          "mutation": "accept",
+          "status": 200
+        },
+        {
+          "mutation": "replay",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-issuer",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "issuer",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-audience",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "audience",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-operation",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "operation",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-challenge-id",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "id",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-challenge-nonce",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "nonce",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-oauth-state",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "state",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-expiry",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "expiry",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-device-key",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "key",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-pkce-verifier",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "verifier",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-refresh-predecessor",
+      "operation": "refresh",
+      "checks": [
+        {
+          "mutation": "predecessor",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "wrong-signature",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "signature",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "last-second",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "before",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "expiry-equality",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "equality",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "monotonic-expiry-with-utc-still-valid",
+      "operation": "refresh",
+      "checks": [
+        {
+          "mutation": "monotonic",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "bad-proof-cannot-spend",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "signature",
+          "status": 401
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    }
+  ]
+}

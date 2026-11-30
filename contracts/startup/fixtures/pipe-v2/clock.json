@@ -1,0 +1,11 @@
+[
+  {"name":"earliest-signed-role-limits-validity","utc":100000,"signed":[100800,100400,100450],"mono":100,"published":110,"ttl":5000,"host":120000,"deadline":500},
+  {"name":"fractional-utc-rounds-down","utc":100000,"subUS":1,"signed":[100400,100800],"mono":100,"published":110,"ttl":5000,"host":120000,"deadline":499},
+  {"name":"transport-delay-does-not-extend-ttl","utc":100000,"signed":[120000],"mono":100,"published":110,"ttl":500,"host":120000,"deadline":610,"arrival":900},
+  {"name":"host-deadline-wins","utc":100000,"signed":[120000],"mono":100,"published":110,"ttl":500,"host":400,"deadline":400},
+  {"name":"signed-expiry-at-utc-equality","utc":100000,"signed":[100000,120000],"mono":100,"published":100,"ttl":500,"host":120000,"invalid":true},
+  {"name":"signed-expiry-at-publication-equality","utc":100000,"signed":[100010],"mono":100,"published":110,"ttl":500,"host":120000,"invalid":true},
+  {"name":"trusted-time-unavailable","utc":100000,"signed":[100800],"mono":100,"published":110,"ttl":500,"host":120000,"untrusted":true,"invalid":true},
+  {"name":"signed-deadline-overflow","utc":100000,"signed":[100800],"mono":100,"published":110,"ttl":500,"host":120000,"overflow":true,"invalid":true},
+  {"name":"clock-rollback-cannot-extend","utc":100000,"signed":[100200],"mono":100,"published":110,"ttl":500,"host":120000,"deadline":300,"laterUTC":99000}
+]

@@ -1,0 +1,3 @@
+# HTTP V2 goldens
+
+All credentials, keys, IDs, bodies and clocks here are disposable. `json.json` supplies exact JSON strings against the V2 schemas. `exchanges.json` supplies HTTP route, status and header vectors. `ingress.json` models wire counts and canonical requests at the app/proxy boundary. `proofs.json` pins domain-separated proof bytes and replay/binding decisions. `policy.json` models session, admission, audit and inventory races. Tests run without S06/S07/S08 code or a service. These vectors qualify the contract reference assertions. Live integration and platform gates require independent evidence.
