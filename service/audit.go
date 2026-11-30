@@ -17,7 +17,7 @@ const AuditRetention = 90 * 24 * time.Hour
 // operation. A durable adapter must persist both in the same database transaction.
 // apply is an infallible publication step for in-memory state under its owner lock.
 type AuditWriter interface {
-	Commit(context.Context, []DiscordAudit, func()) error
+	Commit(context.Context, []DiscordAudit, func(), func()) error
 	PreserveDenials([]DiscordAudit) error
 	PreserveDenialsContext(context.Context, []DiscordAudit) error
 	AdmissionClosed() bool
@@ -234,12 +234,38 @@ type legacyAuditRecordEncoding struct {
 	Previous, Hash [32]byte
 }
 
+type preDecisionAuditEventEncoding struct {
+	ID                        uint64
+	At                        time.Time
+	RequestID, Actor, Subject string
+	Action, Outcome, Reason   string
+	Release                   [3]AuditRelease
+}
+
+type preDecisionAuditRecordEncoding struct {
+	preDecisionAuditEventEncoding
+	Previous, Hash [32]byte
+}
+
 // legacyAuditRecord recomputes the hash-linked record for a parent-format frame
 // using the pre-omitempty Decision encoding.
 func legacyAuditRecord(anchor AuditAnchor, e AuditEvent) AuditRecord {
 	raw, _ := json.Marshal(legacyAuditEventEncoding{ID: e.ID, At: e.At, RequestID: e.RequestID,
 		Actor: e.Actor, Subject: e.Subject, Action: e.Action, Outcome: e.Outcome, Reason: e.Reason,
 		Release: e.Release, Decision: e.Decision})
+	h := sha256.New()
+	_, _ = h.Write([]byte("motchi.audit.v2\x00"))
+	_, _ = h.Write(anchor.Digest[:])
+	_, _ = h.Write(raw)
+	var digest [32]byte
+	copy(digest[:], h.Sum(nil))
+	return AuditRecord{AuditEvent: e, Previous: anchor.Digest, Hash: digest}
+}
+
+func preDecisionAuditRecord(anchor AuditAnchor, e AuditEvent) AuditRecord {
+	raw, _ := json.Marshal(preDecisionAuditEventEncoding{ID: e.ID, At: e.At, RequestID: e.RequestID,
+		Actor: e.Actor, Subject: e.Subject, Action: e.Action, Outcome: e.Outcome, Reason: e.Reason,
+		Release: e.Release})
 	h := sha256.New()
 	_, _ = h.Write([]byte("motchi.audit.v2\x00"))
 	_, _ = h.Write(anchor.Digest[:])
@@ -256,6 +282,15 @@ func marshalLegacyRecord(rec AuditRecord) ([]byte, error) {
 		legacyAuditEventEncoding: legacyAuditEventEncoding{ID: rec.ID, At: rec.At, RequestID: rec.RequestID,
 			Actor: rec.Actor, Subject: rec.Subject, Action: rec.Action, Outcome: rec.Outcome, Reason: rec.Reason,
 			Release: rec.Release, Decision: rec.Decision},
+		Previous: rec.Previous, Hash: rec.Hash,
+	})
+}
+
+func marshalPreDecisionRecord(rec AuditRecord) ([]byte, error) {
+	return json.Marshal(preDecisionAuditRecordEncoding{
+		preDecisionAuditEventEncoding: preDecisionAuditEventEncoding{ID: rec.ID, At: rec.At, RequestID: rec.RequestID,
+			Actor: rec.Actor, Subject: rec.Subject, Action: rec.Action, Outcome: rec.Outcome, Reason: rec.Reason,
+			Release: rec.Release},
 		Previous: rec.Previous, Hash: rec.Hash,
 	})
 }
@@ -312,7 +347,7 @@ func (a *MemoryAudit) append(e AuditEvent) {
 	a.image.Head = AuditAnchor{Sequence: a.image.Head.Sequence + 1, EventID: e.ID, Digest: r.Hash}
 }
 
-func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply func()) error {
+func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply, releaseSerialization func()) error {
 	a.mu.Lock()
 	preserve := ctx.Err() != nil || a.down || a.pending || a.closed.Load() || len(records) > a.limit-len(a.image.Records)
 	if !preserve {
@@ -328,11 +363,14 @@ func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply 
 		// Reserve denial IDs and enqueue them to the single ordered writer
 		// under the audit lock, then release it. The writer appends in ID
 		// order without blocking the repository owner on journal sync.
-		_, _ = a.reserveDenialsLocked(records)
+		acks, overflow := a.reserveDenialsLocked(records)
 		a.mu.Unlock()
-		// The transaction owner returns ErrUnavailable and releases its
-		// repository serialization before observing this best-effort drain. The
-		// admission fence remains closed until reconciliation acknowledges it.
+		if releaseSerialization != nil {
+			releaseSerialization()
+		}
+		// Mandatory denial durability is acknowledged only after repository
+		// serialization has been released. The queue's single writer owns order.
+		_ = a.awaitDenials(ctx, acks, overflow)
 		return ErrUnavailable
 	}
 	for _, event := range records {
@@ -513,17 +551,36 @@ func (a *MemoryAudit) RestoreContext(ctx context.Context, image AuditImage, trus
 			return ErrUnavailable
 		}
 		a.mu.Lock()
-		if len(a.denials) == 0 {
-			break
+		if a.down || a.journalFailures.Load() != 0 {
+			a.mu.Unlock()
+			return ErrUnavailable
 		}
+		if len(a.denials) != 0 {
+			a.mu.Unlock()
+			continue
+		}
+		lastReserved := a.image.LastEventID
 		a.mu.Unlock()
+		entries, err := a.journal.Entries()
+		if err != nil {
+			return ErrUnavailable
+		}
+		a.mu.Lock()
+		if a.down || a.journalFailures.Load() != 0 {
+			a.mu.Unlock()
+			return ErrUnavailable
+		}
+		if len(a.denials) != 0 || a.image.LastEventID != lastReserved {
+			a.mu.Unlock()
+			continue
+		}
+		return a.reconcileLocked(image, entries)
 	}
+}
+
+func (a *MemoryAudit) reconcileLocked(image AuditImage, entries []AuditEvent) error {
 	defer a.mu.Unlock()
 	if a.down || a.journalFailures.Load() != 0 {
-		return ErrUnavailable
-	}
-	entries, err := a.journal.Entries()
-	if err != nil {
 		return ErrUnavailable
 	}
 	seen := make(map[uint64]DiscordAudit, len(image.Records))
@@ -571,17 +628,37 @@ func (a *MemoryAudit) RestoreContext(ctx context.Context, image AuditImage, trus
 // has been checkpointed independently. Restore remains safe if interrupted
 // before retirement because every journal record still matches the image.
 func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.down || a.pending || a.closed.Load() || !verifyAuditImage(a.image, trusted) {
+	select {
+	case <-a.restoreGate:
+		defer func() { a.restoreGate <- struct{}{} }()
+	default:
 		return ErrUnavailable
 	}
+	a.mu.Lock()
+	if a.down || a.pending || a.closed.Load() || !verifyAuditImage(a.image, trusted) {
+		a.mu.Unlock()
+		return ErrUnavailable
+	}
+	a.closed.Store(true)
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.FlushContext(ctx); err != nil {
+		return ErrUnavailable
+	}
+	a.mu.Lock()
+	if a.down || a.pending || a.journalFailures.Load() != 0 || !verifyAuditImage(a.image, trusted) {
+		a.mu.Unlock()
+		return ErrUnavailable
+	}
+	image := a.image
+	a.mu.Unlock()
 	entries, err := a.journal.Entries()
 	if err != nil {
 		return err
 	}
-	seen := make(map[uint64]DiscordAudit, len(a.image.Records))
-	for _, r := range a.image.Records {
+	seen := make(map[uint64]DiscordAudit, len(image.Records))
+	for _, r := range image.Records {
 		seen[r.ID] = r.DiscordAudit
 	}
 	for _, e := range entries {
@@ -594,6 +671,15 @@ func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
 		a.journalFailures.Add(1)
 		return err
 	}
+	if err := a.FlushContext(ctx); err != nil {
+		return ErrUnavailable
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.down || a.pending || a.journalFailures.Load() != 0 || a.image.LastEventID != image.LastEventID {
+		return ErrUnavailable
+	}
+	a.closed.Store(false)
 	return nil
 }
 

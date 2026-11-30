@@ -614,6 +614,9 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool
 				if _, err := s.Identity.localSession(ctx, token); err != nil {
 					return err
 				}
+				if signed, ok := snapshot.(*signedSnapshot); ok && !signed.applicable(ctx) {
+					return ErrUnavailable
+				}
 				commit()
 				return nil
 			})

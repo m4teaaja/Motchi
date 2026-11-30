@@ -71,6 +71,9 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 			r.mu.Unlock()
 		}
 	}()
+	if r.updateDiscordHook != nil {
+		r.updateDiscordHook()
+	}
 	if r.browserFault != nil {
 		return r.browserFault
 	}
@@ -302,7 +305,7 @@ func (tx *browserTx) finish(ctx context.Context, publishClaim, releaseSerializat
 		publish()
 		return nil
 	}
-	return r.audit.Commit(ctx, tx.audit, publish)
+	return r.audit.Commit(ctx, tx.audit, publish, releaseSerialization)
 }
 func (r *repo) rememberRetired(id string, history map[[32]byte]v2History, token svc.V2Token) {
 	if len(history) >= 4096 {

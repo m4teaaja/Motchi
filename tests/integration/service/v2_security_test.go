@@ -441,6 +441,39 @@ func TestLegacyResetRejectsMissingAndStaleSupportDecision(t *testing.T) {
 	}
 }
 
+func TestLegacyResetRevalidatesAdminSessionInWriteTransaction(t *testing.T) {
+	f := setup(t)
+	f.provider.roles["discord-user-1"] = []string{"admin-role"}
+	admin := f.login(t, true)
+	account, err := f.repository.AccountByDiscord(context.Background(), admin.Account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.repository.beforeReset = func() {
+		raw, decodeErr := base64.RawURLEncoding.Strict().DecodeString(admin.AccessToken)
+		if decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		digest := sha256.Sum256(raw)
+		if revokeErr := f.repository.RevokeSession(context.Background(), digest[:]); revokeErr != nil {
+			t.Fatal(revokeErr)
+		}
+	}
+	service := &svc.AdminService{Identity: f.identity, Repo: f.repository, SupportVerifier: decisionVerifier{
+		verify: func(context.Context, string, uint64) (svc.SupportDecision, error) {
+			return svc.SupportDecision{Reference: strings.Repeat("ef", 16), Generation: uint64(account.Epoch), ExpiresAt: time.Now().Add(time.Minute)}, nil
+		},
+		consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
+	}}
+	if err = service.ResetDeviceHWID(context.Background(), admin.AccessToken, admin.Account, "approved support request"); !errors.Is(err, svc.ErrUnauth) {
+		t.Fatalf("reset accepted revoked admin session at transaction boundary: %v", err)
+	}
+	current, err := f.repository.AccountByDiscord(context.Background(), admin.Account)
+	if err != nil || current.Epoch != account.Epoch {
+		t.Fatalf("revoked actor reset changed subject generation: epoch=%d err=%v", current.Epoch, err)
+	}
+}
+
 func TestV2CredentialNamespacesAreIsolated(t *testing.T) {
 	h := newAuthTest(t)
 	s := h.issueSession(false, "new")

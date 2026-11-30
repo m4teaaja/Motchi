@@ -306,12 +306,24 @@ func (p *PostgresStore) ListDevices(ctx context.Context, account string) ([]Devi
 	}
 	return out, rows.Err()
 }
-func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason string, expectedEpoch uint64, decision SupportDecision) error {
+func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason string, expectedEpoch uint64, decision SupportDecision, actorDigest []byte) error {
 	tx, e := p.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
+	// Revalidate the exact admin credential at the mutation serialization point.
+	// Revocation racing the earlier request-level check is observed here.
+	var actorAccount string
+	var actorDevice string
+	var actorSessionEpoch, actorAccountEpoch int64
+	var actorExpiry time.Time
+	var actorRevoked, actorDisabled, actorDeviceRevoked, actorResetPending bool
+	var actorHWID string
+	e = tx.QueryRowContext(ctx, `SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled,d.revoked,d.hwid_reset_pending,COALESCE(d.hwid_signal,'') FROM access_sessions s JOIN accounts a ON a.discord_id=s.account_id JOIN devices d ON d.device_id=s.device_id AND d.account_id=s.account_id WHERE s.token_digest=$1 AND a.discord_id=$2 FOR UPDATE OF s,a,d`, actorDigest, actor).Scan(&actorAccount, &actorDevice, &actorSessionEpoch, &actorAccountEpoch, &actorExpiry, &actorRevoked, &actorDisabled, &actorDeviceRevoked, &actorResetPending, &actorHWID)
+	if e != nil || actorAccount != actor || actorRevoked || actorDisabled || actorDeviceRevoked || actorResetPending || actorHWID == "" || actorSessionEpoch < 0 || actorSessionEpoch != actorAccountEpoch || actorDevice == "" || !actorExpiry.After(p.now()) {
+		return ErrUnauth
+	}
 	// Account, device, then tokens is the same lock order as issuance. The
 	// verifier ran before this transaction; generation revalidation, single-use
 	// consumption, reset, revocation and audit commit together here.

@@ -92,7 +92,7 @@ func TestDenialJournalSurvivesPrimaryAndProcessOutage(t *testing.T) {
 	audit.SetUnavailable(true)
 	event := svc.DiscordAudit{At: time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC), Actor: strings.Repeat("a", 32),
 		Subject: strings.Repeat("b", 32), RequestID: strings.Repeat("c", 32), Action: "refresh.proof", Outcome: "deny", Reason: "predecessor_replay"}
-	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() { t.Fatal("committed during outage") }); !errors.Is(err, svc.ErrUnavailable) {
+	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() { t.Fatal("committed during outage") }, nil); !errors.Is(err, svc.ErrUnavailable) {
 		t.Fatal(err)
 	}
 	// The denial is enqueued to the ordered writer; wait for it to reach the
@@ -333,6 +333,98 @@ func TestDenialJournalRecoversRetirementCrashBoundary(t *testing.T) {
 	}
 	if err = j.Append(svc.AuditEvent{ID: 3, DiscordAudit: journalDenial(22)}); err != nil {
 		t.Fatalf("append after recovered retirement failed: %v", err)
+	}
+}
+
+func TestDenialJournalRecoversEmptyRetirementCrashBoundary(t *testing.T) {
+	file := newJournalFiles(t)
+	oldHead, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := openJournal(t, file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Retire(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Crash after the external generation checkpoint advanced but before the
+	// local generation head replacement. Empty retirement has no frames to
+	// validate or discard, but it still must recover monotonically.
+	if err = os.WriteFile(file+".head", oldHead, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err = openJournal(t, file, 4)
+	if err != nil {
+		t.Fatalf("empty retirement recovery fenced restart: %v", err)
+	}
+	defer j.Close()
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatalf("append after empty retirement recovery failed: %v", err)
+	}
+}
+
+func TestDenialJournalRejectsStaleGenerationBeforeTruncatingCurrentFrame(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := openJournal(t, file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired := svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}
+	if err = j.Append(retired); err != nil {
+		t.Fatal(err)
+	}
+	staleFrame, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleHead, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Retire([]svc.AuditEvent{retired}); err != nil {
+		t.Fatal(err)
+	}
+	current := svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}
+	if err = j.Append(current); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	currentFrame, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restore an old-generation sidecar and prepend its old frame to the
+	// current-generation frame. Recovery must inspect the entire candidate and
+	// preserve the synced current frame by rejecting this mixed generation.
+	if err = os.WriteFile(file, append(staleFrame, currentFrame...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", staleHead, 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened, openErr := openJournal(t, file, 4); !errors.Is(openErr, svc.ErrUnavailable) {
+		if reopened != nil {
+			_ = reopened.Close()
+		}
+		t.Fatalf("mixed-generation candidate reopened: %v", openErr)
+	}
+	after, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("recovery truncated a candidate before validating all generations")
 	}
 }
 
@@ -644,6 +736,66 @@ func TestDenialJournalMigratesParentFormat(t *testing.T) {
 	entries, err = j.Entries()
 	if err != nil || len(entries) != 2 || entries[0].ID != 1 || entries[1].ID != 2 {
 		t.Fatalf("reopened migrated journal entries=%v err=%v", entries, err)
+	}
+}
+
+func TestDenialJournalMigratesFlatFrameBeforeDecisionFieldExisted(t *testing.T) {
+	file := newJournalFiles(t)
+	at := time.Unix(20, 0).UTC()
+	// This is the flat record schema before Decision existed. Its stored digest
+	// must not be interpreted using either the current envelope or the later
+	// parent schema that serialized Decision as an empty string.
+	type oldEvent struct {
+		ID                        uint64
+		At                        time.Time
+		RequestID, Actor, Subject string
+		Action, Outcome, Reason   string
+		Release                   [3]svc.AuditRelease
+	}
+	event := oldEvent{ID: 1, At: at, Action: "device.proof", Outcome: "deny", Reason: "bad_proof"}
+	eventJSON, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("motchi.audit.v2\x00"))
+	_, _ = h.Write(make([]byte, 32))
+	_, _ = h.Write(eventJSON)
+	var digest [32]byte
+	copy(digest[:], h.Sum(nil))
+	type oldRecord struct {
+		oldEvent
+		Previous, Hash [32]byte
+	}
+	recordJSON, err := json.Marshal(oldRecord{oldEvent: event, Hash: digest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file, append(recordJSON, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	head, err := json.Marshal(struct {
+		Sequence, EventID uint64
+		Digest            string
+	}{1, 1, hex.EncodeToString(digest[:])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", head, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := journalCheckpoint(t, file)
+	checkpoint.mu.Lock()
+	checkpoint.value = svc.JournalCheckpoint{Head: svc.AuditAnchor{Sequence: 1, EventID: 1, Digest: digest}}
+	checkpoint.mu.Unlock()
+	j, err := openJournal(t, file, 4)
+	if err != nil {
+		t.Fatalf("pre-Decision flat frame rejected: %v", err)
+	}
+	defer j.Close()
+	entries, err := j.Entries()
+	if err != nil || len(entries) != 1 || entries[0].ID != 1 || entries[0].Reason != "bad_proof" {
+		t.Fatalf("pre-Decision flat record changed: entries=%v err=%v", entries, err)
 	}
 }
 

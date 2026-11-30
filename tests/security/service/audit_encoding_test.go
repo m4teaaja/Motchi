@@ -41,7 +41,7 @@ func TestAuditRecordEncodingPreservesLegacyHashWithoutDecision(t *testing.T) {
 	want := h.Sum(nil)
 
 	audit := svc.NewMemoryAudit(16, svc.NewMemoryDenialJournal(16))
-	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() {}); err != nil {
+	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() {}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got := audit.Image().Records[0].Hash
@@ -58,7 +58,7 @@ func TestAuditRecordEncodingKeepsDecisionWhenPresent(t *testing.T) {
 		Action: "admin.devices/hwid-reset", Outcome: "allow", Reason: "fixture_decision",
 		Decision: strings.Repeat("d", 32)}
 	audit := svc.NewMemoryAudit(16, svc.NewMemoryDenialJournal(16))
-	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() {}); err != nil {
+	if err := audit.Commit(t.Context(), []svc.DiscordAudit{event}, func() {}, nil); err != nil {
 		t.Fatal(err)
 	}
 	rec := audit.Image().Records[0]

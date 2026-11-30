@@ -51,7 +51,10 @@ func (l *repoLock) LockCtx(ctx context.Context) bool {
 }
 
 type repo struct {
+	beforeReset                       func()
 	beforeV2Guard                     func()
+	sessionHook                       func()
+	updateDiscordHook                 func()
 	mu                                repoLock
 	accounts                          map[string]svc.Account
 	devices                           map[string]svc.Device
@@ -173,6 +176,9 @@ func (r *repo) Issue(_ context.Context, s svc.Session, ref *svc.Refresh, old []b
 	return nil
 }
 func (r *repo) Session(_ context.Context, digest []byte) (svc.Session, svc.Account, svc.Device, error) {
+	if r.sessionHook != nil {
+		r.sessionHook()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s, ok := r.sessions[string(digest)]
@@ -210,11 +216,22 @@ func (r *repo) ListDevices(_ context.Context, id string) ([]svc.Device, error) {
 	}
 	return []svc.Device{d}, nil
 }
-func (r *repo) ResetHWID(ctx context.Context, id, actor, reason string, expectedEpoch uint64, decision svc.SupportDecision) error {
+func (r *repo) ResetHWID(ctx context.Context, id, actor, reason string, expectedEpoch uint64, decision svc.SupportDecision, actorDigest []byte) error {
+	if r.beforeReset != nil {
+		hook := r.beforeReset
+		r.beforeReset = nil
+		hook()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.devices[id]
 	a := r.accounts[id]
+	actorSession, actorOK := r.sessions[string(actorDigest)]
+	actorAccount := r.accounts[actorSession.AccountID]
+	actorDevice := r.devices[actorSession.AccountID]
+	if !actorOK || actorSession.Revoked || !actorSession.ExpiresAt.After(r.now()) || actorAccount.Disabled || actorSession.Epoch != actorAccount.Epoch || actorSession.DeviceID != actorDevice.ID || actorDevice.Revoked || actorDevice.HWIDResetPending || actorDevice.HWIDSignal == "" {
+		return svc.ErrUnauth
+	}
 	if !ok || d.Revoked || a.Disabled || uint64(a.Epoch) != expectedEpoch || decision.Generation != expectedEpoch || !decision.ExpiresAt.After(time.Now()) {
 		return svc.ErrNotFound
 	}

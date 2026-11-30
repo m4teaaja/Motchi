@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -477,6 +478,37 @@ func TestSignedInventoryRechecksExpiryAtResponseStart(t *testing.T) {
 	checkV2Wire(t, w, 503, "not_ready", 602)
 	if w.Header().Get("Content-Length") != "" || strings.Contains(w.Body.String(), inventoryImage) {
 		t.Fatal("expired snapshot leaked artifact data")
+	}
+}
+
+func TestV1SignedInventoryRechecksExpiryAfterFinalSessionLookup(t *testing.T) {
+	h := newAuthTest(t)
+	f := setup(t)
+	f.provider.roles["discord-user-1"] = []string{"developer-role"}
+	session := f.login(t, false)
+	i, in := newReleaseFixture(t).activate(h, "")
+	if i == nil {
+		t.Fatal("signed inventory was not activated")
+	}
+	h.server.Identity = f.identity
+	var sessions atomic.Int32
+	f.repository.sessionHook = func() {
+		// V1 delivery performs two lookups during admission, one in the final
+		// entitlement check, then its last session lookup inside WithActive.
+		if sessions.Add(1) == 4 {
+			n, elapsed := 3600, 3600
+			h.clock.set(&n, &elapsed)
+		}
+	}
+	r := httptest.NewRequest(http.MethodGet, releasePath(in), nil)
+	r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+	w := httptest.NewRecorder()
+	h.server.FixtureHandler().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || strings.Contains(w.Body.String(), inventoryImage) {
+		t.Fatalf("V1 delivery served expired signed bytes: status=%d body=%q", w.Code, w.Body.String())
+	}
+	if sessions.Load() != 4 {
+		t.Fatalf("fixture did not advance time at final V1 lookup: session lookups=%d", sessions.Load())
 	}
 }
 

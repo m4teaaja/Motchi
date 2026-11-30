@@ -97,30 +97,39 @@ func OpenDenialJournal(path string, limit int, checkpoint JournalCheckpointStore
 }
 
 // parseFrame decodes one on-disk frame body (without its trailing newline),
-// accepting both the current envelope (journalFrame) and the parent flat
-// AuditRecord format. legacy reports the parent format, whose stored record
-// hash used the pre-omitempty Decision serialization.
-func parseFrame(body []byte) (generation, sequence uint64, record AuditRecord, legacy, ok bool) {
+// accepting the current envelope and both flat parent formats. The legacy
+// value identifies which canonical audit encoding must verify the record hash.
+const (
+	currentFrame byte = iota
+	parentFrameWithDecision
+	parentFrameBeforeDecision
+)
+
+func parseFrame(body []byte) (generation, sequence uint64, record AuditRecord, legacy byte, ok bool) {
 	var env journalFrame
 	if err := json.Unmarshal(body, &env); err == nil && env.Record.ID != 0 {
 		canonical, err := json.Marshal(env)
 		if err != nil || !bytes.Equal(body, canonical) {
-			return 0, 0, AuditRecord{}, false, false
+			return 0, 0, AuditRecord{}, currentFrame, false
 		}
 		if env.Sequence == 0 {
-			return 0, 0, AuditRecord{}, false, false
+			return 0, 0, AuditRecord{}, currentFrame, false
 		}
-		return env.Generation, env.Sequence, env.Record, false, true
+		return env.Generation, env.Sequence, env.Record, currentFrame, true
 	}
 	var rec AuditRecord
 	if err := json.Unmarshal(body, &rec); err == nil && rec.ID != 0 {
-		canonical, err := marshalLegacyRecord(rec)
-		if err != nil || !bytes.Equal(body, canonical) {
-			return 0, 0, AuditRecord{}, false, false
+		canonical, err := marshalPreDecisionRecord(rec)
+		if err == nil && bytes.Equal(body, canonical) {
+			return 0, 0, rec, parentFrameBeforeDecision, true
 		}
-		return 0, 0, rec, true, true
+		canonical, err = marshalLegacyRecord(rec)
+		if err == nil && bytes.Equal(body, canonical) {
+			return 0, 0, rec, parentFrameWithDecision, true
+		}
+		return 0, 0, AuditRecord{}, currentFrame, false
 	}
-	return 0, 0, AuditRecord{}, false, false
+	return 0, 0, AuditRecord{}, currentFrame, false
 }
 
 // load reads the independently protected monotonic checkpoint, then rebuilds the journal
@@ -142,11 +151,14 @@ func (j *FileDenialJournal) load() bool {
 		return false
 	}
 	if generation < protected.Generation {
-		// The external monotonic checkpoint proves retirement committed before
-		// local head replacement. If the process stopped in that narrow window,
-		// the new generation must still be empty; install its head and finish the
-		// truncation only after checking the journal file identity at open.
-		if protected.Head != (AuditAnchor{}) || j.file.Truncate(0) != nil || j.file.Sync() != nil {
+		// The independent checkpoint proves retirement advanced, but it does not
+		// authorize discarding arbitrary bytes. Validate the complete old-generation
+		// candidate before finishing a possibly interrupted truncation.
+		candidate, valid := j.retirementCandidate(generation)
+		if protected.Generation != generation+1 || protected.Head != (AuditAnchor{}) || !valid || candidate != localHead {
+			return false
+		}
+		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
 			return false
 		}
 		if _, err := j.file.Seek(0, io.SeekStart); err != nil {
@@ -189,7 +201,7 @@ func (j *FileDenialJournal) load() bool {
 			}
 			return false
 		}
-		if legacy {
+		if legacy != currentFrame {
 			frameSequence = j.head.Sequence + 1
 		}
 		if frameSequence != j.head.Sequence+1 {
@@ -200,9 +212,12 @@ func (j *FileDenialJournal) load() bool {
 			return false
 		}
 		var recomputed AuditRecord
-		if legacy {
+		switch legacy {
+		case parentFrameWithDecision:
 			recomputed = legacyAuditRecord(j.head, record.AuditEvent)
-		} else {
+		case parentFrameBeforeDecision:
+			recomputed = preDecisionAuditRecord(j.head, record.AuditEvent)
+		default:
 			recomputed = auditRecord(j.head, record.AuditEvent)
 		}
 		if record != recomputed {
@@ -217,8 +232,15 @@ func (j *FileDenialJournal) load() bool {
 		}
 	}
 	if staleRetiredFrames {
-		// The independent monotonic store proves the retirement generation was
-		// committed before this truncation. A rolled-back pair cannot satisfy it.
+		// The independent monotonic store proves retirement was committed; inspect
+		// every stale frame before dropping anything, including frames after the
+		// first old-generation frame.
+		if generation == 0 {
+			return false
+		}
+		if _, valid := j.retirementCandidate(generation - 1); !valid {
+			return false
+		}
 		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
 			return false
 		}
@@ -246,6 +268,33 @@ func (j *FileDenialJournal) load() bool {
 		return j.writeHead(generation, checkpoint) == nil
 	}
 	return true
+}
+
+func (j *FileDenialJournal) retirementCandidate(generation uint64) (AuditAnchor, bool) {
+	if _, err := j.file.Seek(0, io.SeekStart); err != nil {
+		return AuditAnchor{}, false
+	}
+	defer j.file.Seek(0, io.SeekEnd)
+	var head AuditAnchor
+	count := 0
+	rd := bufio.NewReaderSize(j.file, 4096)
+	for {
+		frame, err := rd.ReadSlice('\n')
+		if err == io.EOF && len(frame) == 0 {
+			return head, count > 0 || count == 0 && head == (AuditAnchor{})
+		}
+		if err != nil {
+			return AuditAnchor{}, false
+		}
+		frameGeneration, sequence, record, legacy, ok := parseFrame(frame[:len(frame)-1])
+		if !ok || legacy != currentFrame || frameGeneration != generation || sequence != head.Sequence+1 ||
+			record.ID <= head.EventID || !validAuditEvent(record.DiscordAudit) || record.Outcome != "deny" ||
+			count >= j.memory.limit || record != auditRecord(head, record.AuditEvent) {
+			return AuditAnchor{}, false
+		}
+		head = AuditAnchor{Sequence: head.Sequence + 1, EventID: record.ID, Digest: record.Hash}
+		count++
+	}
 }
 
 func (j *FileDenialJournal) readHead() (uint64, AuditAnchor, bool) {
@@ -334,24 +383,10 @@ func (j *FileDenialJournal) writeHead(generation uint64, head AuditAnchor) error
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, j.headPath); err != nil {
+	if err := replaceJournalHead(tmpName, j.headPath, dir); err != nil {
 		return err
 	}
 	keep = true
-	// Best-effort directory sync for rename durability; unavailable on some
-	// platforms where a directory handle cannot be opened (e.g. Windows).
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
 	return nil
 }
 

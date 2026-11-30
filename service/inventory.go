@@ -119,7 +119,7 @@ func (i *SignedInventory) Activate(ctx context.Context, inputs []ReleaseInput) e
 	current := i.now().UTC()
 	if err != nil || ctx.Err() != nil || current.Before(now) || current.Before(i.last) ||
 		!candidate.expires.After(current) || !i.advances(candidate) {
-		if auditErr := i.audit.Commit(ctx, []DiscordAudit{event}, func() {}); auditErr != nil {
+		if auditErr := i.audit.Commit(ctx, []DiscordAudit{event}, func() {}, nil); auditErr != nil {
 			return auditErr
 		}
 		return ErrUnavailable
@@ -141,7 +141,7 @@ func (i *SignedInventory) Activate(ctx context.Context, inputs []ReleaseInput) e
 			i.floors[ch] = r
 			i.maxOrdinal = max(i.maxOrdinal, r.custom.Promotion)
 		}
-	})
+	}, nil)
 }
 
 func (i *SignedInventory) prepare(ctx context.Context, now time.Time, inputs []ReleaseInput) (*signedSnapshot, error) {

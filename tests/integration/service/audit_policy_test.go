@@ -174,9 +174,9 @@ func TestV2AuditRestoreGoldenReplay(t *testing.T) {
 			first, second := auditFixture(qaUTC, "allow"), auditFixture(qaUTC.Add(time.Second), "deny")
 			journal := svc.NewMemoryDenialJournal(8)
 			ledger := svc.NewMemoryAudit(16, journal)
-			releaseMust(t, ledger.Commit(t.Context(), []svc.DiscordAudit{first}, func() {}))
+			releaseMust(t, ledger.Commit(t.Context(), []svc.DiscordAudit{first}, func() {}, nil))
 			prefix := ledger.Image().Head
-			releaseMust(t, ledger.Commit(t.Context(), []svc.DiscordAudit{second}, func() {}))
+			releaseMust(t, ledger.Commit(t.Context(), []svc.DiscordAudit{second}, func() {}, nil))
 			checkpoint := ledger.Image().Checkpoint()
 			checkpoint.Prefix = prefix
 			err := ledger.Prune(qaUTC.Add(svc.AuditRetention), time.Duration(v.Days)*24*time.Hour, prefix)
@@ -211,9 +211,9 @@ func TestV2AuditRestoreGoldenReplay(t *testing.T) {
 			case "forged-chain":
 				forged := svc.NewMemoryAudit(16, journal)
 				first.Outcome = "deny"
-				releaseMust(t, forged.Commit(t.Context(), []svc.DiscordAudit{first}, func() {}))
+				releaseMust(t, forged.Commit(t.Context(), []svc.DiscordAudit{first}, func() {}, nil))
 				alternate := forged.Image().Head
-				releaseMust(t, forged.Commit(t.Context(), []svc.DiscordAudit{second}, func() {}))
+				releaseMust(t, forged.Commit(t.Context(), []svc.DiscordAudit{second}, func() {}, nil))
 				releaseMust(t, forged.Prune(qaUTC.Add(svc.AuditRetention), svc.AuditRetention, alternate))
 				candidate = forged.Image()
 				releaseMust(t, svc.NewMemoryAudit(16, journal).Restore(candidate, candidate.Checkpoint()))
@@ -250,7 +250,7 @@ func TestRoutineTelemetryCompletesWhileAuditCommitStalled(t *testing.T) {
 		}
 	}()
 	go func() {
-		done <- h.repo.audit.Commit(context.Background(), []svc.DiscordAudit{auditFixture(qaUTC, "allow")}, func() { close(entered); <-release })
+		done <- h.repo.audit.Commit(context.Background(), []svc.DiscordAudit{auditFixture(qaUTC, "allow")}, func() { close(entered); <-release }, nil)
 	}()
 	select {
 	case <-entered:
@@ -312,11 +312,11 @@ func TestV2AuditReconcilesBeforeContinuingMandatoryCommit(t *testing.T) {
 	deny := auditFixture(qaUTC, "deny")
 	allow := auditFixture(qaUTC, "allow")
 	mutate := func() { t.Fatal("state changed during audit outage or unreconciled recovery") }
-	if !errors.Is(audit.Commit(t.Context(), []svc.DiscordAudit{deny}, mutate), svc.ErrUnavailable) {
+	if !errors.Is(audit.Commit(t.Context(), []svc.DiscordAudit{deny}, mutate, nil), svc.ErrUnavailable) {
 		t.Fatal("outage did not reject the mandatory transaction")
 	}
 	audit.SetUnavailable(false)
-	if !errors.Is(audit.Commit(t.Context(), []svc.DiscordAudit{allow}, mutate), svc.ErrUnavailable) {
+	if !errors.Is(audit.Commit(t.Context(), []svc.DiscordAudit{allow}, mutate, nil), svc.ErrUnavailable) {
 		t.Fatal("mutation proceeded before journal reconciliation")
 	}
 	releaseMust(t, audit.Restore(initial, initial.Checkpoint()))
@@ -327,7 +327,7 @@ func TestV2AuditReconcilesBeforeContinuingMandatoryCommit(t *testing.T) {
 	releaseMust(t, audit.Restore(image, image.Checkpoint()))
 	releaseMust(t, audit.RetireJournal(image.Checkpoint()))
 	committed := false
-	releaseMust(t, audit.Commit(t.Context(), []svc.DiscordAudit{allow}, func() { committed = true }))
+	releaseMust(t, audit.Commit(t.Context(), []svc.DiscordAudit{allow}, func() { committed = true }, nil))
 	if !committed || audit.Image().LastEventID != 2 {
 		t.Fatal("reconciled audit did not advance atomically")
 	}
@@ -337,7 +337,7 @@ func TestAuditRestoreRejectsJournalReplayOfRetiredID(t *testing.T) {
 	empty := svc.NewMemoryDenialJournal(8)
 	ledger := svc.NewMemoryAudit(16, empty)
 	event := auditFixture(qaUTC, "deny")
-	releaseMust(t, ledger.Commit(t.Context(), []svc.DiscordAudit{event}, func() {}))
+	releaseMust(t, ledger.Commit(t.Context(), []svc.DiscordAudit{event}, func() {}, nil))
 	prefix := ledger.Image().Head
 	releaseMust(t, ledger.Prune(qaUTC.Add(svc.AuditRetention), svc.AuditRetention, prefix))
 	image := ledger.Image()
@@ -354,10 +354,11 @@ type stalledJournal struct {
 	svc.DenialJournal
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (j *stalledJournal) Append(e svc.AuditEvent) error {
-	close(j.entered)
+	j.once.Do(func() { close(j.entered) })
 	<-j.release
 	return j.DenialJournal.Append(e)
 }
@@ -525,10 +526,23 @@ func TestRestoreContextCancellationDoesNotHoldAuditMutex(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("journal writer did not reach the injected stall")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	audit.SetUnavailable(false)
+	ctx := &observedDoneContext{done: make(chan struct{}), doneCalls: make(chan struct{}, 4)}
+	cancel := func() { close(ctx.done) }
 	done := make(chan error, 1)
 	go func() { done <- audit.RestoreContext(ctx, initial, initial.Checkpoint()) }()
-	time.Sleep(20 * time.Millisecond)
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ctx.doneCalls:
+		case <-time.After(time.Second):
+			t.Fatal("restore did not reach its writer acknowledgement barrier")
+		}
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("restore returned before the stalled writer was released: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -550,6 +564,30 @@ func TestRestoreContextCancellationDoesNotHoldAuditMutex(t *testing.T) {
 	audit.Flush()
 }
 
+type observedDoneContext struct {
+	done      chan struct{}
+	doneCalls chan struct{}
+}
+
+func (c *observedDoneContext) Done() <-chan struct{} {
+	select {
+	case c.doneCalls <- struct{}{}:
+	default:
+	}
+	return c.done
+}
+
+func (c *observedDoneContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *observedDoneContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+func (c *observedDoneContext) Value(any) any { return nil }
+
 type failingDenialJournal struct{}
 
 func (failingDenialJournal) Append(svc.AuditEvent) error        { return svc.ErrUnavailable }
@@ -565,6 +603,149 @@ func TestDenialAppendFailurePropagatesToCaller(t *testing.T) {
 	}
 }
 
+func TestFailedMandatoryCommitWaitsAfterSerializationRelease(t *testing.T) {
+	stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(8), entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, stalled)
+	audit.SetUnavailable(true)
+	serializationReleased := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- audit.Commit(context.Background(), []svc.DiscordAudit{auditFixture(qaUTC, "deny")}, func() { t.Error("failed commit published state") }, func() { close(serializationReleased) })
+	}()
+	select {
+	case <-serializationReleased:
+	case <-time.After(time.Second):
+		t.Fatal("repository serialization was not released before awaiting journal I/O")
+	}
+	select {
+	case <-stalled.entered:
+	case <-time.After(time.Second):
+		t.Fatal("mandatory denial did not reach the single journal writer")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("failed commit returned before denial durability acknowledgement: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(stalled.release)
+	if err := <-done; !errors.Is(err, svc.ErrUnavailable) {
+		t.Fatalf("failed mandatory transaction error=%v", err)
+	}
+	entries, err := stalled.DenialJournal.Entries()
+	if err != nil || len(entries) != 1 || entries[0].Outcome != "deny" {
+		t.Fatalf("mandatory denial was not durable before return: entries=%v err=%v", entries, err)
+	}
+}
+
+func TestDuplicatePollAndRefreshUseBoundedLaneAcrossStalledAudit(t *testing.T) {
+	for _, route := range []string{"poll", "refresh"} {
+		t.Run(route, func(t *testing.T) {
+			h := newAuthTest(t)
+			var path, body string
+			switch route {
+			case "poll":
+				c := h.approved(nil)
+				path, body = qaPoll, jsonText(h.proof(c, nil, false))
+			case "refresh":
+				session := h.issueSession(true, "new")
+				path, body = qaRefresh, h.refreshBody(session.RefreshToken, qaDeviceKey(false))
+			}
+			stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(64), entered: make(chan struct{}), release: make(chan struct{})}
+			h.repo.audit = svc.NewMemoryAudit(128, stalled)
+			h.repo.denialJournal = stalled
+			h.repo.audit.SetUnavailable(true)
+			providerEntered, providerRelease := make(chan struct{}), make(chan struct{})
+			h.discord.check = func(ctx context.Context, _ string) error {
+				select {
+				case <-providerEntered:
+				default:
+					close(providerEntered)
+				}
+				select {
+				case <-providerRelease:
+					return nil
+				case <-ctx.Done():
+					return svc.ErrUnavailable
+				}
+			}
+			firstReq, firstResp := h.req(http.MethodPost, path, body, "", nil)
+			firstDone := make(chan struct{})
+			go func() { h.server.QAHandler().ServeHTTP(firstResp, firstReq); close(firstDone) }()
+			select {
+			case <-providerEntered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first exchange did not reach provider barrier")
+			}
+			updates := make(chan struct{}, 7)
+			h.repo.updateDiscordHook = func() { updates <- struct{}{} }
+			requests := make([]*http.Request, 7)
+			responses := make([]*httptest.ResponseRecorder, 7)
+			cancels := make([]context.CancelFunc, 7)
+			dones := make([]chan struct{}, 7)
+			for i := range requests {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancels[i] = cancel
+				requests[i], responses[i] = h.req(http.MethodPost, path, body, "", nil)
+				requests[i] = requests[i].WithContext(ctx)
+				dones[i] = make(chan struct{})
+				go func(req *http.Request, resp *httptest.ResponseRecorder, done chan struct{}) {
+					h.server.QAHandler().ServeHTTP(resp, req)
+					close(done)
+				}(requests[i], responses[i], dones[i])
+			}
+			for i := 0; i < len(requests); i++ {
+				select {
+				case <-updates:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("duplicate %d did not reach the replay audit inside the bounded lane", i+1)
+				}
+			}
+			select {
+			case <-stalled.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("replay denial did not reach the stalled journal")
+			}
+			unrelatedReq, unrelatedResp := h.req("POST", qaChallenge, jsonText(map[string]string{"operation": "refresh", "devicePublicKey": sha64("unrelated-after-replay-cancel")}), "", nil)
+			unrelatedDone := make(chan struct{})
+			go func() { h.server.QAHandler().ServeHTTP(unrelatedResp, unrelatedReq); close(unrelatedDone) }()
+			select {
+			case <-unrelatedDone:
+				t.Fatalf("unrelated issuance bypassed the saturated replay lane: status=%d", unrelatedResp.Code)
+			case <-time.After(20 * time.Millisecond):
+			}
+			cancels[0]()
+			select {
+			case <-dones[0]:
+			case <-time.After(time.Second):
+				t.Fatal("cancelled replay did not release its bounded permit")
+			}
+			select {
+			case <-unrelatedDone:
+			case <-time.After(time.Second):
+				t.Fatal("unrelated issuance did not proceed after replay cancellation released a permit")
+			}
+			checkV2Wire(t, unrelatedResp, 201, "", 0)
+			for i := 1; i < len(cancels); i++ {
+				cancels[i]()
+			}
+			close(stalled.release)
+			close(providerRelease)
+			select {
+			case <-firstDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("first exchange did not leave its provider barrier")
+			}
+			for i := 1; i < len(dones); i++ {
+				select {
+				case <-dones[i]:
+				case <-time.After(2 * time.Second):
+					t.Fatalf("cancelled replay %d retained its permit", i+1)
+				}
+			}
+		})
+	}
+}
+
 // TestOrderedDenialWriterPreservesIDOrder verifies concurrent denial
 // reservations reach the journal in monotonic ID order through the single
 // ordered writer, so a strict journal never fences on an out-of-order append.
@@ -572,8 +753,22 @@ func TestOrderedDenialWriterPreservesIDOrder(t *testing.T) {
 	journal := &strictOrderJournal{journal: svc.NewMemoryDenialJournal(128)}
 	audit := svc.NewMemoryAudit(128, journal)
 	audit.SetUnavailable(true)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make(chan error, 64)
 	for i := 0; i < 64; i++ {
-		if err := audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}); err != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")})
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -594,6 +789,94 @@ type strictOrderJournal struct {
 	journal *svc.MemoryDenialJournal
 	mu      sync.Mutex
 	last    uint64
+}
+
+type stalledRetireJournal struct {
+	svc.DenialJournal
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (j *stalledRetireJournal) Retire(events []svc.AuditEvent) error {
+	close(j.entered)
+	<-j.release
+	return j.DenialJournal.Retire(events)
+}
+
+func TestRetireCheckpointIODoesNotHoldAuditMutex(t *testing.T) {
+	base := svc.NewMemoryDenialJournal(8)
+	journal := &stalledRetireJournal{DenialJournal: base, entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, journal)
+	initial := audit.Image()
+	audit.SetUnavailable(true)
+	if err := audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}); err != nil {
+		t.Fatal(err)
+	}
+	audit.SetUnavailable(false)
+	if err := audit.Restore(initial, initial.Checkpoint()); err != nil {
+		t.Fatal(err)
+	}
+	image := audit.Image()
+	done := make(chan error, 1)
+	go func() { done <- audit.RetireJournal(image.Checkpoint()) }()
+	select {
+	case <-journal.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retirement did not reach the injected checkpoint stall")
+	}
+	read := make(chan struct{})
+	go func() { _ = audit.Image(); close(read) }()
+	select {
+	case <-read:
+	case <-time.After(time.Second):
+		t.Fatal("retirement held the audit mutex during journal I/O")
+	}
+	close(journal.release)
+	releaseMust(t, <-done)
+}
+
+type stalledEntriesJournal struct {
+	svc.DenialJournal
+	entered chan struct{}
+	release chan struct{}
+	stall   bool
+}
+
+func (j *stalledEntriesJournal) Entries() ([]svc.AuditEvent, error) {
+	if j.stall {
+		close(j.entered)
+		<-j.release
+	}
+	return j.DenialJournal.Entries()
+}
+
+func TestRestoreJournalReadDoesNotHoldAuditMutex(t *testing.T) {
+	base := svc.NewMemoryDenialJournal(8)
+	journal := &stalledEntriesJournal{DenialJournal: base, entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, journal)
+	initial := audit.Image()
+	audit.SetUnavailable(true)
+	if err := audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}); err != nil {
+		t.Fatal(err)
+	}
+	audit.SetUnavailable(false)
+	journal.stall = true
+	done := make(chan error, 1)
+	go func() { done <- audit.Restore(initial, initial.Checkpoint()) }()
+	select {
+	case <-journal.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("restore did not reach the injected journal read stall")
+	}
+	read := make(chan struct{})
+	go func() { _ = audit.Image(); close(read) }()
+	select {
+	case <-read:
+	case <-time.After(time.Second):
+		t.Fatal("restore held the audit mutex during journal read")
+	}
+	close(journal.release)
+	releaseMust(t, <-done)
 }
 
 func (j *strictOrderJournal) Append(e svc.AuditEvent) error {

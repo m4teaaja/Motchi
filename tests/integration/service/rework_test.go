@@ -297,7 +297,12 @@ func TestHWIDOmissionAndWrongKeyCannotConsumeAdminReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	decision := svc.SupportDecision{Reference: strings.Repeat("ab", 16), Generation: uint64(account.Epoch), ExpiresAt: time.Now().Add(time.Minute)}
-	if err := f.repository.ResetHWID(ctx, live.Account, "fixture-admin", "approved device reset", uint64(account.Epoch), decision); err != nil {
+	rawToken, err := base64.RawURLEncoding.Strict().DecodeString(live.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actorDigest := sha256.Sum256(rawToken)
+	if err := f.repository.ResetHWID(ctx, live.Account, live.Account, "approved device reset", uint64(account.Epoch), decision, actorDigest[:]); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := f.identity.Authorize(ctx, live.AccessToken, nil); err != svc.ErrUnauth {

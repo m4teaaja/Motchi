@@ -56,11 +56,7 @@ func NewDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 		return nil, ErrUnavailable
 	}
 	if clock == nil {
-		anchor := time.Now()
-		return newDiscordV2(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
-			now := time.Now()
-			return now.UTC(), now.UTC(), now.Sub(anchor), true
-		}, false, true)
+		return nil, ErrInvalid
 	}
 	return NewDiscordV2WithTime(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
 		utc, mono := clock()

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"time"
 )
@@ -80,7 +82,12 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
 	}
-	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason, generation, decision)
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	if err != nil || len(raw) != 32 {
+		return ErrUnauth
+	}
+	actorDigest := sha256.Sum256(raw)
+	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason, generation, decision, actorDigest[:])
 }
 func (a *AdminService) RevokeAccountDevice(ctx context.Context, token, discordID, reason string) error {
 	actor, err := a.authorize(ctx, token)
