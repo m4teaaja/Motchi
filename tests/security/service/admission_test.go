@@ -117,6 +117,26 @@ func TestLateRefundDoesNotDebitNewAdmissionWindow(t *testing.T) {
 	current.Start()
 }
 
+func TestStaleReservationIsRejectedAtDispatchWithoutChargingNewWindow(t *testing.T) {
+	clock := &testClock{now: time.Unix(40, 0)}
+	a := svc.NewAdmission(svc.AdmissionConfig{Window: time.Minute, PerAlias: 1, PerAccount: 1, PerSource: 1, Shared: 1, MaxBuckets: 3}, clock)
+	old, ok := a.Reserve("acct", "acct", "source")
+	if !ok {
+		t.Fatal("initial reservation refused")
+	}
+	clock.Advance(time.Minute)
+	if old.Start() {
+		t.Fatal("stale reservation dispatched")
+	}
+	current, ok := a.Reserve("acct", "acct", "source")
+	if !ok {
+		t.Fatal("stale reservation consumed current-window quota")
+	}
+	if !current.Start() {
+		t.Fatal("current reservation rejected")
+	}
+}
+
 func TestRefundedReservationCannotStart(t *testing.T) {
 	a := svc.NewAdmission(svc.AdmissionConfig{}, &testClock{now: time.Unix(40, 0)})
 	r, ok := a.Reserve("alias", "account", "source")

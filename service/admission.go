@@ -23,6 +23,7 @@ type Admission struct {
 	mu                         sync.Mutex
 	cfg                        AdmissionConfig
 	clock                      Clock
+	epoch                      time.Time
 	aliases, accounts, sources map[string]bucket
 	shared                     bucket
 	generation                 uint64
@@ -50,7 +51,7 @@ func NewAdmission(cfg AdmissionConfig, clock Clock) *Admission {
 	if clock == nil {
 		clock = wallClock{}
 	}
-	return &Admission{cfg: cfg, clock: clock, aliases: map[string]bucket{}, accounts: map[string]bucket{}, sources: map[string]bucket{}}
+	return &Admission{cfg: cfg, clock: clock, epoch: clock.Now(), aliases: map[string]bucket{}, accounts: map[string]bucket{}, sources: map[string]bucket{}}
 }
 
 type reservationState uint8
@@ -149,13 +150,21 @@ func (a *Admission) bucketsFull(alias, account, source string) bool {
 	return len(a.aliases)+len(a.accounts)+len(a.sources)+newKeys > a.cfg.MaxBuckets
 }
 func (a *Admission) current(b bucket, now time.Time) bucket {
-	if b.generation == 0 || a.expired(b, now) {
-		return bucket{start: now}
+	start := a.windowStart(now)
+	if b.generation == 0 || !b.start.Equal(start) {
+		return bucket{start: start}
 	}
 	return b
 }
+func (a *Admission) windowStart(now time.Time) time.Time {
+	elapsed := now.Sub(a.epoch)
+	if elapsed < 0 {
+		return a.epoch
+	}
+	return a.epoch.Add(elapsed / a.cfg.Window * a.cfg.Window)
+}
 func (a *Admission) expired(b bucket, now time.Time) bool {
-	return now.Sub(b.start) >= a.cfg.Window || now.Before(b.start)
+	return b.generation == 0 || !b.start.Equal(a.windowStart(now))
 }
 func (r *Reservation) Start() bool {
 	if r == nil {
@@ -164,6 +173,22 @@ func (r *Reservation) Start() bool {
 	r.a.mu.Lock()
 	defer r.a.mu.Unlock()
 	if r.state != reserved {
+		return false
+	}
+	a := r.a
+	now := a.clock.Now()
+	stale := r.alias != "" && a.expired(a.aliases[r.alias], now) ||
+		r.account != "" && a.expired(a.accounts[r.account], now) ||
+		r.source != "" && a.expired(a.sources[r.source], now) ||
+		r.sharedGen != 0 && a.expired(a.shared, now)
+	if stale {
+		r.state = refunded
+		refund(a.aliases, r.alias, r.aliasGen)
+		refund(a.accounts, r.account, r.accountGen)
+		refund(a.sources, r.source, r.sourceGen)
+		if r.sharedGen != 0 && a.shared.generation == r.sharedGen && a.shared.start.Equal(a.windowStart(now)) {
+			a.shared.count--
+		}
 		return false
 	}
 	r.state = started
