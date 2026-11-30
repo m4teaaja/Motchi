@@ -381,6 +381,24 @@ struct Fixture {
             if (FAILED(captureStatus)) return {};
             const auto* pixel = static_cast<const uint8_t*>(mapped.pData) + size_t(localY) * mapped.RowPitch + size_t(localX) * 4;
             const COLORREF result = RGB(pixel[2], pixel[1], pixel[0]);
+            std::printf("OD-09 compositor patch screen=(%d,%d) desktop_origin=(%ld,%ld) "
+                        "local=(%d,%d) format=%u BGRA8_rows=5x5\n",
+                        x, y, outputDesc.DesktopCoordinates.left, outputDesc.DesktopCoordinates.top,
+                        localX, localY, static_cast<unsigned>(desc.Format));
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int px = localX + dx, py = localY + dy;
+                    if (px < 0 || py < 0 || static_cast<UINT>(px) >= desc.Width ||
+                        static_cast<UINT>(py) >= desc.Height) {
+                        std::printf(" -- -- --");
+                        continue;
+                    }
+                    const auto* sample = static_cast<const uint8_t*>(mapped.pData) +
+                        size_t(py) * mapped.RowPitch + size_t(px) * 4;
+                    std::printf(" %02X%02X%02X", sample[2], sample[1], sample[0]);
+                }
+                std::putchar('\n');
+            }
             context->Unmap(staging.Get(), 0);
             captureStatus = S_OK;
             return result;
@@ -409,6 +427,23 @@ struct Fixture {
         }
         REQUIRE(pixel.has_value());
         const int r = GetRValue(*pixel), g = GetGValue(*pixel), b = GetBValue(*pixel);
+        RECT overlayRect{};
+        const BOOL gotOverlayRect = GetWindowRect(expectedWindow, &overlayRect);
+        RECT expectedRect = client;
+        if (state != 1) {
+            expectedRect.right = std::min<LONG>(expectedRect.right, expectedRect.left + 256);
+            expectedRect.bottom = std::min<LONG>(expectedRect.bottom, expectedRect.top + 128);
+        }
+        std::printf("OD-09 compositor diagnostic state=%u hwnd=%p visible=%d rect_ok=%d "
+                    "overlay_rect=(%ld,%ld)-(%ld,%ld) expected_rect=(%ld,%ld)-(%ld,%ld) "
+                    "host_client=(%ld,%ld)-(%ld,%ld) "
+                    "sample_screen=(%d,%d) pixel_rgb=(%d,%d,%d)\n",
+                    state, static_cast<void*>(expectedWindow), IsWindowVisible(expectedWindow) != FALSE,
+                    gotOverlayRect != FALSE, overlayRect.left, overlayRect.top, overlayRect.right,
+                    overlayRect.bottom, expectedRect.left, expectedRect.top, expectedRect.right,
+                    expectedRect.bottom, client.left, client.top, client.right, client.bottom,
+                    client.left + x, client.top + y, r, g, b);
+        std::fflush(stdout);
         // Closed marker is opaque blue. The open GUI's opaque red panel is alpha blended; accept a
         // broad red-dominant range while rejecting blank or wrong-state compositor output.
         const bool markerVisible = state == 1 ? (r > 110 && r > g * 3 / 2 && r > b * 3 / 2)
