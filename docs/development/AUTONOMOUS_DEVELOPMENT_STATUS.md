@@ -1,6 +1,6 @@
-﻿# Autonomous development status
+# Autonomous development status
 
-Live dashboard for the unattended development campaign started 2026-11-29. The repository, not any conversation, is the source of truth. The lead architect updates this file after every work package and before launching another agent. See [orchestrator handoff](ORCHESTRATOR_HANDOFF.md) for resume instructions.
+Live dashboard for the campaign resumed by the owner on 2026-11-30. The repository, not any conversation, is the source of truth. The lead architect updates this file after every accepted session. See [orchestrator handoff](ORCHESTRATOR_HANDOFF.md) for the current sequence.
 
 ## Current state
 
@@ -8,11 +8,11 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | --- | --- |
 | Integration branch | `integration/autonomous-dev` (worktree `Motchi-worktrees/integration`) |
 | Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 + S01 merges |
-| Current sessions | S05 (review fixes), S07 and S08 in parallel (up to three Luna agents, owner instruction), then S06; S09 needs S04–S08 |
-| Lead | Claude Sonnet 5.5 (owner instruction 2026-11-29) |
-| Active agents | Codex `gpt-6-luna` (high) writes first drafts, up to three in parallel; `gpt-6.2-sol` reviews and fixes; Astra models forbidden; Claude Sonnet 5.5 subagent only as fallback ([policy](ORCHESTRATOR_HANDOFF.md#operating-rules)) |
+| Current sessions | **RESUMED 2026-11-30.** Local WIP checkpoint commits for S06, S07, S08 and OD-09 are not accepted, merged or pushed; fix and review loops continue |
+| Lead | Claude Sonnet 5.5 (same lead session model; new lead session, 2026-11-30) |
+| Active agents | Owner staffing rule: up to five concurrent Codex `gpt-6-luna` and exactly one concurrent `gpt-6.2-sol`; Astra forbidden. Minimize Claude token use (weekly limit about 89% used; reset 2026-12-04); delegate reviews, debugging, verification and docs to Codex. See [operating rules](ORCHESTRATOR_HANDOFF.md#operating-rules) |
 | Active researcher | none |
-| Main branch | `ceef719`, unchanged; merging to `main` needs owner approval |
+| Main branch | `ceef719`, unchanged; final merge is already authorized after PLAN completion and acceptance gates pass (owner decision A) |
 
 ## Sessions
 
@@ -24,15 +24,19 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S01 | UI-01, UI-02 | ACCEPTED (capture-profile approval for the pixel lane pending; in-game lanes BLOCKED) | `feature/UI-01-02-clickgui` `164686e`; [handoff](../handoffs/S01.md) |
 | S04 | HOST-01, HOST-02 | ACCEPTED (real game BLOCKED OD-01; mixed DPI, IME, fullscreen NOT_RUN) | `feature/HOST-01-02-host` `62a6ebf`; [handoff](../handoffs/S04.md) |
 | S05 | REL-01, REL-02 | ACCEPTED (Luna draft, Sol review REWORK 1 P0 + 5 P1 fixed, go-tuf v2.6.0 approved as TUF provider, LD-11; full composed Q10 gate BLOCKED until S06/S07/S09; production key custody open per OD-08 proposal) | `feature/REL-01-02-release` `c591569`; [handoff](../handoffs/S05.md) |
-| S07 | SVC-01..03 | IN PROGRESS (Luna) | `feature/SVC-01-03-service` |
-| S08 | UX-01, UX-02 | IN PROGRESS (Luna) | `feature/UX-01-02-startup` |
-| S06 | PRV-01, PRV-02 | NOT_RUN | waits on S05 |
+| S06 | PRV-01, PRV-02 | WIP; V2 alignment not started. Launch remains disabled; exact-image execution and authenticated helper binding are BLOCKED. | WIP checkpoint; not accepted |
+| S07 | SVC-01..03 | WIP; passes A (config loader, stale reservations) and A2 (V2 admission, golden replay) complete; A3 (browser login provider side) handed to Sol. Nothing accepted. | WIP checkpoints `a72f114` / `1c69d6d`; not accepted |
+| S08 | UX-01, UX-02 | Round 3 done (WIP); V2 alignment remains outstanding. Nothing accepted. | WIP checkpoint `c990caf`; not accepted |
+| S09a | Early integration slice | NOT_RUN; starts after S07 A3, A4 routes and B audit/inventory, then S06/S08 V2 alignment and individual acceptance. Not acceptance. | [handoff](ORCHESTRATOR_HANDOFF.md#next-action) |
+| OD-09 | overlay lifetime validation | ACCEPTED. Root cause was fixture owner-topmost promotion timing, not a product defect. Debug/Release non-hw 81/81, interactive `gpu-hw` 40/40, selftest 32/32, deps/paths 626 inputs, cmake-graph 52, zero violations; standalone non-topmost-owner lane PASS. CI #34 green at `358b1ab`; merged `b3e81fc`. | Accepted evidence; monitor migration, DPI, focus/minimize real transitions NOT_RUN; game BLOCKED |
+| R-S02-2 | idle-wakeup flake | Sol investigation queued after S06 re-review | `fix/S02-idle-wakeup` |
 | S09 | INT-01, INT-02 | NOT_RUN | waits on S04–S08 |
 | S10 | PERF-01, PERF-02 | NOT_RUN | waits on S09; game lane BLOCKED |
 | S11 | BLD-01, BLD-02, OPS-01 | NOT_RUN | waits on S09 |
 | S12 | REV-01 | NOT_RUN | waits on S09–S11 |
-| S13 | HOST-03 | NOT_RUN, no longer blocked on an owner decision (OD-01 decided 2026-11-29) but on technical validation: the secure, supported bootstrap and complete startup flow must be demonstrated and independently reviewed; waits on S06–S09 | [OWNER_DECISIONS](../OWNER_DECISIONS.md#od-01--bootstrap-and-game-integration) |
-| S14 | PROD-01 | NOT_RUN, gated by S13 and by evidence; production hosting is out of scope (OD-02), Beta/Stable promotion stays owner-only (OD-08/OD-11), production distribution stays NO-GO until evidence exists | OWNER_DECISIONS OD-02/08/11 |
+| S13a | OD-01 feasibility review | Sol review REWORK; revised draft committed on `docs/OD01-feasibility` (`77fbdb5`), awaiting final Sol review. OD-01 remains technically unresolved; draft lists five decisive experiments. | [handoff](ORCHESTRATOR_HANDOFF.md#roadmap-adjustments-2026-11-30) |
+| S13 | HOST-03 | NOT_RUN; engineering task, no owner-decision blocker. Demonstrate and independently review supported bootstrap and complete startup flow, reusing existing PoCs first; waits on engineering dependencies | [OWNER_DECISIONS](../OWNER_DECISIONS.md#od-01--bootstrap-and-game-integration) |
+| S14 | PROD-01 | NOT_RUN; campaign-scoped validation is an engineering task. Dedicated VPS/domain/site/forum/public production infrastructure are out of scope and not blockers. Production distribution remains NO-GO; Beta/Stable publication owner-only | OWNER_DECISIONS OD-02/08/11 |
 
 ## Gates and findings
 
@@ -47,6 +51,9 @@ Live dashboard for the unattended development campaign started 2026-11-29. The r
 | S00 known limitations | CMake graph check cannot see interface-library edges (include check covers them); only controller side of pipe protocol pinned (S06 adds provider side); STRICT toolchain-mismatch rejection NOT_RUN |
 | S03 known limitations | Config root ACL left to the host; worker destructor joins a stuck job (S04 must quarantine on stop timeout); model/config libraries built on the MSVC lane only; long/UNC roots NOT_RUN |
 | Contract errata | CE-01 … CE-10 applied as Runtime V1.0 Errata 1.0.1 (wording only, ABI unchanged), CI #16 green, merged at `6df1c14`; list in the [orchestrator handoff](ORCHESTRATOR_HANDOFF.md#contract-errata-queue-runtime-v10-wording-no-abi-change) |
+| Startup/Pipe V2 + HTTP V2 | Accepted for owned standalone QA after six Sol passes and five independent reviews (final ACCEPT WITH EDITS; P2 edits applied); merged at `ac563b2` and `77b6767`, CI #31 and #33 green, 679 Go contract tests; V1 bytes frozen. Live browser/provider qualification NOT_RUN. |
+| Go module CI discovery | CI discovers and tests every Go module using `build/ci/foundation/go-modules.txt`; merged `8a50b09`, CI #30 green. |
+| OD-09 hardware lane | Requires a foreground interactive session; hidden/background run is BLOCKED (exit 3). Run `gpu-hw` lanes from the interactive shell. Hosted CI does not run them; this is an explicit coverage gap. |
 
 ## Test results
 
@@ -108,9 +115,11 @@ None opened. GitHub CLI is absent and the lead does not open PRs through the own
 | --- | --- |
 | Install required development tools | Granted in chat 2026-11-29 |
 | OD-01 … OD-12, A, B, C | **DECIDED 2026-11-29** in chat, recorded in [OWNER_DECISIONS](../OWNER_DECISIONS.md) and the [register](../OPEN_DECISIONS.md). OD-01 stays technically unresolved until the complete supported startup flow is demonstrated. Impact list: lead decision LD-12 in the handoff |
-| Merge to `main` | Granted for the end of the campaign only: after PLAN is complete and all acceptance criteria pass, final integration review and full suite, then merge into `main` and verify `main` (no earlier merge; merging does not publish Beta or Stable) |
+| Campaign infrastructure and validation | Clarified 2026-11-30: existing CT 600 Tailscale Funnel suffices for development, integration and QA. Dedicated VPS/domain/site/forum/public production infrastructure are out of scope and do not block S13, campaign-scoped S14 validation or final merge. Keep backend endpoint configurable. S13/S14 have engineering work, no current owner-decision blocker. |
+| Owner action | Discord login in Chrome for live S07 checks once the service shape is stable. Until then use fake client; live Discord is NOT_RUN. No new owner decision is required. |
+| Merge to `main` | Owner decision A authorizes the final merge after PLAN is complete, all acceptance criteria pass, final integration review and full relevant verification; verify healthy `main`. No earlier merge; this does not publish Beta or Stable. |
 | Delete probe branch `fix/S00-ci-gate-negative-probe` and all other project branches | Granted for after the final merge and verification of `main`, after evidence is preserved in the docs; `main` must be the only remaining project branch |
 
 ## Next action
 
-Finish S05 (Sol fixes, then lead verification and CI), review and verify S07 and S08 when Luna returns, then S06 (needs S05) and S09.
+Campaign resumed 2026-11-30. Follow the ordered sequence in the [orchestrator handoff](ORCHESTRATOR_HANDOFF.md#next-action): complete S08/S06/S07 fix and re-review loops, lead verification, atomic commits, push, CI on exact SHAs and merge; amend Startup/Pipe V1; run S02 idle investigation, OD-09, S09–S14; then final `main` merge and branch cleanup under owner decisions A/C.

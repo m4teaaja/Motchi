@@ -13,19 +13,19 @@ You are responsible for **SVC-01, SVC-02, SVC-03** in the Motchi product workspa
 
 ## Scope and expected changes
 
-Build isolated service with durable accounts, sessions and grants, scoped admin/audit, capacity-aware KDF, bounded ingress and artifact stream. Add delivery gates and fault responses. Coordinate exact target/hash authorization for an optional fixture cache with S06. Every cached reuse requires fresh online verification of entitlement, selected release and profile. Use disposable users.
+Host development and test services on CT 600 using portable configuration and secrets outside source. Use disposable identities and independently trusted test roots. Discord provides identity and entitlement. No independent username/password registration. Verify membership and roles server-side. Implement one registered HWID-bound device per Discord account, plus secure revocable device authentication. HWID alone is insufficient. Provide server-managed Remember Me and short-lived sessions, with bounded verification and streams. Restrict HWID inspection and resets to authorized administrators using private Discord support tickets, legitimacy review and restricted server-checked commands. Audit resets and security events and protect sensitive data. No user-controlled or automatic reset.
 
 ## Tests to run
 
-Test one-CPU batches, sustained per-alias rejection while unrelated account can authenticate, concurrent refunds, dummy hash, headers proxy/app, live caps, exact revocation/entitlement and zero data on denied routes. Record declared load envelope.
+Test one-CPU batches, sustained per-identity rejection while an unrelated account can authenticate, exactly-once refunds, proxy/app headers, live caps, generic denials, device enroll/mismatch/revocation, private audited admin-only resets, stale roles and exact expiry/revocation. Exercise first and returning Remember Me starts and deny later unauthorized download requests with zero bytes. Record declared load envelope.
 
 ## Acceptance
 
-Q07–Q09 pass including F-01 under concurrent pressure, bounded 429/503 and healthy unrelated traffic. Stage only after policy gates. Capture sanitized DB state and request-ID joins.
+Q07–Q09 pass including F-01 under concurrent pressure, bounded 429/503 and healthy unrelated traffic. Enforce the OD-04 role matrix on startup and each protected binary request. Customer gets Stable only. Beta Tester gets Stable and Beta. Developer and Admin get all three channels. Scope authorization to the selected release and profile. Stage only after policy gates. Capture sanitized DB state and request-ID joins.
 
 ## Stop conditions
 
-Stop before external endpoint, live users or production service. Owner decides unresolved identity, token and catalog policies. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
+Use CT 600 for development and tests only. Public production distribution, live production users and production hosting are outside the campaign. Choose and test technical token lifetimes, rate limits, quotas and revocation behavior. Route any required shared interface change through the contract steward. Preserve scoped evidence for completed independent work and classify blocked or unrun tests correctly.
 
 ## Handoff
 
