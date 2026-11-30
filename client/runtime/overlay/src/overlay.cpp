@@ -284,6 +284,8 @@ void Render::loop() {
             // guarantee is about scheduler idleness: a settled overlay never arms its own timer and never
             // signals stop/wake, so selfWakeups must not grow while idle. An external WinEvent or window
             // message is counted under messageWakeups instead, and still counts toward OD-09 idle overhead.
+            // wakeups (self + message) is the measured idle overhead: zero frames, presents and selfWakeups
+            // mean no render work and no self-initiated wake, not zero CPU cost (the thread still waits here).
             if (w == WAIT_OBJECT_0 + count) ++c.messageWakeups;
             else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + count) ++c.selfWakeups;
         });

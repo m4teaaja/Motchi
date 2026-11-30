@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -42,42 +43,144 @@ std::string countersText(const OverlayCounters& k);
 
 // ------------------------------------------------------------------------------------------ foreground probes
 
-// A top-level window that is not the overlay's host: the "unrelated window" the idle overlay must ignore.
-// Created hidden so its creation cannot itself fire a foreground transition before the baseline is sampled.
-struct ProbeWindow {
+// A foreground probe must live outside the overlay target's PID: the overlay keeps target-process object hooks
+// (location-change/destroy), so a probe window created in the test process would deliver events to the idle
+// render thread and contaminate the wake counters. The probes are therefore owned by separate helper processes
+// spawned from this executable with `--foreground-probe` (see main). Each helper creates one already-visible
+// top-level window and pumps messages until stopped, so bringing it to the foreground is a pure foreground
+// change with no show/location side effects.
+
+// The child process's one job: a visible top-level window in a separate PID, kept alive by its message loop.
+int foregroundProbeMain() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    static const wchar_t kCls[] = L"MotchiS02ForegroundProbeProcess";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kCls;
+    RegisterClassExW(&wc);
+    HWND h = CreateWindowExW(0, kCls, L"Motchi foreground probe (separate process)", WS_OVERLAPPEDWINDOW, 40, 40,
+                             220, 160, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!h) return 2;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+// First visible top-level window owned by `pid`.
+HWND childVisibleWindow(DWORD pid) {
+    struct Ctx {
+        DWORD pid;
+        HWND found;
+    } ctx{pid, nullptr};
+    EnumWindows(
+        [](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD p = 0;
+            GetWindowThreadProcessId(h, &p);
+            if (p == c->pid && IsWindowVisible(h)) {
+                c->found = h;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.found;
+}
+
+// One foreground probe in its own process. Spawning fails (→ ok() false) only when the child cannot start;
+// foreground activation failure is reported BLOCKED by observeForeground instead.
+struct ProbeProcess {
+    PROCESS_INFORMATION pi{};
     HWND h = nullptr;
-    explicit ProbeWindow(const wchar_t* label) {
-        static const wchar_t kCls[] = L"MotchiS02ForegroundProbe";
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof wc;
-        wc.lpfnWndProc = DefWindowProcW;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = kCls;
-        RegisterClassExW(&wc);  // harmless if already registered
-        h = CreateWindowExW(0, kCls, label, WS_POPUP, 40, 40, 220, 160, nullptr, nullptr,
-                            GetModuleHandleW(nullptr), nullptr);
+
+    ProbeProcess() {
+        wchar_t exe[MAX_PATH];
+        if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --foreground-probe";
+        STARTUPINFOW si{};
+        si.cb = sizeof si;
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return;
+        (void)waitUntil([&] {
+            h = childVisibleWindow(pi.dwProcessId);
+            return h != nullptr;
+        }, 5000);
     }
-    ~ProbeWindow() {
-        if (h && IsWindow(h)) DestroyWindow(h);
+    ~ProbeProcess() {
+        if (!pi.hProcess) return;
+        PostThreadMessageW(pi.dwThreadId, WM_QUIT, 0, 0);
+        if (WaitForSingleObject(pi.hProcess, 2000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
     }
-    ProbeWindow(const ProbeWindow&) = delete;
-    ProbeWindow& operator=(const ProbeWindow&) = delete;
+    ProbeProcess(const ProbeProcess&) = delete;
+    ProbeProcess& operator=(const ProbeProcess&) = delete;
+    bool ok() const { return h != nullptr; }
 };
 
-// Shows and activates an unrelated window, then confirms the foreground transition is actually observed.
-// Returns false (→ BLOCKED) when this process cannot take the foreground, so an interactive case never passes
-// vacuously on a headless session.
+// Shows and activates a probe window, then confirms the foreground transition is actually observed. Returns
+// false (→ BLOCKED) when this process cannot take the foreground, so an interactive case never passes vacuously
+// on a headless session.
 bool observeForeground(HWND p) {
     ShowWindow(p, SW_SHOWNOACTIVATE);
     SetForegroundWindow(p);
     return waitUntil([&] { return GetForegroundWindow() == p; }, 2000);
 }
 
-// The removed system-wide foreground/minimize hook, reinstated on the render thread by the mutation test.
-std::atomic<unsigned> g_mutationEvents{0};
-void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+// The removed system-wide foreground/minimize hook, reinstated on the render thread by the positive control.
+std::atomic<unsigned> g_mutationEvents{0};    // every event the removed hook receives (broad range)
+std::atomic<unsigned> g_foregroundEvents{0};  // only EVENT_SYSTEM_FOREGROUND (the transition we correlate)
+void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD event, HWND, LONG, LONG, DWORD, DWORD) {
     g_mutationEvents.fetch_add(1, std::memory_order_relaxed);
+    if (event == EVENT_SYSTEM_FOREGROUND) g_foregroundEvents.fetch_add(1, std::memory_order_relaxed);
 }
+
+// RAII for the removed hook. The state is heap-shared and captured by value by the render-thread build()
+// callbacks, so it stays valid until the fixture stops and joins the renderer even if installation or removal
+// races the test's teardown. The destructor unregisters on the render thread, so BLOCKED and assertion exits
+// cannot leak the hook.
+struct MutationHook {
+    struct State {
+        std::atomic<HWINEVENTHOOK> hook{nullptr};
+        std::atomic<bool> installed{false};
+        std::atomic<bool> removed{false};
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
+    TestContent* content = nullptr;
+    Overlay* ov = nullptr;
+
+    ~MutationHook() { unregister(); }
+    MutationHook(const MutationHook&) = delete;
+    MutationHook& operator=(const MutationHook&) = delete;
+
+    bool install(TestContent& c, Overlay& o) {
+        content = &c;
+        ov = &o;
+        auto s = state;
+        content->onNextBuild([s] {
+            s->hook.store(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+                                          &mutationWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT));
+            s->installed.store(true);
+        });
+        ov->invalidate();
+        return waitUntil([s] { return s->installed.load(); }, 5000) && state->hook.load() != nullptr;
+    }
+    void unregister() {
+        auto s = state;
+        if (!content || !ov || s->removed.load() || s->hook.load() == nullptr) return;
+        content->onNextBuild([s] {
+            if (HWINEVENTHOOK handle = s->hook.exchange(nullptr)) UnhookWinEvent(handle);
+            s->removed.store(true);
+        });
+        ov->invalidate();
+        (void)waitUntil([s] { return s->removed.load(); }, 5000);
+    }
+};
 
 struct Fixture {
     explicit Fixture(int w = 960, int h = 540) : host(w, h) {}
@@ -324,10 +427,12 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
-    // Settled: a full second with no request renders nothing, presents nothing and never self-wakes — the
-    // CPU/GPU idle cost is zero (no frame build, no present, no scheduler timer). The idle guarantee is "no
-    // idle polling": the overlay must not arm its own timer/scheduler while nothing is pending, so
-    // selfWakeups (stop/wake/timer and the device's removed/budget handles) stays flat. The stronger
+    // Settled: a full second with no request renders nothing, presents nothing and never self-wakes. The idle
+    // guarantee is "no idle polling": the overlay must not arm its own timer/scheduler while nothing is
+    // pending, so selfWakeups (stop/wake/timer and the device's removed/budget handles) stays flat. Zero
+    // frames/presents/selfWakeups means no render work and no self-initiated wake, not zero CPU cost: the
+    // render thread still waits on its handles, and any external message is counted separately. The Q15 idle
+    // overhead is therefore measured as the total wake-up delta (self + message) below, and the stronger
     // total-wakeup assertion (wakeups stays flat) lives in the interactive idle-ignores-unrelated-foreground
     // lane, where a real foreground transition proves no external message wakes the settled overlay.
     const OverlayCounters s0 = f.c();
@@ -336,11 +441,13 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
     CHECK(s1.selfWakeups == s0.selfWakeups);
-    char line[256];
+    char line[320];
     std::snprintf(line, sizeof line,
-                  "settled 1000 ms: renders %llu presents %llu selfWakeups %llu messageWakeups %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
+                  "settled 1000 ms: total wakeups %llu (self %llu + message %llu), renders %llu, presents %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
+                  (unsigned long long)(s1.wakeups - s0.wakeups),
+                  (unsigned long long)(s1.selfWakeups - s0.selfWakeups),
+                  (unsigned long long)(s1.messageWakeups - s0.messageWakeups),
                   (unsigned long long)(s1.renders - s0.renders), (unsigned long long)(s1.presents - s0.presents),
-                  (unsigned long long)(s1.selfWakeups - s0.selfWakeups), (unsigned long long)(s1.messageWakeups - s0.messageWakeups),
                   (unsigned long long)(b.presents - a.presents), (unsigned long long)(b.coalescedRequests - a.coalescedRequests));
     std::printf("%s", line);
     writeText("q15-idle-" + args().adapterName + ".txt", std::string(line) + countersText(s1));
@@ -384,17 +491,17 @@ TEST_CASE("idle-ignores-unrelated-foreground") {
     REQUIRE(f.waitPresents(1));
     sleepMs(300);  // settle: tracking installed, scheduler idle
 
-    // Probes are created hidden so their creation cannot itself fire a foreground transition before the
-    // baseline is sampled.
-    ProbeWindow a(L"Motchi idle-foreground probe A");
-    ProbeWindow b(L"Motchi idle-foreground probe B");
-    REQUIRE(a.h != nullptr && b.h != nullptr);
+    // Probes live in separate processes (outside the overlay target's PID) and are already visible, so their
+    // creation cannot fire a foreground transition before the baseline and the retained target-process object
+    // hooks never see them.
+    ProbeProcess a, b;
+    REQUIRE(a.ok() && b.ok());
 
+    // Establish probe A as foreground first, so the only change during the sample is the A → B transition.
+    if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
+    sleepMs(300);  // let A's own foreground transition settle before the baseline
     const OverlayCounters s0 = f.c();
 
-    // An observed transition between two unrelated windows proves the foreground events were actually
-    // delivered; otherwise the case is BLOCKED.
-    if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
     if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
 
     sleepMs(400);  // allow any system-wide foreground event to be delivered if some code still subscribed
@@ -409,7 +516,8 @@ TEST_CASE("idle-ignores-unrelated-foreground") {
 // Positive control for idle-ignores-unrelated-foreground: restoring only the removed system-wide
 // foreground/minimize hook must make the idle render thread wake on an unrelated foreground change. If this
 // mutation does not wake the overlay, the foreground stimulus is too weak and the idle test would pass
-// vacuously.
+// vacuously. The specific EVENT_SYSTEM_FOREGROUND of the A → B transition is correlated with the message
+// wake-up delta, so unrelated events in the broad hook range cannot satisfy the wait.
 TEST_CASE("old-hook-mutation-wakes-idle") {
     Fixture f;
     f.options.frameRateLimit = 60;
@@ -419,45 +527,34 @@ TEST_CASE("old-hook-mutation-wakes-idle") {
 
     // Install the removed hook from the render thread: out-of-context WinEvent callbacks are delivered to the
     // thread that installed the hook, and that thread's MsgWaitForMultipleObjectsEx counts the delivery as a
-    // message wake-up — the exact idle wake the product no longer subscribes to.
-    std::atomic<bool> installed{false};
-    HWINEVENTHOOK hook = nullptr;  // written by the render thread inside build(), then observed via installed
+    // message wake-up — the exact idle wake the product no longer subscribes to. MutationHook keeps the state
+    // alive through join and unregisters on the render thread on every exit.
     g_mutationEvents = 0;
-    f.content.onNextBuild([&] {
-        hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, &mutationWinEvent, 0, 0,
-                               WINEVENT_OUTOFCONTEXT);
-        installed.store(true);
-    });
-    f.ov->invalidate();
-    REQUIRE(waitUntil([&] { return installed.load(); }, 5000));
-    REQUIRE(hook != nullptr);
+    g_foregroundEvents = 0;
+    MutationHook hook;
+    REQUIRE(hook.install(f.content, *f.ov));
     sleepMs(300);  // settle again
 
-    ProbeWindow a(L"Motchi mutation probe A");
-    ProbeWindow b(L"Motchi mutation probe B");
-    REQUIRE(a.h != nullptr && b.h != nullptr);
+    ProbeProcess a, b;
+    REQUIRE(a.ok() && b.ok());
 
-    const OverlayCounters s0 = f.c();
+    // Establish A first, then sample: the only change during the sample is the A → B foreground transition.
     if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
+    sleepMs(300);  // let A's own foreground transition settle before the baseline
+    const unsigned fg0 = g_foregroundEvents.load();
+    const OverlayCounters s0 = f.c();
+
     if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
 
-    // The hook received the foreground events and the idle render thread woke with no render/present.
-    REQUIRE(waitUntil([&] { return g_mutationEvents.load() > 0; }, 3000));
+    // The removed hook delivered B's EVENT_SYSTEM_FOREGROUND and woke the idle render thread with no work.
+    REQUIRE(waitUntil([&] { return g_foregroundEvents.load() > fg0; }, 3000));
+    REQUIRE(waitUntil([&] { return f.c().messageWakeups > s0.messageWakeups; }, 3000));
     const OverlayCounters s1 = f.c();
     CHECK(s1.messageWakeups > s0.messageWakeups);  // the delivered WinEvent woke the render thread
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
     CHECK(s1.selfWakeups == s0.selfWakeups);
-
-    // Unhook on the render thread before the stop so the fixture teardown is clean.
-    std::atomic<bool> uninstalled{false};
-    f.content.onNextBuild([&] {
-        if (hook) UnhookWinEvent(hook);
-        hook = nullptr;
-        uninstalled.store(true);
-    });
-    f.ov->invalidate();
-    (void)waitUntil([&] { return uninstalled.load(); }, 5000);
+    // hook's destructor unregisters on the render thread; the Fixture then stops and joins it.
 }
 
 // The inherited partial-registration defect: if the location hook fails but the destroy hook succeeds,
@@ -1157,6 +1254,10 @@ TEST_CASE("input-queue-attachment-observation") {
 }
 
 int main(int argc, char** argv) {
+    // Child process spawned by ProbeProcess: create one visible probe window and pump messages. Intercepted
+    // before argument parsing and the crash reporter so the helper never touches the overlay or the GPU.
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--foreground-probe") == 0) return foregroundProbeMain();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     parseArgs(argc, argv);
     installCrashReporterForArgs();
