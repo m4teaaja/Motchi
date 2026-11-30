@@ -1,0 +1,192 @@
+package provisioner
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	openReparsePoint = 0x00200000
+	reparsePoint     = 0x00000400
+	backupSemantics  = 0x02000000
+	readAttributes   = 0x00000080
+)
+
+var (
+	kernel      = syscall.NewLazyDLL("kernel32.dll")
+	createEvent = kernel.NewProc("CreateEventW")
+	localFree   = kernel.NewProc("LocalFree")
+	convertSDDL = syscall.NewLazyDLL("advapi32.dll").NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+	finalPath   = kernel.NewProc("GetFinalPathNameByHandleW")
+	driveType   = kernel.NewProc("GetDriveTypeW")
+	volumeInfo  = kernel.NewProc("GetVolumeInformationW")
+)
+
+func userSID() (string, error) {
+	token, err := syscall.OpenCurrentProcessToken()
+	if err != nil {
+		return "", err
+	}
+	defer token.Close()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return user.User.Sid.String()
+}
+
+// A process-independent object provides the lease without binding ownership
+// to a Go thread. Global scope covers multiple sessions for the same SID.
+func acquireLease(root string, fixture bool) (func() error, error) {
+	scope, err := userSID()
+	if err != nil {
+		return nil, err
+	}
+	if fixture {
+		scope += fmt.Sprintf(".Fixture.%x", sha256.Sum256([]byte(strings.ToLower(root))))
+	}
+	name, err := syscall.UTF16PtrFromString("Global\\Motchi.Standalone.Profile1." + scope)
+	if err != nil {
+		return nil, err
+	}
+	h, _, callErr := createEvent.Call(0, 0, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return nil, callErr
+	}
+	if errors.Is(callErr, syscall.ERROR_ALREADY_EXISTS) {
+		_ = syscall.CloseHandle(syscall.Handle(h))
+		return nil, errLeaseHeld
+	}
+	return func() error { return syscall.CloseHandle(syscall.Handle(h)) }, nil
+}
+
+func pinStageRoot(ctx context.Context, path string) (func(), error) {
+	return pinStageRootUsing(ctx, path, pinStageDir)
+}
+
+func pinStageRootUsing(ctx context.Context, path string, pinDirectory func(string) (func(), error)) (func(), error) {
+	volume := filepath.VolumeName(path)
+	if len(volume) != 2 || volume[1] != ':' || strings.ContainsAny(path[2:], `:/`) {
+		return nil, errors.New("staging requires an absolute local drive path")
+	}
+	var pins []func()
+	unpin := func() {
+		for i := len(pins) - 1; i >= 0; i-- {
+			pins[i]()
+		}
+	}
+	current := volume + `\`
+	name, err := syscall.UTF16PtrFromString(current)
+	if err != nil {
+		return nil, err
+	}
+	kind, _, _ := driveType.Call(uintptr(unsafe.Pointer(name)))
+	var filesystem [32]uint16
+	ok, _, _ := volumeInfo.Call(uintptr(unsafe.Pointer(name)), 0, 0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&filesystem[0])), uintptr(len(filesystem)))
+	if kind != 3 || ok == 0 || syscall.UTF16ToString(filesystem[:]) != "NTFS" {
+		return nil, errors.New("staging requires a fixed NTFS volume")
+	}
+	parts := strings.Split(path[3:], `\`)
+	for i, part := range parts {
+		if err := ctx.Err(); err != nil {
+			unpin()
+			return nil, err
+		}
+		if part == "" || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+			unpin()
+			return nil, errors.New("invalid staging ancestor")
+		}
+		current = filepath.Join(current, part)
+		release, err := pinDirectory(current)
+		if err != nil {
+			unpin()
+			return nil, fmt.Errorf("ancestor %d of %d: %w", i+1, len(parts), err)
+		}
+		pins = append(pins, release)
+	}
+	return unpin, nil
+}
+
+func pinStageDir(path string) (func(), error) {
+	name, err := syscall.UTF16PtrFromString(`\\?\` + path)
+	if err != nil {
+		return nil, err
+	}
+	// FILE_READ_ATTRIBUTES is sufficient to pin identity and avoids requiring
+	// directory enumeration rights on traversable profile ancestors.
+	h, err := syscall.CreateFile(name, readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
+	if err != nil {
+		return nil, err
+	}
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil ||
+		info.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|reparsePoint) != syscall.FILE_ATTRIBUTE_DIRECTORY {
+		_ = syscall.CloseHandle(h)
+		return nil, errors.New("invalid staging directory identity")
+	}
+	var resolved [32768]uint16
+	n, _, _ := finalPath.Call(uintptr(h), uintptr(unsafe.Pointer(&resolved[0])), uintptr(len(resolved)), 0)
+	if n == 0 || n >= uintptr(len(resolved)) || !strings.EqualFold(syscall.UTF16ToString(resolved[:n]), `\\?\`+path) {
+		_ = syscall.CloseHandle(h)
+		return nil, errors.New("staging directory resolved unexpectedly")
+	}
+	return func() { _ = syscall.CloseHandle(h) }, nil
+}
+
+func makeStageDir(path string) error {
+	sid, err := userSID()
+	if err != nil {
+		return err
+	}
+	sddl, err := syscall.UTF16PtrFromString("O:" + sid + "D:P(A;OICI;FA;;;" + sid + ")(A;OICI;FA;;;SY)")
+	if err != nil {
+		return err
+	}
+	var descriptor uintptr
+	ok, _, callErr := convertSDDL.Call(uintptr(unsafe.Pointer(sddl)), 1, uintptr(unsafe.Pointer(&descriptor)), 0)
+	if ok == 0 {
+		return callErr
+	}
+	defer localFree.Call(descriptor)
+	attrs := syscall.SecurityAttributes{Length: uint32(unsafe.Sizeof(syscall.SecurityAttributes{})), SecurityDescriptor: descriptor}
+	name, err := syscall.UTF16PtrFromString(`\\?\` + path)
+	if err != nil {
+		return err
+	}
+	return syscall.CreateDirectory(name, &attrs)
+}
+
+func openStage(path string) (*os.File, error) {
+	if len(filepath.VolumeName(path)) != 2 {
+		return nil, errors.New("staging requires a drive path")
+	}
+	name, err := syscall.UTF16PtrFromString(`\\?\` + path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(name, syscall.GENERIC_READ|syscall.GENERIC_WRITE,
+		syscall.FILE_SHARE_READ, nil, syscall.CREATE_NEW, openReparsePoint|syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(h), path)
+	return file, checkStageFile(file)
+}
+
+func checkStageFile(file *os.File) error {
+	var info syscall.ByHandleFileInformation
+	err := syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &info)
+	if err != nil || info.NumberOfLinks != 1 || info.FileAttributes&(reparsePoint|syscall.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return errors.New("invalid staging file identity")
+	}
+	return nil
+}
