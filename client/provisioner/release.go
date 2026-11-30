@@ -48,6 +48,15 @@ type CurrentTarget interface {
 	Revalidate(time.Time) error
 }
 
+// ApplicabilityTarget is implemented by verifiers that authenticate a distinct
+// signed release-applicability expiry in addition to the TUF role-chain expiry.
+// The coordinator carries the earliest of the two into the pending offer.
+// S06's TUF verifier supplies the role-chain expiry only; the signed-inventory
+// applicability expiry remains an OPEN seam until S07 plumbs evidence expiry.
+type ApplicabilityTarget interface {
+	ApplicabilityExpiresAt() time.Time
+}
+
 type releaseVerifier struct {
 	root      policy.MetadataIdentity
 	rootBytes []byte
@@ -90,6 +99,12 @@ type releaseTarget struct {
 func (v releaseTarget) TargetIdentity() policy.TargetIdentity { return v.target.Identity }
 func (v releaseTarget) TargetChannel() Channel                { return v.target.Custom.Channel }
 func (v releaseTarget) ExpiresAt() time.Time                  { return v.target.Expires }
+
+// ApplicabilityExpiresAt currently equals the TUF role-chain expiry: S06 has
+// no separately authenticated applicability expiry. When S07 plumbs signed
+// evidence expiry, this must return the earlier authenticated applicability
+// bound so commitReady can carry the earliest of the two.
+func (v releaseTarget) ApplicabilityExpiresAt() time.Time { return v.target.Expires }
 
 func (v releaseTarget) VerifyPayload(data []byte) error {
 	return v.target.VerifyBytes(string(v.TargetChannel())+"/"+v.target.Identity.Name, data)

@@ -30,3 +30,28 @@ func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 		t.Fatalf("continued pathname traversal after failed pin: %v", reached)
 	}
 }
+
+func TestWindowsStageDirPinDeniesRenameBeforeArtifactOpen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pinned")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	release, err := pinStageDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No artifact file exists or is open yet. The share-enforcing directory
+	// handle alone must deny rename/delete so a later pathname-based create or
+	// cleanup cannot race an ancestor replacement.
+	if err := os.Rename(dir, dir+".moved"); err == nil {
+		t.Fatal("pinned stage directory was renamed before the artifact handle opened")
+	}
+	if err := os.Remove(dir); err == nil {
+		t.Fatal("pinned stage directory was deleted before the artifact handle opened")
+	}
+	release()
+	if err := os.Rename(dir, dir+".moved"); err != nil {
+		t.Fatalf("unpinned directory could not be renamed: %v", err)
+	}
+	_ = os.Rename(dir+".moved", dir)
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -122,7 +123,7 @@ func TestPipeV2ExpiryEqualityAndOverflow(t *testing.T) {
 	}
 	ready := Ready{SignedExpiryUnixMS: uint64(expiry.Add(time.Second).UnixMilli()), MonotonicDeadlineMS: 100, PublicationAnchorMS: 10, ValidFor: 90 * time.Millisecond}
 	clock := &fixedV2Clock{utc: expiry, mono: 100, host: 1000}
-	if validOfferAt(ready, clock) {
+	if validOfferAt(ready, clock, 1000) {
 		t.Fatal("offer remained valid at monotonic deadline equality")
 	}
 }
@@ -134,10 +135,10 @@ func TestPipeV2LostAckAndReplayedNonceFailClosed(t *testing.T) {
 	digest[0] = 1
 	var nonce [16]byte
 	nonce[0] = 2
-	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: digest, Nonce: nonce, ValidFor: time.Minute, SignedExpiryUnixMS: uint64(now.Add(time.Minute).UnixMilli())}, now: func() time.Time { return now }, monotonicDeadline: time.Now().Add(time.Minute), expires: now.Add(time.Minute)}
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: digest, Nonce: nonce, ValidFor: time.Minute, SignedExpiryUnixMS: uint64(now.Add(time.Minute).UnixMilli())}, now: func() time.Time { return now }, expires: now.Add(time.Minute)}
 	a := &StagedArtifact{state: s, owner: owner}
 	clock := &fixedV2Clock{utc: now, mono: 500, host: 120000}
-	offer, err := newPendingOffer(a, 7, 2, clock)
+	offer, err := newPendingOffer(a, 7, 2, clock, 120000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,24 +159,56 @@ func TestPipeV2LostAckAndReplayedNonceFailClosed(t *testing.T) {
 	}
 }
 
-func TestPipeV2CancellationWhileReadyWriteIsGated(t *testing.T) {
-	// The provider actor must serialize terminal CANCELLED behind any in-flight
-	// Ready write and only report it after owned stage cleanup is complete.
-	gate := make(chan struct{})
-	readyDone := make(chan struct{})
-	cleanup := make(chan struct{})
-	ack := make(chan string, 1)
-	go func() { <-gate; close(readyDone); <-cleanup; ack <- "cancelled" }()
-	close(gate)
-	<-readyDone
-	select {
-	case <-ack:
-		t.Fatal("CANCELLED preceded cleanup")
-	default:
+func TestPipeV2Protected302KeepsCancelAdmissionOpen(t *testing.T) {
+	// A protected 302 must keep CANCEL admission open: the live provider actor
+	// reports 302 and still acknowledges a matching CANCEL after owned cleanup,
+	// rather than dropping the generation so the CANCEL is ignored.
+	now := time.Now().UTC()
+	c := &Coordinator{service: &pipeTestService{}, verifier: pipeTestVerifier{expiry: now.Add(time.Minute)},
+		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1},
+		root: t.TempDir(), now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return nil, nil, failure(StageAuthenticate, CodeSessionExpired, nil)
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, &pipeTestCustody{}, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
 	}
-	close(cleanup)
-	if got := <-ack; got != "cancelled" {
-		t.Fatalf("got %s", got)
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := readProvider(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint16(frame[6:8]) != p2Error || binary.LittleEndian.Uint16(frame[24:26]) != uint16(CodeSessionExpired) {
+		t.Fatalf("expected protected 302, got %x", frame)
+	}
+	// A matching CANCEL must still be admitted and acknowledged exactly once.
+	if err := writeController(client, p2Cancel, 1, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	frame, err = readProvider(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binary.LittleEndian.Uint16(frame[6:8]) != p2Cancelled {
+		t.Fatalf("expected CANCELLED after 302, got %x", frame)
+	}
+	if err := writeController(client, p2Shutdown, 0, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -202,7 +235,7 @@ func TestReleaseClockAndRootAreRecheckedAtPublicationAndClaim(t *testing.T) {
 		t.Fatalf("clock regression published offer: %v", err)
 	}
 	owner := &Coordinator{now: func() time.Time { return now }}
-	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: [32]byte{1}, Nonce: [16]byte{1}, ValidFor: time.Minute}, now: func() time.Time { return now }, expires: now.Add(time.Minute), monotonicDeadline: time.Now().Add(time.Minute), revalidate: func(time.Time) error { return policy.ErrRollback }}
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: [32]byte{1}, Nonce: [16]byte{1}, ValidFor: time.Minute}, now: func() time.Time { return now }, expires: now.Add(time.Minute), revalidate: func(time.Time) error { return policy.ErrRollback }}
 	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(); !errors.As(err, &f) || f.Code != CodeStartFailed {
 		t.Fatalf("root rotation at claim was accepted: %v", err)
 	}
@@ -210,5 +243,83 @@ func TestReleaseClockAndRootAreRecheckedAtPublicationAndClaim(t *testing.T) {
 	s.now = func() time.Time { return s.expires }
 	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(); !errors.As(err, &f) || f.Code != CodeStartFailed {
 		t.Fatalf("expiry equality at claim was accepted: %v", err)
+	}
+}
+
+func TestV2ResultModeMapsRequestToResult(t *testing.T) {
+	if v2ResultMode(1) != 2 || v2ResultMode(2) != 1 || v2ResultMode(0) != 0 {
+		t.Fatal("result mode must reverse the request mode and reject unknown modes")
+	}
+}
+
+type delayingCustody struct {
+	clock *fixedV2Clock
+	delay time.Duration
+}
+
+func (c *delayingCustody) Confirm(*StagedArtifact, Ready) error {
+	c.clock.mono += uint64(c.delay / time.Millisecond)
+	c.clock.utc = c.clock.utc.Add(c.delay)
+	return nil
+}
+
+func TestPipeV2DelayedCustodyDoesNotAckAfterExpiry(t *testing.T) {
+	now := time.Now().UTC()
+	owner := &Coordinator{now: func() time.Time { return now }}
+	var digest [32]byte
+	digest[0] = 1
+	var nonce [16]byte
+	nonce[0] = 2
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: digest, Nonce: nonce,
+		ValidFor: time.Second, SignedExpiryUnixMS: uint64(now.Add(10 * time.Second).UnixMilli())},
+		now: func() time.Time { return now }, expires: now.Add(10 * time.Second)}
+	a := &StagedArtifact{state: s, owner: owner}
+	clock := &fixedV2Clock{utc: now, mono: 1000, host: 120000}
+	offer, err := newPendingOffer(a, 7, 2, clock, 120000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The custody callback advances the clock past the offer's TTL window. The
+	// provider must not emit READY_CONSUMED after that recheck.
+	custody := &delayingCustody{clock: clock, delay: 2 * time.Second}
+	ack, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
+	if err == nil || ack.kind != 0 {
+		t.Fatalf("delayed custody yielded an ACK after expiry: %v", err)
+	}
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeMetadataExpired {
+		t.Fatalf("expected metadata expiry after custody, got %v", err)
+	}
+}
+
+type applicabilityTarget struct {
+	expires, applicable time.Time
+}
+
+func (v applicabilityTarget) TargetIdentity() policy.TargetIdentity     { return policy.TargetIdentity{} }
+func (v applicabilityTarget) TargetChannel() Channel                    { return Stable }
+func (v applicabilityTarget) VerifyPayload([]byte) error                { return nil }
+func (v applicabilityTarget) ExpiresAt() time.Time                      { return v.expires }
+func (v applicabilityTarget) ApplicabilityExpiresAt() time.Time         { return v.applicable }
+func (v applicabilityTarget) Commit(context.Context) (time.Time, error) { return v.expires, nil }
+func (v applicabilityTarget) Revalidate(time.Time) error                { return nil }
+
+func TestCommitReadyCarriesEarliestApplicabilityExpiry(t *testing.T) {
+	now := time.Now().UTC()
+	op := &operation{generation: 2}
+	c := &Coordinator{now: func() time.Time { return now }, active: op}
+	staged := &stagedFile{}
+	tuf := now.Add(time.Hour)
+	app := now.Add(2 * time.Second)
+	artifact, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable,
+		applicabilityTarget{expires: tuf, applicable: app}, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := artifact.Handoff().SignedExpiryUnixMS; got != uint64(app.UnixMilli()) {
+		t.Fatalf("offer carried TUF expiry %d instead of earliest applicability %d", got, app.UnixMilli())
+	}
+	if got := artifact.Handoff().ValidFor; got > 2*time.Second {
+		t.Fatalf("offer TTL %v exceeds the earliest applicability expiry", got)
 	}
 }

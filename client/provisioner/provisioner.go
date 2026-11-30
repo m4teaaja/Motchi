@@ -496,7 +496,15 @@ func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *st
 		return nil, classify(StageVerifyArtifact, ctx.Err())
 	}
 	now := c.now()
+	// Carry the earliest authenticated expiry: the signed release-applicability
+	// bound and the TUF role-chain expiry, so a later pipe conversion cannot
+	// re-anchor validity beyond either cutoff.
 	expires := verified.ExpiresAt()
+	if app, ok := verified.(ApplicabilityTarget); ok {
+		if ae := app.ApplicabilityExpiresAt(); !ae.IsZero() && ae.Before(expires) {
+			expires = ae
+		}
+	}
 	if !now.Before(expires) {
 		return nil, releaseFailure(policy.ErrExpired)
 	}
@@ -520,7 +528,6 @@ func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *st
 		SignedExpiryUnixMS: uint64(expires.UnixMilli())}
 	staged.mu.Lock()
 	staged.ready, staged.now, staged.readyAt, staged.expires = r, c.now, now, expires
-	staged.monotonicDeadline = time.Now().Add(validFor)
 	staged.revalidate = revalidate
 	staged.mu.Unlock()
 	c.mu.Lock()
@@ -636,7 +643,16 @@ func (c *Coordinator) settleCancellation(ctx context.Context, generation uint32,
 		}
 	}
 	err := c.revoke(c.takeSession())
-	err = errors.Join(err, artifact.Close())
+	// Settle the coordinator's actual staging custody. A nil artifact must not
+	// mask a stage that a failed cleanup left pinned behind the coordinator.
+	c.mu.Lock()
+	staged := c.staged
+	c.mu.Unlock()
+	if staged != nil {
+		err = errors.Join(err, c.closeStage(staged))
+	} else if artifact != nil {
+		err = errors.Join(err, artifact.Close())
+	}
 	c.mu.Lock()
 	c.releaseIdle()
 	c.mu.Unlock()

@@ -30,6 +30,12 @@ type v2Writer struct {
 }
 
 func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
+	return w.sendBy(kind, g, p, time.Now().Add(pipeWriteTimeout))
+}
+
+// sendBy bounds the write by an explicit deadline. Cancellation ACKs use the
+// latched cleanup deadline so an ACK cannot complete after it.
+func (w *v2Writer) sendBy(kind uint16, g uint32, p []byte, deadline time.Time) error {
 	if w.seq == math.MaxUint32 {
 		return pipeFault("bad_sequence")
 	}
@@ -38,7 +44,7 @@ func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = w.conn.SetWriteDeadline(time.Now().Add(pipeWriteTimeout)); err != nil {
+	if err = w.conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	for len(raw) > 0 {
@@ -52,6 +58,42 @@ func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
 		raw = raw[n:]
 	}
 	return nil
+}
+
+// sendEvent emits a STATE or PROGRESS frame for the mailbox event.
+func (w *v2Writer) sendEvent(e Event) error {
+	switch e.Kind {
+	case EventState:
+		return w.send(p2State, e.Generation, []byte{byte(e.Stage), 0, 0, 0})
+	case EventProgress:
+		p := make([]byte, 24)
+		p[0] = byte(e.Stage)
+		binary.LittleEndian.PutUint64(p[8:], e.Done)
+		binary.LittleEndian.PutUint64(p[16:], e.Total)
+		return w.send(p2Progress, e.Generation, p)
+	}
+	return nil
+}
+
+// drainEvents sends every queued STATE/PROGRESS frame so ordered state reaches
+// the consumer before a terminal offer or entitlements frame.
+func (w *v2Writer) drainEvents(events *Events, generation uint32) error {
+	if events == nil {
+		return nil
+	}
+	for {
+		select {
+		case e := <-events.Receive():
+			if e.Generation != generation {
+				continue
+			}
+			if err := w.sendEvent(e); err != nil {
+				return err
+			}
+		default:
+			return nil
+		}
+	}
 }
 
 // ServePipeV2Fixture runs the provider over an already paired owned QA stream.
@@ -118,8 +160,38 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	var authMode byte
 	var consumed, cancelling, cancelled bool
 	var cancelDeadline time.Time
+	var sessionExpired bool
 	seenNonces := map[[16]byte]bool{}
 	first := true
+	// cancelCleanup latches the actor's cancellation timer: it bounds the
+	// cleanup callback and the CANCELLED ACK write by the same latched deadline
+	// and emits exactly one CANCELLED only after proven cleanup strictly before
+	// it.
+	cancelCleanup := func(gen uint32, artifact *StagedArtifact) error {
+		cc, cancel := context.WithDeadline(context.Background(), cancelDeadline)
+		defer cancel()
+		cleanup := make(chan error, 1)
+		go func() { cleanup <- c.settleCancellation(cc, gen, artifact) }()
+		var e error
+		select {
+		case e = <-cleanup:
+		case <-cc.Done():
+			e = cc.Err()
+		}
+		if e != nil || !time.Now().Before(cancelDeadline) {
+			return failure(StageCancelled, CodeStaging, e)
+		}
+		if err := w.sendBy(p2Cancelled, gen, nil, cancelDeadline); err != nil {
+			return err
+		}
+		cancelled = true
+		activeGen = 0
+		events = nil
+		result = nil
+		cancelling = false
+		sessionExpired = false
+		return nil
+	}
 	for {
 		var eventCh <-chan Event
 		if events != nil && !cancelling {
@@ -169,6 +241,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				wipe(f.payload)
 				authMode = mode
 				cancelled = false
+				sessionExpired = false
 				lastGen, activeGen = f.generation, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
@@ -189,6 +262,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				channel := []Channel{"", Stable, Beta, Dev}[f.payload[0]]
 				wipe(f.payload)
 				cancelled = false
+				sessionExpired = false
 				lastGen, activeGen = f.generation, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
@@ -205,34 +279,26 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				if !cancelling {
 					cancelling = true
 					cancelDeadline = time.Now()
-					if _, mono, host, clockErr := clock.Sample(); clockErr == nil && mono < host {
-						cancelDeadline = cancelDeadline.Add(time.Duration(min(uint64(2000), host-mono)) * time.Millisecond)
+					if _, mono, hostMS, clockErr := clock.Sample(); clockErr == nil && mono < hostMS {
+						cancelDeadline = cancelDeadline.Add(time.Duration(min(uint64(2000), hostMS-mono)) * time.Millisecond)
 					}
 					if cancelOp != nil {
 						cancelOp()
 					}
 					c.Cancel(f.generation)
 				}
-				if offer != nil {
-					closed := make(chan error, 1)
-					go func(o *pendingOffer) { closed <- o.cancel() }(offer)
-					select {
-					case e := <-closed:
-						if e != nil {
-							return failure(StageCancelled, CodeStaging, e)
-						}
-					case <-time.After(max(0, time.Until(cancelDeadline))):
-						return failure(StageCancelled, CodeStaging, context.DeadlineExceeded)
+				switch {
+				case offer != nil:
+					if err := cancelCleanup(f.generation, offer.artifact); err != nil {
+						return err
 					}
 					offer = nil
-					if e := w.send(p2Cancelled, f.generation, nil); e != nil {
-						return e
+				case result == nil && sessionExpired:
+					// A protected 302 already reported and kept CANCEL admission
+					// open; settle the coordinator's custody and ACK once.
+					if err := cancelCleanup(f.generation, nil); err != nil {
+						return err
 					}
-					cancelled = true
-					activeGen = 0
-					events = nil
-					result = nil
-					cancelling = false
 				}
 			case p2ConsumeReady:
 				if offer == nil || cancelling || consumed {
@@ -257,7 +323,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				if outcome == 1 && (readiness == nil || !readiness.CorrelatedReady(f.generation, offer.ready.Nonce)) {
 					return pipeFault("unexpected_type")
 				}
-				if !validOfferAt(offer.ready, clock) {
+				if !validOfferAt(offer.ready, clock, offer.host) {
 					return failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 				}
 				if e := offer.artifact.Close(); e != nil {
@@ -299,27 +365,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				cancelOp = nil
 			}
 			if cancelling {
-				cc, cancel := context.WithDeadline(context.Background(), cancelDeadline)
-				cleanup := make(chan error, 1)
-				go func() { cleanup <- c.settleCancellation(cc, activeGen, r.artifact) }()
-				var e error
-				select {
-				case e = <-cleanup:
-				case <-cc.Done():
-					e = cc.Err()
+				if err := cancelCleanup(activeGen, r.artifact); err != nil {
+					return err
 				}
-				cancel()
-				if e != nil || !time.Now().Before(cancelDeadline) {
-					return failure(StageCancelled, CodeStaging, e)
-				}
-				if e = w.send(p2Cancelled, activeGen, nil); e != nil {
-					return e
-				}
-				cancelled = true
-				activeGen = 0
-				events = nil
-				result = nil
-				cancelling = false
 				continue
 			}
 			if r.err != nil {
@@ -338,14 +386,25 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				if e := w.send(p2Error, activeGen, p[:]); e != nil {
 					return e
 				}
-				activeGen = 0
 				events = nil
 				result = nil
+				if f != nil && f.Code == CodeSessionExpired {
+					// A protected 302 keeps CANCEL admission open so a matching
+					// CANCEL can still trigger cleanup and a single CANCELLED.
+					sessionExpired = true
+					continue
+				}
+				activeGen = 0
 				continue
 			}
 			if r.artifact != nil {
+				// Drain ordered STATE/PROGRESS frames so the consumer observes
+				// VerifyArtifact before the pending offer.
+				if err := w.drainEvents(events, activeGen); err != nil {
+					return err
+				}
 				var e error
-				offer, e = newPendingOffer(r.artifact, connection, activeGen, clock)
+				offer, e = newPendingOffer(r.artifact, connection, activeGen, clock, host)
 				if e != nil {
 					return e
 				}
@@ -365,7 +424,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				result = nil
 				continue
 			}
-			p := []byte{authMode, byte(len(r.channels))}
+			p := []byte{v2ResultMode(authMode), byte(len(r.channels))}
 			for _, ch := range r.channels {
 				p = append(p, channelID(ch))
 			}
@@ -385,11 +444,24 @@ func byteBool(v bool) byte {
 	return 0
 }
 
-func validOfferAt(r Ready, clock PipeV2Clock) bool {
+// v2ResultMode maps the DEVICE_AUTH request mode to the typed DEVICE_ENTITLEMENTS
+// result mode: interactive (1) -> browser_flow_completed (2), remembered (2) ->
+// existing_device_session (1). The provider must not echo the request mode.
+func v2ResultMode(requestMode byte) byte {
+	switch requestMode {
+	case 1:
+		return 2
+	case 2:
+		return 1
+	}
+	return 0
+}
+
+func validOfferAt(r Ready, clock PipeV2Clock, host uint64) bool {
 	if clock == nil {
 		return false
 	}
-	utc, mono, host, err := clock.Sample()
+	utc, mono, _, err := clock.Sample()
 	if err != nil || utc.IsZero() || !utc.Before(time.UnixMilli(int64(r.SignedExpiryUnixMS))) {
 		return false
 	}

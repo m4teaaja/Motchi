@@ -279,18 +279,26 @@ type pendingOffer struct {
 	ready                     Ready
 	connection                uint64
 	generation                uint32
+	host                      uint64
 	spent, cancelled, settled bool
 }
 
-func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, clock PipeV2Clock) (*pendingOffer, error) {
+func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, clock PipeV2Clock, host uint64) (*pendingOffer, error) {
 	if a == nil || connection == 0 || generation == 0 || clock == nil {
 		return nil, failure(StageVerifyArtifact, CodeInvalidInput, nil)
 	}
-	utc, mono, host, err := clock.Sample()
-	if err != nil {
+	r := a.Handoff()
+	if !r.Valid() {
+		return nil, failure(StageVerifyArtifact, CodeInvalidInput, nil)
+	}
+	// Convert the coordinator's earliest signed expiry to a monotonic deadline
+	// exactly once, using one adjacent trusted UTC + monotonic sample, and
+	// retain the original host deadline so later callbacks cannot re-anchor
+	// validity beyond it.
+	utc, mono, _, err := clock.Sample()
+	if err != nil || host <= mono {
 		return nil, failure(StageVerifyArtifact, CodeMetadataInvalid, err)
 	}
-	r := a.Handoff()
 	bound, err := bindPipeV2Expiry(time.UnixMilli(int64(r.SignedExpiryUnixMS)), utc, mono, host)
 	if err != nil {
 		return nil, err
@@ -302,7 +310,7 @@ func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, cl
 	if r.ValidFor < time.Millisecond {
 		return nil, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
-	return &pendingOffer{artifact: a, ready: r, connection: connection, generation: generation}, nil
+	return &pendingOffer{artifact: a, ready: r, connection: connection, generation: generation, host: host}, nil
 }
 
 func (o *pendingOffer) offerFrame(seq uint32) (pipeV2Frame, error) {
@@ -316,23 +324,23 @@ func (o *pendingOffer) consume(connection uint64, generation uint32, nonce []byt
 	if o.settled || o.cancelled || o.spent || connection != o.connection || generation != o.generation || len(nonce) != 16 || !equalBytes(nonce, o.ready.Nonce[:]) {
 		return pipeV2Frame{}, pipeFault("invalid_consume")
 	}
-	utc, mono, host, err := clock.Sample()
-	if err != nil {
-		return pipeV2Frame{}, err
-	}
-	deadline := min(o.ready.MonotonicDeadlineMS, o.ready.PublicationAnchorMS+uint64(o.ready.ValidFor/time.Millisecond), host)
-	if utc.IsZero() || !utc.Before(time.UnixMilli(int64(o.ready.SignedExpiryUnixMS))) || mono >= deadline {
+	if !validOfferAt(o.ready, clock, o.host) {
 		return pipeV2Frame{}, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
 	o.spent = true
-	if _, err = o.artifact.Claim(); err != nil {
+	if _, err := o.artifact.Claim(); err != nil {
 		return pipeV2Frame{}, err
 	}
 	if custody == nil {
 		return pipeV2Frame{}, failure(StageVerifyArtifact, CodeStaging, errors.New("custody confirmation unavailable"))
 	}
-	if err = custody.Confirm(o.artifact, o.ready); err != nil {
+	if err := custody.Confirm(o.artifact, o.ready); err != nil {
 		return pipeV2Frame{}, failure(StageVerifyArtifact, CodeStaging, err)
+	}
+	// A delayed custody callback must never yield READY_CONSUMED after expiry:
+	// recheck every cutoff after custody confirmation before acknowledging.
+	if !validOfferAt(o.ready, clock, o.host) {
+		return pipeV2Frame{}, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
 	return pipeV2Frame{kind: p2ReadyConsumed, seq: seq, generation: o.generation, payload: append([]byte(nil), o.ready.Nonce[:]...)}, nil
 }

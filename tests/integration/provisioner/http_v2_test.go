@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,6 +174,9 @@ func TestHTTPV2RefreshProofRotationAndOriginOutcomeGoldens(t *testing.T) {
 					w.WriteHeader(http.StatusCreated)
 					enrolledPublic = req["devicePublicKey"]
 					_, _ = io.WriteString(w, `{"challengeId":"`+goldenProof.ID+`","challenge":"`+goldenProof.Nonce+`","state":"`+goldenProof.State+`","expiresAt":"`+goldenProof.Expiry+`"}`)
+				case "/v2/me":
+					responseHeaders(w, "application/json")
+					_, _ = io.WriteString(w, `{"account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable","beta","dev"],"expiresAt":"2026-11-30T12:02:00Z"}`)
 				case "/v2/sessions/refresh":
 					var fields map[string]string
 					if json.NewDecoder(r.Body).Decode(&fields) != nil {
@@ -260,6 +264,7 @@ func TestHTTPV2DiscordPendingKeepsCodesLocalAndHonorsDeadline(t *testing.T) {
 	presenter := &capturePresenter{}
 	challengeRequest := []byte(nil)
 	var exchangeBody []byte
+	var polls atomic.Int32
 	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/device/challenges":
@@ -268,6 +273,7 @@ func TestHTTPV2DiscordPendingKeepsCodesLocalAndHonorsDeadline(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-29T12:02:00Z"}`)
 		case "/v2/sessions/discord":
+			polls.Add(1)
 			responseHeaders(w, "")
 			w.Header().Set("Retry-After", "10")
 			exchangeBody, _ = io.ReadAll(r.Body)
@@ -286,8 +292,11 @@ func TestHTTPV2DiscordPendingKeepsCodesLocalAndHonorsDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, _, err = auth.Authenticate(ctx, provisioner.DeviceCredential{1, 0})
-	if err == nil {
-		t.Fatal("pending Discord poll escaped startup deadline")
+	// The pending poll must observe the poll, honor the minimum wait, and end in
+	// the exact deadline outcome, never an arbitrary error.
+	code(t, err, provisioner.CodeTimeout)
+	if n := polls.Load(); n != 1 {
+		t.Fatalf("pending Discord poll ran %d times instead of once before the deadline", n)
 	}
 	u, parseErr := url.Parse(presenter.opened)
 	if presenter.knownStart == "" || presenter.knownConfirm == "" || presenter.knownStart == presenter.knownConfirm || !presenter.cleared || presenter.start != "" || presenter.confirm != "" || parseErr != nil || u.Path != "/v2/sessions/discord/start" || u.RawQuery != "" {
@@ -332,6 +341,88 @@ func TestHTTPV2TimeoutAndSecretRedaction(t *testing.T) {
 	defer store.mu.Unlock()
 	if challenge && len(store.token) != 0 || store.clears != 1 {
 		t.Fatalf("uncertain refresh must clear predecessor: challenge=%t token=%d clears=%d", challenge, len(store.token), store.clears)
+	}
+}
+
+func TestHTTPV2DiscordRememberMePublishesMeGrants(t *testing.T) {
+	presenter := &capturePresenter{}
+	var meCalls atomic.Int32
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/device/challenges":
+			responseHeaders(w, "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-30T12:02:00Z"}`)
+		case "/v2/sessions/discord":
+			responseHeaders(w, "application/json")
+			// Remember Me returns a refresh token; the exchange's own
+			// entitlements are deliberately stale and must not be published.
+			_, _ = io.WriteString(w, `{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable"],"expiresAt":"2026-11-30T12:02:00Z","refreshToken":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"}`)
+		case "/v2/me":
+			meCalls.Add(1)
+			responseHeaders(w, "application/json")
+			_, _ = io.WriteString(w, `{"account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable","beta","dev"],"expiresAt":"2026-11-30T12:02:00Z"}`)
+		default:
+			t.Errorf("unexpected V2 route %s", r.URL.Path)
+		}
+	}))
+	defer s.Close()
+	client := tlsClient(t, s, true)
+	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+	private := ed25519.NewKeyFromSeed(seed[:])
+	store := &memoryRefresh{}
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", DiscordClientID: "123456789012345678", RedirectURI: "https://motchi.example/v2/sessions/discord/callback", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Presenter: presenter, HWID: func(context.Context) ([]byte, error) { return []byte("synthetic-hwid"), nil }, Now: func() time.Time { return fixtureNow }})
+	must(t, err)
+	session, grants, err := auth.Authenticate(context.Background(), provisioner.DeviceCredential{1, 1})
+	must(t, err)
+	if len(session) == 0 {
+		t.Fatal("Remember Me session not issued")
+	}
+	if len(grants) != 3 || grants[0] != provisioner.Stable || grants[1] != provisioner.Beta || grants[2] != provisioner.Dev {
+		t.Fatalf("grants did not come from /v2/me: %v", grants)
+	}
+	if meCalls.Load() != 1 {
+		t.Fatalf("/v2/me called %d times", meCalls.Load())
+	}
+	store.mu.Lock()
+	hasRefresh := len(store.token) == 32
+	store.mu.Unlock()
+	if !hasRefresh {
+		t.Fatal("Remember Me refresh token not stored")
+	}
+}
+
+func TestHTTPV2SemanticallyInvalidRotationMapsTo301(t *testing.T) {
+	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+	private := ed25519.NewKeyFromSeed(seed[:])
+	predecessor := []byte(strings.Repeat("j", 32))
+	store := &memoryRefresh{token: predecessor}
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/device/challenges":
+			responseHeaders(w, "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-30T12:02:00Z"}`)
+		case "/v2/sessions/refresh":
+			responseHeaders(w, "application/json")
+			// A valid JSON envelope but a semantically invalid access token:
+			// the rotation outcome is uncertain and must map to Startup 301.
+			_, _ = io.WriteString(w, `{"accessToken":"AAAA","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable"],"expiresAt":"2026-11-30T12:02:00Z","refreshToken":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"}`)
+		default:
+			t.Errorf("unexpected V2 route %s", r.URL.Path)
+		}
+	}))
+	defer s.Close()
+	client := tlsClient(t, s, true)
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Now: func() time.Time { return fixtureNow }})
+	must(t, err)
+	_, _, err = auth.Authenticate(bounded(t), provisioner.DeviceCredential{2, 0})
+	code(t, err, provisioner.CodeAuthentication)
+	store.mu.Lock()
+	cleared := len(store.token) == 0
+	store.mu.Unlock()
+	if !cleared {
+		t.Fatal("uncertain rotation preserved the predecessor")
 	}
 }
 

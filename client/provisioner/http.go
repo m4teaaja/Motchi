@@ -119,11 +119,13 @@ func (c *HTTPClient) exchange(ctx context.Context, method, path string, token Se
 		if reqCtx.Err() != nil {
 			return classify(StageAuthenticate, reqCtx.Err())
 		}
+		// Discard the raw transport/TLS error: it can echo request or endpoint
+		// text and must never be retained as an unwrap-able cause.
 		var certErr *tls.CertificateVerificationError
 		if errors.As(err, &certErr) {
-			return failure(StageAuthenticate, CodeTLSIdentity, err)
+			return failure(StageAuthenticate, CodeTLSIdentity, nil)
 		}
-		return failure(StageAuthenticate, CodeNetwork, err)
+		return failure(StageAuthenticate, CodeNetwork, nil)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {

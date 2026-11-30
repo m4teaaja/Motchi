@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -252,11 +253,16 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	}
 	result, grants, err := a.acceptSession(ctx, out, true, true, predecessor)
 	if err != nil {
+		// The refresh POST already returned a 200, so the predecessor may have
+		// been consumed and the successor is unknown. Clear the predecessor and
+		// report the uncertain rotation as Startup 301 (fresh interactive auth),
+		// never a protocol error that could preserve a spent predecessor.
 		if clearErr := a.clearRemembered(ctx); clearErr != nil {
 			return nil, nil, clearErr
 		}
+		return nil, nil, failure(StageAuthenticate, CodeAuthentication, nil)
 	}
-	return result, grants, err
+	return result, grants, nil
 }
 
 func (a *HTTPV2Authenticator) createChallenge(ctx context.Context, body map[string]string) (v2Challenge, time.Time, error) {
@@ -295,7 +301,7 @@ func (a *HTTPV2Authenticator) pollDiscord(parent context.Context, key DeviceKey,
 	body := map[string]any{"pkceVerifier": string(verifier), "challengeId": c.ID, "state": c.State, "deviceProof": enc64(proof), "devicePublicKey": enc64(pub), "hwidSignal": string(hwid), "remember": remember}
 	for {
 		var out v2Session
-		pending, wait, err := a.v2DiscordPoll(ctx, body, &out)
+		pending, wait, err := a.v2DiscordPoll(ctx, body, remember, &out)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -319,7 +325,7 @@ func (a *HTTPV2Authenticator) pollDiscord(parent context.Context, key DeviceKey,
 	}
 }
 
-func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string]any, out *v2Session) (bool, time.Duration, error) {
+func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string]any, remember bool, out *v2Session) (bool, time.Duration, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return false, 0, failure(StageAuthenticate, CodeInternal, nil)
@@ -340,7 +346,7 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 	if status != 201 {
 		return false, 0, mapV2Error(status, headers, data, true, false)
 	}
-	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || !validV2Session(*out, a.cfg.Now(), false) {
+	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || !validV2Session(*out, a.cfg.Now(), remember) {
 		wipe(data)
 		return false, 0, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
@@ -391,7 +397,31 @@ func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, 
 			return nil, nil, e
 		}
 	}
-	return Session(access), append([]Channel(nil), out.Grants...), nil
+	// Current grants come from /v2/me, never the exchange's own entitlements:
+	// the service rechecks authorization at delivery.
+	grants, err := a.meGrants(ctx, access)
+	if err != nil {
+		a.revokeAccess(access)
+		wipe(access)
+		if clearErr := a.clearRemembered(ctx); clearErr != nil {
+			return nil, nil, clearErr
+		}
+		return nil, nil, err
+	}
+	return Session(access), grants, nil
+}
+
+// meGrants fetches the current ordered channel grants for a live access bearer
+// via GET /v2/me. The exchange response's entitlements are never authoritative.
+func (a *HTTPV2Authenticator) meGrants(ctx context.Context, access []byte) ([]Channel, error) {
+	var out v2Me
+	if err := a.v2Request(ctx, http.MethodGet, "/v2/me", Session(access), nil, 200, &out, false); err != nil {
+		return nil, err
+	}
+	if !validV2Time(out.ExpiresAt, a.cfg.Now()) || !validDiscordAccount(out.Account) || !validDeviceID(out.Device) || !validChannels(out.Grants) {
+		return nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
+	}
+	return append([]Channel(nil), out.Grants...), nil
 }
 
 func validV2Session(s v2Session, now time.Time, refresh bool) bool {
@@ -608,12 +638,64 @@ func decodeStrict(raw []byte, out any) error {
 	if err := scanStrictJSON(raw); err != nil {
 		return err
 	}
+	if err := checkExactJSONKeys(raw, out); err != nil {
+		return err
+	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	if e := d.Decode(out); e != nil {
 		return e
 	}
 	if d.Decode(new(any)) != io.EOF {
+		return errors.New("trailing JSON")
+	}
+	return nil
+}
+
+// checkExactJSONKeys rejects unknown or case-variant top-level member names.
+// encoding/json matches tags case-insensitively, so a case-variant field such as
+// "Error" would otherwise decode into "error" and bypass the closed schema.
+func checkExactJSONKeys(raw []byte, out any) error {
+	rv := reflect.ValueOf(out)
+	for rv.Kind() == reflect.Ptr {
+		rv = rv.Elem()
+	}
+	if rv.Kind() != reflect.Struct {
+		return nil
+	}
+	allowed := make(map[string]bool)
+	for i := 0; i < rv.NumField(); i++ {
+		name := strings.Split(rv.Type().Field(i).Tag.Get("json"), ",")[0]
+		if name != "" && name != "-" {
+			allowed[name] = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return errors.New("JSON root must be an object")
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok || !allowed[key] {
+			return errors.New("unknown or case-variant JSON member")
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return err
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return errors.New("invalid JSON object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
 		return errors.New("trailing JSON")
 	}
 	return nil
@@ -712,7 +794,9 @@ func mapV2Error(status int, h http.Header, raw []byte, interactive, refresh bool
 		return failure(StageAuthenticate, code, errors.New("HTTP V2 error exceeds limit"))
 	}
 	if decodeErr := decodeStrict(raw, &body); decodeErr != nil {
-		return failure(StageAuthenticate, code, decodeErr)
+		// Discard the raw parser error: it can echo response text and must not
+		// be retained as an unwrap-able cause.
+		return failure(StageAuthenticate, code, nil)
 	}
 	if !hasMediaHeaders(h, "application/json") {
 		return failure(StageAuthenticate, code, errors.New("invalid HTTP V2 error media type"))

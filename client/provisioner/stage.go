@@ -18,7 +18,6 @@ type stagedFile struct {
 	unpinDir, unpinRoot func()
 	ready               Ready
 	readyAt, expires    time.Time
-	monotonicDeadline   time.Time
 	revalidate          func(time.Time) error
 	now                 func() time.Time
 	closed, consumed    bool
@@ -131,14 +130,10 @@ func (a *StagedArtifact) Claim() (Ready, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		now := s.now()
-		monoNow := time.Now()
-		remaining := s.monotonicDeadline.Sub(monoNow).Truncate(time.Millisecond)
 		valid := s.revalidate == nil || s.revalidate(now) == nil
-		if !a.owner.closed && !s.closed && !s.consumed && valid && remaining >= time.Millisecond && now.Before(s.expires) {
+		if !a.owner.closed && !s.closed && !s.consumed && valid && now.Before(s.expires) {
 			s.consumed = true
-			ready := s.ready
-			ready.ValidFor = remaining
-			return ready, nil
+			return s.ready, nil
 		}
 	}
 	return Ready{}, failure(StageVerifyArtifact, CodeStartFailed, errors.New("handoff unavailable"))
