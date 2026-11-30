@@ -27,6 +27,9 @@ func (s *Server) v2Authorize(ctx context.Context, b v2Bearer, channel *Channel, 
 		}
 		if providerErr != nil {
 			outcome = ErrUnavailable
+			if errors.Is(providerErr, ErrUnauth) || errors.Is(providerErr, ErrForbidden) {
+				return tx.Audit(v2Audit(ctx, now, s.Config.V2BindingKey, b.account, b.account, "delivery.authorization", "deny", "provider_authentication"))
+			}
 			return nil
 		}
 		if err := g.observe(ctx, tx, a, now, s.Config.V2BindingKey); err != nil {
@@ -34,6 +37,7 @@ func (s *Server) v2Authorize(ctx context.Context, b v2Bearer, channel *Channel, 
 		}
 		if !g.permits(channel, false) || delivery && g.mask&7 == 0 {
 			outcome = ErrForbidden
+			return tx.Audit(v2Audit(ctx, now, s.Config.V2BindingKey, b.account, b.account, "delivery.authorization", "deny", "current_grant"))
 		} else {
 			outcome = nil
 		}
@@ -71,16 +75,29 @@ func (s *Server) v2Guard(ctx context.Context, b v2Bearer, channel *Channel, deli
 }
 
 func (s *Server) v2FinalError(ctx context.Context, b v2Bearer, err error) error {
-	if errors.Is(err, ErrUnauth) {
-		// Preserve the denial outside the response-start and snapshot guards.
-		// A retired/expired digest cannot become valid again in this epoch.
-		if _, auditErr := s.v2Resolve(ctx, b); !errors.Is(auditErr, ErrUnauth) {
-			return ErrUnavailable
-		}
+	switch {
+	case errors.Is(err, ErrUnauth):
+		return s.v2DeliveryDenial(ctx, b, err, "invalidated")
+	case errors.Is(err, ErrForbidden):
+		return s.v2DeliveryDenial(ctx, b, err, "current_grant")
+	default:
+		return err
 	}
-	return err
 }
 
+func (s *Server) v2DeliveryDenial(ctx context.Context, b v2Bearer, denial error, reason string) error {
+	f := s.DiscordV2
+	if err := f.store.UpdateV2(ctx, func(tx V2Transaction) error {
+		now, err := f.acceptTime(tx)
+		if err != nil {
+			return err
+		}
+		return tx.Audit(v2Audit(ctx, now, s.Config.V2BindingKey, b.account, b.account, "delivery.authorization", "deny", reason))
+	}); err != nil {
+		return ErrUnavailable
+	}
+	return denial
+}
 func v2ProtectedError(w http.ResponseWriter, err error) {
 	var api *APIError
 	if errors.As(err, &api) {

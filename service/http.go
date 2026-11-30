@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -46,16 +47,23 @@ func RequestIDFromContext(ctx context.Context) string {
 type ServerConfig struct {
 	// V2BindingKey is independently provisioned for the V2 environment.
 	// It is immutable for the lifetime of the environment's stored bindings.
-	V2BindingKey                                       []byte
-	Readiness                                          Readiness
-	RequestTimeout                                     time.Duration
-	SpoolDirectory                                     string
+	V2BindingKey   []byte
+	Readiness      Readiness
+	RequestTimeout time.Duration
+	SpoolDirectory string
+	// QAStreamBoundInventory bypasses per-request spooling only for verified
+	// immutable snapshots. Keep false until independent qualification.
+	QAStreamBoundInventory                             bool
 	LoginIngress, ProtectedIngress, DeliveryIngress    *Admission
 	BearerMissIngress                                  *Admission
 	LoginInFlight, ProtectedInFlight, DeliveryInFlight int
 	// Telemetry receives bounded, best-effort events. Keep it open while serving.
 	Telemetry chan<- RequestEvent
 }
+
+// TelemetryDrops counts events lost to an absent or full telemetry sink.
+func (s *Server) TelemetryDrops() uint64 { return s.telemetryDrops.Load() }
+
 type RequestEvent struct {
 	RequestID string
 	Route     string
@@ -69,6 +77,7 @@ type Server struct {
 	Inventory                          Inventory
 	Config                             ServerConfig
 	initOnce                           sync.Once
+	telemetryDrops                     atomic.Uint64
 	protectedSlots                     chan struct{}
 	authLane, lookupLane, deliveryLane *ConcurrencyLane
 	browserLane, protectedLane         *ConcurrencyLane
@@ -185,6 +194,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		select {
 		case s.Config.Telemetry <- RequestEvent{RequestID: id, Route: routeLabel(r), Status: tracked.status}:
 		default:
+			s.telemetryDrops.Add(1)
 		}
 	}()
 	if !lineOK {
@@ -503,6 +513,7 @@ func (s *Server) startupCheck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool) {
 	ctx := r.Context()
 	var channels []Channel
+	var denyChannel func() error
 	var finish func(InventorySnapshot, *Channel, func()) error
 	if v2 {
 		b, release, err := s.v2AdmitDelivery(r)
@@ -517,6 +528,7 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool
 			return
 		}
 		channels = g.channels()
+		denyChannel = func() error { return s.v2DeliveryDenial(ctx, b, ErrForbidden, "current_grant") }
 		finish = func(snapshot InventorySnapshot, channel *Channel, commit func()) error {
 			g, err := s.v2Authorize(ctx, b, channel, true)
 			if err != nil {
@@ -562,6 +574,10 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool
 		fromErr(w, err)
 		return
 	}
+	if _, signed := snapshot.(*signedSnapshot); v2 && !signed {
+		fromErr(w, ErrUnavailable)
+		return
+	}
 	var blob InventoryBlob
 	var channel *Channel
 	if target {
@@ -571,7 +587,11 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool
 			return
 		}
 		if !hasChannel(channels, c) {
-			fromErr(w, ErrForbidden)
+			err := error(ErrForbidden)
+			if denyChannel != nil {
+				err = denyChannel()
+			}
+			fromErr(w, err)
 			return
 		}
 		if b.SHA256 != strings.SplitN(key, ".", 2)[0] {
@@ -846,43 +866,30 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob
 		fail(w, 503, "not_ready", 1)
 		return
 	}
-	rd, e := b.Open(ctx)
-	if e != nil || rd == nil {
-		fail(w, 503, "not_ready", 1)
+	var stream io.Reader
+	if abortStream && b.bound == nil {
+		fromErr(w, ErrUnavailable)
 		return
 	}
-	var closeOnce sync.Once
-	closeReader := func() { closeOnce.Do(func() { _ = rd.Close() }) }
-	stopClose := context.AfterFunc(ctx, closeReader)
-	defer func() {
-		stopClose()
-		closeReader()
-	}()
-	spool, e := os.CreateTemp(s.Config.SpoolDirectory, "motchi-delivery-*")
-	if e != nil {
-		fail(w, 503, "not_ready", 1)
-		return
+	if b.bound == nil || !s.Config.QAStreamBoundInventory {
+		spool, cleanup, err := s.spoolDelivery(ctx, b)
+		if err != nil {
+			fromErr(w, err)
+			return
+		}
+		defer cleanup()
+		stream = spool
 	}
-	name := spool.Name()
-	defer func() { _ = spool.Close(); _ = os.Remove(name) }()
-	h := sha256.New()
-	reader := contextReader{ctx, rd}
-	written, e := io.CopyN(io.MultiWriter(spool, h), reader, b.Size)
-	if e != nil || written != b.Size {
-		fail(w, 503, "not_ready", 1)
-		return
+	if b.bound != nil {
+		if int64(len(b.bound.data)) != b.Size || b.bound.sha != b.SHA256 {
+			fromErr(w, ErrUnavailable)
+			return
+		}
+		// The spool is a verification gate. The response always uses the
+		// same immutable custody retained by the active signed snapshot.
+		stream = strings.NewReader(b.bound.data)
 	}
-	var extra [1]byte
-	if n, readErr := reader.Read(extra[:]); n != 0 || readErr != io.EOF || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
-		fail(w, 503, "not_ready", 1)
-		return
-	}
-	stopClose()
-	closeReader()
-	if _, e = spool.Seek(0, io.SeekStart); e != nil {
-		fail(w, 503, "not_ready", 1)
-		return
-	}
+	var e error
 	committed := false
 	if e = finish(func() {
 		w.Header().Set("Content-Type", contentType)
@@ -902,9 +909,52 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob
 		fromErr(w, ErrUnavailable)
 		return
 	}
-	if _, err := io.CopyN(contextWriter{ctx, w}, spool, b.Size); err != nil && abortStream {
+	if _, err := io.CopyN(contextWriter{ctx, w}, stream, b.Size); err != nil && abortStream {
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (s *Server) spoolDelivery(ctx context.Context, b InventoryBlob) (*os.File, func(), error) {
+	rd, e := b.Open(ctx)
+	if e != nil || rd == nil {
+		return nil, nil, ErrUnavailable
+	}
+	var closeOnce sync.Once
+	closeReader := func() { closeOnce.Do(func() { _ = rd.Close() }) }
+	stopClose := context.AfterFunc(ctx, closeReader)
+	defer func() {
+		stopClose()
+		closeReader()
+	}()
+	spool, e := os.CreateTemp(s.Config.SpoolDirectory, "motchi-delivery-*")
+	if e != nil {
+		return nil, nil, ErrUnavailable
+	}
+	name := spool.Name()
+	cleanup := func() { _ = spool.Close(); _ = os.Remove(name) }
+	keep := false
+	defer func() {
+		if !keep {
+			cleanup()
+		}
+	}()
+	h := sha256.New()
+	reader := contextReader{ctx, rd}
+	written, e := io.CopyN(io.MultiWriter(spool, h), reader, b.Size)
+	if e != nil || written != b.Size {
+		return nil, nil, ErrUnavailable
+	}
+	var extra [1]byte
+	if n, readErr := reader.Read(extra[:]); n != 0 || readErr != io.EOF || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+		return nil, nil, ErrUnavailable
+	}
+	stopClose()
+	closeReader()
+	if _, e = spool.Seek(0, io.SeekStart); e != nil {
+		return nil, nil, ErrUnavailable
+	}
+	keep = true
+	return spool, cleanup, nil
 }
 
 type contextWriter struct {

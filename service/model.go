@@ -66,6 +66,7 @@ type AuthResult struct {
 	ExpiresAt    time.Time `json:"expiresAt"`
 }
 type InventoryBlob struct {
+	bound  *immutableBlob
 	Size   int64
 	SHA256 string
 	// Open honors cancellation. The reader's Close must be safe during Read

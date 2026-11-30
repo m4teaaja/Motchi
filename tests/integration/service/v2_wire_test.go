@@ -122,7 +122,7 @@ func replayV2Wire(h *authTest, v browserExchange) *httptest.ResponseRecorder {
 		if v.Method == "POST" && body == "" {
 			body = qaReason
 		}
-		h.repo.auditDown = v.Name == "admin-reset-audit-outage"
+		h.repo.audit.SetUnavailable(v.Name == "admin-reset-audit-outage")
 		return h.protected(v.Method, strings.Replace(v.Path, "{discordId}", qaAccount, 1), body, token)
 	}
 	s := h.issueSession(true, "new")
@@ -164,19 +164,16 @@ func replayV2Wire(h *authTest, v browserExchange) *httptest.ResponseRecorder {
 func replayReleaseWire(h *authTest, v browserExchange) *httptest.ResponseRecorder {
 	h.t.Helper()
 	s := h.issueSession(false, "new")
-	inv := &inventory{channel: svc.Dev}
-	inv.makeBlob("owned-binary")
-	h.server.Inventory = inv
-	path := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
+	f := newReleaseFixture(h.t)
+	inv, in := f.activate(h, "")
+	path := releasePath(in)
 	switch v.Name {
 	case "target-forbidden":
 		h.discord.roles[qaAccount] = []string{"1"}
 	case "target-invalidated":
-		inv.beforeCommit = func() {
-			checkV2Wire(h.t, h.protected("DELETE", qaCurrent, "", s.AccessToken), 204, "", 0)
-		}
+		onSecondMembership(h, func() { checkV2Wire(h.t, h.protected("DELETE", qaCurrent, "", s.AccessToken), 204, "", 0) })
 	case "target-snapshot-changed":
-		inv.beforeCommit = func() { inv.active.Store(false) }
+		onSecondMembership(h, func() { releaseMust(h.t, inv.Activate(h.t.Context(), []svc.ReleaseInput{f.input(2, "")})) })
 	case "target-quota":
 		checkV2Wire(h.t, h.protected("GET", qaMe, "", s.AccessToken), 200, "", 0)
 	case "exact-target-byte-response":
@@ -361,7 +358,7 @@ func TestV2RoleMatrixAndAdminInspection(t *testing.T) {
 	if last.Action != "admin.devices" || last.Outcome != "allow" || last.RequestID != w.Header().Get("X-Request-ID") {
 		t.Fatal("device inspection did not commit its audit")
 	}
-	h.repo.auditDown = true
+	h.repo.audit.SetUnavailable(true)
 	checkV2Wire(t, h.protected("GET", qaAdmin+"devices", "", admin.AccessToken), 503, "not_ready", 602)
 }
 
@@ -436,11 +433,9 @@ func TestV2ColdStartupChargesSixHandlerRequests(t *testing.T) {
 	h := newAuthTest(t)
 	h.server.Config.DeliveryIngress = svc.NewAdmission(svc.AdmissionConfig{PerAccount: 6, PerDevice: 6}, &clock{now: qaUTC})
 	s := h.issueSession(false, "new")
-	inv := &inventory{channel: svc.Dev}
-	inv.makeBlob("owned-binary")
-	h.server.Inventory = inv
+	_, in := newReleaseFixture(t).activate(h, "")
 	for _, path := range []string{qaMe, "/v1/releases/metadata/timestamp.json", "/v1/releases/metadata/1.snapshot.json",
-		"/v1/releases/metadata/1.targets.json", "/v1/releases/metadata/1.dev.json", "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"} {
+		"/v1/releases/metadata/1.targets.json", "/v1/releases/metadata/1.dev.json", releasePath(in)} {
 		checkV2Wire(t, h.protected("GET", path, "", s.AccessToken), 200, "", 0)
 	}
 	checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 429, "rate_limited", 601)

@@ -356,14 +356,14 @@ func TestDiscordIssuanceAuditRollbackAndSubmissionBinding(t *testing.T) {
 	if h.memberCalls.Load() != 0 {
 		t.Fatal("changed submission reached membership")
 	}
-	h.repo.auditDown = true
+	h.repo.audit.SetUnavailable(true)
 	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
 	h.check(w, 503)
 	h.phase(c, "spent")
 	if len(h.repo.v2) != 0 {
 		t.Fatal("audit failure leaked an issuance mutation")
 	}
-	h.repo.auditDown = false
+	h.repo.setAuditUnavailable(h.t, false)
 	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
 }
 
@@ -451,10 +451,10 @@ func TestDiscordFailedDenialAuditErasesStagedCode(t *testing.T) {
 	c := h.create(qaStartCode, qaConfirmCode)
 	h.bind(c, c.start, 303)
 	h.callback(c, "first", c.cookie)
-	h.repo.auditDown = true
+	h.repo.audit.SetUnavailable(true)
 	h.check(h.request("POST", qaConfirm, "code="+qaStartCode, c.cookie), 503)
 	h.phase(c, "spent")
-	h.repo.auditDown = false
+	h.repo.setAuditUnavailable(h.t, false)
 	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
 	if h.tokenCalls.Load() != 0 {
 		t.Fatal("a code survived failed confirmation and audit")

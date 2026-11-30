@@ -145,3 +145,32 @@ func TestPostgresRetentionUsesBoundedBatchesAndSeparateAuditOperation(t *testing
 		t.Fatalf("audit maintenance result rows=%d error=%v", removed, err)
 	}
 }
+
+func TestPostgresV2AuditMigrationRunsAfterLegacySchema(t *testing.T) {
+	script := &sqlScript{steps: []sqlStep{
+		{query: "CREATE TABLE IF NOT EXISTS motchi_schema_migrations"},
+		{query: "SELECT pg_advisory_xact_lock(774118203)", row: []driver.Value{""}},
+		{query: "MAX(version)", row: []driver.Value{int64(2)}},
+		{query: "CREATE TABLE public.v2_audit_checkpoint"},
+		{query: "INSERT INTO public.v2_audit_checkpoint"},
+		{query: "CREATE TABLE public.v2_audit_events"},
+		{query: "CREATE TRIGGER motchi_v2_audit_immutable"},
+		{query: "CREATE FUNCTION public.motchi_prune_v2_audit"},
+		{query: "REVOKE ALL ON FUNCTION public.motchi_prune_v2_audit"},
+		{query: "INSERT INTO motchi_schema_migrations", args: 1, check: func(a []driver.NamedValue) error {
+			if a[0].Value != int64(3) {
+				return errors.New("unexpected migration version")
+			}
+			return nil
+		}},
+	}}
+	db := sql.OpenDB(script)
+	defer db.Close()
+	store := svc.PostgresStore{DB: db}
+	if err := store.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if script.commits != 1 || len(script.steps) != 0 {
+		t.Fatal("V2 audit schema was not applied atomically")
+	}
+}

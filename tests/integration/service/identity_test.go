@@ -28,6 +28,7 @@ func (c *clock) Now() time.Time          { c.mu.Lock(); defer c.mu.Unlock(); ret
 func (c *clock) Advance(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.now = c.now.Add(d) }
 
 type repo struct {
+	beforeV2Guard                     func()
 	mu                                sync.Mutex
 	accounts                          map[string]svc.Account
 	devices                           map[string]svc.Device
@@ -39,19 +40,20 @@ type repo struct {
 	now                               func() time.Time
 	browser                           map[string]svc.DiscordClaim
 	browserLog                        []svc.DiscordAudit
-	auditDown                         bool
+	audit                             *svc.MemoryAudit
+	denialJournal                     svc.DenialJournal
 	browserFault                      error
 	v2                                map[string]svc.V2Account
 	v2AccessHistory, v2RefreshHistory map[[32]byte]v2History
 	v2Floor                           time.Time
 	v2Unreconciled                    bool
-	v2Denials                         []svc.DiscordAudit
 	v2CommitFault                     string
 	v2Spent                           chan string
 }
 
 func newRepo(c *clock) *repo {
-	return &repo{accounts: map[string]svc.Account{}, devices: map[string]svc.Device{}, challenges: map[string]svc.Challenge{}, sessions: map[string]svc.Session{}, refresh: map[string]svc.Refresh{}, now: func() time.Time { return c.Now() }, v2: make(map[string]svc.V2Account), v2AccessHistory: make(map[[32]byte]v2History), v2RefreshHistory: make(map[[32]byte]v2History)}
+	journal := svc.NewMemoryDenialJournal(4096)
+	return &repo{audit: svc.NewMemoryAudit(4096, journal), denialJournal: journal, accounts: map[string]svc.Account{}, devices: map[string]svc.Device{}, challenges: map[string]svc.Challenge{}, sessions: map[string]svc.Session{}, refresh: map[string]svc.Refresh{}, now: func() time.Time { return c.Now() }, v2: make(map[string]svc.V2Account), v2AccessHistory: make(map[[32]byte]v2History), v2RefreshHistory: make(map[[32]byte]v2History)}
 }
 func (r *repo) CreateChallenge(_ context.Context, c svc.Challenge) error {
 	r.mu.Lock()

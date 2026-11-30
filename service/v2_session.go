@@ -140,7 +140,7 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, key []byte, hw
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrUnauth) || f.remaining(&work) <= 0 {
+		if errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
 			return AuthResult{}, ErrUnauth
 		}
 		return AuthResult{}, ErrUnavailable
@@ -302,7 +302,7 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 		return out, outcome
 	}
 	if errors.Is(err, ErrV2NotCommitted) {
-		if errors.Is(err, ErrUnauth) || f.remaining(&work) <= 0 {
+		if errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
 			return AuthResult{}, ErrUnauth
 		}
 		return AuthResult{}, refundRefresh()

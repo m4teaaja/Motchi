@@ -17,6 +17,9 @@ var identityMigration string
 //go:embed migrations/002_retention.sql
 var retentionMigration string
 
+//go:embed migrations/003_v2_audit.sql
+var v2AuditMigration string
+
 type PostgresStore struct {
 	DB    *sql.DB
 	Clock Clock
@@ -48,7 +51,7 @@ func (p *PostgresStore) Migrate(ctx context.Context) error {
 	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM motchi_schema_migrations`).Scan(&v); e != nil {
 		return e
 	}
-	migrations := []string{identityMigration, retentionMigration}
+	migrations := []string{identityMigration, retentionMigration, v2AuditMigration}
 	if v > len(migrations) {
 		return ErrUnavailable
 	}

@@ -48,6 +48,7 @@ type DiscordAudit struct {
 	At                        time.Time
 	RequestID, Actor, Subject string
 	Action, Outcome, Reason   string
+	Release                   [3]AuditRelease
 }
 
 type DiscordTransaction interface{ V2Transaction }
@@ -60,6 +61,7 @@ type DiscordTransaction interface{ V2Transaction }
 // A returned error must prove rollback. Never retry the callback implicitly.
 // SQL must also serialize with account/device/session mutation and atomically
 // persist audit records before reporting success. No provider I/O runs here.
+// A fenced repository rejects mandatory decisions until verified reconciliation.
 // A recognized denial must use durable audit (or the contract's independent
 // denial journal); after audit failure even terminal cleanup may not issue.
 type DiscordRepository interface {

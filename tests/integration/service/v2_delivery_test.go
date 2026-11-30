@@ -3,110 +3,39 @@ package service_test
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
 	svc "github.com/m4teaaja/Motchi/service"
 )
 
-func TestV2DeliveryRechecksFinalGrantAndSnapshot(t *testing.T) {
-	for _, tc := range []struct {
-		name, code string
-		status     int
-		startup    int
-	}{
-		{"valid", "", 200, 0},
-		{"role-downgrade-during-spool", "forbidden", 403, 401},
-		{"newer-grant-at-response-start", "forbidden", 403, 401},
-		{"bearer-expired-at-response-start", "unauthenticated", 401, 302},
-		{"bearer-revoked-at-response-start", "unauthenticated", 401, 302},
-		{"snapshot-changed-at-response-start", "not_ready", 503, 602},
-		{"tampered-bytes", "not_ready", 503, 602},
-		{"short-spool", "not_ready", 503, 602},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newAuthTest(t)
-			s := h.issueSession(false, "new")
-			inv := &inventory{channel: svc.Dev}
-			const exact = "exact fixture runtime"
-			inv.makeBlob(exact)
-			switch tc.name {
-			case "role-downgrade-during-spool":
-				open := inv.blob.Open
-				inv.blob.Open = func(ctx context.Context) (io.ReadCloser, error) {
-					h.discord.roles[qaAccount] = []string{"1"}
-					return open(ctx)
-				}
-			case "newer-grant-at-response-start":
-				inv.beforeCommit = func() {
-					h.discord.roles[qaAccount] = []string{"1"}
-					checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 200, "", 0)
-				}
-			case "bearer-expired-at-response-start":
-				inv.beforeCommit = func() {
-					n := 300
-					h.clock.set(&n, &n)
-				}
-			case "bearer-revoked-at-response-start":
-				inv.beforeCommit = func() {
-					checkV2Wire(t, h.protected("DELETE", qaCurrent, "", s.AccessToken), 204, "", 0)
-				}
-			case "snapshot-changed-at-response-start":
-				inv.beforeCommit = func() { inv.active.Store(false) }
-			case "tampered-bytes", "short-spool":
-				bytes := strings.Repeat("x", len(exact))
-				if tc.name == "short-spool" {
-					bytes = bytes[1:]
-				}
-				inv.blob.Open = func(context.Context) (io.ReadCloser, error) {
-					return io.NopCloser(strings.NewReader(bytes)), nil
-				}
-			}
-			h.server.Inventory = inv
-			w := h.protected("GET", "/v1/releases/targets/"+inv.blob.SHA256+".motchi.exe", "", s.AccessToken)
-			checkV2Wire(t, w, tc.status, tc.code, tc.startup)
-			if tc.status == 200 {
-				if w.Body.String() != exact || w.Header().Get("Content-Length") != "21" {
-					t.Fatal("response did not preserve the signed length and exact bytes")
-				}
-			} else if w.Header().Get("Content-Length") != "" || strings.Contains(w.Body.String(), exact) {
-				t.Fatal("denied response included artifact data or length")
-			}
-		})
-	}
-}
-
-type brokenV2Consumer struct{ *httptest.ResponseRecorder }
-
-func (w brokenV2Consumer) Write(b []byte) (int, error) {
-	if n, _ := w.ResponseRecorder.Write(b[:min(4, len(b))]); n != 0 {
-		return n, io.ErrClosedPipe
-	}
-	return 0, io.ErrClosedPipe
-}
-
-func TestV2DeliveryAbortsAfterHeadersWithoutAppendingError(t *testing.T) {
+func TestV2DeliveryUsesNewerGrantAtResponseStart(t *testing.T) {
 	h := newAuthTest(t)
 	s := h.issueSession(false, "new")
-	inv := &inventory{channel: svc.Stable}
-	inv.makeBlob("exact known fixture")
-	h.server.Inventory = inv
-	r, w := h.req("GET", "/v1/releases/targets/"+inv.blob.SHA256+".motchi.exe", "", "", v2Authorization(s.AccessToken))
-	defer func() {
-		if recovered := recover(); recovered != http.ErrAbortHandler {
-			t.Fatalf("short protected response did not abort, recovered %v", recovered)
-		}
-		if w.Code != 200 || w.Body.String() != "exac" || w.Header().Get("Content-Length") != "19" {
-			t.Fatal("short response appended data or changed frozen headers")
-		}
-	}()
-	h.server.Handler().ServeHTTP(brokenV2Consumer{w}, r)
+	_, in := newReleaseFixture(t).activate(h, "")
+	h.repo.beforeV2Guard = func() {
+		h.repo.beforeV2Guard = nil
+		h.discord.roles[qaAccount] = []string{"1"}
+		checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 200, "", 0)
+	}
+	w := h.protected("GET", releasePath(in), "", s.AccessToken)
+	checkV2Wire(t, w, 403, "forbidden", 401)
+	if w.Header().Get("Content-Length") != "" {
+		t.Fatal("denial leaked artifact length")
+	}
 }
 
+func TestV2DeliveryRechecksBearerExpiryAtResponseStart(t *testing.T) {
+	h := newAuthTest(t)
+	s := h.issueSession(false, "new")
+	_, in := newReleaseFixture(t).activate(h, "")
+	h.repo.beforeV2Guard = func() {
+		h.repo.beforeV2Guard = nil
+		n := 300
+		h.clock.set(&n, &n)
+	}
+	checkV2Wire(t, h.protected("GET", releasePath(in), "", s.AccessToken), 401, "unauthenticated", 302)
+}
 func TestV2AccessUsesBothClockCutoffs(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

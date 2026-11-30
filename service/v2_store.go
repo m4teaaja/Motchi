@@ -100,9 +100,10 @@ type V2Transaction interface {
 	AcceptTime(V2Time) error
 	// BeforeCommit registers a final liveness fence under store serialization.
 	BeforeCommit(func() error)
-	// Audit stages required records with the transaction. A failing primary
-	// must preserve required denials independently, including staged denials
-	// lost on rollback, and fail admission if both paths are unavailable.
+	// Audit stages bounded required records. The repository checks primary
+	// availability at commit, after staging all events in the decision.
+	// A rollback preserves staged denials independently. Failure of both
+	// stores fences mandatory admission until verified reconciliation.
 	Audit(DiscordAudit) error
 }
 

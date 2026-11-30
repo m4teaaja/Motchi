@@ -154,14 +154,15 @@ func TestV2RefreshDistinguishesRollbackFromUnknownCommit(t *testing.T) {
 			s := h.issueSession(true, "new")
 			body := h.refreshBody(s.RefreshToken, qaDeviceKey(false))
 			h.repo.v2CommitFault = fault
-			h.repo.auditDown = fault == "audit"
+			h.repo.audit.SetUnavailable(fault == "audit")
 			w := h.request("POST", qaRefresh, body, "")
 			if fault == "unknown" {
 				checkV2Wire(t, w, 500, "refresh_outcome_unknown", 301)
 			} else {
 				checkV2Wire(t, w, 503, "refresh_not_committed", 602)
 			}
-			h.repo.v2CommitFault, h.repo.auditDown = "", false
+			h.repo.v2CommitFault = ""
+			h.repo.setAuditUnavailable(h.t, false)
 			checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 401, "authentication_failed", 301)
 			if fault == "unknown" {
 				checkV2Wire(t, h.refresh(s.RefreshToken), 401, "authentication_failed", 301)
@@ -181,13 +182,14 @@ func TestV2AdminAuditsDenialAndRollsBackResetWithoutAudit(t *testing.T) {
 	before := h.repo.v2[qaAccount].DeviceEpoch
 	checkV2Wire(t, h.interactive(true, "rebind"), 401, "authentication_failed", 301)
 	path := qaAdmin + "devices/hwid-reset"
-	h.repo.auditDown = true
+	h.repo.audit.SetUnavailable(true)
 	checkV2Wire(t, h.protected("POST", path, qaReason, s.AccessToken), 503, "not_ready", 602)
-	if n := len(h.repo.v2Denials); n != 1 || h.repo.v2Denials[0].Action != "admin.devices/hwid-reset" {
+	denials, _ := h.repo.denialJournal.Entries()
+	if n := len(denials); n != 1 || denials[0].Action != "admin.devices/hwid-reset" {
 		t.Fatal("unavailable audit did not preserve the denied reset")
 	}
 	checkV2Wire(t, h.protected("POST", path, qaReason, admin.AccessToken), 503, "not_ready", 602)
-	h.repo.auditDown = false
+	h.repo.setAuditUnavailable(h.t, false)
 	if a := h.repo.v2[qaAccount]; a.Device.HWIDResetPending || a.DeviceEpoch != before {
 		t.Fatal("reset escaped failed audit")
 	}

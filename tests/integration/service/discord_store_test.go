@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"errors"
+	"testing"
 	"time"
 
 	svc "github.com/m4teaaja/Motchi/service"
@@ -70,19 +71,17 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 	}
 	tx := r.beginV2()
 	if err := update(selected, tx); err != nil {
-		return err
+		return tx.rollback(err)
 	}
-	if err := tx.finish(ctx); err != nil {
-		return err
-	}
-	if selected != nil {
-		prior := r.browser[selected.ID]
-		r.browser[selected.ID] = *selected
-		if selected.Operation == "refresh" && selected.Phase == svc.DiscordTerminal && prior.Phase != svc.DiscordTerminal && r.v2Spent != nil {
-			r.v2Spent <- selected.ID
+	return tx.finish(ctx, func() {
+		if selected != nil {
+			prior := r.browser[selected.ID]
+			r.browser[selected.ID] = *selected
+			if selected.Operation == "refresh" && selected.Phase == svc.DiscordTerminal && prior.Phase != svc.DiscordTerminal && r.v2Spent != nil {
+				r.v2Spent <- selected.ID
+			}
 		}
-	}
-	return nil
+	})
 }
 
 type v2History struct {
@@ -110,31 +109,34 @@ func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error
 	}
 	tx := r.beginV2()
 	if err := apply(tx); err != nil {
-		return errors.Join(svc.ErrV2NotCommitted, err)
+		return errors.Join(svc.ErrV2NotCommitted, tx.rollback(err))
 	}
 	for _, e := range tx.audit {
 		if e.Action == "refresh.rotate" && e.Outcome == "allow" || e.Action == "refresh.retire" {
 			switch r.v2CommitFault {
 			case "rollback":
-				return svc.ErrV2NotCommitted
+				return tx.rollback(svc.ErrV2NotCommitted)
 			case "unknown":
-				if err := tx.finish(ctx); err != nil {
+				if err := tx.finish(ctx, func() {}); err != nil {
 					return errors.Join(svc.ErrV2NotCommitted, err)
 				}
 				return svc.ErrUnavailable
 			}
 		}
 	}
-	if err := tx.finish(ctx); err != nil {
+	if err := tx.finish(ctx, func() {}); err != nil {
 		return errors.Join(svc.ErrV2NotCommitted, err)
 	}
 	return nil
 }
 
 func (r *repo) GuardV2(ctx context.Context, digest [32]byte, commit func(*svc.V2Account, time.Time) error) error {
+	if r.beforeV2Guard != nil {
+		r.beforeV2Guard()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if ctx.Err() != nil || r.v2Unreconciled {
+	if ctx.Err() != nil || r.v2Unreconciled || r.audit.AdmissionClosed() {
 		return svc.ErrUnavailable
 	}
 	a, _ := r.beginV2().Access(digest)
@@ -185,7 +187,7 @@ func (tx *browserTx) Account(id string, create bool) (*svc.V2Account, error) {
 }
 
 func (tx *browserTx) AcceptTime(now svc.V2Time) error {
-	if tx.repo.v2Unreconciled || now.Lower.Before(tx.floor) {
+	if tx.repo.v2Unreconciled || tx.repo.audit.AdmissionClosed() || now.Lower.Before(tx.floor) {
 		return svc.ErrUnavailable
 	}
 	tx.floor = now.Lower
@@ -195,44 +197,50 @@ func (tx *browserTx) AcceptTime(now svc.V2Time) error {
 func (tx *browserTx) BeforeCommit(check func() error) { tx.check = check }
 
 func (tx *browserTx) Audit(e svc.DiscordAudit) error {
-	r := tx.repo
-	if r.auditDown || len(r.browserLog)+len(tx.audit) >= 4096 {
-		if e.Outcome == "deny" && len(r.v2Denials) < 4096 {
-			r.v2Denials = append(r.v2Denials, e)
-		}
-		return svc.ErrUnavailable
-	}
 	tx.audit = append(tx.audit, e)
 	return nil
 }
 
-func (tx *browserTx) finish(ctx context.Context) error {
-	r := tx.repo
+func (tx *browserTx) rollback(cause error) error {
+	if len(tx.audit) != 0 {
+		return errors.Join(cause, tx.repo.audit.PreserveDenials(tx.audit))
+	}
+	return cause
+}
+
+func (tx *browserTx) finish(ctx context.Context, publishClaim func()) error {
 	if ctx.Err() != nil {
-		return svc.ErrUnavailable
+		return tx.rollback(svc.ErrUnavailable)
 	}
 	if tx.check != nil {
 		if err := tx.check(); err != nil {
-			return err
+			return tx.rollback(err)
 		}
 	}
-	r.v2Floor = tx.floor
-	for id, a := range tx.accounts {
-		old := r.v2[id]
-		for i, token := range old.Access {
-			if token.Digest != a.Access[i].Digest && !token.IssuedAt.IsZero() {
-				r.rememberRetired(id, r.v2AccessHistory, token)
+	r := tx.repo
+	publish := func() {
+		r.v2Floor = tx.floor
+		for id, a := range tx.accounts {
+			old := r.v2[id]
+			for i, token := range old.Access {
+				if token.Digest != a.Access[i].Digest && !token.IssuedAt.IsZero() {
+					r.rememberRetired(id, r.v2AccessHistory, token)
+				}
 			}
+			if old.Refresh.Digest != a.Refresh.Digest && !old.Refresh.IssuedAt.IsZero() {
+				r.rememberRetired(id, r.v2RefreshHistory, old.Refresh.V2Token)
+			}
+			r.v2[id] = *a
 		}
-		if old.Refresh.Digest != a.Refresh.Digest && !old.Refresh.IssuedAt.IsZero() {
-			r.rememberRetired(id, r.v2RefreshHistory, old.Refresh.V2Token)
-		}
-		r.v2[id] = *a
+		r.browserLog = append(r.browserLog, tx.audit...)
+		publishClaim()
 	}
-	r.browserLog = append(r.browserLog, tx.audit...)
-	return nil
+	if len(tx.audit) == 0 {
+		publish()
+		return nil
+	}
+	return r.audit.Commit(ctx, tx.audit, publish)
 }
-
 func (r *repo) rememberRetired(id string, history map[[32]byte]v2History, token svc.V2Token) {
 	if len(history) >= 4096 {
 		for digest, old := range history {
@@ -243,5 +251,17 @@ func (r *repo) rememberRetired(id string, history map[[32]byte]v2History, token 
 	}
 	if len(history) < 4096 {
 		history[token.Digest] = v2History{account: id, until: token.ExpiresAt.Add(time.Hour)}
+	}
+}
+
+func (r *repo) setAuditUnavailable(t *testing.T, down bool) {
+	t.Helper()
+	r.audit.SetUnavailable(down)
+	if !down {
+		// Independent checkpoint storage is simulated by the test fixture.
+		im := r.audit.Image()
+		if err := r.audit.Restore(im, im.Checkpoint()); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
