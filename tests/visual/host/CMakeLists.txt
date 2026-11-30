@@ -1,7 +1,7 @@
 motchi_add_test_executable(visual_host_desktop SOURCES desktop.cpp
     LIBS motchi_host_common motchi_standalone_runtime motchi_platform_windows motchi_runtime_core
          motchi_runtime_config user32 gdi32 dwmapi NO_TEST)
-target_link_libraries(integration_host_overlay_lifetime PRIVATE d3d11 dxgi user32)
+target_link_libraries(integration_host_overlay_lifetime PRIVATE d3d11 dxgi user32 gdi32)
 motchi_add_test_executable(visual_host_parity_cpu SOURCES pixel_parity.cpp LIBS motchi_runtime_ui NO_TEST)
 foreach(case settle diagnostics stalled-counter)
     add_test(NAME visual_host_parity_cpu.${case} COMMAND visual_host_parity_cpu ${case})

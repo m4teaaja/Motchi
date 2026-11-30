@@ -1,6 +1,7 @@
 // OD-09 regression: rendering content remains attached to one overlay instance while its
 // configuration-interface state changes. Test-only; no product instrumentation is added.
-#include "../gfx/gfx_harness.h"
+#include "../gfx/direct_render.h"
+#include "motchi/core/scope_exit.h"
 #include <psapi.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 using namespace motchi;
@@ -23,6 +25,7 @@ using namespace motchi::gfxtest;
 namespace {
 bool mutateIgnoreFullViewport = false;
 bool mutateBlankReadback = false;
+bool diagnoseLateOwnerPromotion = false;
 
 BOOL CALLBACK collectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
     auto* monitors = reinterpret_cast<std::vector<HMONITOR>*>(data);
@@ -106,7 +109,9 @@ public:
             RegisterClassExW(&wc);
             RECT r{0, 0, clientW, clientH};
             AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
-            HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Motchi OD-09 owned test host",
+            // Establish desktop stacking before the overlay binds a composition target and presents.
+            const DWORD exStyle = diagnoseLateOwnerPromotion ? 0 : WS_EX_TOPMOST;
+            HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"Motchi OD-09 owned test host",
                                         WS_OVERLAPPEDWINDOW, 60, 60, r.right - r.left, r.bottom - r.top,
                                         nullptr, nullptr, wc.hInstance, nullptr);
             if (hwnd) ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -324,7 +329,7 @@ struct Fixture {
                           : (b > 90 && b > r * 3 / 2 && b > g * 3 / 2);
     }
 
-    std::optional<COLORREF> captureDesktopPixel(HWND window, uint32_t state, int x, int y,
+    std::optional<COLORREF> captureDesktopPixel(HWND window, uint32_t state, const char* phase, int x, int y,
                                                  const RECT& overlayRect, HRESULT& captureStatus) {
         using Microsoft::WRL::ComPtr;
         ComPtr<IDXGIFactory1> factory;
@@ -407,8 +412,9 @@ struct Fixture {
             std::sort(colors.begin(), colors.end(), [](const auto& a, const auto& b) {
                 return a.second > b.second || (a.second == b.second && a.first < b.first);
             });
+            const auto prefix = diagnoseLateOwnerPromotion ? "od09-state0-late-" : "od09-state0-early-";
             const auto path = std::filesystem::path(MOTCHI_GFX_SOURCE_DIR) / "out/evidence" /
-                (state == 1 ? "od09-capture-open.ppm" : "od09-capture-closed.ppm");
+                (std::string(prefix) + phase + ".ppm");
             std::error_code ec;
             std::filesystem::create_directories(path.parent_path(), ec);
             std::FILE* file = _wfopen(path.c_str(), L"wb");
@@ -533,16 +539,31 @@ struct Fixture {
         return {};
     }
 
-    void checkPresentedContent(uint32_t state) {
-        bool raised = false;
-        runOwnedOnHost(host, [&] {
-            raised = SetWindowPos(host.hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
-                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE;
-        });
-        CHECK(raised);
+    void checkPresentedContent(uint32_t state, bool afterClose) {
+        if (diagnoseLateOwnerPromotion) {
+            bool raised = false;
+            runOwnedOnHost(host, [&] {
+                raised = SetWindowPos(host.hwnd(), HWND_TOPMOST, 0, 0, 0, 0,
+                                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE;
+            });
+            CHECK(raised);
+        }
+        CHECK((GetWindowLongPtrW(host.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
         const int x = state == 1 ? 50 : 20;
         const int y = state == 1 ? 50 : 20;
         const RECT client = host.clientScreenRect();
+        const auto mark = content.lastBuild();
+        const auto draw = instance->counters();
+        const char* phase = afterClose ? "after-close" : state == 1 ? "open" : "startup-closed";
+        CHECK(draw.lastDrawCalls == 1 && draw.lastInstances == 1);
+        std::printf("OD-09 submission state=%u phase=%s owner_promotion=%s generation=%llu build=%llu "
+                    "presents=%llu capacity=%ux%u buffer_resizes=%llu draw_calls=%u instances=%u\n",
+                    state, phase, diagnoseLateOwnerPromotion ? "late" : "early",
+                    static_cast<unsigned long long>(mark.generation),
+                    static_cast<unsigned long long>(mark.serial),
+                    static_cast<unsigned long long>(draw.presents),
+                    draw.surfaceCapacityWidth, draw.surfaceCapacityHeight,
+                    static_cast<unsigned long long>(draw.surfaceResizes), draw.lastDrawCalls, draw.lastInstances);
         HRESULT captureStatus = E_FAIL;
         RECT overlayRect{};
         const BOOL gotOverlayRect = GetWindowRect(expectedWindow, &overlayRect);
@@ -573,9 +594,20 @@ struct Fixture {
                     state == 1 ? 40.0 : 12.0, state == 1 ? 40.0 : 12.0,
                     state == 1 ? 240.0 : 180.0, state == 1 ? 100.0 : 40.0, x, y);
         std::fflush(stdout);
-        auto pixel = gotOverlayRect ? captureDesktopPixel(expectedWindow, state, client.left + x,
+        auto pixel = gotOverlayRect ? captureDesktopPixel(expectedWindow, state, phase, client.left + x,
                                                            client.top + y, overlayRect, captureStatus)
                                     : std::optional<COLORREF>{};
+        if (!pixel || !markerColorMatches(state, *pixel)) {
+            // Independent desktop read using the same raster operation as standalone pixel parity.
+            const auto gdi = captureComposedPixel(client.left + x, client.top + y);
+            HWND windows[] = {host.hwnd(), expectedWindow, nullptr};
+            EnumWindows(firstInZOrder, reinterpret_cast<LPARAM>(windows));
+            std::printf("OD-09 independent read state=%u phase=%s gdi_rgb=%s%02X%02X%02X overlay_above_owner=%d\n",
+                        state, phase,
+                        gdi == CLR_INVALID ? "unavailable:" : "",
+                        GetRValue(gdi), GetGValue(gdi), GetBValue(gdi),
+                        windows[2] == expectedWindow);
+        }
         if (mutateBlankReadback) pixel = RGB(80, 80, 80);
         if (!pixel && captureStatus == E_ACCESSDENIED) {
             compositorCaptureBlocked = true;
@@ -606,11 +638,34 @@ struct Fixture {
         std::fflush(stdout);
         // Diagnostic marker colors identify the two synthetic content states. The open marker is
         // alpha blended; accept a broad red-dominant range while rejecting blank/wrong-state output.
-        const bool markerVisible = state == 1 ? (r > 110 && r > g * 3 / 2 && r > b * 3 / 2)
-                                              : (b > 90 && b > r * 3 / 2 && b > g * 3 / 2);
+        const bool markerVisible = markerColorMatches(state, *pixel);
         CHECK(markerVisible);
         if (markerVisible)
             std::printf("OD-09 compositor marker state=%u pixel_rgb=%d,%d,%d PASS\n", state, r, g, b);
+    }
+
+    static BOOL CALLBACK firstInZOrder(HWND hwnd, LPARAM data) {
+        auto* windows = reinterpret_cast<HWND*>(data);
+        if (hwnd != windows[0] && hwnd != windows[1]) return TRUE;
+        windows[2] = hwnd;
+        return FALSE;
+    }
+
+    static COLORREF captureComposedPixel(int x, int y) {
+        HDC screen = GetDC(nullptr);
+        if (!screen) return CLR_INVALID;
+        ScopeExit release([screen] { ReleaseDC(nullptr, screen); });
+        HDC memory = CreateCompatibleDC(screen);
+        if (!memory) return CLR_INVALID;
+        ScopeExit deleteDc([memory] { DeleteDC(memory); });
+        HBITMAP bitmap = CreateCompatibleBitmap(screen, 1, 1);
+        if (!bitmap) return CLR_INVALID;
+        ScopeExit deleteBitmap([bitmap] { DeleteObject(bitmap); });
+        const HGDIOBJ old = SelectObject(memory, bitmap);
+        if (!old) return CLR_INVALID;
+        ScopeExit deselect([memory, old] { SelectObject(memory, old); });
+        if (!BitBlt(memory, 0, 0, 1, 1, screen, x, y, SRCCOPY | CAPTUREBLT)) return CLR_INVALID;
+        return GetPixel(memory, 0, 0);
     }
 
     void stop() {
@@ -653,6 +708,52 @@ struct Fixture {
     uint64_t surface = 0;
 };
 
+TEST_CASE("marker-back-buffer") {
+    CompositionWindow window(256, 128);
+    REQUIRE(window.hwnd());
+    gfx::GpuDevice probe;
+    if (!probe.create(false, window.hwnd(), args().adapter)) skipBlocked("requested GPU adapter unavailable");
+    probe.destroy();
+
+    DirectStack stack;
+    ScopeExit release([&] {
+        if (!stack.release()) failStopProcess("marker back-buffer GPU did not retire");
+    });
+    REQUIRE(stack.create(window.hwnd(), 256, 128));
+    DiagnosticContent content;
+    overlay::SurfaceSnapshot surface;
+    overlay::FrameContext frame{&surface, {800, 500}};
+    overlay::ContentSink sink;
+    auto render = [&](uint32_t state) {
+        content.setGuiState(state);
+        sink.clear();
+        content.build(frame, sink);
+        REQUIRE(sink.size() == 1);
+        const auto& entry = sink.at(0);
+        UINT index = 0;
+        REQUIRE(stack.frame({{entry.list, entry.opacity}}, &index) == gfx::Renderer::Status::Ok);
+        return index;
+    };
+    auto checkClosedBuffer = [&] {
+        const UINT index = render(0);
+        UINT width = 0, height = 0;
+        std::vector<uint8_t> pixels;
+        REQUIRE(stack.readback(index, pixels, width, height));
+        REQUIRE(width == 256 && height == 128);
+        const auto* bgra = pixels.data() + (20 * width + 20) * 4;
+        std::printf("OD-09 back buffer capacity=%ux%u content=%ux%u rgba=%02X%02X%02X%02X\n",
+                    stack.surface.capacityWidth(), stack.surface.capacityHeight(), width, height,
+                    bgra[2], bgra[1], bgra[0], bgra[3]);
+        CHECK(bgra[2] == 0x20 && bgra[1] == 0x40 && bgra[0] == 0x80 && bgra[3] == 0xFF);
+    };
+    checkClosedBuffer();
+    REQUIRE(stack.device.waitIdle(5000) == gfx::WaitResult::Completed);
+    REQUIRE(stack.surface.resizeBuffers(800, 500));
+    render(1);
+    REQUIRE(stack.surface.setContentSize(256, 128));
+    checkClosedBuffer();
+}
+
 TEST_CASE("overlay-lifetime") {
     Fixture f;
     REQUIRE(f.publish(true, true, false) == MOTCHI_RT_OK);
@@ -679,9 +780,11 @@ TEST_CASE("overlay-lifetime") {
         if (state <= 1) f.checkPresentedOverlay(state);
     };
     // Capture each acknowledged state before publishing the next one.
-    for (uint32_t state : {0u, 1u}) {
+    bool sawOpen = false;
+    for (uint32_t state : {0u, 1u, 0u}) {
         waitPresentedState(state);
-        if (!mutateIgnoreFullViewport) f.checkPresentedContent(state);
+        if (!mutateIgnoreFullViewport) f.checkPresentedContent(state, state == 0 && sawOpen);
+        sawOpen |= state == 1;
     }
 
     // A 200-state invalidation burst runs interleaved with acknowledged GUI open/close pairs.
@@ -820,6 +923,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--mutation-ignore-full-viewport") == 0) mutateIgnoreFullViewport = true;
         else if (std::strcmp(argv[i], "--mutation-blank-readback") == 0) mutateBlankReadback = true;
+        else if (std::strcmp(argv[i], "--diagnose-late-owner-promotion") == 0) diagnoseLateOwnerPromotion = true;
     parseArgs(argc, argv);
     installCrashReporterForArgs();
     return runAll(argc, argv);
