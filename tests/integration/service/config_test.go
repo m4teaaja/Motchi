@@ -61,6 +61,39 @@ func TestConfigLoadsDotEnvOutsideCheckoutAndEnvironmentWins(t *testing.T) {
 	}
 }
 
+func TestConfigV2QARepositoryFlagIsStrict(t *testing.T) {
+	base := map[string]string{
+		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_CLIENT_SECRET": "fake-client-secret",
+		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "123456789012345678",
+		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
+		"DISCORD_REDIRECT_URI": "https://motchi.example/v2/sessions/discord/callback", "MOTCHI_ENV": "development",
+		"MOTCHI_PUBLIC_URL": "https://motchi.example", "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": "5432",
+		"POSTGRES_DB": "motchi_test", "POSTGRES_USER": "test-user", "POSTGRES_PASSWORD": "fake-db-password",
+	}
+	load := func(v string) (svc.Config, error) {
+		values := make(map[string]string, len(base)+1)
+		for k, val := range base {
+			values[k] = val
+		}
+		if v != "" {
+			values["MOTCHI_V2_QA_REPOSITORY"] = v
+		}
+		return svc.LoadConfigFrom(func(name string) (string, bool) { val, ok := values[name]; return val, ok })
+	}
+	if got, err := load(""); err != nil || got.V2QARepository {
+		t.Fatalf("absent flag defaulted enabled: %+v, %v", got, err)
+	}
+	if got, err := load("1"); err != nil || !got.V2QARepository {
+		t.Fatalf("explicit 1 did not enable QA repository: %+v, %v", got, err)
+	}
+	if got, err := load("0"); err != nil || got.V2QARepository {
+		t.Fatalf("explicit 0 enabled QA repository: %+v, %v", got, err)
+	}
+	if _, err := load("true"); err == nil || !strings.Contains(err.Error(), "MOTCHI_V2_QA_REPOSITORY") {
+		t.Fatal("non-1/0 value was not rejected")
+	}
+}
+
 func TestConfigRejectsDotEnvFileInsideCheckout(t *testing.T) {
 	dir, err := os.MkdirTemp(".", "motchi-config-inside-")
 	if err != nil {

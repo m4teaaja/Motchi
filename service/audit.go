@@ -133,6 +133,12 @@ func validAuditEvent(e DiscordAudit) bool {
 			return false
 		}
 	}
+	if e.Decision != "" {
+		raw, err := hex.DecodeString(e.Decision)
+		if len(raw) != 16 || err != nil || hex.EncodeToString(raw) != e.Decision {
+			return false
+		}
+	}
 	for _, value := range []string{e.Action, e.Outcome, e.Reason} {
 		if len(value) == 0 || len(value) > 64 {
 			return false

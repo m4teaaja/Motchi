@@ -676,6 +676,13 @@ func TestSlowProviderOpenReadAndConsumerReleaseDeliverySlot(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
+				defer func() {
+					// A stalled consumer after headers aborts the stream; only
+					// the consumer stage is expected to hit ErrAbortHandler.
+					if v := recover(); v != nil && v != http.ErrAbortHandler {
+						panic(v)
+					}
+				}()
 				h.ServeHTTP(response, r)
 			}()
 			receive(t, started)

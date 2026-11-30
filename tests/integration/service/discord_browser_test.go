@@ -105,7 +105,8 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 		"DISCORD_CLIENT_ID": qaAccount, "DISCORD_CLIENT_SECRET": qaSecret, "DISCORD_BOT_TOKEN": "qa-bot",
 		"DISCORD_GUILD_ID": "9001", "DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2",
 		"DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4", "DISCORD_REDIRECT_URI": qaOrigin + qaCallback,
-		"MOTCHI_ENV": "qa", "MOTCHI_PUBLIC_URL": qaOrigin, "MOTCHI_PROOF_ISSUER": "motchi.qa", "MOTCHI_PROOF_AUDIENCE": "motchi.startup.qa",
+		"MOTCHI_ENV": "development", "MOTCHI_PUBLIC_URL": qaOrigin, "MOTCHI_PROOF_ISSUER": "motchi.qa", "MOTCHI_PROOF_AUDIENCE": "motchi.startup.qa",
+		"MOTCHI_V2_QA_REPOSITORY": "1",
 		"POSTGRES_HOST": "localhost", "POSTGRES_PORT": "5432", "POSTGRES_DB": "qa", "POSTGRES_USER": "qa", "POSTGRES_PASSWORD": "qa-db",
 	}
 	cfg, err := svc.LoadConfigFrom(func(name string) (string, bool) { v, ok := values[name]; return v, ok })
@@ -255,7 +256,9 @@ func (h *browserTest) start() {
 	h.flow = flow
 	h.server = &svc.Server{Identity: &svc.IdentityService{Repo: h.repo, Discord: h.discord, Config: svc.IdentityConfig{
 		Roles: svc.RoleIDs{Customer: "1", BetaTester: "2", Developer: "3", Admin: "4"}, HWIDHMACKey: make([]byte, 32)}},
-		DiscordV2: flow, Repo: h.repo, Config: svc.ServerConfig{Telemetry: h.events, V2BindingKey: make([]byte, 32)}}
+		DiscordV2: flow, Repo: h.repo,
+		SupportVerifier: svc.StaticSupportVerifier{Key: make([]byte, 32), Allowed: map[string]bool{qaAccount: true, qaOther: true, "18446744073709551615": true}},
+		Config:          svc.ServerConfig{Telemetry: h.events, V2BindingKey: make([]byte, 32)}}
 }
 
 func (h *browserTest) provider(ctx context.Context, ch chan providerCall, value string) (providerAnswer, error) {

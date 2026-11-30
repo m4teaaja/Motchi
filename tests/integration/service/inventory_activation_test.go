@@ -478,6 +478,34 @@ func TestSignedInventoryRechecksExpiryAtResponseStart(t *testing.T) {
 	}
 }
 
+func TestSignedExpiryRecheckedWhileRepositoryGuardBlocked(t *testing.T) {
+	h := newAuthTest(t)
+	token := h.issueSession(false, "new").AccessToken
+	_, in := newReleaseFixture(t).activate(h, "")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.repo.beforeV2Guard = func() {
+		close(entered)
+		<-release
+	}
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- h.protected("GET", releasePath(in), "", token) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("repository guard was not reached")
+	}
+	// Expire the snapshot at equality while the repository guard is blocked.
+	n := 60
+	h.clock.set(&n, &n)
+	close(release)
+	w := <-done
+	checkV2Wire(t, w, 503, "not_ready", 602)
+	if w.Header().Get("Content-Length") != "" || strings.Contains(w.Body.String(), inventoryImage) {
+		t.Fatal("expired snapshot leaked artifact data after a guarded wait")
+	}
+}
+
 func TestIdenticalPromotedBytesUseTheBroadestSignedGrant(t *testing.T) {
 	h := newAuthTest(t)
 	h.discord.roles[qaAccount] = []string{"1"}

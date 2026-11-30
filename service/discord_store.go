@@ -49,6 +49,10 @@ type DiscordAudit struct {
 	RequestID, Actor, Subject string
 	Action, Outcome, Reason   string
 	Release                   [3]AuditRelease
+	// Decision is an opaque reference to a verified support decision, present
+	// only for privileged actions that required one (e.g. an HWID reset). It
+	// never carries a free-form reason or any provider PII.
+	Decision string
 }
 
 type DiscordTransaction interface{ V2Transaction }

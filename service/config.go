@@ -22,6 +22,9 @@ type Config struct {
 	ProofIssuer, ProofAudience                                 string
 	PostgresHost, PostgresDB, PostgresUser, PostgresPassword   string
 	PostgresPort                                               int
+	// V2QARepository acknowledges the non-durable in-memory V2 repository for
+	// owned QA. It is honored only when Environment is "development".
+	V2QARepository bool
 }
 
 func (Config) String() string     { return "service.Config{redacted}" }
@@ -61,7 +64,7 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("missing required configuration %s", key)
 		}
 	}
-	for _, key := range []string{"DISCORD_SUPPORT_CHANNEL_ID", "DISCORD_AUDIT_CHANNEL_ID", "MOTCHI_PROOF_ISSUER", "MOTCHI_PROOF_AUDIENCE"} {
+	for _, key := range []string{"DISCORD_SUPPORT_CHANNEL_ID", "DISCORD_AUDIT_CHANNEL_ID", "MOTCHI_PROOF_ISSUER", "MOTCHI_PROOF_AUDIENCE", "MOTCHI_V2_QA_REPOSITORY"} {
 		if v, ok := lookup(key); ok {
 			values[key] = v
 		}
@@ -81,6 +84,10 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 	if (issuer != "" || audience != "") && (!proofIdentifier.MatchString(issuer) || !proofIdentifier.MatchString(audience)) {
 		return Config{}, errors.New("invalid configuration MOTCHI_PROOF_ISSUER or MOTCHI_PROOF_AUDIENCE")
 	}
+	qaRepository, err := parseQAFlag(values["MOTCHI_V2_QA_REPOSITORY"])
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DiscordClientID: values["DISCORD_CLIENT_ID"], DiscordClientSecret: values["DISCORD_CLIENT_SECRET"],
 		DiscordBotToken: values["DISCORD_BOT_TOKEN"], DiscordGuildID: values["DISCORD_GUILD_ID"],
@@ -91,7 +98,22 @@ func LoadConfigFrom(lookup func(string) (string, bool)) (Config, error) {
 		ProofIssuer: issuer, ProofAudience: audience,
 		PostgresHost: values["POSTGRES_HOST"], PostgresPort: port, PostgresDB: values["POSTGRES_DB"],
 		PostgresUser: values["POSTGRES_USER"], PostgresPassword: values["POSTGRES_PASSWORD"],
+		V2QARepository: qaRepository,
 	}, nil
+}
+
+// parseQAFlag accepts only the explicit "1" acknowledgement, "0"/"" for the
+// disabled default, and rejects every other value so a typo cannot silently
+// disable the gate or enable QA mode accidentally.
+func parseQAFlag(v string) (bool, error) {
+	switch v {
+	case "", "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, errors.New("invalid configuration MOTCHI_V2_QA_REPOSITORY")
+	}
 }
 
 func validPublicOrigin(raw string) bool {

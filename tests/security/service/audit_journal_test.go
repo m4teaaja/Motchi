@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,11 +12,22 @@ import (
 	svc "github.com/m4teaaja/Motchi/service"
 )
 
-func TestDenialJournalSurvivesPrimaryAndProcessOutage(t *testing.T) {
+func newJournalFiles(t *testing.T) string {
+	t.Helper()
 	file := filepath.Join(t.TempDir(), "journal")
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
+	// The independently retained head record is pre-provisioned alongside the
+	// journal frames (owned QA stand-in for an external checkpoint holder).
+	if err := os.WriteFile(file+".head", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+func TestDenialJournalSurvivesPrimaryAndProcessOutage(t *testing.T) {
+	file := newJournalFiles(t)
 	j, err := svc.OpenDenialJournal(file, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +75,9 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 			if err := os.WriteFile(file, nil, 0600); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.WriteFile(file+".head", nil, 0600); err != nil {
+				t.Fatal(err)
+			}
 			j, err := svc.OpenDenialJournal(file, 1)
 			if err != nil {
 				t.Fatal(err)
@@ -106,6 +121,55 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 					_ = j.Close()
 				}
 				t.Fatalf("damaged or nonregular journal opened: %v", err)
+			}
+		})
+	}
+}
+
+func TestDenialJournalRejectsTruncatedTailAndEmptyFile(t *testing.T) {
+	at := func(unix int64) svc.DiscordAudit {
+		return svc.DiscordAudit{At: time.Unix(unix, 0).UTC(), Action: "device.proof", Outcome: "deny", Reason: "bad_proof"}
+	}
+	for _, change := range []string{"tail", "empty"} {
+		t.Run(change, func(t *testing.T) {
+			file := newJournalFiles(t)
+			j, err := svc.OpenDenialJournal(file, 4)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: at(20)}); err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: at(21)}); err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			switch change {
+			case "tail":
+				raw, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
+					// Drop every frame after the first; the retained head still
+					// points at two frames.
+					raw = raw[:idx+1]
+				}
+				if err = os.WriteFile(file, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "empty":
+				if err = os.WriteFile(file, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+				if j != nil {
+					_ = j.Close()
+				}
+				t.Fatalf("%s journal reopened without its independently retained head: %v", change, err)
 			}
 		})
 	}

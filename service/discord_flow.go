@@ -101,6 +101,12 @@ func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 		crossEpoch: crossEpoch, epoch: hex.EncodeToString(epoch), fences: make(map[string]struct{})}, nil
 }
 
+// RepositoryAuthorized reports whether this flow's repository composition may
+// serve V2 routes and admission. See V2RepositoryAuthorized.
+func (f *DiscordV2) RepositoryAuthorized() bool {
+	return V2RepositoryAuthorized(f.provider.config, f.store)
+}
+
 // Close fences the clock epoch and erases all its browser claims. The caller
 // stops HTTP admission first and calls Close on service shutdown/clock reset.
 func (f *DiscordV2) Close(ctx context.Context) error {

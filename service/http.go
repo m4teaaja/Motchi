@@ -75,6 +75,7 @@ type Server struct {
 	Admin                              AdminCommands
 	Repo                               Repository
 	Inventory                          Inventory
+	SupportVerifier                    SupportDecisionVerifier
 	Config                             ServerConfig
 	initOnce                           sync.Once
 	telemetryDrops                     atomic.Uint64
@@ -175,7 +176,7 @@ func (s *Server) InternalHTTPServer(address string) *http.Server {
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 	path := r.URL.Path
-	v2 := s.DiscordV2 != nil && !fixture
+	v2 := s.DiscordV2 != nil && !fixture && s.DiscordV2.RepositoryAuthorized()
 	browser := v2 && browserPath(path)
 	interactive := v2 && v2AuthPath(path)
 	lineOK := withinLimits(r)
@@ -535,7 +536,17 @@ func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool
 				return err
 			}
 			err = snapshot.WithActive(ctx, func() error {
-				return s.v2Guard(ctx, b, channel, true, g, func(v2Grant) error { commit(); return nil })
+				return s.v2Guard(ctx, b, channel, true, g, func(v2Grant) error {
+					// Recheck snapshot applicability inside the final guarded
+					// callback, immediately before committing headers. The
+					// repository guard may have blocked long enough for the
+					// snapshot to expire at equality.
+					if signed, ok := snapshot.(*signedSnapshot); ok && !signed.applicable(ctx) {
+						return ErrUnavailable
+					}
+					commit()
+					return nil
+				})
 			})
 			return s.v2FinalError(ctx, b, err)
 		}
@@ -860,14 +871,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
-func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob, max int64, contentType string, abortStream bool, finish func(func()) error) {
+func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob, max int64, contentType string, requireBound bool, finish func(func()) error) {
 	ctx := r.Context()
 	if ctx.Err() != nil || b.Size < 1 || b.Size > max || b.Open == nil || len(b.SHA256) != 64 {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
 	var stream io.Reader
-	if abortStream && b.bound == nil {
+	if requireBound && b.bound == nil {
 		fromErr(w, ErrUnavailable)
 		return
 	}
@@ -897,7 +908,7 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob
 		w.WriteHeader(200)
 		committed = true
 	}); e != nil {
-		if committed && abortStream {
+		if committed {
 			panic(http.ErrAbortHandler)
 		}
 		if !committed {
@@ -909,7 +920,9 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob
 		fromErr(w, ErrUnavailable)
 		return
 	}
-	if _, err := io.CopyN(contextWriter{ctx, w}, stream, b.Size); err != nil && abortStream {
+	// Both listeners abort on a short read, substitution or any other failure
+	// after headers, without switching objects or appending an error.
+	if _, err := io.CopyN(contextWriter{ctx, w}, stream, b.Size); err != nil {
 		panic(http.ErrAbortHandler)
 	}
 }

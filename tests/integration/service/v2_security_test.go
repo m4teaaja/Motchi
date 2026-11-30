@@ -212,6 +212,44 @@ func TestV2AdminAuditsDenialAndRollsBackResetWithoutAudit(t *testing.T) {
 	}
 }
 
+func TestV2ResetRequiresVerifiedSupportDecision(t *testing.T) {
+	h := newAuthTest(t)
+	h.issueSession(true, "new")
+	admin := h.issueSession(false, "admin").AccessToken
+	before := h.repo.v2[qaAccount].DeviceEpoch
+	path := qaAdmin + "devices/hwid-reset"
+	// No verified support decision for the subject.
+	h.server.SupportVerifier = svc.StaticSupportVerifier{Key: make([]byte, 32), Allowed: map[string]bool{}}
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 403, "forbidden", 401)
+	if h.repo.v2[qaAccount].DeviceEpoch != before || h.repo.v2[qaAccount].Device.HWIDResetPending {
+		t.Fatal("reset proceeded without a verified support decision")
+	}
+	// A nil verifier fails closed and never resets.
+	h.server.SupportVerifier = nil
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 503, "not_ready", 602)
+	if h.repo.v2[qaAccount].DeviceEpoch != before {
+		t.Fatal("reset proceeded with no support verifier")
+	}
+	// A verified decision permits the reset and records an opaque reference.
+	h.server.SupportVerifier = svc.StaticSupportVerifier{Key: make([]byte, 32), Allowed: map[string]bool{qaAccount: true}}
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 204, "", 0)
+	if h.repo.v2[qaAccount].DeviceEpoch != before+1 || !h.repo.v2[qaAccount].Device.HWIDResetPending {
+		t.Fatal("verified reset did not advance the binding")
+	}
+	found := false
+	for _, e := range h.repo.browserLog {
+		if e.Action == "admin.devices/hwid-reset" && e.Outcome == "allow" {
+			if len(e.Decision) != 32 || strings.Trim(e.Decision, "0123456789abcdef") != "" {
+				t.Fatal("reset audit did not record an opaque decision reference")
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("verified reset was not audited with its decision reference")
+	}
+}
+
 func TestV2CredentialNamespacesAreIsolated(t *testing.T) {
 	h := newAuthTest(t)
 	s := h.issueSession(false, "new")

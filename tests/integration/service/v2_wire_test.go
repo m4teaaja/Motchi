@@ -14,6 +14,18 @@ import (
 	svc "github.com/m4teaaja/Motchi/service"
 )
 
+func TestDuplicateStartCommitmentReturnsAuthenticationFailure(t *testing.T) {
+	h := newAuthTest(t)
+	challenge := map[string]string{"operation": "discord", "devicePublicKey": sha64("device"),
+		"pkceChallenge": sha64(qaVerifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:" + qaStartCode),
+		"browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:" + qaConfirmCode)}
+	checkV2Wire(t, h.request("POST", qaChallenge, jsonText(challenge), ""), 201, "", 0)
+	// A duplicate start commitment is rejected until the earlier transaction
+	// expires. The challenge OpenAPI operation omits 401; this pins the current
+	// handler behavior behind the steward contract question in S07.md.
+	checkV2Wire(t, h.request("POST", qaChallenge, jsonText(challenge), ""), 401, "authentication_failed", 301)
+}
+
 func TestV2RemainingWireGoldens(t *testing.T) {
 	vectors := loadBrowserGolden[[]struct {
 		browserExchange

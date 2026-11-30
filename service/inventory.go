@@ -329,6 +329,14 @@ func (s *signedSnapshot) live(ctx context.Context) bool {
 	return s.expires.After(now) && !s.owner.audit.AdmissionClosed()
 }
 
+// applicable rechecks expiry, clock continuity and admission openness while the
+// owner guard is already held (WithActive), immediately before a response-start
+// commitment. Activate serializes on the same guard, so the active pointer
+// cannot change between WithActive and this recheck.
+func (s *signedSnapshot) applicable(ctx context.Context) bool {
+	return s.live(ctx)
+}
+
 func (s *signedSnapshot) WithActive(ctx context.Context, commit func() error) error {
 	if !s.owner.lock(ctx) {
 		return ErrUnavailable

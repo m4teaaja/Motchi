@@ -233,6 +233,19 @@ func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, acti
 		}
 		switch action {
 		case "devices/hwid-reset":
+			// HWID reset requires a verified support decision tied to the
+			// subject. An admin bearer alone is never sufficient. A nil
+			// verifier fails closed; a refused decision is audited as a deny.
+			if s.SupportVerifier == nil {
+				outcome, event.Outcome, event.Reason = ErrUnavailable, "deny", "support_unavailable"
+				return tx.Audit(event)
+			}
+			reference, verr := s.SupportVerifier.VerifySupportDecision(ctx, target)
+			if verr != nil {
+				outcome, event.Outcome, event.Reason = ErrForbidden, "deny", "support_decision"
+				return tx.Audit(event)
+			}
+			event.Decision = reference
 			d.HWIDSignal, d.HWIDResetPending = "", true
 			subject.DeviceEpoch++
 		case "devices/revoke":

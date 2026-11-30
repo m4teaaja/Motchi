@@ -345,3 +345,40 @@ func TestAuditRestoreRejectsJournalReplayOfRetiredID(t *testing.T) {
 		t.Fatal("restore readmitted an event whose ID belongs to the pruned prefix")
 	}
 }
+
+// stalledJournal blocks inside Append to model a journal sync that never
+// returns, so unrelated work must not wait on it.
+type stalledJournal struct {
+	svc.DenialJournal
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (j *stalledJournal) Append(e svc.AuditEvent) error {
+	close(j.entered)
+	<-j.release
+	return j.DenialJournal.Append(e)
+}
+
+func TestUnrelatedAuthAndReadinessProceedDuringJournalStall(t *testing.T) {
+	h := newAuthTest(t)
+	stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(8), entered: make(chan struct{}), release: make(chan struct{})}
+	h.repo.audit = svc.NewMemoryAudit(128, stalled)
+	h.repo.denialJournal = stalled
+	done := make(chan error, 1)
+	go func() { done <- h.repo.audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}) }()
+	select {
+	case <-stalled.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("denial journal sync did not begin")
+	}
+	// Readiness is served from a separate lane and must not wait on the journal.
+	rw := httptest.NewRecorder()
+	h.server.InternalHandler().ServeHTTP(rw, httptest.NewRequest("GET", "/readyz", nil))
+	expectStatus(t, rw, 200)
+	// Unrelated auth (a fresh challenge) proceeds while the journal sync stalls.
+	w := h.request("POST", qaChallenge, jsonText(map[string]string{"operation": "refresh", "devicePublicKey": sha64("unrelated-auth")}), "")
+	checkV2Wire(t, w, 201, "", 0)
+	close(stalled.release)
+	releaseMust(t, <-done)
+}

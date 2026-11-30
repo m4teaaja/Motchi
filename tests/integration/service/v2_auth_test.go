@@ -215,6 +215,21 @@ func (h *authTest) restart(seconds int, known bool) {
 	h.server.DiscordV2 = flow
 }
 
+func TestV2CompositionFailsClosedWithoutQAAcknowledgement(t *testing.T) {
+	h := newAuthTest(t)
+	// A non-durable repository is authorized only under MOTCHI_ENV=development
+	// plus the explicit QA acknowledgement. Remove both and rebuild the flow.
+	h.cfg.Environment = "production"
+	h.cfg.V2QARepository = false
+	flow, err := svc.NewDiscordV2(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.server.DiscordV2 = flow
+	// V2 routes are not served; the composition fails closed with 404.
+	checkV2Wire(t, h.protected("GET", qaMe, "", ""), 404, "not_found", 603)
+}
+
 func TestV2AuthPolicyGoldens(t *testing.T) {
 	goldens := loadBrowserGolden[struct {
 		Auth []struct {

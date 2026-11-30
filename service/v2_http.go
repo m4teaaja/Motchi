@@ -121,6 +121,14 @@ func (s *Server) v2Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f, ctx := s.DiscordV2, r.Context()
+	lane := LaneRequest{ID: RequestIDFromContext(ctx), Source: clientSource(r)}
+	if !s.authLane.Acquire(ctx, lane) {
+		discordError(w, refundRefresh())
+		return
+	}
+	releaseLane := func() { s.authLane.ReleaseAndDispatch(lane.ID) }
+	defer func() { releaseLane() }()
+	// The replay audit below runs while holding the bounded auth permit.
 	release, err := f.fence(in.ID)
 	if err != nil {
 		if errors.Is(err, ErrUnauth) {
@@ -133,13 +141,9 @@ func (s *Server) v2Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	lane := LaneRequest{ID: RequestIDFromContext(ctx), Source: clientSource(r)}
-	if !s.authLane.Acquire(ctx, lane) {
-		discordError(w, refundRefresh())
-		return
-	}
 	work, account, err := f.claimRefresh(ctx, in, digest, s.Config.V2BindingKey)
-	s.authLane.ReleaseAndDispatch(lane.ID)
+	releaseLane()
+	releaseLane = func() {}
 	if err != nil {
 		discordError(w, err)
 		return
@@ -155,7 +159,7 @@ func (s *Server) v2Refresh(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	defer s.authLane.ReleaseAndDispatch(lane.ID)
+	releaseLane = func() { s.authLane.ReleaseAndDispatch(lane.ID) }
 	out, err := f.rotate(workCtx, work, account, digest, s.Config.V2BindingKey)
 	if err != nil {
 		discordError(w, err)

@@ -459,6 +459,16 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 		discordError(w, ErrUnavailable)
 		return
 	}
+	laneID, source := RequestIDFromContext(ctx)+"-auth", clientSource(r)
+	if !s.authLane.Acquire(ctx, LaneRequest{ID: laneID, Source: source}) {
+		discordError(w, ErrUnavailable)
+		return
+	}
+	releaseLane := func() { s.authLane.ReleaseAndDispatch(laneID) }
+	defer func() { releaseLane() }()
+	// The replay audit below runs while holding the bounded auth permit, so a
+	// stalled journal sync cannot leave replay handlers waiting outside the
+	// eight-slot lane.
 	releaseFence, err := f.fence(in.ID)
 	if err != nil {
 		if errors.Is(err, ErrUnauth) {
@@ -468,13 +478,6 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseFence()
-	laneID, source := RequestIDFromContext(ctx)+"-auth", clientSource(r)
-	if !s.authLane.Acquire(ctx, LaneRequest{ID: laneID, Source: source}) {
-		discordError(w, ErrUnavailable)
-		return
-	}
-	releaseLane := func() { s.authLane.ReleaseAndDispatch(laneID) }
-	defer func() { releaseLane() }()
 	digest := hwidDigest(s.Config.V2BindingKey, in.HWID)
 	work, err := f.pollWork(ctx, in, digest)
 	if err != nil {
