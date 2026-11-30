@@ -22,7 +22,8 @@ bool validError(Error error) noexcept {
         case MOTCHI_STARTUP_ERR_ROLLBACK_DETECTED: case MOTCHI_STARTUP_ERR_NO_COMPATIBLE_TARGET:
         case MOTCHI_STARTUP_ERR_ARTIFACT_SIZE_MISMATCH: case MOTCHI_STARTUP_ERR_ARTIFACT_DIGEST_MISMATCH:
         case MOTCHI_STARTUP_ERR_STAGING_FAILED: case MOTCHI_STARTUP_ERR_ALREADY_RUNNING:
-        case MOTCHI_STARTUP_ERR_START_FAILED: case MOTCHI_STARTUP_ERR_READINESS_TIMEOUT:
+        case MOTCHI_STARTUP_ERR_CANCELLED: case MOTCHI_STARTUP_ERR_START_FAILED:
+        case MOTCHI_STARTUP_ERR_READINESS_TIMEOUT:
         case MOTCHI_STARTUP_ERR_INTERNAL: return true;
         default: return false;
     }
@@ -35,7 +36,8 @@ bool retryable(uint16_t code) noexcept {
         case MOTCHI_STARTUP_ERR_TRUNCATED_RESPONSE: case MOTCHI_STARTUP_ERR_RATE_LIMITED:
         case MOTCHI_STARTUP_ERR_SERVICE_UNAVAILABLE: case MOTCHI_STARTUP_ERR_ARTIFACT_SIZE_MISMATCH:
         case MOTCHI_STARTUP_ERR_ARTIFACT_DIGEST_MISMATCH: case MOTCHI_STARTUP_ERR_STAGING_FAILED:
-        case MOTCHI_STARTUP_ERR_START_FAILED: case MOTCHI_STARTUP_ERR_READINESS_TIMEOUT: return true;
+        case MOTCHI_STARTUP_ERR_CANCELLED: case MOTCHI_STARTUP_ERR_START_FAILED:
+        case MOTCHI_STARTUP_ERR_READINESS_TIMEOUT: return true;
         default: return false;
     }
 }
@@ -55,7 +57,13 @@ bool StartupEventQueue::attach(HWND window) noexcept {
 
 void StartupEventQueue::setGenerationFloor(uint32_t generation) noexcept {
     std::lock_guard lock(mutex_);
-    if (generation > generationFloor_) generationFloor_ = generation;
+    if (generation <= generationFloor_) return;
+    generationFloor_ = generation;
+    size_t kept = 0;
+    for (size_t i = 0; i < count_; ++i) {
+        if (queue_[i].first.generation >= generationFloor_) queue_[kept++] = queue_[i];
+    }
+    count_ = kept;
 }
 
 bool Cancellation::acknowledge(uint32_t generation) noexcept {
@@ -73,7 +81,7 @@ void StartupEventQueue::detach() noexcept {
     count_ = 0;
     fault_ = false;
     wakePending_ = false;
-    generationFloor_ = 0;
+    generationFloor_ = 1;
 }
 
 bool StartupEventQueue::post(const ProviderEvent& event) noexcept {
@@ -108,7 +116,7 @@ bool StartupEventQueue::enqueue(const ProviderEvent& event, bool fromRuntime) no
     else if (coalesce) {
         last->latest = incoming;
         last->coalesced = true;
-    } else queue_[count_++] = {event, incoming, false};
+    } else queue_[count_++] = {event, incoming, false, generationFloor_};
 
     if (!wakePending_) wakePending_ = PostMessageW(window_, kProviderEventMessage, 0, 0) != FALSE;
     // The periodic timer also drains the mailbox if posting a wake message fails.
@@ -121,7 +129,14 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
     bool fault = false;
     {
         std::lock_guard lock(mutex_);
-        if (controller.generation() > generationFloor_) generationFloor_ = controller.generation();
+        if (controller.generation() > generationFloor_) {
+            generationFloor_ = controller.generation();
+            size_t kept = 0;
+            for (size_t i = 0; i < count_; ++i) {
+                if (queue_[i].first.generation >= generationFloor_) queue_[kept++] = queue_[i];
+            }
+            count_ = kept;
+        }
         count = count_;
         std::copy_n(queue_.begin(), count, batch.begin());
         fault = fault_;
@@ -137,9 +152,15 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
     for (size_t i = 0; i < count; ++i) {
         const auto& entry = batch[i];
         const auto& event = entry.first;
+        if (event.generation > entry.admittedGeneration) {
+            controller.protocolViolation();
+            break;
+        }
         EventResult result = EventResult::Invalid;
         switch (event.kind) {
             case EventKind::Authenticated:
+                if (controller.generation() != UINT32_MAX)
+                    setGenerationFloor(controller.generation() + 1);
                 result = controller.authenticated(event.generation,
                     std::span<const uint8_t>(event.channels.data(), event.channelCount), event.deviceSession);
                 break;
@@ -157,6 +178,7 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
             controller.protocolViolation();
             break;
         }
+        setGenerationFloor(controller.generation());
     }
     return count;
 }
@@ -191,13 +213,17 @@ uint64_t StartupController::armHostDeadline() noexcept {
 }
 
 HostOutcome StartupController::hostOutcome() noexcept {
+    const auto requested = requestedOutcome_.load();
     const auto deadline = deadlineMs_.load();
     if (deadline != 0 && clock_() >= deadline) {
         auto pending = HostOutcome::Pending;
         (void)hostOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
     } else if (hostOutcome_.load() == HostOutcome::Pending) {
-        const auto requested = requestedOutcome_.load();
-        if (requested != HostOutcome::Pending) {
+        const bool expiredAtAction = deadline != 0 && clock_() >= deadline;
+        if (expiredAtAction) {
+            auto pending = HostOutcome::Pending;
+            (void)hostOutcome_.compare_exchange_strong(pending, HostOutcome::AbortMinecraftStartup);
+        } else if (requested != HostOutcome::Pending) {
             auto pending = HostOutcome::Pending;
             (void)hostOutcome_.compare_exchange_strong(pending, requested);
         }
@@ -211,6 +237,10 @@ bool StartupController::beforeDeadline() noexcept {
     if (committed != HostOutcome::Pending) {
         outcome_ = committed;
         if (committed == HostOutcome::AbortMinecraftStartup) requestCleanup();
+        else if (committed == HostOutcome::MotchiReady) {
+            operationActive_ = false;
+            sessionOpen_ = false;
+        }
         view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
         return false;
     }
@@ -271,8 +301,7 @@ bool StartupController::continueWithoutMotchi() noexcept {
     if (!beforeDeadline() || view_ != View::Error) return false;
     terminal(HostOutcome::ContinueWithoutMotchi);
     return hostOutcome_.load() == HostOutcome::Pending &&
-        (requestedOutcome_.load() == HostOutcome::ContinueWithoutMotchi ||
-         hostOutcome_.load() == HostOutcome::ContinueWithoutMotchi);
+        requestedOutcome_.load() == HostOutcome::ContinueWithoutMotchi;
 }
 
 bool StartupController::exit() noexcept {
@@ -282,6 +311,11 @@ bool StartupController::exit() noexcept {
 }
 
 void StartupController::terminal(HostOutcome value) noexcept {
+    if (value == HostOutcome::MotchiReady) {
+        auto pending = HostOutcome::Pending;
+        (void)requestedOutcome_.compare_exchange_strong(pending, value);
+        return;
+    }
     requestCleanup();
     auto pending = HostOutcome::Pending;
     (void)requestedOutcome_.compare_exchange_strong(pending, value);
@@ -332,6 +366,10 @@ EventResult StartupController::poll() noexcept {
         outcome_ = committed;
         view_ = awaitingCleanup() ? View::Cancelling : View::Terminal;
         if (committed == HostOutcome::AbortMinecraftStartup) requestCleanup();
+        else if (committed == HostOutcome::MotchiReady) {
+            operationActive_ = false;
+            sessionOpen_ = false;
+        }
     }
     if (outcome_ != HostOutcome::Pending) return EventResult::Late;
     if (beforeDeadline() && view_ == View::Dormant) return EventResult::Invalid;
@@ -436,8 +474,6 @@ EventResult StartupController::runtimeResult(uint32_t generation, const HandoffN
         view_ = View::Cancelling;
         return EventResult::Applied;
     }
-    operationActive_ = false;
-    sessionOpen_ = false;
     terminal(HostOutcome::MotchiReady);
     return EventResult::Applied;
 }

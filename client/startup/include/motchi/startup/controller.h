@@ -105,7 +105,8 @@ class StartupEventQueue final {
 public:
     static constexpr size_t kCapacity = 16;
     [[nodiscard]] bool attach(HWND window) noexcept;
-    // Called on the UI thread whenever retry advances the controller generation.
+    // Called before a UI action admits the next generation. Purges older queued events; each
+    // surviving event retains this admission ceiling so later transitions cannot validate it retroactively.
     void setGenerationFloor(uint32_t generation) noexcept;
     void detach() noexcept;
     [[nodiscard]] bool post(const ProviderEvent& event) noexcept;
@@ -117,6 +118,7 @@ private:
         ProviderEvent first;
         Progress latest;
         bool coalesced = false;
+        uint32_t admittedGeneration = 0;
     };
     [[nodiscard]] bool enqueue(const ProviderEvent& event, bool fromRuntime = false) noexcept;
     std::mutex mutex_;
@@ -124,7 +126,7 @@ private:
     size_t count_ = 0;
     bool fault_ = false;
     bool wakePending_ = false;
-    uint32_t generationFloor_ = 0;
+    uint32_t generationFloor_ = 1;
     HWND window_ = nullptr;
 };
 

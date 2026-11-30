@@ -296,6 +296,7 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         CHECK(controller.authenticated(controller.generation(), channels, true) == EventResult::Applied);
         CHECK(controller.selectBuild(channels[0]));
         const auto generation = controller.generation();
+        events->setGenerationFloor(generation);
         CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
         CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
         CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);

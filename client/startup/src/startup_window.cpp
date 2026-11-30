@@ -249,7 +249,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             const LRESULT selected = SendMessageW(GetDlgItem(window, kChannel), CB_GETCURSEL, 0, 0);
             const LRESULT channel = selected >= 0 ? SendMessageW(GetDlgItem(window, kChannel), CB_GETITEMDATA,
                                                                   static_cast<WPARAM>(selected), 0) : CB_ERR;
-            if (channel != CB_ERR) (void)controller.selectBuild(static_cast<uint8_t>(channel));
+            if (channel != CB_ERR) {
+                if (state->events && controller.generation() != UINT32_MAX)
+                    state->events->setGenerationFloor(controller.generation() + 1);
+                (void)controller.selectBuild(static_cast<uint8_t>(channel));
+            }
         } else return 0;
         settleWindow(window, controller);
         return 0;
