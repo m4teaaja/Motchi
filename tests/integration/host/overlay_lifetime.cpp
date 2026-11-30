@@ -678,11 +678,10 @@ TEST_CASE("overlay-lifetime") {
         }, 3000)) failStopProcess("acknowledged GUI state presentation timed out");
         if (state <= 1) f.checkPresentedOverlay(state);
     };
-    waitPresentedState(0);
-    waitPresentedState(1);
-    if (!mutateIgnoreFullViewport) {
-        f.checkPresentedContent(0);
-        f.checkPresentedContent(1);
+    // Capture each acknowledged state before publishing the next one.
+    for (uint32_t state : {0u, 1u}) {
+        waitPresentedState(state);
+        if (!mutateIgnoreFullViewport) f.checkPresentedContent(state);
     }
 
     // A 200-state invalidation burst runs interleaved with acknowledged GUI open/close pairs.
