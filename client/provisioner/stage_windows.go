@@ -103,15 +103,6 @@ func pinStageRoot(ctx context.Context, path string) (func(), error) {
 		}
 		current = filepath.Join(current, part)
 		release, err := pinStageDir(current)
-		if i != len(parts)-1 && errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-			// Some traversable Windows profile ancestors deny opening a
-			// handle. Validate their attributes and the final resolved root.
-			name, _ := syscall.UTF16PtrFromString(`\\?\` + current)
-			attrs, attrErr := syscall.GetFileAttributes(name)
-			if attrErr == nil && attrs&(syscall.FILE_ATTRIBUTE_DIRECTORY|reparsePoint) == syscall.FILE_ATTRIBUTE_DIRECTORY {
-				continue
-			}
-		}
 		if err != nil {
 			unpin()
 			return nil, fmt.Errorf("ancestor %d of %d: %w", i+1, len(parts), err)

@@ -52,9 +52,10 @@ type v1Me struct {
 	ExpiresAt string    `json:"expiresAt"`
 }
 
-func validAccount(account, expiry string, channels []Channel) bool {
-	_, err := time.Parse(time.RFC3339Nano, expiry)
-	return v1Account.MatchString(account) && strings.HasSuffix(expiry, "Z") && err == nil && channels != nil && validChannels(channels)
+func validAccount(account, expiry string, channels []Channel, now time.Time) bool {
+	expires, err := time.Parse(time.RFC3339Nano, expiry)
+	return v1Account.MatchString(account) && strings.HasSuffix(expiry, "Z") && err == nil &&
+		!now.IsZero() && now.Before(expires) && channels != nil && validChannels(channels)
 }
 
 // authenticateV1 is reached only by the explicit frozen-contract fixture.
@@ -89,7 +90,7 @@ func (c *HTTPClient) authenticateV1(ctx context.Context, creds DeviceCredential)
 	defer wipe(data)
 	var out v1Session
 	if json.Unmarshal(data, &out, json.RejectUnknownMembers(true)) != nil ||
-		len(out.Token) == 0 || !validAccount(out.Account, out.ExpiresAt, out.Channels) {
+		len(out.Token) == 0 || !validAccount(out.Account, out.ExpiresAt, out.Channels, c.now()) {
 		wipe(out.Token)
 		return nil, nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
@@ -103,7 +104,7 @@ func (c *HTTPClient) currentEntitlements(ctx context.Context, token Session) ([]
 	}
 	defer wipe(data)
 	var out v1Me
-	if json.Unmarshal(data, &out, json.RejectUnknownMembers(true)) != nil || !validAccount(out.Account, out.ExpiresAt, out.Channels) {
+	if json.Unmarshal(data, &out, json.RejectUnknownMembers(true)) != nil || !validAccount(out.Account, out.ExpiresAt, out.Channels, c.now()) {
 		return nil, failure(StageVerifyMetadata, CodeProtocolViolation, nil)
 	}
 	return out.Channels, nil

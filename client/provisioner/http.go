@@ -28,11 +28,15 @@ type HTTPConfig struct {
 	Timeout                       time.Duration
 	ConnectTimeout                time.Duration
 	AllowPlaintextLoopbackFixture bool
+	// TrustedNow is supplied by the enrolled trusted-clock policy. The default
+	// is suitable only for explicit local fixtures.
+	TrustedNow func() time.Time
 }
 
 type HTTPClient struct {
 	origin *url.URL
 	client *http.Client
+	now    func() time.Time
 }
 
 func NewHTTPClient(cfg HTTPConfig) (*HTTPClient, error) {
@@ -69,7 +73,11 @@ func NewHTTPClient(cfg HTTPConfig) (*HTTPClient, error) {
 		DisableCompression: true,
 		DialContext:        (&net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext,
 	}
-	return &HTTPClient{origin: u, client: &http.Client{Transport: transport, Timeout: cfg.Timeout,
+	now := cfg.TrustedNow
+	if now == nil {
+		now = time.Now
+	}
+	return &HTTPClient{origin: u, now: now, client: &http.Client{Transport: transport, Timeout: cfg.Timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
