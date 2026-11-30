@@ -13,7 +13,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,6 +25,7 @@ namespace {
 bool mutateIgnoreFullViewport = false;
 bool mutateBlankReadback = false;
 bool diagnoseLateOwnerPromotion = false;
+bool standaloneOwnerMode = false;
 
 BOOL CALLBACK collectMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
     auto* monitors = reinterpret_cast<std::vector<HMONITOR>*>(data);
@@ -110,7 +110,7 @@ public:
             RECT r{0, 0, clientW, clientH};
             AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0);
             // Establish desktop stacking before the overlay binds a composition target and presents.
-            const DWORD exStyle = diagnoseLateOwnerPromotion ? 0 : WS_EX_TOPMOST;
+            const DWORD exStyle = diagnoseLateOwnerPromotion || standaloneOwnerMode ? 0 : WS_EX_TOPMOST;
             HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"Motchi OD-09 owned test host",
                                         WS_OVERLAPPEDWINDOW, 60, 60, r.right - r.left, r.bottom - r.top,
                                         nullptr, nullptr, wc.hInstance, nullptr);
@@ -348,6 +348,13 @@ struct Fixture {
                 if (adapter->EnumOutputs(outputIndex, &candidate) == DXGI_ERROR_NOT_FOUND) break;
                 DXGI_OUTPUT_DESC outputDesc{};
                 if (SUCCEEDED(candidate->GetDesc(&outputDesc)) && outputDesc.Monitor == wantedMonitor) {
+                    if (outputDesc.Rotation != DXGI_MODE_ROTATION_IDENTITY) {
+                        compositorRotationBlocked = true;
+                        captureStatus = DXGI_ERROR_UNSUPPORTED;
+                        std::printf("OD-09 compositor capture state=%u phase=%s BLOCKED: rotated output rotation=%u; no texture sampling attempted\n",
+                                    state, phase, static_cast<unsigned>(outputDesc.Rotation));
+                        return {};
+                    }
                     captureStatus = candidate.As(&output);
                     if (FAILED(captureStatus)) return {};
                     captureStatus = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
@@ -368,6 +375,13 @@ struct Fixture {
         DXGI_OUTPUT_DESC outputDesc{};
         captureStatus = output->GetDesc(&outputDesc);
         if (FAILED(captureStatus)) return {};
+        if (outputDesc.Rotation != DXGI_MODE_ROTATION_IDENTITY) {
+            compositorRotationBlocked = true;
+            captureStatus = DXGI_ERROR_UNSUPPORTED;
+            std::printf("OD-09 compositor capture state=%u phase=%s BLOCKED: rotated output rotation=%u; no texture sampling attempted\n",
+                        state, phase, static_cast<unsigned>(outputDesc.Rotation));
+            return {};
+        }
         const int localX = x - outputDesc.DesktopCoordinates.left;
         const int localY = y - outputDesc.DesktopCoordinates.top;
         const int emptyX = host.clientScreenRect().left + 600;
@@ -380,11 +394,15 @@ struct Fixture {
         COLORREF lastPixel = RGB(0, 0, 0);
         ComPtr<ID3D11Texture2D> staging;
         D3D11_TEXTURE2D_DESC stagingDesc{};
-        auto writeFailureEvidence = [&](const D3D11_MAPPED_SUBRESOURCE& mapped) {
+        auto reportFailureDiagnostics = [&](const D3D11_MAPPED_SUBRESOURCE& mapped) {
             const auto* bytes = static_cast<const uint8_t*>(mapped.pData);
-            auto rgbAt = [&](int px, int py) -> uint32_t {
+            auto rgbAt = [&](int px, int py, uint32_t& rgb) {
+                if (!bytes || px < 0 || py < 0 || static_cast<UINT>(px) >= stagingDesc.Width ||
+                    static_cast<UINT>(py) >= stagingDesc.Height || size_t(px) * 4 + 4 > mapped.RowPitch)
+                    return false;
                 const auto* p = bytes + size_t(py) * mapped.RowPitch + size_t(px) * 4;
-                return (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]);
+                rgb = (uint32_t(p[2]) << 16) | (uint32_t(p[1]) << 8) | uint32_t(p[0]);
+                return true;
             };
             const LONG left = std::max<LONG>(overlayRect.left, outputDesc.DesktopCoordinates.left);
             const LONG top = std::max<LONG>(overlayRect.top, outputDesc.DesktopCoordinates.top);
@@ -397,7 +415,8 @@ struct Fixture {
                 for (LONG sy = top; sy < bottom; ++sy) for (LONG sx = left; sx < right; ++sx) {
                     const int px = sx - outputDesc.DesktopCoordinates.left;
                     const int py = sy - outputDesc.DesktopCoordinates.top;
-                    const uint32_t rgb = rgbAt(px, py);
+                    uint32_t rgb = 0;
+                    if (!rgbAt(px, py, rgb)) continue;
                     if (rgb != 0) {
                         ++nonBlack;
                         minX = std::min(minX, sx - overlayRect.left);
@@ -412,25 +431,9 @@ struct Fixture {
             std::sort(colors.begin(), colors.end(), [](const auto& a, const auto& b) {
                 return a.second > b.second || (a.second == b.second && a.first < b.first);
             });
-            const auto prefix = diagnoseLateOwnerPromotion ? "od09-state0-late-" : "od09-state0-early-";
-            const auto path = std::filesystem::path(MOTCHI_GFX_SOURCE_DIR) / "out/evidence" /
-                (std::string(prefix) + phase + ".ppm");
-            std::error_code ec;
-            std::filesystem::create_directories(path.parent_path(), ec);
-            std::FILE* file = _wfopen(path.c_str(), L"wb");
-            if (file) {
-                std::fprintf(file, "P6\n%ld %ld\n255\n", right - left, bottom - top);
-                for (LONG sy = top; sy < bottom; ++sy) for (LONG sx = left; sx < right; ++sx) {
-                    const uint32_t rgb = rgbAt(sx - outputDesc.DesktopCoordinates.left,
-                                               sy - outputDesc.DesktopCoordinates.top);
-                    const std::array<uint8_t, 3> triplet{uint8_t(rgb >> 16), uint8_t(rgb >> 8), uint8_t(rgb)};
-                    std::fwrite(triplet.data(), 1, triplet.size(), file);
-                }
-                std::fclose(file);
-            }
-            std::printf("OD-09 failure image state=%u ppm=%s write_ok=%d overlay_pixels=%ldx%ld "
+            std::printf("OD-09 failure diagnostics state=%u overlay_pixels=%ldx%ld "
                         "non_black=%zu bbox_valid=%d bbox_non_black_local=(%ld,%ld)-(%ld,%ld) top_colors=",
-                        state, path.string().c_str(), file != nullptr, right - left, bottom - top,
+                        state, right - left, bottom - top,
                         nonBlack, maxX >= 0, minX, minY, maxX, maxY);
             for (size_t i = 0; i < std::min<size_t>(5, colors.size()); ++i)
                 std::printf(" #%06X:%zu", colors[i].first, colors[i].second);
@@ -440,7 +443,10 @@ struct Fixture {
             for (int py = 0; py < patch; ++py) for (int px = 0; px < patch; ++px) {
                 const int sx = emptyLocalX + px, sy = emptyLocalY + py;
                 if (sx >= 0 && sy >= 0 && sx < static_cast<int>(stagingDesc.Width) &&
-                    sy < static_cast<int>(stagingDesc.Height) && rgbAt(sx, sy) != 0) ++patchNonBlack;
+                    sy < static_cast<int>(stagingDesc.Height)) {
+                    uint32_t rgb = 0;
+                    if (rgbAt(sx, sy, rgb) && rgb != 0) ++patchNonBlack;
+                }
             }
             std::printf("OD-09 live-desktop patch state=%u screen=(%d,%d)-(%d,%d) "
                         "outside_diagnostic_content=(600,400) patch_non_black=%zu/%d\n",
@@ -480,6 +486,12 @@ struct Fixture {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             const HRESULT mapStatus = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
             if (FAILED(mapStatus)) { duplication->ReleaseFrame(); captureStatus = mapStatus; return {}; }
+            if (!mapped.pData || size_t(localX) * 4 + 4 > mapped.RowPitch) {
+                context->Unmap(staging.Get(), 0);
+                duplication->ReleaseFrame();
+                captureStatus = DXGI_ERROR_INVALID_CALL;
+                return {};
+            }
             const auto* pixel = static_cast<const uint8_t*>(mapped.pData) + size_t(localY) * mapped.RowPitch + size_t(localX) * 4;
             const COLORREF result = RGB(pixel[2], pixel[1], pixel[0]);
             lastPixel = result;
@@ -503,7 +515,7 @@ struct Fixture {
                 return result;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
-                writeFailureEvidence(mapped);
+                reportFailureDiagnostics(mapped);
                 context->Unmap(staging.Get(), 0);
                 duplication->ReleaseFrame();
                 std::printf("OD-09 capture poll result state=%u marker=invisible frames=%llu presents=%llu "
@@ -523,7 +535,7 @@ struct Fixture {
             D3D11_MAPPED_SUBRESOURCE mapped{};
             captureStatus = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
             if (SUCCEEDED(captureStatus)) {
-                writeFailureEvidence(mapped);
+                reportFailureDiagnostics(mapped);
                 context->Unmap(staging.Get(), 0);
                 captureStatus = S_OK;
                 std::printf("OD-09 capture poll result state=%u marker=invisible timeout_ms=2000 frames=%llu "
@@ -548,7 +560,19 @@ struct Fixture {
             });
             CHECK(raised);
         }
-        CHECK((GetWindowLongPtrW(host.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+        const bool ownerTopmost = (GetWindowLongPtrW(host.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        CHECK(standaloneOwnerMode ? !ownerTopmost : ownerTopmost);
+        if (standaloneOwnerMode) {
+            CHECK(GetForegroundWindow() == host.hwnd());
+            CHECK(GetWindow(expectedWindow, GW_OWNER) == host.hwnd());
+            HWND windows[] = {host.hwnd(), expectedWindow, nullptr};
+            EnumWindows(firstInZOrder, reinterpret_cast<LPARAM>(windows));
+            CHECK(windows[2] == expectedWindow);
+            std::printf("OD-09 standalone foreground state=%u phase=%s foreground_owner=%d gw_owner_match=%d overlay_above_owner=%d owner_topmost=%d\n",
+                        state, afterClose ? "after-close" : state == 1 ? "open" : "startup-closed",
+                        GetForegroundWindow() == host.hwnd(), GetWindow(expectedWindow, GW_OWNER) == host.hwnd(),
+                        windows[2] == expectedWindow, ownerTopmost);
+        }
         const int x = state == 1 ? 50 : 20;
         const int y = state == 1 ? 50 : 20;
         const RECT client = host.clientScreenRect();
@@ -609,6 +633,7 @@ struct Fixture {
                         windows[2] == expectedWindow);
         }
         if (mutateBlankReadback) pixel = RGB(80, 80, 80);
+        if (compositorRotationBlocked) return;
         if (!pixel && captureStatus == E_ACCESSDENIED) {
             compositorCaptureBlocked = true;
             std::printf("OD-09 compositor marker state=%u BLOCKED: DXGI Desktop Duplication E_ACCESSDENIED\n", state);
@@ -704,6 +729,7 @@ struct Fixture {
     std::unique_ptr<overlay::Overlay> instance;
     HWND expectedWindow = nullptr;
     bool compositorCaptureBlocked = false;
+    bool compositorRotationBlocked = false;
     motchi_rt_surface_info lastPublished{};
     uint64_t surface = 0;
 };
@@ -761,6 +787,13 @@ TEST_CASE("overlay-lifetime") {
     const HWND overlayWindow = f.instance->window();
     REQUIRE(overlayWindow && IsWindow(overlayWindow));
     f.expectedWindow = overlayWindow;
+    if (standaloneOwnerMode) {
+        runOwnedOnHost(f.host, [&] { SetForegroundWindow(f.host.hwnd()); });
+        if (!waitUntil([&] { return GetForegroundWindow() == f.host.hwnd(); }, 500)) {
+            std::puts("OD-09 standalone foreground BLOCKED: Windows did not grant foreground activation; no pixel result claimed");
+            skipBlocked("standalone foreground activation unavailable");
+        }
+    }
     const uint64_t originalGeneration = f.instance->currentSurfaceGeneration();
     const auto initial = f.instance->counters();
     REQUIRE(initial.deviceCreates == 1 && initial.surfaceCreates == 1);
@@ -838,6 +871,7 @@ TEST_CASE("overlay-lifetime") {
     f.transition(false, false, true, 96, true); // minimize is synthetic; host HWND stays intact
     f.transition(true, true, false);
     f.checkPresentedOverlay(0);
+    if (standaloneOwnerMode) f.checkPresentedContent(0, true);
     runOwnedOnHost(f.host, [&] {
         RECT r{0, 0, 1024, 640};
         CHECK(AdjustWindowRectEx(&r, WS_OVERLAPPEDWINDOW, FALSE, 0) != FALSE);
@@ -915,6 +949,7 @@ TEST_CASE("overlay-lifetime") {
                 static_cast<unsigned long long>(burstPrivateGrowth));
 
     f.stop();
+    if (f.compositorRotationBlocked) skipBlocked("rotated DXGI output is unsupported by this capture fixture");
     if (f.compositorCaptureBlocked) skipBlocked("DXGI Desktop Duplication access denied by execution environment");
 }
 }  // namespace
@@ -924,6 +959,8 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--mutation-ignore-full-viewport") == 0) mutateIgnoreFullViewport = true;
         else if (std::strcmp(argv[i], "--mutation-blank-readback") == 0) mutateBlankReadback = true;
         else if (std::strcmp(argv[i], "--diagnose-late-owner-promotion") == 0) diagnoseLateOwnerPromotion = true;
+        else if (std::strcmp(argv[i], "--owner-mode") == 0 && i + 1 < argc &&
+                 std::strcmp(argv[i + 1], "standalone") == 0) standaloneOwnerMode = true;
     parseArgs(argc, argv);
     installCrashReporterForArgs();
     return runAll(argc, argv);
