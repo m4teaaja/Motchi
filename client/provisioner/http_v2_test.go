@@ -1,9 +1,83 @@
 package provisioner
 
 import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"net/url"
 	"testing"
 	"time"
 )
+
+type errKeyStore struct{ err error }
+
+func (e errKeyStore) Load(context.Context) (DeviceKey, error)  { return nil, e.err }
+func (e errKeyStore) Create(context.Context) (DeviceKey, error) { return nil, e.err }
+
+type fixedKeyStore struct{ key DeviceKey }
+
+func (k fixedKeyStore) Load(context.Context) (DeviceKey, error)  { return k.key, nil }
+func (k fixedKeyStore) Create(context.Context) (DeviceKey, error) { return k.key, nil }
+
+type memoryKey struct{ priv ed25519.PrivateKey }
+
+func (k memoryKey) PublicKey() ed25519.PublicKey  { return k.priv.Public().(ed25519.PublicKey) }
+func (k memoryKey) Sign(b []byte) ([]byte, error) { return ed25519.Sign(k.priv, b), nil }
+
+type errRemembered struct{ err error }
+
+func (e errRemembered) Load(context.Context) ([]byte, error)         { return nil, e.err }
+func (e errRemembered) Store(context.Context, []byte) error          { return nil }
+func (e errRemembered) Rotate(context.Context, []byte, []byte) error { return nil }
+func (e errRemembered) Clear(context.Context) error                  { return nil }
+
+func v2TestAuthenticator(t *testing.T, keyStore DeviceKeyStore, remembered RememberedSessionStore) *HTTPV2Authenticator {
+	t.Helper()
+	u, err := url.Parse("https://qa.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := NewHTTPV2Authenticator(HTTPV2AuthConfig{
+		HTTP:       &HTTPClient{origin: u, now: time.Now},
+		Issuer:     "qa.issuer",
+		Audience:   "qa.audience",
+		KeyStore:   keyStore,
+		Remembered: remembered,
+		Now:        func() time.Time { return time.Now() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return auth
+}
+
+func TestHTTPV2KeyStoreErrorIsSanitized(t *testing.T) {
+	secret := errors.New("device-store secret path")
+	auth := v2TestAuthenticator(t, errKeyStore{secret}, errRemembered{})
+	_, _, err := auth.Authenticate(context.Background(), DeviceCredential{2, 0})
+	var f *Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("not a typed failure: %v", err)
+	}
+	if errors.Is(err, secret) || f.Unwrap() != nil {
+		t.Fatal("key-store adapter error retained as an unwrap-able cause")
+	}
+}
+
+func TestHTTPV2RefreshStoreErrorIsSanitized(t *testing.T) {
+	seed := make([]byte, ed25519.SeedSize)
+	private := ed25519.NewKeyFromSeed(seed)
+	secret := errors.New("refresh-store secret path")
+	auth := v2TestAuthenticator(t, fixedKeyStore{memoryKey{private}}, errRemembered{err: secret})
+	_, _, err := auth.Authenticate(context.Background(), DeviceCredential{2, 0})
+	var f *Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("not a typed failure: %v", err)
+	}
+	if errors.Is(err, secret) || f.Unwrap() != nil {
+		t.Fatal("refresh-store adapter error retained as an unwrap-able cause")
+	}
+}
 
 func TestHTTPV2StrictJSONRejectsDuplicatesAndExcessDepth(t *testing.T) {
 	var out struct {

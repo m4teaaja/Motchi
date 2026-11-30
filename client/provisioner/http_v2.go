@@ -128,7 +128,9 @@ func (a *HTTPV2Authenticator) Authenticate(ctx context.Context, credential Devic
 		}
 	}
 	if err != nil || key == nil || len(key.PublicKey()) != ed25519.PublicKeySize {
-		return nil, nil, failure(StageAuthenticate, CodeInternal, err)
+		// A device key-store adapter failure must not become an unwrap-able
+		// cause: its error can carry storage paths or provider detail.
+		return nil, nil, failure(StageAuthenticate, CodeInternal, nil)
 	}
 	pub := append(ed25519.PublicKey(nil), key.PublicKey()...)
 	defer wipe(pub)
@@ -216,7 +218,8 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	predecessor, err := a.cfg.Remembered.Load(ctx)
 	if err != nil || len(predecessor) != 32 {
 		wipe(predecessor)
-		return nil, nil, failure(StageAuthenticate, CodeAuthentication, err)
+		// A refresh-store adapter failure must not become an unwrap-able cause.
+		return nil, nil, failure(StageAuthenticate, CodeAuthentication, nil)
 	}
 	defer wipe(predecessor)
 	challenge, deadline, err := a.createChallenge(ctx, map[string]string{"operation": "refresh", "devicePublicKey": enc64(pub)})
@@ -253,6 +256,13 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	}
 	result, grants, err := a.acceptSession(ctx, out, true, true, predecessor)
 	if err != nil {
+		var f *Failure
+		if errors.As(err, &f) && f.sessionEstablished {
+			// The successor was already committed before this failure (e.g. a
+			// protected /v2/me 302), so preserve the typed outcome so the
+			// controller still sees its required cancellation transition.
+			return nil, nil, err
+		}
 		// The refresh POST already returned a 200, so the predecessor may have
 		// been consumed and the successor is unknown. Clear the predecessor and
 		// report the uncertain rotation as Startup 301 (fresh interactive auth),
@@ -292,6 +302,10 @@ func (a *HTTPV2Authenticator) createChallenge(ctx context.Context, body map[stri
 func (a *HTTPV2Authenticator) pollDiscord(parent context.Context, key DeviceKey, pub ed25519.PublicKey, verifier, hwid []byte, remember bool, c v2Challenge, deadline time.Time) (Session, []Channel, error) {
 	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
+	expiry, err := time.Parse("2006-01-02T15:04:05Z", c.ExpiresAt)
+	if err != nil || expiry.UTC().Format("2006-01-02T15:04:05Z") != c.ExpiresAt {
+		return nil, nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
+	}
 	vSum := sha256.Sum256(verifier)
 	proof, err := a.proof(key, pub, "discord", c, vSum)
 	if err != nil {
@@ -300,6 +314,12 @@ func (a *HTTPV2Authenticator) pollDiscord(parent context.Context, key DeviceKey,
 	defer wipe(proof)
 	body := map[string]any{"pkceVerifier": string(verifier), "challengeId": c.ID, "state": c.State, "deviceProof": enc64(proof), "devicePublicKey": enc64(pub), "hwidSignal": string(hwid), "remember": remember}
 	for {
+		// Recheck the qualified trusted clock at every dispatch: an advancing
+		// clock must not keep polling past the challenge's signed expiry. The
+		// original monotonic deadline still bounds the context above.
+		if !a.cfg.Now().Before(expiry) {
+			return nil, nil, failure(StageAuthenticate, CodeTimeout, nil)
+		}
 		var out v2Session
 		pending, wait, err := a.v2DiscordPoll(ctx, body, remember, &out)
 		if err != nil {
@@ -404,11 +424,21 @@ func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, 
 		a.revokeAccess(access)
 		wipe(access)
 		if clearErr := a.clearRemembered(ctx); clearErr != nil {
-			return nil, nil, clearErr
+			return nil, nil, withSessionEstablished(clearErr)
 		}
-		return nil, nil, err
+		return nil, nil, withSessionEstablished(err)
 	}
 	return Session(access), grants, nil
+}
+
+// withSessionEstablished marks a post-rotation failure so refresh preserves its
+// typed outcome instead of remapping it to the ambiguous Startup 301.
+func withSessionEstablished(err error) error {
+	var f *Failure
+	if errors.As(err, &f) {
+		f.sessionEstablished = true
+	}
+	return err
 }
 
 // meGrants fetches the current ordered channel grants for a live access bearer

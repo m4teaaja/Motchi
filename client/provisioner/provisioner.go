@@ -79,6 +79,10 @@ type Failure struct {
 	Stage              Stage
 	cause              error
 	refreshUncommitted bool
+	// sessionEstablished marks a failure reported after a refresh successor was
+	// already committed, so it is a typed post-rotation outcome (e.g. a
+	// protected /v2/me 302), never an ambiguous rotation mapped to 301.
+	sessionEstablished bool
 }
 
 func (f *Failure) Error() string { return "provisioning failed" }

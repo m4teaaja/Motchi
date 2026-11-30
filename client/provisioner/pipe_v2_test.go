@@ -104,7 +104,7 @@ type okCustody struct {
 	err   error
 }
 
-func (c *okCustody) Confirm(*StagedArtifact, Ready) error { c.calls++; return c.err }
+func (c *okCustody) Confirm(context.Context, *StagedArtifact, Ready) error { c.calls++; return c.err }
 
 func TestPipeV2ExpiryEqualityAndOverflow(t *testing.T) {
 	expiry := time.Unix(100, 0).UTC()
@@ -143,15 +143,18 @@ func TestPipeV2LostAckAndReplayedNonceFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	custody := &okCustody{}
-	ack, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
+	ack, ackDeadline, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ack.kind != p2ReadyConsumed || custody.calls != 1 {
 		t.Fatal("offer did not yield one custody ACK")
 	}
+	if ackDeadline.IsZero() || !time.Now().Before(ackDeadline) {
+		t.Fatal("consume did not yield a future ACK write deadline")
+	}
 	// Simulate a lost ACK: provider must not replay it or permit a second claim.
-	if _, err = offer.consume(7, 2, nonce[:], clock, custody, 4); err == nil {
+	if _, _, err = offer.consume(7, 2, nonce[:], clock, custody, 4); err == nil {
 		t.Fatal("replayed nonce produced another ACK")
 	}
 	if custody.calls != 1 {
@@ -204,8 +207,16 @@ func TestPipeV2Protected302KeepsCancelAdmissionOpen(t *testing.T) {
 	if binary.LittleEndian.Uint16(frame[6:8]) != p2Cancelled {
 		t.Fatalf("expected CANCELLED after 302, got %x", frame)
 	}
-	if err := writeController(client, p2Shutdown, 0, 4, nil); err != nil {
+	// A duplicate CANCEL for the already-cancelled generation must be dropped
+	// without a second CANCELLED acknowledgement.
+	if err := writeController(client, p2Cancel, 1, 4, nil); err != nil {
 		t.Fatal(err)
+	}
+	if err := writeController(client, p2Shutdown, 0, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err == nil {
+		t.Fatal("duplicate CANCEL produced a second acknowledgement")
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -257,7 +268,7 @@ type delayingCustody struct {
 	delay time.Duration
 }
 
-func (c *delayingCustody) Confirm(*StagedArtifact, Ready) error {
+func (c *delayingCustody) Confirm(context.Context, *StagedArtifact, Ready) error {
 	c.clock.mono += uint64(c.delay / time.Millisecond)
 	c.clock.utc = c.clock.utc.Add(c.delay)
 	return nil
@@ -282,7 +293,7 @@ func TestPipeV2DelayedCustodyDoesNotAckAfterExpiry(t *testing.T) {
 	// The custody callback advances the clock past the offer's TTL window. The
 	// provider must not emit READY_CONSUMED after that recheck.
 	custody := &delayingCustody{clock: clock, delay: 2 * time.Second}
-	ack, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
+	ack, _, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
 	if err == nil || ack.kind != 0 {
 		t.Fatalf("delayed custody yielded an ACK after expiry: %v", err)
 	}
@@ -321,5 +332,15 @@ func TestCommitReadyCarriesEarliestApplicabilityExpiry(t *testing.T) {
 	}
 	if got := artifact.Handoff().ValidFor; got > 2*time.Second {
 		t.Fatalf("offer TTL %v exceeds the earliest applicability expiry", got)
+	}
+}
+
+func TestProductionVerifierDoesNotFakeApplicability(t *testing.T) {
+	// The production S05 verifier must not claim an applicability expiry it
+	// cannot authenticate: the TUF role-chain expiry is not release
+	// applicability, and returning it as ApplicabilityExpiresAt would let an
+	// earlier signed applicability lapse while an offer stays valid.
+	if _, ok := any(releaseTarget{}).(ApplicabilityTarget); ok {
+		t.Fatal("production verifier claims unauthenticated applicability")
 	}
 }

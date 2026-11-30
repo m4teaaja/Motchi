@@ -160,14 +160,22 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	var authMode byte
 	var consumed, cancelling, cancelled bool
 	var cancelDeadline time.Time
+	var cancelTimer *time.Timer
+	var cancelCh <-chan time.Time
 	var sessionExpired bool
 	seenNonces := map[[16]byte]bool{}
 	first := true
 	// cancelCleanup latches the actor's cancellation timer: it bounds the
 	// cleanup callback and the CANCELLED ACK write by the same latched deadline
 	// and emits exactly one CANCELLED only after proven cleanup strictly before
-	// it.
+	// it. Settlement clears every offer field so a later generation cannot be
+	// rejected by a stale consumed flag.
 	cancelCleanup := func(gen uint32, artifact *StagedArtifact) error {
+		if cancelTimer != nil {
+			cancelTimer.Stop()
+			cancelTimer = nil
+			cancelCh = nil
+		}
 		cc, cancel := context.WithDeadline(context.Background(), cancelDeadline)
 		defer cancel()
 		cleanup := make(chan error, 1)
@@ -188,6 +196,8 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		activeGen = 0
 		events = nil
 		result = nil
+		offer = nil
+		consumed = false
 		cancelling = false
 		sessionExpired = false
 		return nil
@@ -200,6 +210,15 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-cancelCh:
+			// The worker stalled past the cancellation deadline: settle the
+			// coordinator's custody and either ACK once or fail closed instead
+			// of holding the connection until the host deadline.
+			cancelCh = nil
+			if err := cancelCleanup(activeGen, nil); err != nil {
+				return err
+			}
+			offer = nil
 		case in := <-input:
 			if in.err != nil {
 				wipe(in.frame.payload)
@@ -278,10 +297,14 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				}
 				if !cancelling {
 					cancelling = true
-					cancelDeadline = time.Now()
-					if _, mono, hostMS, clockErr := clock.Sample(); clockErr == nil && mono < hostMS {
-						cancelDeadline = cancelDeadline.Add(time.Duration(min(uint64(2000), hostMS-mono)) * time.Millisecond)
+					// Bound cancellation cleanup and its ACK by the original
+					// host cutoff, never a later sample that could extend it.
+					cancelDeadline = time.Now().Add(2 * time.Second)
+					if cancelDeadline.After(hostDeadline) {
+						cancelDeadline = hostDeadline
 					}
+					cancelTimer = time.NewTimer(time.Until(cancelDeadline))
+					cancelCh = cancelTimer.C
 					if cancelOp != nil {
 						cancelOp()
 					}
@@ -305,12 +328,12 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 					wipe(f.payload)
 					return pipeFault("unexpected_type")
 				}
-				ack, e := offer.consume(connection, f.generation, f.payload, clock, custody, w.seq+1)
+				ack, ackDeadline, e := offer.consume(connection, f.generation, f.payload, clock, custody, w.seq+1)
 				wipe(f.payload)
 				if e != nil {
 					return e
 				}
-				if e = w.send(ack.kind, ack.generation, ack.payload); e != nil {
+				if e = w.sendBy(ack.kind, ack.generation, ack.payload, ackDeadline); e != nil {
 					return e
 				}
 				consumed = true
@@ -457,6 +480,13 @@ func v2ResultMode(requestMode byte) byte {
 	return 0
 }
 
+// offerCutoff is the earliest monotonic cutoff shared by consume, ACK
+// acceptance and launch: the signed deadline, the TTL anchor and the host
+// deadline.
+func offerCutoff(r Ready, host uint64) uint64 {
+	return min(r.MonotonicDeadlineMS, r.PublicationAnchorMS+uint64(r.ValidFor/time.Millisecond), host)
+}
+
 func validOfferAt(r Ready, clock PipeV2Clock, host uint64) bool {
 	if clock == nil {
 		return false
@@ -465,6 +495,5 @@ func validOfferAt(r Ready, clock PipeV2Clock, host uint64) bool {
 	if err != nil || utc.IsZero() || !utc.Before(time.UnixMilli(int64(r.SignedExpiryUnixMS))) {
 		return false
 	}
-	deadline := min(r.MonotonicDeadlineMS, r.PublicationAnchorMS+uint64(r.ValidFor/time.Millisecond), host)
-	return mono < deadline
+	return mono < offerCutoff(r, host)
 }

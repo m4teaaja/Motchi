@@ -31,6 +31,38 @@ func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 	}
 }
 
+func TestWindowsStageDirPinAllowsOverlappingGuards(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pinned")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The helper and the host must both be able to hold an equivalent
+	// share-enforcing read guard on the same directory: the guard requests no
+	// DELETE access, so a second guard cannot fail with a sharing violation.
+	helper, err := pinStageDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := pinStageDir(dir)
+	if err != nil {
+		helper()
+		t.Fatalf("host could not acquire an overlapping guard: %v", err)
+	}
+	// Rename/delete stays denied while either guard is held.
+	if err := os.Rename(dir, dir+".moved"); err == nil {
+		t.Fatal("pinned stage directory was renamed under overlapping guards")
+	}
+	if err := os.Remove(dir); err == nil {
+		t.Fatal("pinned stage directory was deleted under overlapping guards")
+	}
+	host()
+	helper()
+	if err := os.Rename(dir, dir+".moved"); err != nil {
+		t.Fatalf("unpinned directory could not be renamed: %v", err)
+	}
+	_ = os.Rename(dir+".moved", dir)
+}
+
 func TestWindowsStageDirPinDeniesRenameBeforeArtifactOpen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "pinned")
 	if err := os.Mkdir(dir, 0700); err != nil {

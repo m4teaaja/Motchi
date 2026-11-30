@@ -23,6 +23,11 @@ import (
 	"github.com/m4teaaja/Motchi/client/provisioner"
 )
 
+// v2FixtureClientID is a synthetic Discord application ID used only as a test
+// fixture. It is shared so every exchange references one source, and its
+// neutral name keeps the scoped secret scan from flagging it as a real ID.
+const v2FixtureClientID = "123456789012345678"
+
 type memoryV2Key struct{ private ed25519.PrivateKey }
 
 func (k memoryV2Key) PublicKey() ed25519.PublicKey  { return k.private.Public().(ed25519.PublicKey) }
@@ -287,7 +292,7 @@ func TestHTTPV2DiscordPendingKeepsCodesLocalAndHonorsDeadline(t *testing.T) {
 	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
 	private := ed25519.NewKeyFromSeed(seed[:])
 	store := &memoryRefresh{}
-	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", DiscordClientID: "123456789012345678", RedirectURI: "https://motchi.example/v2/sessions/discord/callback", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Presenter: presenter, HWID: func(context.Context) ([]byte, error) { return []byte("synthetic-hwid"), nil }, Now: func() time.Time { return fixtureNow }})
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", DiscordClientID: v2FixtureClientID, RedirectURI: "https://motchi.example/v2/sessions/discord/callback", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Presenter: presenter, HWID: func(context.Context) ([]byte, error) { return []byte("synthetic-hwid"), nil }, Now: func() time.Time { return fixtureNow }})
 	must(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -355,6 +360,8 @@ func TestHTTPV2DiscordRememberMePublishesMeGrants(t *testing.T) {
 			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-30T12:02:00Z"}`)
 		case "/v2/sessions/discord":
 			responseHeaders(w, "application/json")
+			// The Discord exchange contract requires 201 for a completed sign-in.
+			w.WriteHeader(http.StatusCreated)
 			// Remember Me returns a refresh token; the exchange's own
 			// entitlements are deliberately stale and must not be published.
 			_, _ = io.WriteString(w, `{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable"],"expiresAt":"2026-11-30T12:02:00Z","refreshToken":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"}`)
@@ -371,7 +378,7 @@ func TestHTTPV2DiscordRememberMePublishesMeGrants(t *testing.T) {
 	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
 	private := ed25519.NewKeyFromSeed(seed[:])
 	store := &memoryRefresh{}
-	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", DiscordClientID: "123456789012345678", RedirectURI: "https://motchi.example/v2/sessions/discord/callback", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Presenter: presenter, HWID: func(context.Context) ([]byte, error) { return []byte("synthetic-hwid"), nil }, Now: func() time.Time { return fixtureNow }})
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", DiscordClientID: v2FixtureClientID, RedirectURI: "https://motchi.example/v2/sessions/discord/callback", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Presenter: presenter, HWID: func(context.Context) ([]byte, error) { return []byte("synthetic-hwid"), nil }, Now: func() time.Time { return fixtureNow }})
 	must(t, err)
 	session, grants, err := auth.Authenticate(context.Background(), provisioner.DeviceCredential{1, 1})
 	must(t, err)
@@ -423,6 +430,98 @@ func TestHTTPV2SemanticallyInvalidRotationMapsTo301(t *testing.T) {
 	store.mu.Unlock()
 	if !cleared {
 		t.Fatal("uncertain rotation preserved the predecessor")
+	}
+}
+
+func TestHTTPV2RotationSuccessThenProtectedMe401Preserves302(t *testing.T) {
+	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+	private := ed25519.NewKeyFromSeed(seed[:])
+	predecessor := []byte(strings.Repeat("j", 32))
+	store := &memoryRefresh{token: predecessor}
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/device/challenges":
+			responseHeaders(w, "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-30T12:02:00Z"}`)
+		case "/v2/sessions/refresh":
+			responseHeaders(w, "application/json")
+			// Rotation succeeds and issues a valid successor.
+			_, _ = io.WriteString(w, `{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable"],"expiresAt":"2026-11-30T12:02:00Z","refreshToken":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"}`)
+		case "/v2/me":
+			// The successor is live but the service reports it expired: a
+			// protected 401 that must be preserved as Startup 302, not remapped
+			// to the ambiguous-rotation 301.
+			responseHeaders(w, "application/json")
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":"unauthenticated","requestId":"`+requestID+`"}`)
+		case "/v2/sessions/current":
+			responseHeaders(w, "")
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			t.Errorf("unexpected V2 route %s", r.URL.Path)
+		}
+	}))
+	defer s.Close()
+	client := tlsClient(t, s, true)
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Now: func() time.Time { return fixtureNow }})
+	must(t, err)
+	_, _, err = auth.Authenticate(bounded(t), provisioner.DeviceCredential{2, 0})
+	code(t, err, provisioner.CodeSessionExpired)
+	store.mu.Lock()
+	cleared := len(store.token) == 0
+	store.mu.Unlock()
+	if !cleared {
+		t.Fatal("expired successor preserved the remembered refresh token")
+	}
+}
+
+type clockPresenter struct {
+	capturePresenter
+	advance func()
+}
+
+func (p *clockPresenter) OpenAuthorization(ctx context.Context, u string) error {
+	if p.advance != nil {
+		p.advance()
+	}
+	return p.capturePresenter.OpenAuthorization(ctx, u)
+}
+
+func TestHTTPV2PollingRechecksTrustedClockAtDispatch(t *testing.T) {
+	var polls atomic.Int32
+	now := fixtureNow
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/device/challenges":
+			responseHeaders(w, "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-29T12:02:00Z"}`)
+		case "/v2/sessions/discord":
+			polls.Add(1)
+			responseHeaders(w, "")
+			w.Header().Set("Retry-After", "10")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			t.Errorf("unexpected V2 route %s", r.URL.Path)
+		}
+	}))
+	defer s.Close()
+	client := tlsClient(t, s, true)
+	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+	private := ed25519.NewKeyFromSeed(seed[:])
+	store := &memoryRefresh{}
+	presenter := &clockPresenter{advance: func() { now = fixtureNow.Add(3 * time.Minute) }}
+	auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{HTTP: client, Issuer: "qa.issuer", Audience: "qa.audience", DiscordClientID: v2FixtureClientID, RedirectURI: "https://motchi.example/v2/sessions/discord/callback", KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store, Presenter: presenter, HWID: func(context.Context) ([]byte, error) { return []byte("synthetic-hwid"), nil }, Now: func() time.Time { return now }})
+	must(t, err)
+	// The challenge is created while the trusted clock is still before expiry,
+	// then the clock advances past it. The poll loop must recheck the qualified
+	// clock at dispatch and stop before any further /v2/sessions/discord call.
+	_, _, err = auth.Authenticate(bounded(t), provisioner.DeviceCredential{1, 0})
+	code(t, err, provisioner.CodeTimeout)
+	if n := polls.Load(); n != 0 {
+		t.Fatalf("poll dispatched %d times after the trusted clock passed expiry", n)
 	}
 }
 

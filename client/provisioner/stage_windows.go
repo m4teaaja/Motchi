@@ -17,7 +17,6 @@ const (
 	reparsePoint     = 0x00000400
 	backupSemantics  = 0x02000000
 	readAttributes   = 0x00000080
-	deleteAccess     = 0x00010000
 )
 
 var (
@@ -121,13 +120,14 @@ func pinStageDir(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	// Attribute-only handles do not enforce delete sharing under Windows
-	// share-access rules: an ancestor could be renamed between its check and a
-	// later pathname-based create or cleanup. Request DELETE alongside
-	// FILE_READ_ATTRIBUTES and share only READ|WRITE (never DELETE) so the
-	// handle denies rename/delete. An access-denied ancestor is rejected, never
-	// bypassed, so staging fails closed.
-	h, err := syscall.CreateFile(name, readAttributes|deleteAccess, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+	// A read-attribute handle opened without FILE_SHARE_DELETE enforces delete
+	// sharing: any rename or delete of the directory requests DELETE access and
+	// fails with a sharing violation while this handle is held. Requesting only
+	// FILE_READ_ATTRIBUTES (never DELETE) keeps the guard openable under
+	// ordinary user ACLs, so the host can acquire an equivalent guard without
+	// DELETE permission on ancestors. An access-denied ancestor is rejected,
+	// never bypassed, so staging fails closed.
+	h, err := syscall.CreateFile(name, readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
 		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
 	if err != nil {
 		return nil, err

@@ -29,7 +29,7 @@ func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 
 type pipeTestCustody struct{ calls int }
 
-func (c *pipeTestCustody) Confirm(*StagedArtifact, Ready) error { c.calls++; return nil }
+func (c *pipeTestCustody) Confirm(context.Context, *StagedArtifact, Ready) error { c.calls++; return nil }
 
 type gateWriteConn struct {
 	net.Conn
@@ -226,6 +226,185 @@ func readProvider(c net.Conn) ([]byte, error) {
 		return nil, e
 	}
 	return append(out, p...), nil
+}
+
+type stallingService struct{ target string }
+
+func (s *stallingService) AuthorizeTarget(context.Context, Session, Channel, string) (Authorization, error) {
+	return Authorization{TargetName: s.target, Bundle: MetadataBundle{}}, nil
+}
+func (s *stallingService) Download(context.Context, Session, string, int64, io.Writer) error {
+	select {} // ignore cancellation and stall indefinitely
+}
+func (s *stallingService) Revoke(context.Context, Session) error { return nil }
+
+func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	target := digest + ".exe"
+	root := t.TempDir()
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	c := &Coordinator{service: &stallingService{target: target}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, &pipeTestCustody{}, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	// Drain provider frames so the actor's ordered state writes cannot block.
+	go func() {
+		for {
+			if _, e := readProvider(client); e != nil {
+				return
+			}
+		}
+	}()
+	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2Cancel, 2, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The worker stalls inside Download. CANCEL must bound the actor by its own
+	// cancellation deadline rather than waiting for the host deadline.
+	var f *Failure
+	select {
+	case err := <-done:
+		if !errors.As(err, &f) || f.Code != CodeStaging {
+			t.Fatalf("stalled worker was not bounded by a staging failure: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("stalled worker held the connection past the cancellation deadline")
+	}
+}
+
+func TestPipeV2ConsumeCancelThenRetryCanConsume(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	target := digest + ".exe"
+	root := t.TempDir()
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	custody := &pipeTestCustody{}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, custody, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	consumeOffer := func(gen, seq uint32) {
+		t.Helper()
+		if err := writeController(client, p2Select, gen, seq, []byte{1, 0, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		var ready []byte
+		for {
+			f, e := readProvider(client)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if binary.LittleEndian.Uint16(f[6:8]) == p2ArtifactReady {
+				ready = f
+				break
+			}
+		}
+		nonce := ready[24+48 : 24+64]
+		if err := writeController(client, p2ConsumeReady, gen, seq+1, nonce); err != nil {
+			t.Fatal(err)
+		}
+		ack, e := readProvider(client)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if binary.LittleEndian.Uint16(ack[6:8]) != p2ReadyConsumed {
+			t.Fatalf("expected READY_CONSUMED, got %x", ack)
+		}
+	}
+	consumeOffer(2, 3)
+	// Cancel the consumed offer, then retry a fresh generation and consume it:
+	// settlement must clear the consumed flag so the next consume is admitted.
+	if err := writeController(client, p2Cancel, 2, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, e := readProvider(client)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if binary.LittleEndian.Uint16(cancelled[6:8]) != p2Cancelled {
+		t.Fatalf("expected CANCELLED, got %x", cancelled)
+	}
+	consumeOffer(3, 6)
+	if err := writeController(client, p2Shutdown, 0, 8, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if custody.calls != 2 {
+		t.Fatalf("expected two custody confirmations, got %d", custody.calls)
+	}
 }
 
 var _ = strings.Builder{}
