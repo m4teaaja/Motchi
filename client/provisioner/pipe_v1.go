@@ -300,7 +300,7 @@ func servePipeV1(parent context.Context, conn net.Conn, c *Coordinator, signIn a
 				if f.kind == pSignIn {
 					entitlements = nil
 					go func() {
-						channels, err := c.authenticate(opCtx, f.generation, f.payload, signIn, op.events)
+						channels, err := c.authenticate(opCtx, f.generation, f.payload, signIn, nil, op.events)
 						op.result <- pipeResult{channels: channels, err: err}
 					}()
 				} else {

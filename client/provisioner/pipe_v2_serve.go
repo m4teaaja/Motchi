@@ -42,6 +42,10 @@ type v2Writer struct {
 	generation uint32
 }
 
+func newPipeGenerationContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(parent)
+}
+
 func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
 	return w.sendBy(kind, g, p, time.Now().Add(pipeWriteTimeout))
 }
@@ -135,7 +139,7 @@ func (w *v2Writer) drainEvents(events *Events, generation uint32) error {
 // ServePipeV2Fixture runs the provider over an already paired owned QA stream.
 // Pair installation, inherited clock qualification and custody proof remain
 // fixture inputs; this function never discovers peers or creates processes.
-func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, auth V2Authenticator, clock PipeV2Clock, custody V2Custody, readiness V2Readiness, cleaners ...AuthenticationCommitCleaner) error {
+func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, auth V2Authenticator, clock PipeV2Clock, custody V2Custody, readiness V2Readiness) error {
 	if parent == nil || conn == nil || c == nil || auth == nil || clock == nil {
 		return pipeFault("invalid_field")
 	}
@@ -148,6 +152,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	ctx, stop := context.WithCancel(ctx)
 	input := make(chan v2Input, 1)
 	readerDone := make(chan struct{})
+	var consumeCh <-chan v2ConsumeResult
+	var consumeDone chan struct{}
+	var cancelGeneration context.CancelFunc
 	go func() {
 		defer close(readerDone)
 		for {
@@ -171,10 +178,34 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		}
 	}()
 	defer func() {
+		if cancelGeneration != nil {
+			cancelGeneration()
+		}
 		stop()
 		stopDeadline()
 		_ = conn.Close()
 		<-readerDone
+		// All exits, including EOF, SHUTDOWN, protocol faults and the host
+		// cutoff, retire the callback before stage cleanup can run in Close.
+		if consumeCh != nil {
+			retireBy := time.Now().Add(2 * time.Second)
+			if hostDeadline.Before(retireBy) {
+				retireBy = hostDeadline
+			}
+			timer := time.NewTimer(max(0, time.Until(retireBy)))
+			select {
+			case <-consumeCh:
+				c.retireConsume(consumeDone)
+			case <-timer.C:
+				c.quarantine()
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
 		cc, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = c.Close(cc)
 		cancel()
@@ -192,10 +223,8 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	var inSeq, lastGen, activeGen uint32
 	var cancelOp context.CancelFunc
 	var generationCtx context.Context
-	var cancelGeneration context.CancelFunc
 	var events *Events
 	var result <-chan v2Result
-	var consumeCh <-chan v2ConsumeResult
 	var offer *pendingOffer
 	var authMode byte
 	var consumed, cancelling, cancelled bool
@@ -203,9 +232,12 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	var cancelTimer *time.Timer
 	var cancelCh <-chan time.Time
 	var sessionExpired bool
+	// The coordinator owns the authenticator and its cleanup capability. This
+	// prevents a caller from accidentally omitting cleanup for persisted V2
+	// credentials while keeping fixture-only callbacks non-persistent.
 	var authCleaner AuthenticationCommitCleaner
-	if len(cleaners) > 0 {
-		authCleaner = cleaners[0]
+	if c.auth != nil {
+		authCleaner, _ = c.auth.(AuthenticationCommitCleaner)
 	}
 	seenNonces := map[[16]byte]bool{}
 	first := true
@@ -323,7 +355,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				genFrames, w.generation = 1, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
-				generationCtx, cancelGeneration = context.WithCancel(ctx)
+				generationCtx, cancelGeneration = newPipeGenerationContext(ctx)
 				events = NewEvents()
 				ev := events
 				ch := make(chan v2Result, 1)
@@ -346,7 +378,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				genFrames, w.generation = 1, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
-				generationCtx, cancelGeneration = context.WithCancel(ctx)
+				generationCtx, cancelGeneration = newPipeGenerationContext(ctx)
 				events = NewEvents()
 				ev := events
 				ch := make(chan v2Result, 1)
@@ -404,8 +436,14 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				o, g := offer, f.generation
 				seq := w.seq + 1
 				ch := make(chan v2ConsumeResult, 1)
+				done := make(chan struct{})
+				if err := c.registerConsume(done); err != nil {
+					return err
+				}
+				consumeDone = done
 				consumeCh = ch
 				go func() {
+					defer close(done)
 					ack, deadline, e := o.consume(generationCtx, connection, g, nonce, clock, custody, seq)
 					wipe(nonce)
 					ch <- v2ConsumeResult{ack: ack, deadline: deadline, err: e}
@@ -550,6 +588,8 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			result = nil
 		case cr := <-consumeCh:
 			consumeCh = nil
+			c.retireConsume(consumeDone)
+			consumeDone = nil
 			if cancelling {
 				if err := cancelCleanup(activeGen, offer.artifact); err != nil {
 					return err

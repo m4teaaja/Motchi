@@ -3,8 +3,10 @@ package provisioner
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/x509"
 	"errors"
 	"net/url"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -134,6 +136,9 @@ type recordingCleaner struct {
 }
 
 func (c *recordingCleaner) AuthenticationCommitFailed(context.Context) error { c.calls++; return c.err }
+func (c *recordingCleaner) Authenticate(context.Context, DeviceCredential) (Session, []Channel, error) {
+	return nil, nil, errors.New("test authenticator unused")
+}
 
 func TestPendingRefreshClearUsesOwningAuthenticatorAndFencesAdmission(t *testing.T) {
 	wrong := &recordingCleaner{err: errors.New("wrong owner called")}
@@ -160,6 +165,59 @@ func TestPendingRefreshClearUsesOwningAuthenticatorAndFencesAdmission(t *testing
 	c.mu.Unlock()
 	if pending {
 		t.Fatal("successful owner cleanup did not retire the pending state")
+	}
+}
+
+func TestCloseRetainsStageAndLeaseUntilConsumeWorkerRetires(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "stage")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "runtime.part")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	var released atomic.Int32
+	c := &Coordinator{root: root, staged: &stagedFile{dir: dir, path: path, file: f}, lease: func() error { released.Add(1); return nil }}
+	done := make(chan struct{})
+	if err := c.registerConsume(done); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := c.Close(ctx); err == nil {
+		t.Fatal("Close returned while consume still owned staging custody")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("stage was released before consume retirement: %v", err)
+	}
+	if released.Load() != 0 {
+		t.Fatal("profile lease released while consume custody was unproven")
+	}
+	close(done)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		run := c.closeRun
+		c.mu.Unlock()
+		if run != nil {
+			select {
+			case <-run.done:
+				break
+			case <-time.After(time.Millisecond):
+				continue
+			}
+		}
+		break
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unproven consume did not retain quarantined stage: %v", err)
+	}
+	if released.Load() != 0 {
+		t.Fatal("profile lease released after consume timeout")
 	}
 }
 
@@ -275,13 +333,32 @@ func TestV2ExpiryEqualityAndCompositionClockBinding(t *testing.T) {
 	}
 	root := []byte("fixture root")
 	store := policy.Store{Path: filepath.Join(t.TempDir(), "state.json"), Clock: httpV2TestClock{expiry},
-		ClockPolicy: policy.ClockPolicy{Earliest: expiry.Add(-time.Hour), Latest: expiry.Add(time.Hour)}}
+		ClockPolicy: policy.ClockPolicy{Earliest: expiry.Add(-time.Hour), Latest: expiry.Add(time.Hour), MaxRegression: time.Minute}}
 	trust := ShellTrust{StagingRoot: t.TempDir(), Root: policy.MetadataIdentity{Version: 1, Length: int64(len(root)), SHA256: policy.Digest(root)},
 		RootBytes: root, Host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, Store: store}
 	if _, err := New(transport, auth, trust); err != nil {
 		t.Fatal(err)
 	}
-	if !auth.cfg.Now().Equal(expiry) || !transport.now().Equal(expiry) {
-		t.Fatal("transport and V2 authenticator did not share the shell-qualified clock")
+	if auth.cfg.TrustedNow == nil || auth.cfg.Now == nil || transport.now == nil {
+		t.Fatal("transport and V2 authenticator were not rebound to a shell-qualified clock")
+	}
+	floor := expiry.UnixNano()
+	checked := func() (time.Time, error) {
+		return store.ClockPolicy.Check(expiry.Add(-time.Second), floor)
+	}
+	auth.cfg.TrustedNow = checked
+	if now, err := auth.expiryNow(); err != nil || !now.Equal(expiry) || validV2Time(stamp, now) {
+		t.Fatalf("durable floor equality did not fail expiry closed: now=%v err=%v", now, err)
+	}
+	auth.cfg.TrustedNow = func() (time.Time, error) { return time.Time{}, errors.New("unqualified clock") }
+	if _, err := auth.expiryNow(); err == nil {
+		t.Fatal("HTTP V2 expiry check accepted an invalid trusted-clock sample")
+	}
+	other, err := NewHTTPClient(HTTPConfig{Origin: "https://qa.example", RootCAs: x509.NewCertPool()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(other, auth, trust); err == nil {
+		t.Fatal("V2 bearer issuer and delivery transport were allowed to differ")
 	}
 }

@@ -219,6 +219,8 @@ type refreshClearRun struct {
 	err  error
 }
 
+type consumeRun struct{ done <-chan struct{} }
+
 var errLeaseHeld = errors.New("standalone profile already in use")
 
 type Coordinator struct {
@@ -246,6 +248,7 @@ type Coordinator struct {
 	refreshClearOwner   AuthenticationCommitCleaner
 	refreshClearRun     *refreshClearRun
 	quarantined         bool
+	consume             *consumeRun
 }
 
 // New binds the approved standalone shell configuration to S05. The service
@@ -262,17 +265,38 @@ func New(service SessionService, auth DeviceAuthenticator, trust ShellTrust) (*C
 		trust.Host.ABIMajor != 1 || trust.Host.ABIMinor < 0 || trust.Host.ABIMinor > 65535 {
 		return nil, failure(StageAuthenticate, CodeInvalidInput, errors.New("invalid shell trust configuration"))
 	}
-	if transport, ok := service.(*HTTPClient); ok {
-		// Session expiry must use the same enrolled clock as release policy.
-		transport.now = trust.Store.Clock.Now
-	}
+	var v2Transport *HTTPClient
 	if v2, ok := auth.(*HTTPV2Authenticator); ok {
-		// Authenticator construction can precede New. Rebind its own expiry
-		// clock at composition, alongside the transport clock.
-		v2.cfg.Now = trust.Store.Clock.Now
-		if v2.cfg.HTTP != nil {
-			v2.cfg.HTTP.now = trust.Store.Clock.Now
+		transport, sameTransport := service.(*HTTPClient)
+		if !sameTransport || transport == nil || transport != v2.cfg.HTTP || !transport.useV2 {
+			return nil, failure(StageAuthenticate, CodeTLSIdentity, errors.New("V2 authentication and delivery must share one enrolled transport"))
 		}
+		v2Transport = transport
+		// Authenticator construction can precede New. Rebind its own expiry
+		// clock at composition to a checked sample that includes the durable
+		// trusted-time floor. Raw wall-clock samples are never used for expiry.
+		checkedNow := func() (time.Time, error) { return checkedTrustNow(trust.Store) }
+		v2.cfg.TrustedNow = checkedNow
+		v2.cfg.Now = func() time.Time {
+			now, err := checkedNow()
+			if err != nil {
+				return time.Time{}
+			}
+			return now
+		}
+	}
+	if transport, ok := service.(*HTTPClient); ok {
+		// HTTP-facing expiry checks use the same durable floor as release policy.
+		transport.now = func() time.Time {
+			now, err := checkedTrustNow(trust.Store)
+			if err != nil {
+				return time.Time{}
+			}
+			return now
+		}
+	}
+	if v2Transport != nil {
+		v2Transport.now = auth.(*HTTPV2Authenticator).cfg.Now
 	}
 	v := releaseVerifier{root: trust.Root, rootBytes: append([]byte(nil), trust.RootBytes...), store: trust.Store}
 	return newCoordinator(service, auth, v, trust.Host, trust.StagingRoot, trust.Store.Clock.Now)
@@ -307,7 +331,21 @@ func (c *Coordinator) Authenticate(ctx context.Context, generation uint32, crede
 	}
 	owned := append(DeviceCredential(nil), credential...)
 	wipe(credential)
-	return c.authenticate(ctx, generation, owned, c.auth.Authenticate, c.auth, events)
+	cleaner, _ := c.auth.(AuthenticationCommitCleaner)
+	return c.authenticate(ctx, generation, owned, c.auth.Authenticate, cleaner, events)
+}
+
+func checkedTrustNow(store policy.Store) (time.Time, error) {
+	if store.Clock == nil || !store.ClockPolicy.Valid() {
+		return time.Time{}, policy.ErrClock
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	state, err := store.Snapshot(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return store.ClockPolicy.Check(store.Clock.Now(), state.LastTrustedNano)
 }
 
 type authFunc func(context.Context, DeviceCredential) (Session, []Channel, error)
@@ -617,7 +655,7 @@ func (c *Coordinator) begin(parent context.Context, generation uint32) (context.
 		return nil, nil, failure(stage, CodeCancelled, nil)
 	}
 	if c.refreshClearPending {
-		return nil, failure(StageAuthenticate, CodeStaging, errors.New("refresh credential retirement pending"))
+		return nil, nil, failure(StageAuthenticate, CodeStaging, errors.New("refresh credential retirement pending"))
 	}
 	if generation <= c.last {
 		return nil, nil, failure(stage, CodeProtocolViolation, nil)
@@ -651,6 +689,27 @@ func (c *Coordinator) finish(op *operation) {
 	c.releaseIdle()
 	close(op.done)
 	op.cancel()
+}
+
+// registerConsume gives the coordinator sole responsibility for joining a
+// callback that may still hold the staged descriptor. Only one consume can
+// exist for the active offer.
+func (c *Coordinator) registerConsume(done <-chan struct{}) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if done == nil || c.consume != nil {
+		return failure(StageVerifyArtifact, CodeProtocolViolation, errors.New("consume worker already registered"))
+	}
+	c.consume = &consumeRun{done: done}
+	return nil
+}
+
+func (c *Coordinator) retireConsume(done <-chan struct{}) {
+	c.mu.Lock()
+	if c.consume != nil && c.consume.done == done {
+		c.consume = nil
+	}
+	c.mu.Unlock()
 }
 
 func (c *Coordinator) releaseIdle() {
@@ -743,6 +802,18 @@ func (c *Coordinator) settleCancellation(ctx context.Context, generation uint32,
 			return bounded.Err()
 		}
 	}
+	c.mu.Lock()
+	consume := c.consume
+	c.mu.Unlock()
+	if consume != nil {
+		select {
+		case <-consume.done:
+			c.retireConsume(consume.done)
+		case <-bounded.Done():
+			c.quarantine()
+			return bounded.Err()
+		}
+	}
 	err := c.revoke(c.takeSession())
 	// Retry owned refresh-material cleanup so a session-expired outcome that
 	// left refresh material behind cannot acknowledge CANCELLED.
@@ -787,6 +858,11 @@ func (c *Coordinator) Close(ctx context.Context) error {
 	case <-run.done:
 		return run.err
 	case <-bounded.Done():
+		c.mu.Lock()
+		if c.consume != nil {
+			c.quarantined = true
+		}
+		c.mu.Unlock()
 		return classify(StageCancelled, bounded.Err())
 	}
 }
@@ -794,6 +870,13 @@ func (c *Coordinator) Close(ctx context.Context) error {
 func (c *Coordinator) drain(op *operation, run *closeRun) {
 	if op != nil {
 		<-op.done
+	}
+	c.mu.Lock()
+	consume := c.consume
+	c.mu.Unlock()
+	if consume != nil {
+		<-consume.done
+		c.retireConsume(consume.done)
 	}
 	err := c.revoke(c.takeSession())
 	err = errors.Join(err, c.clearRefresh())

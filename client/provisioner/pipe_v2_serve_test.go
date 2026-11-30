@@ -23,6 +23,29 @@ type pipeTestClock struct {
 	mono, host uint64
 }
 
+type blockedConsumeAckConn struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *blockedConsumeAckConn) SetWriteDeadline(t time.Time) error {
+	c.deadline = t
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *blockedConsumeAckConn) Write(p []byte) (int, error) {
+	if len(p) >= 8 && binary.LittleEndian.Uint16(p[6:8]) == p2ReadyConsumed {
+		d := time.Until(c.deadline)
+		if d > 0 {
+			timer := time.NewTimer(d)
+			defer timer.Stop()
+			<-timer.C
+		}
+		return 0, os.ErrDeadlineExceeded
+	}
+	return c.Conn.Write(p)
+}
+
 func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 	return c.utc, c.mono, c.host, nil
 }
@@ -356,7 +379,7 @@ func TestPipeV2StalledWorkerIsBoundedByCancellationDeadline(t *testing.T) {
 	releaseWorker()
 }
 
-func TestPipeV2LiveConsumeRejectsAckAtActorCutoffEquality(t *testing.T) {
+func TestPipeV2ConsumeAckWriteIsBoundedByOfferDeadline(t *testing.T) {
 	old := createStageFunc
 	t.Cleanup(func() { createStageFunc = old })
 	payload := []byte("fixture runtime bytes")
@@ -377,19 +400,20 @@ func TestPipeV2LiveConsumeRejectsAckAtActorCutoffEquality(t *testing.T) {
 		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
 	}
 	now := time.Now().UTC()
-	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
+	c := &Coordinator{service: &pipeTestService{target: target, bytes: payload}, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Second)},
 		host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root,
 		now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
 	clock := &pipeTestClock{utc: now, mono: 100, host: 120000}
 	server, client := net.Pipe()
+	blocked := &blockedConsumeAckConn{Conn: server}
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+		done <- ServePipeV2Fixture(ctx, blocked, c, func(context.Context, byte, bool) (Session, []Channel, error) {
 			return Session("fixture-session"), []Channel{Stable}, nil
-		}, clock, advancePipeClockCustody{clock}, nil)
+		}, clock, &pipeTestCustody{}, nil)
 	}()
 	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
 		t.Fatal(err)
@@ -419,19 +443,18 @@ func TestPipeV2LiveConsumeRejectsAckAtActorCutoffEquality(t *testing.T) {
 	if err := writeController(client, p2ConsumeReady, 2, 4, ready[24+48:24+64]); err != nil {
 		t.Fatal(err)
 	}
-	if f, err := readProvider(client); err == nil {
-		if binary.LittleEndian.Uint16(f[6:8]) == p2ReadyConsumed {
-			t.Fatal("actor acknowledged consume at cutoff equality")
-		}
-	}
-	var failureResult *Failure
+	consumeStarted := time.Now()
 	select {
 	case err := <-done:
-		if !errors.As(err, &failureResult) || failureResult.Code != CodeMetadataExpired {
-			t.Fatalf("live consume result = %v", err)
+		var netErr interface{ Timeout() bool }
+		if !errors.Is(err, os.ErrDeadlineExceeded) && !(errors.As(err, &netErr) && netErr.Timeout()) {
+			t.Fatalf("blocked READY_CONSUMED write was not stopped at its offer deadline: %v", err)
 		}
 	case <-ctx.Done():
-		t.Fatal("actor did not settle cutoff-equality consume")
+		t.Fatal("actor did not stop the blocked consume acknowledgement at its offer deadline")
+	}
+	if blocked.deadline.IsZero() || blocked.deadline.After(consumeStarted.Add(1200*time.Millisecond)) {
+		t.Fatalf("READY_CONSUMED write deadline exceeded the signed one-second offer: %v", blocked.deadline.Sub(consumeStarted))
 	}
 }
 
@@ -503,6 +526,35 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 	if err := writeController(client, p2ConsumeReady, 2, 4, ready[24+48:24+64]); err != nil {
 		t.Fatal(err)
 	}
+	// Keep reading from before cancellation through custody release. net.Pipe
+	// otherwise lets the provider block an early ACK until after this test has
+	// released the callback, masking the original ordering defect.
+	type observedFrame struct {
+		kind       uint16
+		generation uint32
+		err        error
+	}
+	frames := make(chan observedFrame, 16)
+	readerStop := make(chan struct{})
+	defer close(readerStop)
+	go func() {
+		for {
+			f, err := readProvider(client)
+			observed := observedFrame{err: err}
+			if err == nil {
+				observed.kind = binary.LittleEndian.Uint16(f[6:8])
+				observed.generation = binary.LittleEndian.Uint32(f[16:20])
+			}
+			select {
+			case frames <- observed:
+			case <-readerStop:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	select {
 	case <-custody.started:
 	case <-ctx.Done():
@@ -519,14 +571,21 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 		t.Fatalf("provider settled CANCEL while custody remained active: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	releaseWorker()
-	var cancelled bool
-	for !cancelled {
-		f, err := readProvider(client)
-		if err != nil {
-			t.Fatalf("provider closed before settled CANCELLED: %v", err)
+	select {
+	case f := <-frames:
+		if f.err != nil || f.kind == p2Cancelled {
+			t.Fatalf("provider acknowledged or closed before custody returned: %+v", f)
 		}
-		cancelled = binary.LittleEndian.Uint16(f[6:8]) == p2Cancelled
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseWorker()
+	select {
+	case f := <-frames:
+		if f.err != nil || f.kind != p2Cancelled || f.generation != 2 {
+			t.Fatalf("expected one correlated CANCELLED after custody retirement, got %+v", f)
+		}
+	case <-ctx.Done():
+		t.Fatal("provider did not acknowledge settled cancellation")
 	}
 	if _, err := os.Stat(stagePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("CANCELLED before stage cleanup: %v", err)
@@ -534,8 +593,74 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 	if err := writeController(client, p2Shutdown, 0, 7, nil); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case f := <-frames:
+		if f.err == nil && f.kind == p2Cancelled {
+			t.Fatal("provider emitted duplicate CANCELLED")
+		}
+	case <-time.After(50 * time.Millisecond):
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPipeV2CancelCannotAckWhenAuthenticatorCredentialCleanupFails(t *testing.T) {
+	now := time.Now().UTC()
+	cleaner := &recordingCleaner{err: errors.New("cleanup denied")}
+	c := &Coordinator{service: &pipeTestService{}, auth: cleaner, root: t.TempDir(), now: func() time.Time { return now }, timeout: time.Second}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("rotated-access"), nil, failure(StageAuthenticate, CodeAuthentication, nil)
+		}, &pipeTestClock{utc: now, mono: 1, host: 120000}, nil, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := readProvider(client)
+	if err != nil || binary.LittleEndian.Uint16(f[6:8]) != p2Error || binary.LittleEndian.Uint16(f[24:26]) != uint16(CodeAuthentication) {
+		t.Fatalf("expected correlated authentication error before cancellation: %v", err)
+	}
+	if cleaner.calls != 1 {
+		t.Fatalf("commit failure did not use the coordinator-owned cleaner: %d", cleaner.calls)
+	}
+	if err := writeController(client, p2Cancel, 1, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	read := make(chan struct {
+		frame []byte
+		err   error
+	}, 1)
+	go func() {
+		frame, readErr := readProvider(client)
+		read <- struct {
+			frame []byte
+			err   error
+		}{frame, readErr}
+	}()
+	select {
+	case outcome := <-read:
+		if outcome.err == nil && binary.LittleEndian.Uint16(outcome.frame[6:8]) == p2Cancelled {
+			t.Fatal("CANCELLED acknowledged while rotated refresh credential remained")
+		}
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := <-done; err == nil {
+		t.Fatal("provider did not fail closed when credential retirement remained unproven")
+	}
+	if cleaner.calls < 2 {
+		t.Fatalf("cancellation settlement did not retry the bound cleaner: %d", cleaner.calls)
 	}
 }
 

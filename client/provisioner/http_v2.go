@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	policy "github.com/m4teaaja/Motchi/release/policy"
 )
 
 const v2PendingInterval = 10 * time.Second
@@ -76,6 +78,9 @@ type HTTPV2AuthConfig struct {
 	HWID                         HWIDSignal
 	Random                       io.Reader
 	Now                          func() time.Time
+	// TrustedNow is installed by New from the durable S05 clock policy. It
+	// returns an error when the sample or persisted floor cannot be verified.
+	TrustedNow func() (time.Time, error)
 }
 
 // HTTPV2Authenticator consumes the frozen HTTP V2 contract and returns only
@@ -138,6 +143,24 @@ func (a *HTTPV2Authenticator) Authenticate(ctx context.Context, credential Devic
 		return a.interactive(ctx, key, pub, remember)
 	}
 	return a.refresh(ctx, key, pub)
+}
+
+func (a *HTTPV2Authenticator) expiryNow() (time.Time, error) {
+	if a.cfg.TrustedNow != nil {
+		now, err := a.cfg.TrustedNow()
+		if err != nil || now.IsZero() {
+			return time.Time{}, policy.ErrClock
+		}
+		return now, nil
+	}
+	if a.cfg.Now == nil {
+		return time.Time{}, policy.ErrClock
+	}
+	now := a.cfg.Now()
+	if now.IsZero() {
+		return time.Time{}, policy.ErrClock
+	}
+	return now, nil
 }
 
 type v2Challenge struct {
@@ -237,7 +260,8 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	// dispatch, after signing: signing cost must not push dispatch past either
 	// cutoff, and equality with a cutoff fails closed.
 	expiry, err := time.Parse("2006-01-02T15:04:05Z", challenge.ExpiresAt)
-	if err != nil || !a.cfg.Now().Before(expiry) || !time.Now().Before(deadline) {
+	now, clockErr := a.expiryNow()
+	if err != nil || clockErr != nil || !now.Before(expiry) || !time.Now().Before(deadline) {
 		return nil, nil, failure(StageAuthenticate, CodeTimeout, nil)
 	}
 	body := map[string]string{"refreshToken": enc64(predecessor), "challengeId": challenge.ID, "state": challenge.State, "deviceProof": enc64(proof)}
@@ -297,8 +321,12 @@ func (a *HTTPV2Authenticator) createChallenge(ctx context.Context, body map[stri
 		return v2Challenge{}, time.Time{}, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
 	deadline := start.Add(120 * time.Second)
-	if exp.Before(a.cfg.Now().Add(120 * time.Second)) {
-		deadline = start.Add(max(0, exp.Sub(a.cfg.Now())))
+	now, clockErr := a.expiryNow()
+	if clockErr != nil {
+		return v2Challenge{}, time.Time{}, failure(StageAuthenticate, CodeTimeout, clockErr)
+	}
+	if exp.Before(now.Add(120 * time.Second)) {
+		deadline = start.Add(max(0, exp.Sub(now)))
 	}
 	if !time.Now().Before(deadline) {
 		return v2Challenge{}, time.Time{}, failure(StageAuthenticate, CodeTimeout, nil)
@@ -324,7 +352,8 @@ func (a *HTTPV2Authenticator) pollDiscord(parent context.Context, key DeviceKey,
 		// Recheck the qualified trusted clock at every dispatch: an advancing
 		// clock must not keep polling past the challenge's signed expiry. The
 		// original monotonic deadline still bounds the context above.
-		if !a.cfg.Now().Before(expiry) {
+		now, clockErr := a.expiryNow()
+		if clockErr != nil || !now.Before(expiry) {
 			return nil, nil, failure(StageAuthenticate, CodeTimeout, nil)
 		}
 		var out v2Session
@@ -373,7 +402,8 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 	if status != 201 {
 		return false, 0, mapV2Error(status, headers, data, true, false)
 	}
-	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || !validV2Session(*out, a.cfg.Now(), remember) {
+	now, clockErr := a.expiryNow()
+	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || clockErr != nil || !validV2Session(*out, now, remember) {
 		wipe(data)
 		return false, 0, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
@@ -382,7 +412,8 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 }
 
 func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, requireRefresh, rotated bool, predecessor []byte) (Session, []Channel, error) {
-	if !validV2Session(out, a.cfg.Now(), requireRefresh) {
+	now, clockErr := a.expiryNow()
+	if clockErr != nil || !validV2Session(out, now, requireRefresh) {
 		wipe([]byte(out.Access))
 		wipe([]byte(out.Refresh))
 		return nil, nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
@@ -469,7 +500,8 @@ func (a *HTTPV2Authenticator) meGrants(ctx context.Context, access []byte) ([]Ch
 	if err := a.v2Request(ctx, http.MethodGet, "/v2/me", Session(access), nil, 200, &out, false); err != nil {
 		return nil, err
 	}
-	if !validV2Time(out.ExpiresAt, a.cfg.Now()) || !validDiscordAccount(out.Account) || !validDeviceID(out.Device) || !validChannels(out.Grants) {
+	now, clockErr := a.expiryNow()
+	if clockErr != nil || !validV2Time(out.ExpiresAt, now) || !validDiscordAccount(out.Account) || !validDeviceID(out.Device) || !validChannels(out.Grants) {
 		return nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
 	return append([]Channel(nil), out.Grants...), nil
