@@ -50,6 +50,7 @@ motchi_add_gpu_test(integration_overlay
     SOURCES test_overlay.cpp
     LIBS motchi_runtime_overlay
     CASES ready window-identity main-window-selection external-wm-close coalescing-and-idle
+          idle-message-wakeup-counted-separately idle-ignores-unrelated-foreground
           frame-rate-limit-and-animation no-allocations-after-warmup focus minimize-restore maximize-resize
           dpi-change framebuffer-tolerance surface-release-recreate device-removed-while-rendering
           device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery failed-submit-signal

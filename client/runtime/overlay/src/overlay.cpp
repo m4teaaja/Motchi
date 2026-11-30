@@ -276,7 +276,14 @@ void Render::loop() {
             }
         }
         const DWORD w = MsgWaitForMultipleObjectsEx(count, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        core_.bump([](OverlayCounters& c) { ++c.wakeups; });
+        core_.bump([w, count](OverlayCounters& c) {
+            ++c.wakeups;
+            // A message (QS_ALLINPUT) returns WAIT_OBJECT_0 + count; the overlay's own wait handles return
+            // WAIT_OBJECT_0 .. WAIT_OBJECT_0 + count - 1. The idle guarantee is about the latter: a settled
+            // overlay never arms its own timer/scheduler, so selfWakeups must not grow while idle.
+            if (w == WAIT_OBJECT_0 + count) ++c.messageWakeups;
+            else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + count) ++c.selfWakeups;
+        });
         if (w == WAIT_OBJECT_0) break;  // stop requested
         if (w == WAIT_FAILED) {
             disable(Clock::seconds(), "render-thread wait failed", MOTCHI_RT_E_INTERNAL);

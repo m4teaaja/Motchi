@@ -1,9 +1,11 @@
 // Provenance: reference A native/src/overlay/overlay_window.cpp (SHA-256 11f6eac78d2a5658132aeae2015326f75eada93ab820d292338e1bb59c3de60a),
 // adapted (S02): see overlay_window.h. Kept from A: class registration, the click-through and no-activate
 // extended styles, layered alpha 255 over DirectComposition, hit-test transparency, the tracking hooks
-// (location changes of the target's process, foreground/minimize system-wide), and the change flag.
+// (location changes and destruction of the target's process), and the change flag.
 // Changed: owner = target and no WS_EX_TOPMOST; WM_CLOSE ignored; WM_WINDOWPOSCHANGING keeps an intentionally
-// hidden window hidden when its owner is restored; per-thread hook routing instead of a process global.
+// hidden window hidden when its owner is restored; per-thread hook routing instead of a process global; the
+// system-wide foreground/minimize hook is removed (focus/minimize are host-driven, and the hook woke the idle
+// render thread on unrelated applications' focus changes).
 // Copyright (c) 2026 The Motchi authors. MIT License; see NOTICE-A.md in this library.
 #include "motchi/overlay/overlay_window.h"
 
@@ -92,14 +94,16 @@ bool OverlayWindow::clientOrigin(POINT& out) const {
 void OverlayWindow::setTracking(bool on) {
     if (on == tracking()) return;
     if (on) {
-        // Location changes only for the target's process (keeps volume low); focus/minimise
-        // changes system-wide because another application gaining focus must hide us.
+        // Only the target's own process is tracked, and only for the two facts the overlay needs while it is
+        // visible: the target moving (re-place the overlay) and the target being destroyed without a prior
+        // stop (a host contract breach). Focus and minimize are host-driven: the host publishes them in the
+        // Runtime V1 surface snapshot, and the owned window is hidden/restored automatically with its owner.
+        // There is deliberately no system-wide foreground/minimize hook: subscribing to it would wake the
+        // idle render thread on every unrelated application's focus change, violating the low-idle-overhead
+        // requirement (OD-09) without providing any behaviour the host snapshot does not already drive.
         hooks_[0] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
                                     &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
-        hooks_[1] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
-                                    &OverlayWindow::winEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
-        // Destruction of the target without a prior stop (a host contract breach) must be noticed at once.
-        hooks_[2] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
+        hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
                                     targetPid_, 0, WINEVENT_OUTOFCONTEXT);
         t_tracked = this;
         changed_ = true;
@@ -127,10 +131,7 @@ void CALLBACK OverlayWindow::winEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LON
             // The event can arrive while the target is still inside its destruction (IsWindow still true).
             if (event == EVENT_OBJECT_DESTROY) self->targetGone_ = true;
         }
-        return;
     }
-    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND)
-        self->changed_ = true;
 }
 
 void OverlayWindow::place(const RECT& r) {

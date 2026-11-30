@@ -147,7 +147,7 @@ std::vector<TraceKind> teardownKinds(const Overlay& o, std::vector<overlay::Trac
 std::string countersText(const OverlayCounters& k) {
     char b[2048];
     std::snprintf(b, sizeof b,
-                  "wakeups=%llu renders=%llu presents=%llu frameRequests=%llu coalescedRequests=%llu staleRequests=%llu\n"
+                  "wakeups=%llu selfWakeups=%llu messageWakeups=%llu renders=%llu presents=%llu frameRequests=%llu coalescedRequests=%llu staleRequests=%llu\n"
                   "surfaceGenerations=%llu busySkips=%llu gpuStallWarnings=%llu surfaceCreates=%llu surfaceResizes=%llu\n"
                   "surfaceReleases=%llu surfaceRecreations=%llu deviceCreates=%llu deviceLosses=%llu\n"
                   "deviceRecoveryAttempts=%llu deviceRecoveryFailures=%llu outOfMemory=%llu renderErrors=%llu\n"
@@ -155,8 +155,9 @@ std::string countersText(const OverlayCounters& k) {
                   "closeRequestsIgnored=%llu showsSuppressed=%llu gpuBlockingWaits=%llu gpuWaitTimeouts=%llu\n"
                   "quarantineWaits=%llu lastDrawCalls=%u lastInstances=%u state=%u disabled=%d adapterSoftware=%d\n"
                   "adapterDrivesTargetMonitor=%d surfaceCapacity=%ux%u removedDeviceRetirements=%llu\n",
-                  (unsigned long long)k.wakeups, (unsigned long long)k.renders, (unsigned long long)k.presents,
-                  (unsigned long long)k.frameRequests, (unsigned long long)k.coalescedRequests,
+                  (unsigned long long)k.wakeups, (unsigned long long)k.selfWakeups, (unsigned long long)k.messageWakeups,
+                  (unsigned long long)k.renders, (unsigned long long)k.presents, (unsigned long long)k.frameRequests,
+                  (unsigned long long)k.coalescedRequests,
                   (unsigned long long)k.staleRequests, (unsigned long long)k.surfaceGenerations,
                   (unsigned long long)k.busySkips, (unsigned long long)k.gpuStallWarnings,
                   (unsigned long long)k.surfaceCreates, (unsigned long long)k.surfaceResizes,
@@ -283,21 +284,71 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
-    // Settled: a full second with no request renders, presents and wakes nothing.
+    // Settled: a full second with no request renders nothing, presents nothing and never self-wakes. The idle
+    // guarantee is "no idle polling": the overlay must not arm its own timer/scheduler while nothing is
+    // pending, so selfWakeups (wake event/timer/removed/budget) stays flat. wakeups additionally counts
+    // window-message wake-ups (WinEvent/display/DPI), which are external and drive no work here.
     const OverlayCounters s0 = f.c();
     sleepMs(1000);
     const OverlayCounters s1 = f.c();
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
-    CHECK(s1.wakeups == s0.wakeups);
+    CHECK(s1.selfWakeups == s0.selfWakeups);
     char line[256];
     std::snprintf(line, sizeof line,
-                  "settled 1000 ms: renders %llu presents %llu wakeups %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
+                  "settled 1000 ms: renders %llu presents %llu selfWakeups %llu messageWakeups %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
                   (unsigned long long)(s1.renders - s0.renders), (unsigned long long)(s1.presents - s0.presents),
-                  (unsigned long long)(s1.wakeups - s0.wakeups), (unsigned long long)(b.presents - a.presents),
-                  (unsigned long long)(b.coalescedRequests - a.coalescedRequests));
+                  (unsigned long long)(s1.selfWakeups - s0.selfWakeups), (unsigned long long)(s1.messageWakeups - s0.messageWakeups),
+                  (unsigned long long)(b.presents - a.presents), (unsigned long long)(b.coalescedRequests - a.coalescedRequests));
     std::printf("%s", line);
     writeText("q15-idle-" + args().adapterName + ".txt", std::string(line) + countersText(s1));
+}
+
+// A notification delivered to the render thread while the overlay is idle is an external message wake-up, not
+// self-initiated work: it must be counted separately (messageWakeups), never as a self wake-up, and must render
+// and present nothing. This is the deterministic seam for the intermittent idle failure: the overlay used to
+// subscribe to system-wide WinEvents, so any unrelated window activity woke the idle render thread and bumped
+// the single wakeups counter, breaking "an idle overlay does not wake".
+TEST_CASE("idle-message-wakeup-counted-separately") {
+    Fixture f;
+    f.options.frameRateLimit = 60;
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+    sleepMs(300);  // settle: tracking installed, scheduler idle
+    const HWND w = f.ov->window();
+    REQUIRE(w != nullptr);
+    const OverlayCounters s0 = f.c();
+    PostMessageW(w, WM_NULL, 0, 0);  // a benign external notification
+    REQUIRE(waitUntil([&] { return f.c().messageWakeups > s0.messageWakeups; }, 2000));
+    const OverlayCounters s1 = f.c();
+    CHECK(s1.renders == s0.renders);
+    CHECK(s1.presents == s0.presents);
+    CHECK(s1.selfWakeups == s0.selfWakeups);
+    CHECK(s1.messageWakeups >= s0.messageWakeups + 1);
+}
+
+// The overlay must ignore an unrelated window coming to the foreground: focus and minimize are host-driven via
+// the surface snapshot, so a system-wide foreground change must not wake the idle render thread at all.
+TEST_CASE("idle-ignores-unrelated-foreground") {
+    Fixture f;
+    f.options.frameRateLimit = 60;
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+    sleepMs(300);  // settle: tracking installed, scheduler idle
+    const HWND probe = CreateWindowExW(0, L"STATIC", L"Motchi idle-foreground probe", WS_POPUP | WS_VISIBLE,
+                                       12, 12, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    REQUIRE(probe != nullptr);
+    const OverlayCounters s0 = f.c();
+    SetForegroundWindow(probe);  // fires EVENT_SYSTEM_FOREGROUND system-wide
+    sleepMs(400);                // allow the event to be delivered if any code subscribed to it
+    const OverlayCounters s1 = f.c();
+    CHECK(s1.renders == s0.renders);
+    CHECK(s1.presents == s0.presents);
+    CHECK(s1.selfWakeups == s0.selfWakeups);  // never self-wakes
+    CHECK(s1.wakeups == s0.wakeups);          // an unrelated foreground change does not wake the overlay at all
+    DestroyWindow(probe);
 }
 
 TEST_CASE("frame-rate-limit-and-animation") {

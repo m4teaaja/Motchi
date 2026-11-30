@@ -60,7 +60,7 @@ private:
     HWND hwnd_ = nullptr;
     HWND target_ = nullptr;
     DWORD targetPid_ = 0;
-    HWINEVENTHOOK hooks_[3] = {};
+    HWINEVENTHOOK hooks_[2] = {};
     log::Log* log_ = nullptr;
     bool changed_ = true;
     bool shown_ = false;
