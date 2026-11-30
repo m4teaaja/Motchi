@@ -17,18 +17,8 @@ func (a *AdminService) authorize(ctx context.Context, token string) (Account, er
 	if a == nil || a.Identity == nil || a.Repo == nil {
 		return Account{}, ErrUnavailable
 	}
-	account, _, _, err := a.Identity.Authorize(ctx, token, nil)
-	if err != nil {
-		return Account{}, err
-	}
-	membership, err := a.Identity.Discord.Membership(ctx, account.DiscordID)
-	if err != nil {
-		return Account{}, ErrUnavailable
-	}
-	if !membership.InGuild || !containsRole(membership.RoleIDs, a.Identity.Config.Roles.Admin) {
-		return Account{}, ErrForbidden
-	}
-	return account, nil
+	auth, err := a.Identity.authorize(ctx, token, nil, true)
+	return auth.account, err
 }
 func (a *AdminService) List(ctx context.Context, token, discordID string) ([]DeviceView, error) {
 	if _, err := a.authorize(ctx, token); err != nil {
@@ -46,6 +36,9 @@ func (a *AdminService) List(ctx context.Context, token, discordID string) ([]Dev
 	for _, d := range devices {
 		out = append(out, DeviceView{ID: d.ID, HWIDRegistered: d.HWIDSignal != "", Revoked: d.Revoked, RegisteredAt: d.RegisteredAt})
 	}
+	if _, err = a.Identity.localSession(ctx, token); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, reason string) error {
@@ -58,6 +51,9 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	}
 	account, err := a.Repo.AccountByDiscord(ctx, discordID)
 	if err != nil {
+		return err
+	}
+	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
 	}
 	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason)
@@ -74,6 +70,9 @@ func (a *AdminService) RevokeAccountDevice(ctx context.Context, token, discordID
 	if err != nil {
 		return err
 	}
+	if _, err = a.Identity.localSession(ctx, token); err != nil {
+		return err
+	}
 	return a.Repo.RevokeDevice(ctx, account.ID, actor.DiscordID, reason)
 }
 func (a *AdminService) DisableAccount(ctx context.Context, token, discordID, reason string) error {
@@ -86,6 +85,9 @@ func (a *AdminService) DisableAccount(ctx context.Context, token, discordID, rea
 	}
 	account, err := a.Repo.AccountByDiscord(ctx, discordID)
 	if err != nil {
+		return err
+	}
+	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
 	}
 	return a.Repo.DisableAccount(ctx, account.ID, actor.DiscordID, reason)

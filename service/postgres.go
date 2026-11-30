@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -12,6 +13,9 @@ import (
 
 //go:embed migrations/001_identity.sql
 var identityMigration string
+
+//go:embed migrations/002_retention.sql
+var retentionMigration string
 
 type PostgresStore struct {
 	DB    *sql.DB
@@ -44,19 +48,19 @@ func (p *PostgresStore) Migrate(ctx context.Context) error {
 	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM motchi_schema_migrations`).Scan(&v); e != nil {
 		return e
 	}
-	if v > 1 {
+	migrations := []string{identityMigration, retentionMigration}
+	if v > len(migrations) {
 		return ErrUnavailable
 	}
-	if v == 1 {
-		return tx.Commit()
-	}
-	for _, q := range splitSQL(identityMigration) {
-		if _, e = tx.ExecContext(ctx, q); e != nil {
+	for i := v; i < len(migrations); i++ {
+		for _, q := range splitSQL(migrations[i]) {
+			if _, e = tx.ExecContext(ctx, q); e != nil {
+				return e
+			}
+		}
+		if _, e = tx.ExecContext(ctx, `INSERT INTO motchi_schema_migrations(version) VALUES($1)`, i+1); e != nil {
 			return e
 		}
-	}
-	if _, e = tx.ExecContext(ctx, `INSERT INTO motchi_schema_migrations(version) VALUES(1)`); e != nil {
-		return e
 	}
 	return tx.Commit()
 }
@@ -116,10 +120,27 @@ func (p *PostgresStore) CreateAccount(ctx context.Context, id string) (Account, 
 	if id == "" || len(id) > 32 {
 		return Account{}, ErrInvalid
 	}
+	tx, e := p.DB.BeginTx(ctx, nil)
+	if e != nil {
+		return Account{}, e
+	}
+	defer tx.Rollback()
 	var a Account
-	e := p.DB.QueryRowContext(ctx, `INSERT INTO accounts(discord_id) VALUES($1) ON CONFLICT(discord_id) DO UPDATE SET discord_id=EXCLUDED.discord_id RETURNING discord_id,disabled,epoch`, id).Scan(&a.ID, &a.Disabled, &a.Epoch)
+	e = tx.QueryRowContext(ctx, `INSERT INTO accounts(discord_id) VALUES($1) ON CONFLICT(discord_id) DO NOTHING RETURNING discord_id,disabled,epoch`, id).Scan(&a.ID, &a.Disabled, &a.Epoch)
+	if e == sql.ErrNoRows {
+		if e = tx.Rollback(); e != nil {
+			return a, e
+		}
+		return p.AccountByDiscord(ctx, id)
+	}
+	if e != nil {
+		return a, e
+	}
 	a.DiscordID = id
-	return a, e
+	if e = appendAudit(ctx, tx, id, "account.created", "success", "discord_oauth"); e != nil {
+		return a, e
+	}
+	return a, tx.Commit()
 }
 func (p *PostgresStore) DeviceByAccount(ctx context.Context, id string) (Device, error) {
 	var d Device
@@ -130,13 +151,26 @@ func (p *PostgresStore) DeviceByAccount(ctx context.Context, id string) (Device,
 	return d, e
 }
 func (p *PostgresStore) RegisterDevice(ctx context.Context, d Device) error {
+	if len(d.HWIDSignal) != 64 {
+		return ErrInvalid
+	}
 	tx, e := p.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
-	_, e = tx.ExecContext(ctx, `INSERT INTO devices(device_id,account_id,public_key,hwid_signal,registered_at) VALUES($1,$2,$3,NULLIF($4,''),$5)`, d.ID, d.AccountID, d.PublicKey, d.HWIDSignal, d.RegisteredAt)
+	var enabled bool
+	if e = tx.QueryRowContext(ctx, `SELECT NOT disabled FROM accounts WHERE discord_id=$1 FOR UPDATE`, d.AccountID).Scan(&enabled); e != nil {
+		return e
+	}
+	if !enabled {
+		return ErrForbidden
+	}
+	res, e := tx.ExecContext(ctx, `INSERT INTO devices(device_id,account_id,public_key,hwid_signal,registered_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, d.ID, d.AccountID, d.PublicKey, d.HWIDSignal, d.RegisteredAt)
 	if e != nil {
+		return e
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return ErrConflict
 	}
 	if e = appendAudit(ctx, tx, d.AccountID, "device.register", "success", "device="+d.ID); e != nil {
@@ -156,8 +190,8 @@ func (p *PostgresStore) Issue(ctx context.Context, s Session, r *Refresh, old []
 	if e != nil || disabled || epoch != s.Epoch {
 		return ErrUnauth
 	}
-	var revoked bool
-	if e = tx.QueryRowContext(ctx, `SELECT revoked FROM devices WHERE device_id=$1 AND account_id=$2 FOR UPDATE`, s.DeviceID, s.AccountID).Scan(&revoked); e != nil || revoked {
+	var bound bool
+	if e = tx.QueryRowContext(ctx, `SELECT NOT revoked AND NOT hwid_reset_pending AND hwid_signal IS NOT NULL FROM devices WHERE device_id=$1 AND account_id=$2 FOR UPDATE`, s.DeviceID, s.AccountID).Scan(&bound); e != nil || !bound {
 		return ErrForbidden
 	}
 	var n int
@@ -167,33 +201,41 @@ func (p *PostgresStore) Issue(ctx context.Context, s Session, r *Refresh, old []
 	if n >= cap {
 		return ErrCapacity
 	}
-	if len(old) > 0 {
-		var generation int64
-		err := tx.QueryRowContext(ctx, `SELECT generation FROM refresh_tokens WHERE token_digest=$1 AND account_id=$2 AND device_id=$3 AND revoked=false AND expires_at>$4 FOR UPDATE`, old, s.AccountID, s.DeviceID, p.now()).Scan(&generation)
-		if err != nil || r == nil || r.Generation != generation+1 {
+	var oldExpiry time.Time
+	var generation int64
+	if r != nil {
+		// An interactive reauthentication replaces even an expired row in the
+		// unique slot. A refresh must replace exactly its still-live predecessor.
+		var digest []byte
+		err := tx.QueryRowContext(ctx, `SELECT token_digest,generation,expires_at FROM refresh_tokens WHERE account_id=$1 AND device_id=$2 AND revoked=false FOR UPDATE`, s.AccountID, s.DeviceID).Scan(&digest, &generation, &oldExpiry)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if len(old) > 0 && (!bytes.Equal(old, digest) || !oldExpiry.After(p.now()) || r.Generation != generation+1) {
 			return ErrUnauth
 		}
-		res, err := tx.ExecContext(ctx, `UPDATE refresh_tokens SET revoked=true WHERE token_digest=$1 AND revoked=false`, old)
+		_, err = tx.ExecContext(ctx, `UPDATE refresh_tokens SET revoked=true WHERE account_id=$1 AND device_id=$2 AND revoked=false`, s.AccountID, s.DeviceID)
 		if err != nil {
 			return err
 		}
-		affected, _ := res.RowsAffected()
-		if affected != 1 {
-			return ErrUnauth
-		}
+	} else if len(old) > 0 {
+		return ErrUnauth
 	}
 	_, e = tx.ExecContext(ctx, `INSERT INTO access_sessions(token_digest,account_id,device_id,epoch,expires_at) VALUES($1,$2,$3,$4,$5)`, s.Digest, s.AccountID, s.DeviceID, s.Epoch, s.ExpiresAt)
 	if e != nil {
 		return e
 	}
 	if r != nil {
-		_, e = tx.ExecContext(ctx, `INSERT INTO refresh_tokens(token_digest,account_id,device_id,generation,expires_at) VALUES($1,$2,$3,$4,$5)`, r.Digest, r.AccountID, r.DeviceID, r.Generation, r.ExpiresAt)
+		_, e = tx.ExecContext(ctx, `INSERT INTO refresh_tokens(token_digest,account_id,device_id,generation,expires_at) VALUES($1,$2,$3,$4,$5)`, r.Digest, s.AccountID, s.DeviceID, generation+1, r.ExpiresAt)
 		if e != nil {
 			return e
 		}
 	}
 	if e = appendAudit(ctx, tx, s.AccountID, "session.issue", "success", "device="+s.DeviceID); e != nil {
 		return e
+	}
+	if len(old) > 0 && !oldExpiry.After(p.now()) {
+		return ErrUnauth
 	}
 	return tx.Commit()
 }
@@ -264,12 +306,19 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 		return e
 	}
 	defer tx.Rollback()
+	// Account, device, then tokens is the same lock order as issuance.
+	if _, e = tx.ExecContext(ctx, `UPDATE accounts SET epoch=epoch+1 WHERE discord_id=$1 AND NOT disabled`, account); e != nil {
+		return e
+	}
 	var device string
-	e = tx.QueryRowContext(ctx, `UPDATE devices SET hwid_signal=NULL,hwid_reset_pending=true WHERE account_id=$1 AND revoked=false RETURNING device_id`, account).Scan(&device)
+	e = tx.QueryRowContext(ctx, `UPDATE devices SET hwid_signal=NULL,hwid_reset_pending=true WHERE account_id=$1 AND NOT revoked AND EXISTS (SELECT 1 FROM accounts WHERE discord_id=$1 AND NOT disabled) RETURNING device_id`, account).Scan(&device)
 	if e == sql.ErrNoRows {
 		return ErrNotFound
 	}
 	if e != nil {
+		return e
+	}
+	if e = revokeDeviceTokens(ctx, tx, device); e != nil {
 		return e
 	}
 	if e = appendAudit(ctx, tx, actor, "device.hwid_reset", "success", "account="+account+";device="+device+";reason="+reason); e != nil {
@@ -278,8 +327,8 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 	return tx.Commit()
 }
 
-func (p *PostgresStore) BindHWID(ctx context.Context, account, signal string) error {
-	if len(signal) != 64 {
+func (p *PostgresStore) BindHWID(ctx context.Context, d Device, epoch int64) error {
+	if len(d.HWIDSignal) != 64 {
 		return ErrInvalid
 	}
 	tx, e := p.DB.BeginTx(ctx, nil)
@@ -287,7 +336,14 @@ func (p *PostgresStore) BindHWID(ctx context.Context, account, signal string) er
 		return e
 	}
 	defer tx.Rollback()
-	res, e := tx.ExecContext(ctx, `UPDATE devices SET hwid_signal=$2,hwid_reset_pending=false WHERE account_id=$1 AND hwid_reset_pending=true AND hwid_signal IS NULL AND revoked=false`, account, signal)
+	var enabled bool
+	if e = tx.QueryRowContext(ctx, `SELECT NOT disabled AND epoch=$2 FROM accounts WHERE discord_id=$1 FOR UPDATE`, d.AccountID, epoch).Scan(&enabled); e != nil {
+		return e
+	}
+	if !enabled {
+		return ErrForbidden
+	}
+	res, e := tx.ExecContext(ctx, `UPDATE devices SET hwid_signal=$4,hwid_reset_pending=false WHERE account_id=$1 AND device_id=$2 AND public_key=$3 AND hwid_reset_pending AND hwid_signal IS NULL AND NOT revoked`, d.AccountID, d.ID, d.PublicKey, d.HWIDSignal)
 	if e != nil {
 		return e
 	}
@@ -298,7 +354,7 @@ func (p *PostgresStore) BindHWID(ctx context.Context, account, signal string) er
 	if n != 1 {
 		return ErrConflict
 	}
-	if e = appendAudit(ctx, tx, account, "device.hwid_rebind", "success", "account="+account); e != nil {
+	if e = appendAudit(ctx, tx, d.AccountID, "device.hwid_rebind", "success", "device="+d.ID); e != nil {
 		return e
 	}
 	return tx.Commit()
@@ -317,16 +373,20 @@ func (p *PostgresStore) RevokeDevice(ctx context.Context, account, actor, reason
 	if e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, `UPDATE refresh_tokens SET revoked=true WHERE device_id=$1 AND revoked=false`, device); e != nil {
-		return e
-	}
-	if _, e = tx.ExecContext(ctx, `UPDATE access_sessions SET revoked=true WHERE device_id=$1 AND revoked=false`, device); e != nil {
+	if e = revokeDeviceTokens(ctx, tx, device); e != nil {
 		return e
 	}
 	if e = appendAudit(ctx, tx, actor, "device.revoke", "success", "account="+account+";device="+device+";reason="+reason); e != nil {
 		return e
 	}
 	return tx.Commit()
+}
+func revokeDeviceTokens(ctx context.Context, tx *sql.Tx, device string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE refresh_tokens SET revoked=true WHERE device_id=$1 AND revoked=false`, device); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE access_sessions SET revoked=true WHERE device_id=$1 AND revoked=false`, device)
+	return err
 }
 func (p *PostgresStore) DisableAccount(ctx context.Context, account, actor, reason string) error {
 	tx, e := p.DB.BeginTx(ctx, nil)
@@ -359,36 +419,60 @@ func appendAudit(ctx context.Context, tx *sql.Tx, actor, action, outcome, detail
 		return e
 	}
 	var prev string
-	e := tx.QueryRowContext(ctx, `SELECT event_hash FROM audit_events ORDER BY sequence DESC LIMIT 1`).Scan(&prev)
-	if e != nil && e != sql.ErrNoRows {
+	e := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event_hash::text FROM audit_events ORDER BY sequence DESC LIMIT 1),(SELECT event_hash FROM audit_checkpoint WHERE singleton),'')`).Scan(&prev)
+	if e != nil {
 		return e
 	}
-	rid := requestIDFromContext(ctx)
+	rid := RequestIDFromContext(ctx)
 	h := sha256.Sum256([]byte(prev + "\x00" + rid + "\x00" + actor + "\x00" + action + "\x00" + outcome + "\x00" + details))
 	_, e = tx.ExecContext(ctx, `INSERT INTO audit_events(request_id,actor,action,outcome,details,previous_hash,event_hash) VALUES(NULLIF($1,''),$2,$3,$4,$5,$6,$7)`, rid, actor, action, outcome, details, prev, hex.EncodeToString(h[:]))
 	return e
 }
-func (p *PostgresStore) AuditEvent(ctx context.Context, actor, action, outcome, details string) error {
-	if len(actor) > 64 || len(action) > 64 || len(outcome) > 32 || len(details) > 512 {
+
+// PruneExpired removes at most batch rows per table. Schedule it on a
+// maintenance connection, away from request handling.
+func (p *PostgresStore) PruneExpired(ctx context.Context, batch int) error {
+	if batch < 1 || batch > 1000 {
 		return ErrInvalid
 	}
-	tx, e := p.DB.BeginTx(ctx, nil)
+	cutoff := p.now()
+	for _, query := range []string{
+		`DELETE FROM device_challenges WHERE id IN (SELECT id FROM device_challenges WHERE expires_at<=$1 ORDER BY expires_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+		`DELETE FROM access_sessions WHERE token_digest IN (SELECT token_digest FROM access_sessions WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+		`DELETE FROM refresh_tokens WHERE token_digest IN (SELECT token_digest FROM refresh_tokens WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+	} {
+		if _, err := p.DB.ExecContext(ctx, query, cutoff, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PruneAudit requires the separate maintenance role. PostgreSQL enforces the
+// 90-day minimum and advances the chain checkpoint with the deletion.
+func (p *PostgresStore) PruneAudit(ctx context.Context, batch int) (int, error) {
+	if batch < 1 || batch > 1000 {
+		return 0, ErrInvalid
+	}
+	var removed int
+	err := p.DB.QueryRowContext(ctx, `SELECT public.motchi_prune_audit($1)`, batch).Scan(&removed)
+	return removed, err
+}
+func (p *PostgresStore) AuditTamperCheck(ctx context.Context) error {
+	tx, e := p.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
-	if e = appendAudit(ctx, tx, actor, action, outcome, details); e != nil {
+	var prev string
+	if e = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT event_hash FROM audit_checkpoint WHERE singleton),'')`).Scan(&prev); e != nil {
 		return e
 	}
-	return tx.Commit()
-}
-func (p *PostgresStore) AuditTamperCheck(ctx context.Context) error {
-	rows, e := p.DB.QueryContext(ctx, `SELECT COALESCE(request_id,''),actor,action,outcome,details,previous_hash,event_hash FROM audit_events ORDER BY sequence`)
+	rows, e := tx.QueryContext(ctx, `SELECT COALESCE(request_id::text,''),actor,action,outcome,details,previous_hash::text,event_hash::text FROM audit_events ORDER BY sequence`)
 	if e != nil {
 		return e
 	}
 	defer rows.Close()
-	prev := ""
 	for rows.Next() {
 		var rid, actor, action, outcome, details, storedPrev, stored string
 		if e = rows.Scan(&rid, &actor, &action, &outcome, &details, &storedPrev, &stored); e != nil {

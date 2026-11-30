@@ -116,3 +116,29 @@ func TestLateRefundDoesNotDebitNewAdmissionWindow(t *testing.T) {
 	}
 	current.Start()
 }
+
+func TestRefundedReservationCannotStart(t *testing.T) {
+	a := svc.NewAdmission(svc.AdmissionConfig{}, &testClock{now: time.Unix(40, 0)})
+	r, ok := a.Reserve("alias", "account", "source")
+	if !ok || !r.RefundUnstarted() || r.Start() || r.RefundUnstarted() {
+		t.Fatal("refund did not permanently settle the reservation")
+	}
+}
+
+func TestLaterReservationRefundsEveryCurrentBucket(t *testing.T) {
+	clock := &testClock{now: time.Unix(50, 0)}
+	cfg := svc.AdmissionConfig{PerAlias: 2, PerAccount: 2, PerSource: 2, Shared: 2, MaxBuckets: 3}
+	a := svc.NewAdmission(cfg, clock)
+	first, ok := a.Reserve("alias", "account", "source")
+	if !ok || !first.Start() {
+		t.Fatal("initial reservation failed")
+	}
+	clock.Advance(time.Second)
+	later, ok := a.Reserve("alias", "account", "source")
+	if !ok || !later.RefundUnstarted() {
+		t.Fatal("later same-window reservation did not refund")
+	}
+	if again, ok := a.Reserve("alias", "account", "source"); !ok || !again.Start() {
+		t.Fatal("one or more current buckets retained the refunded charge")
+	}
+}

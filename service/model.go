@@ -68,11 +68,21 @@ type AuthResult struct {
 type InventoryBlob struct {
 	Size   int64
 	SHA256 string
-	Open   func() (io.ReadCloser, error)
+	// Open honors cancellation. The reader's Close must be safe during Read
+	// and promptly unblock it. The handler owns and closes the reader.
+	Open func(context.Context) (io.ReadCloser, error)
 }
 type Inventory interface {
+	Snapshot(context.Context) (InventorySnapshot, error)
+}
+
+// InventorySnapshot binds every lookup to one immutable inventory. WithActive
+// runs commit synchronously only while this snapshot is current. Implementations
+// honor cancellation when acquiring the guard and do not hold it while streaming.
+type InventorySnapshot interface {
 	Metadata(context.Context, string) (InventoryBlob, error)
 	Target(context.Context, string) (InventoryBlob, Channel, error)
+	WithActive(context.Context, func() error) error
 }
 type Readiness interface{ Ready(context.Context) bool }
 
@@ -89,10 +99,9 @@ type Repository interface {
 	Refresh(context.Context, []byte) (Refresh, Account, Device, error)
 	ListDevices(context.Context, string) ([]Device, error)
 	ResetHWID(context.Context, string, string, string) error
-	BindHWID(context.Context, string, string) error
+	BindHWID(context.Context, Device, int64) error
 	RevokeDevice(context.Context, string, string, string) error
 	DisableAccount(context.Context, string, string, string) error
-	AuditEvent(context.Context, string, string, string, string) error
 }
 type DiscordIdentity struct{ UserID string }
 type DiscordMembership struct {
@@ -100,6 +109,7 @@ type DiscordMembership struct {
 	RoleIDs []string
 }
 type DiscordClient interface {
+	// Both calls must stop on context cancellation, including response reads.
 	ExchangeAuthorizationCode(context.Context, string, string) (DiscordIdentity, error)
 	Membership(context.Context, string) (DiscordMembership, error)
 }

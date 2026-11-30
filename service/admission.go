@@ -62,27 +62,45 @@ const (
 )
 
 type Reservation struct {
-	a                      *Admission
-	alias, account, source string
+	a                                          *Admission
+	alias, account, source                     string
 	aliasGen, accountGen, sourceGen, sharedGen uint64
-	state reservationState
+	state                                      reservationState
 }
 
 func (a *Admission) Reserve(alias, account, source string) (*Reservation, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := a.clock.Now()
 	if alias == "" || account == "" || source == "" {
 		return nil, false
 	}
-	ab := a.current(a.aliases[alias], now)
-	cb := a.current(a.accounts[account], now)
-	sb := a.current(a.sources[source], now)
+	return a.reserve(alias, account, source, true)
+}
+
+func (a *Admission) reserve(alias, account, source string, shared bool) (*Reservation, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.clock.Now()
+	type dimension struct {
+		buckets    map[string]bucket
+		key        string
+		limit      int
+		generation *uint64
+	}
+	r := &Reservation{a: a, alias: alias, account: account, source: source}
+	dimensions := [...]dimension{
+		{a.aliases, alias, a.cfg.PerAlias, &r.aliasGen},
+		{a.accounts, account, a.cfg.PerAccount, &r.accountGen},
+		{a.sources, source, a.cfg.PerSource, &r.sourceGen},
+	}
 	sh := a.current(a.shared, now)
 	// Validate every dimension before changing any counter: rejected traffic cannot
 	// consume shared credits (F-01) or another identity's capacity.
-	if ab.count >= a.cfg.PerAlias || cb.count >= a.cfg.PerAccount || sb.count >= a.cfg.PerSource || sh.count >= a.cfg.Shared {
+	if shared && sh.count >= a.cfg.Shared {
 		return nil, false
+	}
+	for _, d := range dimensions {
+		if d.key != "" && a.current(d.buckets[d.key], now).count >= d.limit {
+			return nil, false
+		}
 	}
 	if a.bucketsFull(alias, account, source) {
 		for _, buckets := range []map[string]bucket{a.aliases, a.accounts, a.sources} {
@@ -96,29 +114,36 @@ func (a *Admission) Reserve(alias, account, source string) (*Reservation, bool) 
 			return nil, false
 		}
 	}
-	for _, b := range []*bucket{&ab, &cb, &sb, &sh} {
-		if b.generation == 0 {
-			a.generation++
-			b.generation = a.generation
+	for _, d := range dimensions {
+		if d.key != "" {
+			b := a.charge(a.current(d.buckets[d.key], now))
+			d.buckets[d.key] = b
+			*d.generation = b.generation
 		}
-		b.count++
 	}
-	a.aliases[alias] = ab
-	a.accounts[account] = cb
-	a.sources[source] = sb
-	a.shared = sh
-	return &Reservation{a: a, alias: alias, account: account, source: source,
-		aliasGen: ab.generation, accountGen: cb.generation, sourceGen: sb.generation, sharedGen: sh.generation}, true
+	if shared {
+		a.shared = a.charge(sh)
+		r.sharedGen = a.shared.generation
+	}
+	return r, true
+}
+func (a *Admission) charge(b bucket) bucket {
+	if b.generation == 0 {
+		a.generation++
+		b.generation = a.generation
+	}
+	b.count++
+	return b
 }
 func (a *Admission) bucketsFull(alias, account, source string) bool {
 	newKeys := 0
-	if _, ok := a.aliases[alias]; !ok {
+	if _, ok := a.aliases[alias]; !ok && alias != "" {
 		newKeys++
 	}
-	if _, ok := a.accounts[account]; !ok {
+	if _, ok := a.accounts[account]; !ok && account != "" {
 		newKeys++
 	}
-	if _, ok := a.sources[source]; !ok {
+	if _, ok := a.sources[source]; !ok && source != "" {
 		newKeys++
 	}
 	return len(a.aliases)+len(a.accounts)+len(a.sources)+newKeys > a.cfg.MaxBuckets
@@ -158,7 +183,7 @@ func (r *Reservation) RefundUnstarted() bool {
 	refund(a.aliases, r.alias, r.aliasGen)
 	refund(a.accounts, r.account, r.accountGen)
 	refund(a.sources, r.source, r.sourceGen)
-	if a.shared.generation == r.sharedGen {
+	if r.sharedGen != 0 && a.shared.generation == r.sharedGen {
 		a.shared.count--
 	}
 	return true
@@ -166,7 +191,7 @@ func (r *Reservation) RefundUnstarted() bool {
 
 func refund(buckets map[string]bucket, key string, generation uint64) {
 	b := buckets[key]
-	if b.generation != generation {
+	if generation == 0 || b.generation != generation {
 		return
 	}
 	b.count--

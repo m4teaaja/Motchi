@@ -12,15 +12,20 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	svc "github.com/m4teaaja/Motchi/service"
 )
 
-type clock struct{ now time.Time }
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
 
-func (c *clock) Now() time.Time { return c.now }
+func (c *clock) Now() time.Time          { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *clock) Advance(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.now = c.now.Add(d) }
 
 type repo struct {
 	mu         sync.Mutex
@@ -30,6 +35,7 @@ type repo struct {
 	sessions   map[string]svc.Session
 	refresh    map[string]svc.Refresh
 	audits     []string
+	auditIDs   []string
 	now        func() time.Time
 }
 
@@ -64,6 +70,9 @@ func (r *repo) AccountByDiscord(_ context.Context, id string) (svc.Account, erro
 func (r *repo) CreateAccount(_ context.Context, id string) (svc.Account, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if a, exists := r.accounts[id]; exists {
+		return a, nil
+	}
 	a := svc.Account{ID: id, DiscordID: id, Epoch: 1}
 	r.accounts[id] = a
 	return a, nil
@@ -80,7 +89,7 @@ func (r *repo) DeviceByAccount(_ context.Context, id string) (svc.Device, error)
 func (r *repo) RegisterDevice(_ context.Context, d svc.Device) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.devices[d.AccountID]; ok {
+	if _, ok := r.devices[d.AccountID]; ok || r.accounts[d.AccountID].Disabled {
 		return svc.ErrConflict
 	}
 	r.devices[d.AccountID] = d
@@ -91,7 +100,7 @@ func (r *repo) Issue(_ context.Context, s svc.Session, ref *svc.Refresh, old []b
 	defer r.mu.Unlock()
 	a := r.accounts[s.AccountID]
 	d := r.devices[s.AccountID]
-	if a.Disabled || d.Revoked || a.Epoch != s.Epoch {
+	if a.Disabled || d.Revoked || d.HWIDResetPending || d.HWIDSignal == "" || d.ID != s.DeviceID || a.Epoch != s.Epoch {
 		return svc.ErrUnauth
 	}
 	count := 0
@@ -103,16 +112,25 @@ func (r *repo) Issue(_ context.Context, s svc.Session, ref *svc.Refresh, old []b
 	if count >= cap {
 		return svc.ErrCapacity
 	}
-	if len(old) > 0 {
-		x, ok := r.refresh[string(old)]
-		if !ok || x.Revoked || !x.ExpiresAt.After(r.now()) || ref == nil || ref.Generation != x.Generation+1 {
-			return svc.ErrUnauth
+	var predecessor svc.Refresh
+	if ref != nil {
+		for _, x := range r.refresh {
+			if x.AccountID == s.AccountID && x.DeviceID == s.DeviceID && !x.Revoked {
+				predecessor = x
+				break
+			}
 		}
-		x.Revoked = true
-		r.refresh[string(old)] = x
+	}
+	if len(old) > 0 && (ref == nil || string(predecessor.Digest) != string(old) || !predecessor.ExpiresAt.After(r.now()) || ref.Generation != predecessor.Generation+1) {
+		return svc.ErrUnauth
+	}
+	if len(predecessor.Digest) > 0 {
+		predecessor.Revoked = true
+		r.refresh[string(predecessor.Digest)] = predecessor
 	}
 	r.sessions[string(s.Digest)] = s
 	if ref != nil {
+		ref.Generation = predecessor.Generation + 1
 		r.refresh[string(ref.Digest)] = *ref
 	}
 	return nil
@@ -121,7 +139,7 @@ func (r *repo) Session(_ context.Context, digest []byte) (svc.Session, svc.Accou
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s, ok := r.sessions[string(digest)]
-	if !ok {
+	if !ok || s.Revoked {
 		return s, svc.Account{}, svc.Device{}, svc.ErrUnauth
 	}
 	return s, r.accounts[s.AccountID], r.devices[s.AccountID], nil
@@ -155,27 +173,34 @@ func (r *repo) ListDevices(_ context.Context, id string) ([]svc.Device, error) {
 	}
 	return []svc.Device{d}, nil
 }
-func (r *repo) ResetHWID(_ context.Context, id, actor, reason string) error {
+func (r *repo) ResetHWID(ctx context.Context, id, actor, reason string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.devices[id]
-	if !ok {
+	a := r.accounts[id]
+	if !ok || d.Revoked || a.Disabled {
 		return svc.ErrNotFound
 	}
 	d.HWIDSignal = ""
 	d.HWIDResetPending = true
 	r.devices[id] = d
+	a.Epoch++
+	r.accounts[id] = a
+	r.revokeTokens(id)
 	r.audits = append(r.audits, "hwid-reset:"+actor+":"+reason)
+	r.auditIDs = append(r.auditIDs, svc.RequestIDFromContext(ctx))
 	return nil
 }
-func (r *repo) BindHWID(_ context.Context, id, signal string) error {
+func (r *repo) BindHWID(_ context.Context, candidate svc.Device, epoch int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	id := candidate.AccountID
 	d, ok := r.devices[id]
-	if !ok || !d.HWIDResetPending || d.HWIDSignal != "" {
+	a := r.accounts[id]
+	if !ok || a.Disabled || a.Epoch != epoch || d.Revoked || d.ID != candidate.ID || string(d.PublicKey) != string(candidate.PublicKey) || !d.HWIDResetPending || d.HWIDSignal != "" {
 		return svc.ErrConflict
 	}
-	d.HWIDSignal = signal
+	d.HWIDSignal = candidate.HWIDSignal
 	d.HWIDResetPending = false
 	r.devices[id] = d
 	r.audits = append(r.audits, "hwid-rebind:"+id)
@@ -190,6 +215,11 @@ func (r *repo) RevokeDevice(_ context.Context, id, actor, reason string) error {
 	}
 	d.Revoked = true
 	r.devices[id] = d
+	r.revokeTokens(id)
+	r.audits = append(r.audits, "device-revoke:"+actor+":"+reason)
+	return nil
+}
+func (r *repo) revokeTokens(id string) {
 	for k, x := range r.sessions {
 		if x.AccountID == id {
 			x.Revoked = true
@@ -202,8 +232,6 @@ func (r *repo) RevokeDevice(_ context.Context, id, actor, reason string) error {
 			r.refresh[k] = x
 		}
 	}
-	r.audits = append(r.audits, "device-revoke:"+actor+":"+reason)
-	return nil
 }
 func (r *repo) DisableAccount(_ context.Context, id, actor, reason string) error {
 	r.mu.Lock()
@@ -215,13 +243,8 @@ func (r *repo) DisableAccount(_ context.Context, id, actor, reason string) error
 	a.Disabled = true
 	a.Epoch++
 	r.accounts[id] = a
+	r.revokeTokens(id)
 	r.audits = append(r.audits, "account-disable:"+actor+":"+reason)
-	return nil
-}
-func (r *repo) AuditEvent(_ context.Context, actor, action, outcome, details string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.audits = append(r.audits, actor+":"+action+":"+outcome+":"+details)
 	return nil
 }
 
@@ -229,37 +252,68 @@ type discord struct {
 	mu      sync.Mutex
 	roles   map[string][]string
 	members map[string]bool
+	check   func(context.Context, string) error
 }
 
 func (d *discord) ExchangeAuthorizationCode(_ context.Context, code, verifier string) (svc.DiscordIdentity, error) {
-	if code != "valid-code" || len(verifier) < 43 {
+	if len(verifier) < 43 {
 		return svc.DiscordIdentity{}, svc.ErrUnauth
 	}
-	return svc.DiscordIdentity{UserID: "discord-user-1"}, nil
+	switch code {
+	case "valid-code":
+		return svc.DiscordIdentity{UserID: "discord-user-1"}, nil
+	case "other-code":
+		return svc.DiscordIdentity{UserID: "discord-user-2"}, nil
+	default:
+		return svc.DiscordIdentity{}, svc.ErrUnauth
+	}
 }
-func (d *discord) Membership(_ context.Context, id string) (svc.DiscordMembership, error) {
+func (d *discord) Membership(ctx context.Context, id string) (svc.DiscordMembership, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return svc.DiscordMembership{InGuild: d.members[id], RoleIDs: append([]string(nil), d.roles[id]...)}, nil
+	m := svc.DiscordMembership{InGuild: d.members[id], RoleIDs: append([]string(nil), d.roles[id]...)}
+	check := d.check
+	d.mu.Unlock()
+	if check != nil {
+		return m, check(ctx, id)
+	}
+	return m, nil
 }
 
 type inventory struct {
-	opens         int
-	metadataCalls int
+	opens         atomic.Int32
+	metadataCalls atomic.Int32
+	targetCalls   atomic.Int32
+	active        atomic.Bool
 	blob          svc.InventoryBlob
 	channel       svc.Channel
+	beforeCommit  func()
 }
 
+func (i *inventory) Snapshot(context.Context) (svc.InventorySnapshot, error) { return i, nil }
 func (i *inventory) Metadata(context.Context, string) (svc.InventoryBlob, error) {
-	i.metadataCalls++
+	i.metadataCalls.Add(1)
 	return i.blob, nil
 }
 func (i *inventory) Target(context.Context, string) (svc.InventoryBlob, svc.Channel, error) {
+	i.targetCalls.Add(1)
 	return i.blob, i.channel, nil
+}
+func (i *inventory) WithActive(ctx context.Context, commit func() error) error {
+	if i.beforeCommit != nil {
+		i.beforeCommit()
+	}
+	if !i.active.Load() || ctx.Err() != nil {
+		return svc.ErrUnavailable
+	}
+	return commit()
 }
 func (i *inventory) makeBlob(body string) {
 	sum := sha256.Sum256([]byte(body))
-	i.blob = svc.InventoryBlob{Size: int64(len(body)), SHA256: hex.EncodeToString(sum[:]), Open: func() (io.ReadCloser, error) { i.opens++; return io.NopCloser(strings.NewReader(body)), nil }}
+	i.active.Store(true)
+	i.blob = svc.InventoryBlob{Size: int64(len(body)), SHA256: hex.EncodeToString(sum[:]), Open: func(context.Context) (io.ReadCloser, error) {
+		i.opens.Add(1)
+		return io.NopCloser(strings.NewReader(body)), nil
+	}}
 }
 
 type fixture struct {
@@ -284,7 +338,7 @@ func setup(t *testing.T) fixture {
 	return fixture{identity, r, d, priv, pub, now}
 }
 func (f fixture) login(t *testing.T, remember bool) svc.AuthResult {
-	return f.loginWithSignal(t, remember, "")
+	return f.loginWithSignal(t, remember, "bound-signal")
 }
 func (f fixture) loginWithSignal(t *testing.T, remember bool, hwid string) svc.AuthResult {
 	t.Helper()
@@ -311,7 +365,7 @@ func TestRoleHierarchyDeviceBindingAndLiveEntitlementRevocation(t *testing.T) {
 	}
 	out := f.login(t, true)
 	if len(out.RefreshToken) != 43 || len(out.AccessToken) != 43 || strings.Join(channels(out.Entitlements), ",") != "stable,beta" {
-		t.Fatalf("session result %#v", out)
+		t.Fatal("unexpected token lengths or entitlements")
 	}
 	if _, _, _, e := f.identity.Authorize(context.Background(), out.AccessToken, nil); e != nil {
 		t.Fatal(e)
@@ -326,7 +380,7 @@ func TestRoleHierarchyDeviceBindingAndLiveEntitlementRevocation(t *testing.T) {
 	otherPub, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
 	c, _ := f.identity.IssueChallenge(context.Background())
 	proof := ed25519.Sign(otherPriv, c.Nonce)
-	_, err := f.identity.Login(context.Background(), svc.LoginRequest{Code: "valid-code", Verifier: strings.Repeat("v", 43), ChallengeID: c.ID, State: c.State, PublicKey: base64.RawURLEncoding.EncodeToString(otherPub), Proof: base64.RawURLEncoding.EncodeToString(proof), Source: "203.0.113.10"})
+	_, err := f.identity.Login(context.Background(), svc.LoginRequest{Code: "valid-code", Verifier: strings.Repeat("v", 43), ChallengeID: c.ID, State: c.State, PublicKey: base64.RawURLEncoding.EncodeToString(otherPub), Proof: base64.RawURLEncoding.EncodeToString(proof), HWIDSignal: "bound-signal", Source: "203.0.113.10"})
 	if err != svc.ErrForbidden {
 		t.Fatalf("second device registration=%v", err)
 	}
@@ -359,7 +413,9 @@ func TestRememberRefreshRotatesAndChecksDeviceProofAndRoles(t *testing.T) {
 	if next.RefreshToken == out.RefreshToken || len(next.RefreshToken) != 43 {
 		t.Fatal("refresh token was not rotated")
 	}
-	if _, e = f.identity.RefreshSession(context.Background(), out.RefreshToken, c.ID, c.State, base64.RawURLEncoding.EncodeToString(proof)); e == nil {
+	c, _ = f.identity.IssueChallenge(context.Background())
+	proof = ed25519.Sign(f.private, c.Nonce)
+	if _, e = f.identity.RefreshSession(context.Background(), out.RefreshToken, c.ID, c.State, base64.RawURLEncoding.EncodeToString(proof)); e != svc.ErrUnauth {
 		t.Fatal("rotated refresh token replay accepted")
 	}
 	f.provider.mu.Lock()
@@ -375,11 +431,11 @@ func TestRememberRefreshRotatesAndChecksDeviceProofAndRoles(t *testing.T) {
 func TestAccessAndRememberCredentialsExpireOnMockClock(t *testing.T) {
 	f := setup(t)
 	out := f.login(t, true)
-	f.time.now = f.time.now.Add(5 * time.Minute)
+	f.time.Advance(5 * time.Minute)
 	if _, _, _, err := f.identity.Authorize(context.Background(), out.AccessToken, nil); err != svc.ErrUnauth {
 		t.Fatalf("expired access credential authorization=%v", err)
 	}
-	f.time.now = f.time.now.Add(30 * 24 * time.Hour)
+	f.time.Advance(30 * 24 * time.Hour)
 	c, err := f.identity.IssueChallenge(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -409,7 +465,7 @@ func TestDeniedTargetReturnsNoArtifactBytesAfterRoleWithdrawal(t *testing.T) {
 	out := f.login(t, false)
 	inv := &inventory{channel: svc.Beta}
 	inv.makeBlob("fixture executable")
-	server := (&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: inv}).Handler()
+	server := (&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: inv}).FixtureHandler()
 	ts := httptest.NewServer(server)
 	defer ts.Close()
 	target := inv.blob.SHA256 + ".motchi.exe"
@@ -424,8 +480,8 @@ func TestDeniedTargetReturnsNoArtifactBytesAfterRoleWithdrawal(t *testing.T) {
 	}
 	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	if response.StatusCode != 403 || inv.opens != 0 || len(body) == 0 {
-		t.Fatalf("denied response status=%d opens=%d body=%d", response.StatusCode, inv.opens, len(body))
+	if response.StatusCode != 403 || inv.opens.Load() != 0 || strings.Contains(string(body), "fixture executable") {
+		t.Fatalf("denied response status=%d opens=%d body=%d", response.StatusCode, inv.opens.Load(), len(body))
 	}
 	if response.Header.Get("Cache-Control") != "no-store" {
 		t.Fatal("artifact denial lacked no-store")
@@ -437,8 +493,8 @@ func TestDeniedTargetReturnsNoArtifactBytesAfterRoleWithdrawal(t *testing.T) {
 		t.Fatal(e)
 	}
 	response.Body.Close()
-	if response.StatusCode != http.StatusForbidden || inv.metadataCalls != 0 {
-		t.Fatalf("withdrawn beta metadata status=%d reads=%d", response.StatusCode, inv.metadataCalls)
+	if response.StatusCode != http.StatusOK || inv.metadataCalls.Load() != 1 {
+		t.Fatalf("frozen V1 broad metadata status=%d reads=%d", response.StatusCode, inv.metadataCalls.Load())
 	}
 	startup, _ := http.NewRequest(http.MethodGet, ts.URL+"/v2/startup/check/beta", nil)
 	startup.Header.Set("Authorization", "Bearer "+out.AccessToken)
@@ -486,7 +542,9 @@ func TestProtectedReleaseStreamsVerifiedBytesWithoutCaching(t *testing.T) {
 
 	corrupt := &inventory{channel: svc.Beta}
 	corrupt.makeBlob("signed fixture")
-	corrupt.blob.Open = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("corrupt fixture")), nil }
+	corrupt.blob.Open = func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("corrupt fixture")), nil
+	}
 	corruptServer := httptest.NewServer((&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: corrupt}).Handler())
 	defer corruptServer.Close()
 	req, _ = http.NewRequest(http.MethodGet, corruptServer.URL+"/v1/releases/targets/"+corrupt.blob.SHA256+".motchi.exe", nil)
@@ -507,8 +565,8 @@ func TestEntitlementWithdrawalDuringSpoolStopsBeforeResponseStart(t *testing.T) 
 	out := f.login(t, false)
 	inv := &inventory{channel: svc.Beta}
 	inv.makeBlob("must not be delivered")
-	inv.blob.Open = func() (io.ReadCloser, error) {
-		inv.opens++
+	inv.blob.Open = func(context.Context) (io.ReadCloser, error) {
+		inv.opens.Add(1)
 		f.provider.mu.Lock()
 		f.provider.roles["discord-user-1"] = []string{"customer-role"}
 		f.provider.mu.Unlock()
@@ -529,27 +587,38 @@ func TestEntitlementWithdrawalDuringSpoolStopsBeforeResponseStart(t *testing.T) 
 	}
 }
 
-func TestDiscordOAuthChallengeAndHTTPLoginNoPasswordRoute(t *testing.T) {
+func TestLegacyLoginIsUnavailableAndDiscordRoutesAreFixtureOnly(t *testing.T) {
 	f := setup(t)
-	server := httptest.NewServer((&svc.Server{Identity: f.identity, Repo: f.repository}).Handler())
+	app := &svc.Server{Identity: f.identity, Repo: f.repository}
+	server := httptest.NewServer(app.Handler())
 	defer server.Close()
 	response, e := http.Post(server.URL+"/v1/sessions", "application/json", strings.NewReader(`{"username":"legacy","password":"must not exist"}`))
 	if e != nil {
 		t.Fatal(e)
 	}
 	response.Body.Close()
-	if response.StatusCode != 404 {
+	if response.StatusCode != 503 {
 		t.Fatalf("legacy password endpoint status=%d", response.StatusCode)
 	}
 	response, e = http.Post(server.URL+"/v2/device/challenges", "application/json", strings.NewReader(""))
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer response.Body.Close()
+	response.Body.Close()
+	if response.StatusCode != 404 {
+		t.Fatalf("public listener exposed unfrozen challenge status=%d", response.StatusCode)
+	}
+	fixture := httptest.NewServer(app.FixtureHandler())
+	defer fixture.Close()
+	response, e = http.Post(fixture.URL+"/v2/device/challenges", "application/json", strings.NewReader(""))
+	if e != nil {
+		t.Fatal(e)
+	}
+	response.Body.Close()
 	if response.StatusCode != 201 {
 		t.Fatalf("challenge status=%d", response.StatusCode)
 	}
-	response, e = http.Post(server.URL+"/v2/sessions/discord", "application/json", strings.NewReader(`{"authorizationCode":"one","authorizationCode":"two"}`))
+	response, e = http.Post(fixture.URL+"/v2/sessions/discord", "application/json", strings.NewReader(`{"authorizationCode":"one","authorizationCode":"two"}`))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -570,7 +639,7 @@ func TestAdminOnlyHWIDResetAndDeviceRevocation(t *testing.T) {
 	f.provider.mu.Unlock()
 	adminPub, _, _ := ed25519.GenerateKey(rand.Reader)
 	adminHash := sha256.Sum256(adminPub)
-	adminDevice := svc.Device{ID: hex.EncodeToString(adminHash[:16]), AccountID: adminAccount.ID, PublicKey: adminPub, RegisteredAt: f.time.Now()}
+	adminDevice := svc.Device{ID: hex.EncodeToString(adminHash[:16]), AccountID: adminAccount.ID, PublicKey: adminPub, HWIDSignal: strings.Repeat("a", 64), RegisteredAt: f.time.Now()}
 	if err := f.repository.RegisterDevice(context.Background(), adminDevice); err != nil {
 		t.Fatal(err)
 	}
@@ -604,7 +673,7 @@ func TestAdminOnlyHWIDResetAndDeviceRevocation(t *testing.T) {
 		t.Fatalf("post-reset devices %#v err=%v", devices, err)
 	}
 	// Reissue a properly proven login; only the admin reset made this rebind eligible.
-	f.loginWithSignal(t, false, "rebound-signal")
+	rebound := f.loginWithSignal(t, false, "rebound-signal")
 	devices, err = admins.List(context.Background(), adminToken, user.Account)
 	if err != nil || len(devices) != 1 || !devices[0].HWIDRegistered {
 		t.Fatalf("post-rebind devices %#v err=%v", devices, err)
@@ -612,13 +681,18 @@ func TestAdminOnlyHWIDResetAndDeviceRevocation(t *testing.T) {
 	if err = admins.RevokeAccountDevice(context.Background(), adminToken, user.Account, "owner revoked device"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err = f.identity.Authorize(context.Background(), user.AccessToken, nil); err != svc.ErrUnauth {
+	if _, _, _, err = f.identity.Authorize(context.Background(), rebound.AccessToken, nil); err != svc.ErrUnauth {
 		t.Fatalf("revoked device authorization=%v", err)
 	}
-	if err = admins.DisableAccount(context.Background(), adminToken, user.Account, "owner disabled account"); err != nil {
+	// Disable with a different, still-live token so prior revocation cannot
+	// satisfy the assertion.
+	if _, _, _, err = f.identity.Authorize(context.Background(), adminToken, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err = f.identity.Authorize(context.Background(), user.AccessToken, nil); err != svc.ErrUnauth {
+	if err = admins.DisableAccount(context.Background(), adminToken, adminAccount.ID, "owner disabled account"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = f.identity.Authorize(context.Background(), adminToken, nil); err != svc.ErrUnauth {
 		t.Fatalf("disabled account authorization=%v", err)
 	}
 }

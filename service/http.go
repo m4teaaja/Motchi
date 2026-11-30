@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -35,23 +36,37 @@ var targetName = regexp.MustCompile(`^[0-9a-f]{64}\.[a-z0-9][a-z0-9.-]{0,95}$`)
 
 type requestIDKey struct{}
 
-func requestIDFromContext(ctx context.Context) string {
+// RequestIDFromContext returns the server-generated correlation ID, if any.
+func RequestIDFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(requestIDKey{}).(string)
 	return v
 }
 
 type ServerConfig struct {
-	Readiness                                       Readiness
-	RequestTimeout                                  time.Duration
-	LoginIngress, ProtectedIngress, DeliveryIngress *Admission
+	Readiness                                          Readiness
+	RequestTimeout                                     time.Duration
+	SpoolDirectory                                     string
+	LoginIngress, ProtectedIngress, DeliveryIngress    *Admission
+	LoginInFlight, ProtectedInFlight, DeliveryInFlight int
+	// Telemetry receives bounded, best-effort events. Keep it open while serving.
+	Telemetry chan<- RequestEvent
+}
+type RequestEvent struct {
+	RequestID string
+	Route     string
+	Status    int
 }
 type Server struct {
-	Identity  *IdentityService
-	Admin     AdminCommands
-	Repo      Repository
-	Inventory Inventory
-	Config    ServerConfig
-	initOnce  sync.Once
+	Identity                                  *IdentityService
+	Admin                                     AdminCommands
+	Repo                                      Repository
+	Inventory                                 Inventory
+	Config                                    ServerConfig
+	initOnce                                  sync.Once
+	loginSlots, protectedSlots, deliverySlots chan struct{}
+	// V1LoginFixture is only consulted by FixtureHandler for synthetic V1
+	// consumer tests. Production identity is Discord.
+	V1LoginFixture V1LoginFixture
 }
 
 func (s *Server) init() {
@@ -63,23 +78,41 @@ func (s *Server) init() {
 			s.Config.ProtectedIngress = NewAdmission(AdmissionConfig{PerAlias: 240, PerAccount: 240, PerSource: 400, Shared: 4000, MaxBuckets: 8192}, nil)
 		}
 		if s.Config.DeliveryIngress == nil {
-			s.Config.DeliveryIngress = NewAdmission(AdmissionConfig{PerAlias: 4, PerAccount: 4, PerSource: 4, Shared: 16, MaxBuckets: 8192}, nil)
+			s.Config.DeliveryIngress = NewAdmission(AdmissionConfig{PerAccount: 32, PerSource: 96, Shared: 512, MaxBuckets: 8192}, nil)
+		}
+		s.loginSlots = slots(s.Config.LoginInFlight, 8)
+		s.protectedSlots = slots(s.Config.ProtectedInFlight, 16)
+		s.deliverySlots = slots(s.Config.DeliveryInFlight, 8)
+		if s.Config.RequestTimeout <= 0 {
+			s.Config.RequestTimeout = 15 * time.Second
 		}
 	})
 }
-func (s *Server) Handler() http.Handler { s.init(); return http.HandlerFunc(s.serve) }
-func (s *Server) HTTPServer(address string) *http.Server {
-	timeout := s.Config.RequestTimeout
-	if timeout <= 0 {
-		timeout = 15 * time.Second
+func slots(limit, fallback int) chan struct{} {
+	if limit <= 0 {
+		limit = fallback
 	}
-	return &http.Server{Addr: address, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: timeout, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaders}
+	return make(chan struct{}, limit)
+}
+func (s *Server) Handler() http.Handler { return s.handler(false) }
+
+// FixtureHandler includes the proposed Discord HTTP routes for isolated QA.
+func (s *Server) FixtureHandler() http.Handler { return s.handler(true) }
+
+func (s *Server) handler(fixture bool) http.Handler {
+	s.init()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, fixture) })
+}
+func (s *Server) HTTPServer(address string) *http.Server {
+	handler := s.Handler()
+	return &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: s.Config.RequestTimeout, WriteTimeout: s.Config.RequestTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaders}
 }
 func (s *Server) InternalHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		common(w)
 		w.Header().Set("X-Request-ID", requestID())
 		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
 			fail(w, 405, "method_not_allowed", 0)
 			return
 		}
@@ -101,76 +134,124 @@ func (s *Server) InternalHandler() http.Handler {
 func (s *Server) InternalHTTPServer(address string) *http.Server {
 	return &http.Server{Addr: address, Handler: s.InternalHandler(), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second, MaxHeaderBytes: 2048}
 }
-func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 	tracked := &statusWriter{ResponseWriter: w}
 	w = tracked
 	common(w)
 	id := requestID()
 	w.Header().Set("X-Request-ID", id)
-	r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
 	defer func() {
-		if s.Repo != nil {
-			status := tracked.status
-			if status == 0 {
-				status = 200
-			}
-			_ = s.Repo.AuditEvent(r.Context(), "service", "http.request", "status", routeLabel(r)+":"+strconv.Itoa(status))
+		select {
+		case s.Config.Telemetry <- RequestEvent{RequestID: id, Route: routeLabel(r), Status: tracked.status}:
+		default:
 		}
 	}()
 	if !withinLimits(r) {
 		fail(w, 431, "headers_too_large", 0)
 		return
 	}
-	if r.URL.RawQuery != "" || !canonical(r.RequestURI) {
+	if r.URL.ForceQuery || r.URL.RawQuery != "" || !canonical(r.RequestURI) {
 		fail(w, 400, "invalid_request", 0)
 		return
 	}
-	if r.Header.Get("Range") != "" || r.Header.Get("Content-Encoding") != "" || len(r.TransferEncoding) > 0 {
+	if len(r.Header.Values("Range")) != 0 || len(r.Header.Values("Content-Encoding")) != 0 || len(r.TransferEncoding) > 0 {
 		fail(w, 400, "invalid_request", 0)
+		return
+	}
+	path := r.URL.Path
+	method := routeMethod(path, fixture)
+	if method == "" {
+		fail(w, 404, "not_found", 0)
+		return
+	}
+	if r.Method != method {
+		w.Header().Set("Allow", method)
+		fail(w, 405, "method_not_allowed", 0)
 		return
 	}
 	lane := s.Config.ProtectedIngress
-	if strings.HasPrefix(r.URL.Path, "/v1/releases/") {
+	work := s.protectedSlots
+	delivery := strings.HasPrefix(path, "/v1/releases/")
+	if delivery {
 		lane = s.Config.DeliveryIngress
+		work = s.deliverySlots
 	}
-	if r.URL.Path == "/v2/sessions/discord" || r.URL.Path == "/v2/device/challenges" {
+	switch path {
+	case "/v1/sessions", "/v2/sessions/discord", "/v2/device/challenges", "/v2/sessions/refresh":
 		lane = s.Config.LoginIngress
+		work = s.loginSlots
 	}
-	host, _, e := net.SplitHostPort(r.RemoteAddr)
-	if e != nil {
-		host = r.RemoteAddr
+	select {
+	case work <- struct{}{}:
+		defer func() { <-work }()
+	default:
+		fail(w, 503, "not_ready", 1)
+		return
 	}
-	if len(host) > 128 {
-		host = host[:128]
-	}
-	if res, ok := lane.Reserve("ingress", "ingress", host); !ok {
+	if res, ok := lane.reserve("", "", clientSource(r), !delivery); !ok || !res.Start() {
 		fail(w, 429, "rate_limited", 1)
 		return
-	} else {
-		res.Start()
 	}
+	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, id), s.Config.RequestTimeout)
+	defer cancel()
+	r = r.WithContext(ctx)
+	controller := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	_ = controller.SetReadDeadline(deadline)
+	_ = controller.SetWriteDeadline(deadline)
 	switch {
-	case r.URL.Path == "/v2/device/challenges" && r.Method == http.MethodPost:
+	case path == "/v1/sessions":
+		s.loginV1(w, r, fixture)
+	case path == "/v1/me":
+		s.me(w, r)
+	case path == "/v2/device/challenges":
 		s.challenge(w, r)
-	case r.URL.Path == "/v2/sessions/discord" && r.Method == http.MethodPost:
+	case path == "/v2/sessions/discord":
 		s.login(w, r)
-	case r.URL.Path == "/v2/sessions/refresh" && r.Method == http.MethodPost:
+	case path == "/v2/sessions/refresh":
 		s.refresh(w, r)
-	case r.URL.Path == "/v2/sessions/current" && r.Method == http.MethodDelete:
+	case path == "/v1/sessions/current" || path == "/v2/sessions/current":
 		s.revoke(w, r)
-	case strings.HasPrefix(r.URL.Path, "/v2/startup/check/") && r.Method == http.MethodGet:
+	case strings.HasPrefix(path, "/v2/startup/check/"):
 		s.startupCheck(w, r)
-	case strings.HasPrefix(r.URL.Path, "/v1/releases/metadata/") && r.Method == http.MethodGet:
+	case strings.HasPrefix(path, "/v1/releases/metadata/"):
 		s.metadata(w, r)
-	case strings.HasPrefix(r.URL.Path, "/v1/releases/targets/") && r.Method == http.MethodGet:
+	case strings.HasPrefix(path, "/v1/releases/targets/"):
 		s.target(w, r)
-	case strings.HasPrefix(r.URL.Path, "/v2/admin/accounts/"):
-		s.admin(w, r)
-	case r.Method != http.MethodGet && r.Method != http.MethodPost && r.Method != http.MethodDelete:
-		fail(w, 405, "method_not_allowed", 0)
 	default:
-		fail(w, 404, "not_found", 0)
+		s.admin(w, r)
 	}
+}
+
+func routeMethod(path string, fixture bool) string {
+	switch {
+	case path == "/v1/sessions":
+		return http.MethodPost
+	case path == "/v1/sessions/current":
+		return http.MethodDelete
+	case path == "/v1/me", strings.HasPrefix(path, "/v1/releases/metadata/"), strings.HasPrefix(path, "/v1/releases/targets/"):
+		return http.MethodGet
+	case !fixture:
+		return ""
+	case path == "/v2/device/challenges", path == "/v2/sessions/discord", path == "/v2/sessions/refresh":
+		return http.MethodPost
+	case path == "/v2/sessions/current":
+		return http.MethodDelete
+	case strings.HasPrefix(path, "/v2/startup/check/"):
+		return http.MethodGet
+	}
+	if path, ok := strings.CutPrefix(path, "/v2/admin/accounts/"); ok {
+		_, action, found := strings.Cut(path, "/")
+		if found {
+			switch action {
+			case "devices":
+				return http.MethodGet
+			case "devices/hwid-reset", "devices/revoke", "disable":
+				return http.MethodPost
+			}
+		}
+	}
+	return ""
 }
 func (s *Server) challenge(w http.ResponseWriter, r *http.Request) {
 	if !emptyBody(r) {
@@ -184,6 +265,65 @@ func (s *Server) challenge(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 201, map[string]any{"challengeId": c.ID, "challenge": base64.RawURLEncoding.EncodeToString(c.Nonce), "state": c.State, "expiresAt": c.ExpiresAt.UTC()})
 }
+
+type V1LoginFixture interface {
+	LoginV1(context.Context, string, string) (V1Session, error)
+}
+
+type V1Me struct {
+	Account      string    `json:"account"`
+	Entitlements []Channel `json:"entitlements"`
+	ExpiresAt    time.Time `json:"expiresAt"`
+}
+type V1Session struct {
+	AccessToken string `json:"accessToken"`
+	V1Me
+}
+
+var v1Alias = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+func (s *Server) loginV1(w http.ResponseWriter, r *http.Request, fixture bool) {
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decodeBody(w, r, &in) {
+		return
+	}
+	if !v1Alias.MatchString(in.Username) || len(in.Password) == 0 || len(in.Password) > 1024 {
+		fail(w, 400, "invalid_request", 0)
+		return
+	}
+	if !fixture || s.V1LoginFixture == nil {
+		fromErr(w, ErrUnavailable)
+		return
+	}
+	out, err := s.V1LoginFixture.LoginV1(r.Context(), in.Username, in.Password)
+	if errors.Is(err, ErrUnauth) {
+		fail(w, 401, "invalid_credentials", 0)
+		return
+	}
+	if err != nil {
+		fromErr(w, err)
+		return
+	}
+	out.ExpiresAt = out.ExpiresAt.UTC()
+	writeJSON(w, 201, out)
+}
+
+func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	token, e := bearer(r)
+	if e != nil {
+		fromErr(w, e)
+		return
+	}
+	auth, e := s.Identity.authorize(r.Context(), token, nil, false)
+	if e != nil {
+		fromErr(w, e)
+		return
+	}
+	writeJSON(w, 200, V1Me{Account: auth.account.DiscordID, Entitlements: auth.channels, ExpiresAt: auth.session.ExpiresAt.UTC()})
+}
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Code        string `json:"authorizationCode"`
@@ -193,7 +333,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		PublicKey   string `json:"devicePublicKey"`
 		Proof       string `json:"deviceProof"`
 		HWID        string `json:"hwidSignal"`
-		Remember    bool   `json:"remember"`
+		Remember    bool   `json:"remember,omitempty"`
 	}
 	if !decodeBody(w, r, &in) {
 		return
@@ -230,7 +370,11 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, _ := base64.RawURLEncoding.DecodeString(token)
 	d := sha256.Sum256(raw)
-	if e = s.Repo.RevokeSession(r.Context(), d[:]); e != nil {
+	repo := s.Repo
+	if repo == nil {
+		repo = s.Identity.Repo
+	}
+	if e = repo.RevokeSession(r.Context(), d[:]); e != nil {
 		fromErr(w, e)
 		return
 	}
@@ -251,62 +395,85 @@ func (s *Server) startupCheck(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"account": a.DiscordID, "device": d.ID, "channel": channel, "authorized": true})
 }
 func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
+	auth, token, e := s.admitDelivery(r)
+	if e != nil {
+		fromErr(w, e)
+		return
+	}
 	key := strings.TrimPrefix(r.URL.Path, "/v1/releases/metadata/")
 	if !metadataName.MatchString(key) {
 		fail(w, 404, "not_found", 0)
 		return
 	}
-	var channel *Channel
-	for _, c := range []Channel{Stable, Beta, Dev} {
-		if strings.HasSuffix(key, "."+string(c)+".json") {
-			channel = &c
-		}
-	}
-	if _, _, _, _, e := s.authorizeChannel(r, channel); e != nil {
-		fromErr(w, e)
-		return
-	}
-	if s.Inventory == nil {
-		fail(w, 503, "not_ready", 1)
-		return
-	}
-	b, e := s.Inventory.Metadata(r.Context(), key)
+	snapshot, e := s.deliverySnapshot(r.Context())
 	if e != nil {
 		fromErr(w, e)
 		return
 	}
-	writeBlob(w, b, maxMetadata, "application/json", func() error {
-		_, _, _, _, err := s.authorizeChannel(r, channel)
-		return err
-	})
+	b, e := snapshot.Metadata(r.Context(), key)
+	if e != nil {
+		fromErr(w, e)
+		return
+	}
+	s.deliver(w, r, snapshot, b, maxMetadata, "application/json", auth, token, nil)
 }
 func (s *Server) target(w http.ResponseWriter, r *http.Request) {
+	auth, token, e := s.admitDelivery(r)
+	if e != nil {
+		fromErr(w, e)
+		return
+	}
 	key := strings.TrimPrefix(r.URL.Path, "/v1/releases/targets/")
 	if !targetName.MatchString(key) {
 		fail(w, 404, "not_found", 0)
 		return
 	}
-	if s.Inventory == nil {
-		fail(w, 503, "not_ready", 1)
-		return
-	}
-	b, c, e := s.Inventory.Target(r.Context(), key)
+	snapshot, e := s.deliverySnapshot(r.Context())
 	if e != nil {
 		fromErr(w, e)
 		return
 	}
-	if _, _, _, _, e = s.authorizeChannel(r, &c); e != nil {
+	b, c, e := snapshot.Target(r.Context(), key)
+	if e != nil {
 		fromErr(w, e)
+		return
+	}
+	if !hasChannel(auth.channels, c) {
+		fromErr(w, ErrForbidden)
 		return
 	}
 	if b.SHA256 != strings.SplitN(key, ".", 2)[0] {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
-	writeBlob(w, b, maxTarget, "application/octet-stream", func() error {
-		_, _, _, _, err := s.authorizeChannel(r, &c)
-		return err
-	})
+	s.deliver(w, r, snapshot, b, maxTarget, "application/octet-stream", auth, token, &c)
+}
+
+func (s *Server) admitDelivery(r *http.Request) (authorization, string, error) {
+	token, e := bearer(r)
+	if e != nil {
+		return authorization{}, "", e
+	}
+	auth, e := s.Identity.localSession(r.Context(), token)
+	if e != nil {
+		return authorization{}, "", e
+	}
+	if res, ok := s.Config.DeliveryIngress.reserve("", auth.account.ID, "", true); !ok || !res.Start() {
+		return authorization{}, "", ErrCapacity
+	}
+	auth, e = s.Identity.authorizeKnown(r.Context(), token, auth, nil, false)
+	return auth, token, e
+}
+
+func (s *Server) deliverySnapshot(ctx context.Context) (InventorySnapshot, error) {
+	if s.Inventory == nil || ctx.Err() != nil {
+		return nil, ErrUnavailable
+	}
+	snapshot, err := s.Inventory.Snapshot(ctx)
+	if err == nil && snapshot == nil {
+		err = ErrUnavailable
+	}
+	return snapshot, err
 }
 func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
 	if s.Admin == nil {
@@ -379,6 +546,9 @@ func (s *Server) authorizeChannel(r *http.Request, c *Channel) (Account, Device,
 }
 func bearer(r *http.Request) (string, error) {
 	v := r.Header.Values("Authorization")
+	if len(v) == 0 {
+		return "", ErrUnauth
+	}
 	if len(v) != 1 || strings.Contains(v[0], ",") {
 		return "", ErrInvalid
 	}
@@ -398,6 +568,10 @@ func withinLimits(r *http.Request) bool {
 	}
 	size := line + 2
 	fields := 0
+	if r.Host != "" {
+		fields++
+		size += len("Host: ") + len(r.Host) + len("\r\n")
+	}
 	for k, vs := range r.Header {
 		fields += len(vs)
 		for _, v := range vs {
@@ -430,6 +604,9 @@ func clientSource(r *http.Request) string {
 	if len(host) > 128 {
 		host = host[:128]
 	}
+	if host == "" {
+		return "unknown"
+	}
 	return host
 }
 func emptyBody(r *http.Request) bool {
@@ -437,13 +614,19 @@ func emptyBody(r *http.Request) bool {
 	return e == nil && len(b) == 0
 }
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
-	if !strings.EqualFold(strings.SplitN(r.Header.Get("Content-Type"), ";", 2)[0], "application/json") {
+	types := r.Header.Values("Content-Type")
+	if len(types) != 1 || !strings.EqualFold(strings.SplitN(types[0], ";", 2)[0], "application/json") {
 		fail(w, 415, "unsupported_media_type", 0)
 		return false
 	}
 	b, e := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if e != nil {
-		fail(w, 413, "request_too_large", 0)
+		var over *http.MaxBytesError
+		if errors.As(e, &over) {
+			fail(w, 413, "request_too_large", 0)
+		} else {
+			fail(w, 400, "invalid_request", 0)
+		}
 		return false
 	}
 	defer clear(b)
@@ -451,14 +634,22 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
 		fail(w, 400, "invalid_request", 0)
 		return false
 	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	if d.Decode(v) != nil {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil || fields == nil {
 		fail(w, 400, "invalid_request", 0)
 		return false
 	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
+	shape := reflect.TypeOf(v).Elem()
+	for i := 0; i < shape.NumField(); i++ {
+		name, _, optional := strings.Cut(shape.Field(i).Tag.Get("json"), ",omitempty")
+		raw, present := fields[name]
+		if (!present && !optional) || bytes.Equal(raw, []byte("null")) {
+			fail(w, 400, "invalid_request", 0)
+			return false
+		}
+		delete(fields, name)
+	}
+	if len(fields) != 0 || json.Unmarshal(b, v) != nil {
 		fail(w, 400, "invalid_request", 0)
 		return false
 	}
@@ -475,18 +666,25 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
-func writeBlob(w http.ResponseWriter, b InventoryBlob, max int64, contentType string, reauthorize func() error) {
-	if b.Size < 0 || b.Size > max || b.Open == nil || len(b.SHA256) != 64 {
+func (s *Server) deliver(w http.ResponseWriter, r *http.Request, snapshot InventorySnapshot, b InventoryBlob, max int64, contentType string, auth authorization, token string, channel *Channel) {
+	ctx := r.Context()
+	if ctx.Err() != nil || b.Size < 1 || b.Size > max || b.Open == nil || len(b.SHA256) != 64 {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
-	rd, e := b.Open()
-	if e != nil {
+	rd, e := b.Open(ctx)
+	if e != nil || rd == nil {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
-	defer rd.Close()
-	spool, e := os.CreateTemp("", "motchi-delivery-*")
+	var closeOnce sync.Once
+	closeReader := func() { closeOnce.Do(func() { _ = rd.Close() }) }
+	stopClose := context.AfterFunc(ctx, closeReader)
+	defer func() {
+		stopClose()
+		closeReader()
+	}()
+	spool, e := os.CreateTemp(s.Config.SpoolDirectory, "motchi-delivery-*")
 	if e != nil {
 		fail(w, 503, "not_ready", 1)
 		return
@@ -494,30 +692,77 @@ func writeBlob(w http.ResponseWriter, b InventoryBlob, max int64, contentType st
 	name := spool.Name()
 	defer func() { _ = spool.Close(); _ = os.Remove(name) }()
 	h := sha256.New()
-	written, e := io.CopyN(io.MultiWriter(spool, h), rd, b.Size)
+	reader := contextReader{ctx, rd}
+	written, e := io.CopyN(io.MultiWriter(spool, h), reader, b.Size)
 	if e != nil || written != b.Size {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
 	var extra [1]byte
-	if n, readErr := io.ReadFull(rd, extra[:]); n != 0 || readErr != io.EOF || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
+	if n, readErr := reader.Read(extra[:]); n != 0 || readErr != io.EOF || hex.EncodeToString(h.Sum(nil)) != b.SHA256 {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
+	stopClose()
+	closeReader()
 	if _, e = spool.Seek(0, io.SeekStart); e != nil {
 		fail(w, 503, "not_ready", 1)
 		return
 	}
-	if reauthorize != nil {
-		if e = reauthorize(); e != nil {
-			fromErr(w, e)
-			return
-		}
+	if _, e = s.Identity.authorizeKnown(ctx, token, auth, channel, false); e != nil {
+		fromErr(w, e)
+		return
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Length", strconv.FormatInt(b.Size, 10))
-	w.WriteHeader(200)
-	_, _ = io.CopyN(w, spool, b.Size)
+	committed := false
+	if e = snapshot.WithActive(ctx, func() error {
+		// This is the last potentially blocking check before response start.
+		if _, err := s.Identity.localSession(ctx, token); err != nil {
+			return err
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Length", strconv.FormatInt(b.Size, 10))
+		w.WriteHeader(200)
+		committed = true
+		return nil
+	}); e != nil {
+		if !committed {
+			fromErr(w, e)
+		}
+		return
+	}
+	if !committed {
+		fromErr(w, ErrUnavailable)
+		return
+	}
+	_, _ = io.CopyN(contextWriter{ctx, w}, spool, b.Size)
+}
+
+type contextWriter struct {
+	ctx context.Context
+	io.Writer
+}
+
+type contextReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.Reader.Read(p)
+	if n == 0 && err == nil {
+		err = io.ErrNoProgress
+	}
+	return n, err
+}
+
+func (w contextWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.Writer.Write(p)
 }
 func fromErr(w http.ResponseWriter, e error) {
 	switch {
@@ -559,6 +804,8 @@ type statusWriter struct {
 	status int
 }
 
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *statusWriter) WriteHeader(s int) {
 	if w.status == 0 {
 		w.status = s
@@ -577,6 +824,10 @@ func routeLabel(r *http.Request) string {
 		return "discord_login"
 	case r.URL.Path == "/v2/sessions/refresh":
 		return "session_refresh"
+	case r.URL.Path == "/v1/sessions/current" || r.URL.Path == "/v2/sessions/current":
+		return "session_revoke"
+	case r.URL.Path == "/v1/me":
+		return "session_me"
 	case strings.HasPrefix(r.URL.Path, "/v1/releases/metadata/"):
 		return "release_metadata"
 	case strings.HasPrefix(r.URL.Path, "/v1/releases/targets/"):
