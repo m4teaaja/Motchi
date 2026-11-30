@@ -1,0 +1,5 @@
+# Known false positives: synthetic Discord snowflake fixtures in config tests (not real identifiers).
+263ee33eb9e050fbdf3d04eb4a95d81b4ab94f92:tests/integration/service/config_test.go:discord-client-id:15
+263ee33eb9e050fbdf3d04eb4a95d81b4ab94f92:tests/integration/service/config_test.go:discord-client-id:45
+tests/integration/service/config_test.go:discord-client-id:15
+tests/integration/service/config_test.go:discord-client-id:45
