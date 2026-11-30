@@ -1,0 +1,242 @@
+package service_test
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	svc "github.com/m4teaaja/Motchi/service"
+)
+
+func TestV2RefreshProofGoldens(t *testing.T) {
+	f := loadBrowserGolden[struct {
+		Golden []proofGolden
+		Tests  []struct {
+			Name, Operation string
+			Checks          []struct {
+				Mutation string
+				Status   int
+				Resign   bool
+			}
+		}
+	}](t, "proofs")
+	var golden proofGolden
+	for _, p := range f.Golden {
+		if p.Operation == "refresh" {
+			golden = p
+		}
+	}
+	if hex.EncodeToString(proofMessage(t, golden)) != golden.Transcript {
+		t.Fatal("fixed refresh transcript differs")
+	}
+	for _, v := range f.Tests {
+		if v.Operation != "refresh" {
+			continue
+		}
+		t.Run(v.Name, func(t *testing.T) {
+			h := newAuthTest(t)
+			h.issueSession(true, "new")
+			p := golden
+			signer := qaDeviceKey(false)
+			for _, check := range v.Checks {
+				if check.Resign {
+					p.Ed25519Public = b64(signer.Public().(ed25519.PublicKey))
+					p.Signature = b64(ed25519.Sign(signer, proofMessage(t, p)))
+					break
+				}
+			}
+			c := h.refreshChallenge(signer)
+			public := decodedBrowser(t, p.Ed25519Public)
+			h.repo.mu.Lock()
+			row := h.repo.browser[c.ID]
+			delete(h.repo.browser, c.ID)
+			row.ID, row.State, row.Nonce = p.ID, p.State, decodedBrowser(t, p.Nonce)
+			row.Issuer, row.Audience, row.PublicKey = p.Issuer, p.Audience, [32]byte(public)
+			h.repo.browser[p.ID] = row
+			account := h.repo.v2[qaAccount]
+			account.Device.PublicKey = public
+			account.Refresh.Digest = sha256.Sum256(decodedBrowser(t, p.Predecessor))
+			h.repo.v2[qaAccount] = account
+			h.repo.mu.Unlock()
+			for _, check := range v.Checks {
+				candidate := p
+				switch check.Mutation {
+				case "predecessor":
+					candidate.Context = sha64("different predecessor")
+					if check.Resign {
+						candidate.Signature = b64(ed25519.Sign(signer, proofMessage(t, candidate)))
+					} else {
+						candidate.Predecessor = b64(make([]byte, 32))
+					}
+				case "monotonic":
+					utc, elapsed := 119, 120
+					h.clock.set(&utc, &elapsed)
+				case "accept", "replay":
+				default:
+					t.Fatalf("unhandled refresh proof %s", check.Mutation)
+				}
+				w := h.request("POST", qaRefresh, refreshWire(candidate, candidate.Predecessor), "")
+				checkV2Wire(t, w, check.Status, "", 0)
+				if check.Status == 200 {
+					h.sessionShape(w, true)
+				}
+			}
+		})
+	}
+}
+
+func TestV2RefreshRejectsWrongDeviceAndDoesNotSpendOnInvalidProof(t *testing.T) {
+	h := newAuthTest(t)
+	s := h.issueSession(true, "new")
+	wrong, right := qaDeviceKey(true), qaDeviceKey(false)
+	c := h.refreshChallenge(right)
+	legitimate := h.refreshProof(c, s.RefreshToken, right)
+	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(h.refreshProof(c, s.RefreshToken, wrong), s.RefreshToken), ""), 401, "authentication_failed", 301)
+	checkV2Wire(t, h.request("POST", qaRefresh, h.refreshBody(s.RefreshToken, wrong), ""), 401, "authentication_failed", 301)
+	discord := h.create(qaStartCode, qaConfirmCode)
+	crossOperation := h.refreshProof(*discord, s.RefreshToken, right)
+	crossOperation.Operation = "discord"
+	crossOperation.Signature = b64(ed25519.Sign(right, proofMessage(t, crossOperation)))
+	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(crossOperation, s.RefreshToken), ""), 401, "authentication_failed", 301)
+	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(legitimate, s.RefreshToken), ""), 200, "", 0)
+}
+
+func TestV2RefreshConcurrentPredecessorHasOneWinner(t *testing.T) {
+	h := newAuthTest(t)
+	s := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	first, other := h.refreshBody(s.RefreshToken, key), h.refreshBody(s.RefreshToken, key)
+	inProvider, proceed := make(chan struct{}), make(chan struct{})
+	calls := atomic.Int32{}
+	h.repo.v2Spent = make(chan string, 2)
+	h.discord.check = func(ctx context.Context, _ string) error {
+		if calls.Add(1) != 1 {
+			return nil
+		}
+		close(inProvider)
+		select {
+		case <-proceed:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	requestFirst, wFirst := h.req("POST", qaRefresh, first, "", nil)
+	requestOther, wOther := h.req("POST", qaRefresh, other, "", nil)
+	done := make(chan *httptest.ResponseRecorder, 2)
+	handler := h.server.Handler()
+	go func() { handler.ServeHTTP(wFirst, requestFirst); done <- wFirst }()
+	receive(t, inProvider)
+	receive(t, h.repo.v2Spent)
+	checkV2Wire(t, h.request("POST", qaRefresh, first, ""), 401, "authentication_failed", 301)
+	go func() { handler.ServeHTTP(wOther, requestOther); done <- wOther }()
+	receive(t, h.repo.v2Spent)
+	close(proceed)
+	receive(t, done)
+	receive(t, done)
+	checkV2Wire(t, wFirst, 200, "", 0)
+	checkV2Wire(t, wOther, 401, "authentication_failed", 301)
+	h.sessionShape(wFirst, true)
+	checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 401, "unauthenticated", 302)
+	checkV2Wire(t, h.refresh(dto[svc.AuthResult](t, wFirst).RefreshToken), 200, "", 0)
+}
+
+func TestV2RefreshDistinguishesRollbackFromUnknownCommit(t *testing.T) {
+	for _, fault := range []string{"rollback", "unknown", "audit"} {
+		t.Run(fault, func(t *testing.T) {
+			h := newAuthTest(t)
+			s := h.issueSession(true, "new")
+			body := h.refreshBody(s.RefreshToken, qaDeviceKey(false))
+			h.repo.v2CommitFault = fault
+			h.repo.audit.SetUnavailable(fault == "audit")
+			w := h.request("POST", qaRefresh, body, "")
+			if fault == "unknown" {
+				checkV2Wire(t, w, 500, "refresh_outcome_unknown", 301)
+			} else {
+				checkV2Wire(t, w, 503, "refresh_not_committed", 602)
+			}
+			h.repo.v2CommitFault = ""
+			h.repo.setAuditUnavailable(h.t, false)
+			checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 401, "authentication_failed", 301)
+			if fault == "unknown" {
+				checkV2Wire(t, h.refresh(s.RefreshToken), 401, "authentication_failed", 301)
+				checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 401, "unauthenticated", 302)
+			} else {
+				checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 200, "", 0)
+				checkV2Wire(t, h.refresh(s.RefreshToken), 200, "", 0)
+			}
+		})
+	}
+}
+
+func TestV2AdminAuditsDenialAndRollsBackResetWithoutAudit(t *testing.T) {
+	h := newAuthTest(t)
+	s := h.issueSession(true, "new")
+	admin := h.issueSession(false, "admin")
+	before := h.repo.v2[qaAccount].DeviceEpoch
+	checkV2Wire(t, h.interactive(true, "rebind"), 401, "authentication_failed", 301)
+	path := qaAdmin + "devices/hwid-reset"
+	h.repo.audit.SetUnavailable(true)
+	checkV2Wire(t, h.protected("POST", path, qaReason, s.AccessToken), 503, "not_ready", 602)
+	denials, _ := h.repo.denialJournal.Entries()
+	if n := len(denials); n != 1 || denials[0].Action != "admin.devices/hwid-reset" {
+		t.Fatal("unavailable audit did not preserve the denied reset")
+	}
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin.AccessToken), 503, "not_ready", 602)
+	h.repo.setAuditUnavailable(h.t, false)
+	if a := h.repo.v2[qaAccount]; a.Device.HWIDResetPending || a.DeviceEpoch != before {
+		t.Fatal("reset escaped failed audit")
+	}
+	checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 200, "", 0)
+	checkV2Wire(t, h.protected("POST", path, qaReason, s.AccessToken), 403, "forbidden", 401)
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin.AccessToken), 204, "", 0)
+	checkV2Wire(t, h.protected("GET", qaMe, "", s.AccessToken), 401, "unauthenticated", 302)
+	checkV2Wire(t, h.refresh(s.RefreshToken), 401, "authentication_failed", 301)
+	checkV2Wire(t, h.interactive(true, "wrong-key"), 401, "authentication_failed", 301)
+	after := h.issueSession(true, "rebind")
+	if s.Device != after.Device || h.repo.v2[qaAccount].DeviceEpoch != before+1 {
+		t.Fatal("same-key rebind replaced the registered device identity")
+	}
+	h.discord.roles[qaOther] = []string{"3"}
+	checkV2Wire(t, h.protected("GET", qaAdmin+"devices", "", admin.AccessToken), 403, "forbidden", 401)
+	for _, e := range h.repo.browserLog {
+		if e.Actor == qaAccount || e.Subject == qaAccount || strings.Contains(e.Reason, "QA support") {
+			t.Fatal("audit contains request identity or free-form material")
+		}
+	}
+}
+
+func TestV2CredentialNamespacesAreIsolated(t *testing.T) {
+	h := newAuthTest(t)
+	s := h.issueSession(false, "new")
+	f := setup(t)
+	legacy := f.login(t, false)
+	h.server.Identity = f.identity
+	for _, path := range []string{qaMe, "/v1/releases/metadata/timestamp.json"} {
+		checkV2Wire(t, h.protected("GET", path, "", legacy.AccessToken), 401, "unauthenticated", 302)
+	}
+	for _, route := range []struct{ method, path string }{{"GET", "/v1/me"}, {"POST", "/v1/sessions"}, {"DELETE", "/v1/sessions/current"}, {"GET", "/v2/startup/check/dev"}} {
+		checkV2Wire(t, h.protected(route.method, route.path, "", s.AccessToken), 404, "not_found", 603)
+	}
+	r, w := h.req("GET", "/v1/me", "", "", v2Authorization(s.AccessToken))
+	h.server.FixtureHandler().ServeHTTP(w, r)
+	checkV2Wire(t, w, http.StatusUnauthorized, "unauthenticated", 302)
+}
+
+func TestV2CurrentSessionRevocationKeepsUnrelatedAccessAndRefresh(t *testing.T) {
+	h := newAuthTest(t)
+	first := h.issueSession(false, "new")
+	second := h.issueSession(false, "new")
+	current := h.issueSession(true, "new")
+	checkV2Wire(t, h.protected("DELETE", qaCurrent, "", current.AccessToken), 204, "", 0)
+	checkV2Wire(t, h.protected("GET", qaMe, "", current.AccessToken), 401, "unauthenticated", 302)
+	checkV2Wire(t, h.protected("GET", qaMe, "", first.AccessToken), 200, "", 0)
+	checkV2Wire(t, h.protected("GET", qaMe, "", second.AccessToken), 200, "", 0)
+	checkV2Wire(t, h.refresh(current.RefreshToken), 200, "", 0)
+}

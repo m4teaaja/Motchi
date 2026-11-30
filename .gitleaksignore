@@ -1,3 +1,8 @@
 # Known false positive: synthetic Discord application id used only as a test fixture (not a real application).
 a2492d25b7772a27c5d038c60b37a618fe350bbf:tests/integration/provisioner/http_v2_test.go:discord-client-id:284
 tests/integration/provisioner/http_v2_test.go:discord-client-id:284
+# Known false positives: synthetic Discord snowflake fixtures in config tests (not real identifiers).
+263ee33eb9e050fbdf3d04eb4a95d81b4ab94f92:tests/integration/service/config_test.go:discord-client-id:15
+263ee33eb9e050fbdf3d04eb4a95d81b4ab94f92:tests/integration/service/config_test.go:discord-client-id:45
+tests/integration/service/config_test.go:discord-client-id:15
+tests/integration/service/config_test.go:discord-client-id:45
