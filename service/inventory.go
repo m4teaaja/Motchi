@@ -110,7 +110,7 @@ func (i *SignedInventory) Activate(ctx context.Context, inputs []ReleaseInput) e
 	event := DiscordAudit{At: now, RequestID: id, Actor: actor, Subject: subject,
 		Action: "release.activate", Outcome: "deny", Reason: "verification_failed"}
 	if !i.lock(ctx) {
-		if err := i.audit.PreserveDenials([]DiscordAudit{event}); err != nil {
+		if err := i.audit.PreserveDenialsContext(ctx, []DiscordAudit{event}); err != nil {
 			return err
 		}
 		return ErrUnavailable

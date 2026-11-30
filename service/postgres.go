@@ -20,6 +20,9 @@ var retentionMigration string
 //go:embed migrations/003_v2_audit.sql
 var v2AuditMigration string
 
+//go:embed migrations/004_support_decisions.sql
+var supportDecisionMigration string
+
 type PostgresStore struct {
 	DB    *sql.DB
 	Clock Clock
@@ -51,7 +54,7 @@ func (p *PostgresStore) Migrate(ctx context.Context) error {
 	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM motchi_schema_migrations`).Scan(&v); e != nil {
 		return e
 	}
-	migrations := []string{identityMigration, retentionMigration, v2AuditMigration}
+	migrations := []string{identityMigration, retentionMigration, v2AuditMigration, supportDecisionMigration}
 	if v > len(migrations) {
 		return ErrUnavailable
 	}
@@ -303,14 +306,31 @@ func (p *PostgresStore) ListDevices(ctx context.Context, account string) ([]Devi
 	}
 	return out, rows.Err()
 }
-func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason, decision string) error {
+func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason string, expectedEpoch uint64, decision SupportDecision) error {
 	tx, e := p.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return e
 	}
 	defer tx.Rollback()
-	// Account, device, then tokens is the same lock order as issuance.
-	if _, e = tx.ExecContext(ctx, `UPDATE accounts SET epoch=epoch+1 WHERE discord_id=$1 AND NOT disabled`, account); e != nil {
+	// Account, device, then tokens is the same lock order as issuance. The
+	// verifier ran before this transaction; generation revalidation, single-use
+	// consumption, reset, revocation and audit commit together here.
+	var epoch int64
+	var disabled bool
+	if e = tx.QueryRowContext(ctx, `SELECT epoch,disabled FROM accounts WHERE discord_id=$1 FOR UPDATE`, account).Scan(&epoch, &disabled); e != nil {
+		return e
+	}
+	if disabled || uint64(epoch) != expectedEpoch || decision.Generation != expectedEpoch || !decision.ExpiresAt.After(p.now()) {
+		return ErrConflict
+	}
+	ref, decodeErr := hex.DecodeString(decision.Reference)
+	if decodeErr != nil || len(ref) != 16 || hex.EncodeToString(ref) != decision.Reference {
+		return ErrForbidden
+	}
+	if _, e = tx.ExecContext(ctx, `INSERT INTO support_decisions(reference,account_id,generation,expires_at) VALUES($1,$2,$3,$4)`, decision.Reference, account, expectedEpoch, decision.ExpiresAt); e != nil {
+		return ErrForbidden
+	}
+	if _, e = tx.ExecContext(ctx, `UPDATE accounts SET epoch=epoch+1 WHERE discord_id=$1 AND epoch=$2 AND NOT disabled`, account, expectedEpoch); e != nil {
 		return e
 	}
 	var device string
@@ -326,7 +346,7 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason, d
 	}
 	// The opaque decision reference is audited alongside the reset so the
 	// authorizing support decision is part of the durable audit chain.
-	if e = appendAudit(ctx, tx, actor, "device.hwid_reset", "success", "account="+account+";device="+device+";reason="+reason+";decision="+decision); e != nil {
+	if e = appendAudit(ctx, tx, actor, "device.hwid_reset", "success", "account="+account+";device="+device+";reason="+reason+";decision="+decision.Reference); e != nil {
 		return e
 	}
 	return tx.Commit()
@@ -445,6 +465,7 @@ func (p *PostgresStore) PruneExpired(ctx context.Context, batch int) error {
 		`DELETE FROM device_challenges WHERE id IN (SELECT id FROM device_challenges WHERE expires_at<=$1 ORDER BY expires_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		`DELETE FROM access_sessions WHERE token_digest IN (SELECT token_digest FROM access_sessions WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		`DELETE FROM refresh_tokens WHERE token_digest IN (SELECT token_digest FROM refresh_tokens WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+		`DELETE FROM support_decisions WHERE reference IN (SELECT reference FROM support_decisions WHERE expires_at <= $1 - interval '90 days' ORDER BY expires_at,reference LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 	} {
 		if _, err := p.DB.ExecContext(ctx, query, cutoff, batch); err != nil {
 			return err

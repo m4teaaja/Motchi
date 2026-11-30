@@ -16,7 +16,12 @@ func (r *repo) CreateDiscord(ctx context.Context, c svc.DiscordClaim, utc time.T
 	if !r.mu.LockCtx(ctx) {
 		return svc.ErrUnavailable
 	}
-	defer r.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			r.mu.Unlock()
+		}
+	}()
 	if ctx.Err() != nil {
 		return svc.ErrUnavailable
 	}
@@ -60,7 +65,12 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 	if !r.mu.LockCtx(ctx) {
 		return svc.ErrUnavailable
 	}
-	defer r.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			r.mu.Unlock()
+		}
+	}()
 	if r.browserFault != nil {
 		return r.browserFault
 	}
@@ -77,7 +87,9 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 	}
 	tx := r.beginV2()
 	if err := update(selected, tx); err != nil {
-		return tx.rollback(err)
+		r.mu.Unlock()
+		locked = false
+		return tx.rollback(ctx, err)
 	}
 	return tx.finish(ctx, func() {
 		if selected != nil {
@@ -86,6 +98,11 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 			if selected.Operation == "refresh" && selected.Phase == svc.DiscordTerminal && prior.Phase != svc.DiscordTerminal && r.v2Spent != nil {
 				r.v2Spent <- selected.ID
 			}
+		}
+	}, func() {
+		if locked {
+			r.mu.Unlock()
+			locked = false
 		}
 	})
 }
@@ -96,43 +113,59 @@ type v2History struct {
 }
 
 type browserTx struct {
-	repo     *repo
-	accounts map[string]*svc.V2Account
-	audit    []svc.DiscordAudit
-	floor    time.Time
-	check    func() error
+	repo      *repo
+	accounts  map[string]*svc.V2Account
+	audit     []svc.DiscordAudit
+	floor     time.Time
+	check     func() error
+	decisions map[string]bool
 }
 
 func (r *repo) beginV2() *browserTx {
-	return &browserTx{repo: r, accounts: make(map[string]*svc.V2Account), floor: r.v2Floor}
+	return &browserTx{repo: r, accounts: make(map[string]*svc.V2Account), floor: r.v2Floor, decisions: make(map[string]bool)}
 }
 
 func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error) error {
 	if !r.mu.LockCtx(ctx) {
 		return svc.ErrV2NotCommitted
 	}
-	defer r.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			r.mu.Unlock()
+		}
+	}()
 	if ctx.Err() != nil {
 		return svc.ErrV2NotCommitted
 	}
 	tx := r.beginV2()
 	if err := apply(tx); err != nil {
-		return errors.Join(svc.ErrV2NotCommitted, tx.rollback(err))
+		r.mu.Unlock()
+		locked = false
+		return errors.Join(svc.ErrV2NotCommitted, tx.rollback(ctx, err))
 	}
 	for _, e := range tx.audit {
 		if e.Action == "refresh.rotate" && e.Outcome == "allow" || e.Action == "refresh.retire" {
 			switch r.v2CommitFault {
 			case "rollback":
-				return tx.rollback(svc.ErrV2NotCommitted)
+				r.mu.Unlock()
+				locked = false
+				return tx.rollback(ctx, svc.ErrV2NotCommitted)
 			case "unknown":
-				if err := tx.finish(ctx, func() {}); err != nil {
+				if err := tx.finish(ctx, func() {}, func() {
+					r.mu.Unlock()
+					locked = false
+				}); err != nil {
 					return errors.Join(svc.ErrV2NotCommitted, err)
 				}
 				return svc.ErrUnavailable
 			}
 		}
 	}
-	if err := tx.finish(ctx, func() {}); err != nil {
+	if err := tx.finish(ctx, func() {}, func() {
+		r.mu.Unlock()
+		locked = false
+	}); err != nil {
 		return errors.Join(svc.ErrV2NotCommitted, err)
 	}
 	return nil
@@ -196,6 +229,21 @@ func (tx *browserTx) Account(id string, create bool) (*svc.V2Account, error) {
 	return &a, nil
 }
 
+func (tx *browserTx) ConsumeSupportDecision(reference, subject string, generation uint64, expiresAt, now time.Time) error {
+	if len(reference) != 32 || subject == "" || expiresAt.IsZero() || !expiresAt.After(now) || tx.repo.v2SupportDecisions[reference] || tx.decisions[reference] {
+		return svc.ErrForbidden
+	}
+	account := tx.accounts[subject]
+	if account == nil {
+		return svc.ErrForbidden
+	}
+	if account.DeviceEpoch != generation {
+		return svc.ErrForbidden
+	}
+	tx.decisions[reference] = true
+	return nil
+}
+
 func (tx *browserTx) AcceptTime(now svc.V2Time) error {
 	if tx.repo.v2Unreconciled || tx.repo.audit.AdmissionClosed() || now.Lower.Before(tx.floor) {
 		return svc.ErrUnavailable
@@ -211,20 +259,22 @@ func (tx *browserTx) Audit(e svc.DiscordAudit) error {
 	return nil
 }
 
-func (tx *browserTx) rollback(cause error) error {
+func (tx *browserTx) rollback(ctx context.Context, cause error) error {
 	if len(tx.audit) != 0 {
-		return errors.Join(cause, tx.repo.audit.PreserveDenials(tx.audit))
+		return errors.Join(cause, tx.repo.audit.PreserveDenialsContext(ctx, tx.audit))
 	}
 	return cause
 }
 
-func (tx *browserTx) finish(ctx context.Context, publishClaim func()) error {
+func (tx *browserTx) finish(ctx context.Context, publishClaim, releaseSerialization func()) error {
 	if ctx.Err() != nil {
-		return tx.rollback(svc.ErrUnavailable)
+		releaseSerialization()
+		return tx.rollback(ctx, svc.ErrUnavailable)
 	}
 	if tx.check != nil {
 		if err := tx.check(); err != nil {
-			return tx.rollback(err)
+			releaseSerialization()
+			return tx.rollback(ctx, err)
 		}
 	}
 	r := tx.repo
@@ -241,6 +291,9 @@ func (tx *browserTx) finish(ctx context.Context, publishClaim func()) error {
 				r.rememberRetired(id, r.v2RefreshHistory, old.Refresh.V2Token)
 			}
 			r.v2[id] = *a
+		}
+		for reference := range tx.decisions {
+			r.v2SupportDecisions[reference] = true
 		}
 		r.browserLog = append(r.browserLog, tx.audit...)
 		publishClaim()

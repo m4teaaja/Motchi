@@ -436,6 +436,7 @@ func TestSignedInventoryActivationRollbackPreservesSnapshot(t *testing.T) {
 	if err := i.Activate(t.Context(), []svc.ReleaseInput{f.input(2, "assignment")}); err != svc.ErrUnavailable {
 		t.Fatalf("unaudited invalid activation wrapped or succeeded: %v", err)
 	}
+	h.repo.audit.Flush()
 	denials, err := h.repo.denialJournal.Entries()
 	releaseMust(t, err)
 	if len(denials) != 1 || denials[0].Action != "release.activate" || denials[0].Outcome != "deny" || h.repo.audit.Image().Head != before.Head {
@@ -458,6 +459,7 @@ func TestV2AuditsKnownTargetGrantDenialDuringOutage(t *testing.T) {
 	h.repo.audit.SetUnavailable(true)
 	w := h.protected("GET", releasePath(in), "", token)
 	checkV2Wire(t, w, 503, "not_ready", 602)
+	h.repo.audit.Flush()
 	denials, err := h.repo.denialJournal.Entries()
 	releaseMust(t, err)
 	if len(denials) != 1 || denials[0].Action != "delivery.authorization" || denials[0].Reason != "current_grant" ||

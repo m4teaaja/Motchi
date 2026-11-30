@@ -148,7 +148,7 @@ func TestColdTUFRefreshSurvivesConcurrentSourceAndAccountPressure(t *testing.T) 
 	inv := &inventory{channel: svc.Beta}
 	inv.makeBlob("fixture inventory bytes")
 	target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
-	h := (&svc.Server{Identity: f.identity, Inventory: inv}).Handler()
+	h := publicV1Handler(&svc.Server{Identity: f.identity, Inventory: inv})
 	stalled, proceed := make(chan struct{}), make(chan struct{})
 	var first atomic.Bool
 	f.provider.check = func(ctx context.Context, id string) error {
@@ -203,7 +203,7 @@ func TestRejectedTrafficSkipsInventoryAndTransactionalAudit(t *testing.T) {
 	inv := &inventory{channel: svc.Stable}
 	inv.makeBlob("private target")
 	events := make(chan svc.RequestEvent, 1)
-	h := (&svc.Server{Identity: f.identity, Repo: r, Inventory: inv, Config: svc.ServerConfig{Telemetry: events}}).Handler()
+	h := publicV1Handler(&svc.Server{Identity: f.identity, Repo: r, Inventory: inv, Config: svc.ServerConfig{Telemetry: events}})
 	target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 	w := request(t.Context(), h, "GET", target, "", "", "198.51.100.5")
 	expectStatus(t, w, 401)
@@ -250,7 +250,7 @@ func TestDeliveryRevalidatesAfterFinalProviderAndInventoryGuard(t *testing.T) {
 			inv := &inventory{channel: svc.Beta}
 			inv.makeBlob("private target body")
 			target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
-			h := (&svc.Server{Identity: f.identity, Inventory: inv}).Handler()
+			h := publicV1Handler(&svc.Server{Identity: f.identity, Inventory: inv})
 			token, _ := base64.RawURLEncoding.DecodeString(out.AccessToken)
 			digest := sha256.Sum256(token)
 			revoke := func() { _ = f.repository.RevokeSession(t.Context(), digest[:]) }
@@ -292,7 +292,12 @@ func TestHWIDOmissionAndWrongKeyCannotConsumeAdminReset(t *testing.T) {
 	if _, err := f.identity.Login(ctx, loginRequest(issueChallenge(t, f), f.private, "")); err != svc.ErrForbidden {
 		t.Fatalf("omitted registered signal: %v", err)
 	}
-	if err := f.repository.ResetHWID(ctx, live.Account, "fixture-admin", "approved device reset", ""); err != nil {
+	account, err := f.repository.AccountByDiscord(ctx, live.Account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := svc.SupportDecision{Reference: strings.Repeat("ab", 16), Generation: uint64(account.Epoch), ExpiresAt: time.Now().Add(time.Minute)}
+	if err := f.repository.ResetHWID(ctx, live.Account, "fixture-admin", "approved device reset", uint64(account.Epoch), decision); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := f.identity.Authorize(ctx, live.AccessToken, nil); err != svc.ErrUnauth {
@@ -490,7 +495,7 @@ func TestFrozenV1FixtureLoginAndExactSchema(t *testing.T) {
 		expectStatus(t, w, status)
 		return w
 	}
-	run(app.Handler(), body, 503)
+	run(publicV1Handler(app), body, 503)
 	h := app.FixtureHandler()
 	valid := dto[map[string]json.RawMessage](t, run(h, body, 201))
 	if len(valid) != 4 || valid["accessToken"] == nil || valid["account"] == nil || valid["expiresAt"] == nil || valid["entitlements"] == nil {
@@ -645,7 +650,7 @@ func TestSlowProviderOpenReadAndConsumerReleaseDeliverySlot(t *testing.T) {
 			inv.makeBlob("verified artifact")
 			dir := t.TempDir()
 			app := &svc.Server{Identity: f.identity, Inventory: inv, Config: svc.ServerConfig{DeliveryInFlight: 1, RequestTimeout: 200 * time.Millisecond, SpoolDirectory: dir}}
-			h := app.Handler()
+			h := publicV1Handler(app)
 			target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 			started := make(chan struct{})
 			wait := func(ctx context.Context) error {
@@ -728,7 +733,7 @@ func TestLoopbackDisconnectClosesReaderAndReleasesSpool(t *testing.T) {
 	events := make(chan svc.RequestEvent, 2)
 	dir := t.TempDir()
 	app := &svc.Server{Identity: f.identity, Inventory: inv, Config: svc.ServerConfig{DeliveryInFlight: 1, SpoolDirectory: dir, Telemetry: events}}
-	ts := httptest.NewServer(app.Handler())
+	ts := httptest.NewServer(publicV1Handler(app))
 	defer ts.Close()
 	path := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), testBound)
@@ -750,7 +755,7 @@ func TestLoopbackDisconnectClosesReaderAndReleasesSpool(t *testing.T) {
 		t.Fatal("disconnect did not retire the reader and spool")
 	}
 	inv.blob.Open = open
-	expectStatus(t, request(t.Context(), app.Handler(), "GET", path, "", live.AccessToken, "198.51.100.35"), 200)
+	expectStatus(t, request(t.Context(), publicV1Handler(app), "GET", path, "", live.AccessToken, "198.51.100.35"), 200)
 }
 
 type zeroProgressReader struct{}
@@ -780,7 +785,7 @@ func TestBlobSizeAndProgressFailuresReturnNoProtectedBytes(t *testing.T) {
 				}
 			}
 			dir := t.TempDir()
-			handler := (&svc.Server{Identity: f.identity, Inventory: inv, Config: svc.ServerConfig{SpoolDirectory: dir}}).Handler()
+			handler := publicV1Handler(&svc.Server{Identity: f.identity, Inventory: inv, Config: svc.ServerConfig{SpoolDirectory: dir}})
 			path := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 			w := request(t.Context(), handler, "GET", path, "", live.AccessToken, "198.51.100.36")
 			expectStatus(t, w, 503)
@@ -910,7 +915,7 @@ func TestParsedHTTP1AndHTTP2HeaderBoundaries(t *testing.T) {
 	live := f.login(t, false)
 	const path = "/v1/me"
 	app := &svc.Server{Identity: f.identity}
-	ts := httptest.NewUnstartedServer(app.Handler())
+	ts := httptest.NewUnstartedServer(publicV1Handler(app))
 	ts.EnableHTTP2 = true
 	ts.StartTLS()
 	defer ts.Close()
@@ -946,7 +951,7 @@ func TestParsedHTTP1AndHTTP2HeaderBoundaries(t *testing.T) {
 		})
 	}
 
-	http1 := httptest.NewUnstartedServer(app.Handler())
+	http1 := httptest.NewUnstartedServer(publicV1Handler(app))
 	http1.Config.MaxHeaderBytes = 16 * 1024
 	http1.Start()
 	defer http1.Close()

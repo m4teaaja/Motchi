@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/hex"
 	"time"
 )
 
@@ -15,7 +16,7 @@ type AdminService struct {
 	Identity *IdentityService
 	Repo     Repository
 	// SupportVerifier gates the legacy HWID reset. A nil verifier fails the
-	// reset closed; a verified, expiring decision is required and consumed.
+	// reset closed; the repository atomically consumes a verified decision.
 	SupportVerifier SupportDecisionVerifier
 }
 
@@ -59,9 +60,8 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	if err != nil {
 		return err
 	}
-	// The legacy command is gated by a verified, expiring, single-use support
-	// decision bound to the account generation, just like the V2 route. An
-	// admin bearer alone never suffices.
+	// Verify outside repository serialization. ResetHWID rechecks the exact
+	// account generation and consumes this decision in the reset/audit transaction.
 	if a.SupportVerifier == nil {
 		return ErrUnavailable
 	}
@@ -70,19 +70,17 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	if err != nil {
 		return err
 	}
-	if decision.Reference == "" {
+	ref, decodeErr := hex.DecodeString(decision.Reference)
+	if decodeErr != nil || len(ref) != 16 || hex.EncodeToString(ref) != decision.Reference || decision.Generation != generation {
 		return ErrForbidden
 	}
 	if decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(time.Now()) {
 		return ErrForbidden
 	}
-	if err := a.SupportVerifier.Consume(ctx, decision, generation); err != nil {
-		return err
-	}
 	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
 	}
-	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason, decision.Reference)
+	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason, generation, decision)
 }
 func (a *AdminService) RevokeAccountDevice(ctx context.Context, token, discordID, reason string) error {
 	actor, err := a.authorize(ctx, token)

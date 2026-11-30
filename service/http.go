@@ -45,6 +45,7 @@ func RequestIDFromContext(ctx context.Context) string {
 }
 
 type ServerConfig struct {
+	ListenerMode PublicListenerMode
 	// V2BindingKey is independently provisioned for the V2 environment.
 	// It is immutable for the lifetime of the environment's stored bindings.
 	V2BindingKey   []byte
@@ -53,19 +54,29 @@ type ServerConfig struct {
 	SpoolDirectory string
 	// QAStreamBoundInventory bypasses per-request spooling only for verified
 	// immutable snapshots. Keep false until independent qualification.
-	QAStreamBoundInventory                             bool
+	QAStreamBoundInventory bool
 	// V2QA is the explicit QA fixture wiring for a non-durable in-memory V2
 	// repository. It is honored only when the composed repository is not
 	// durable and the configuration also acknowledges MOTCHI_V2_QA_REPOSITORY=1
 	// under MOTCHI_ENV=development. The public production handler must never set
 	// it, so a non-durable repository cannot serve V2 there.
-	V2QA bool
+	V2QA                                               bool
 	LoginIngress, ProtectedIngress, DeliveryIngress    *Admission
 	BearerMissIngress                                  *Admission
 	LoginInFlight, ProtectedInFlight, DeliveryInFlight int
 	// Telemetry receives bounded, best-effort events. Keep it open while serving.
 	Telemetry chan<- RequestEvent
 }
+
+// PublicListenerMode is required for the public entry point. An unset mode is
+// a composition error and fails closed before dispatching any route.
+type PublicListenerMode uint8
+
+const (
+	PublicListenerUnset PublicListenerMode = iota
+	PublicListenerV1
+	PublicListenerV2
+)
 
 // TelemetryDrops counts events lost to an absent or full telemetry sink.
 func (s *Server) TelemetryDrops() uint64 { return s.telemetryDrops.Load() }
@@ -135,6 +146,7 @@ func slots(limit, fallback int) chan struct{} {
 	}
 	return make(chan struct{}, limit)
 }
+
 // Handler is the public production listener. It serves V2 routes only for a
 // durable V2 repository and never honors the QA wiring (ServerConfig.V2QA), so
 // a non-durable repository fails closed regardless of environment or flags.
@@ -192,6 +204,19 @@ func (s *Server) InternalHTTPServer(address string) *http.Server {
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture, qa bool) {
 	path := r.URL.Path
+	if !fixture && !qa && s.Config.ListenerMode != PublicListenerV1 && s.Config.ListenerMode != PublicListenerV2 {
+		fail(w, 503, "not_ready", 1)
+		return
+	}
+	if !fixture && !qa && s.Config.ListenerMode == PublicListenerV2 &&
+		(s.DiscordV2 == nil || !s.DiscordV2.RepositoryAuthorized(false)) {
+		fail(w, 503, "not_ready", 1)
+		return
+	}
+	if !fixture && !qa && s.Config.ListenerMode == PublicListenerV1 && s.DiscordV2 != nil {
+		fail(w, 503, "not_ready", 1)
+		return
+	}
 	v2 := s.DiscordV2 != nil && !fixture && s.DiscordV2.RepositoryAuthorized(qa)
 	browser := v2 && browserPath(path)
 	interactive := v2 && v2AuthPath(path)

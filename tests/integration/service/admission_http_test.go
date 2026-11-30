@@ -56,7 +56,7 @@ func TestHTTPV2AbusiveMissBucketIsIsolatedAndRejectedDeliveryHasNoArtifactBytes(
 	inv := &inventory{channel: svc.Stable}
 	inv.makeBlob("secret-artifact-content")
 	app := &svc.Server{Identity: f.identity, Inventory: inv}
-	h := app.Handler()
+	h := publicV1Handler(app)
 	target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 	for i := 0; i < 96; i++ {
 		r := httptest.NewRequest("GET", target, nil)
@@ -95,7 +95,7 @@ func TestHTTPV2RootTerminal404ConsumesFinalAccountUnitAndF01RejectionIsAtomic(t 
 	}
 	inv := &rootMissInventory{inventory: &inventory{channel: svc.Stable}}
 	inv.makeBlob("artifact-for-account-b")
-	h := (&svc.Server{Identity: f.identity, Inventory: inv}).Handler()
+	h := publicV1Handler(&svc.Server{Identity: f.identity, Inventory: inv})
 	target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 	for i := 0; i < 31; i++ {
 		expectStatus(t, request(t.Context(), h, "GET", target, "", hot.AccessToken, "198.51.100.20"), 200)
@@ -172,7 +172,7 @@ func TestHTTPDeliveryAccountCannotOccupyAllEightSlots(t *testing.T) {
 	inv.makeBlob("delivery-cap-body")
 	target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 	app := &svc.Server{Identity: f.identity, Inventory: inv}
-	h := app.Handler()
+	h := publicV1Handler(app)
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
 	var calls atomic.Int32

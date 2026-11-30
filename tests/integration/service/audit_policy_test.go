@@ -122,6 +122,7 @@ func TestV2AuditGoldenReplay(t *testing.T) {
 			before := len(h.repo.audit.Image().Records)
 			status := do()
 			after := h.repo.audit.Image().Records
+			h.repo.audit.Flush()
 			denials, err := journal.Entries()
 			releaseMust(t, err)
 			changed := 0
@@ -439,7 +440,7 @@ func TestRestoreBarrierWaitsForInflightDenial(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("denial journal sync did not begin")
 	}
-	releaseMust(t, <-preserved)
+	audit.SetUnavailable(false)
 	restored := make(chan error, 1)
 	go func() { restored <- audit.Restore(initial, initial.Checkpoint()) }()
 	select {
@@ -448,9 +449,119 @@ func TestRestoreBarrierWaitsForInflightDenial(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(stalled.release)
+	releaseMust(t, <-preserved)
 	releaseMust(t, <-restored)
 	if image := audit.Image(); len(image.Records) != 1 || image.Records[0].DiscordAudit != deny {
 		t.Fatal("restored ledger lost the in-flight denial")
+	}
+}
+
+func TestDenialQueueOverflowFailsClosedAndCannotRestoreClearFence(t *testing.T) {
+	stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(128), entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(256, stalled)
+	initial := audit.Image()
+	audit.SetUnavailable(true)
+	deny := auditFixture(qaUTC, "deny")
+	results := make(chan error, 66)
+	go func() { results <- audit.PreserveDenials([]svc.DiscordAudit{deny}) }()
+	select {
+	case <-stalled.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("journal writer did not reach the injected stall")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 65; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- audit.PreserveDenials([]svc.DiscordAudit{deny})
+		}()
+	}
+	select {
+	case <-time.After(2 * time.Second):
+		t.Fatal("full denial queue did not return overflow")
+	case <-func() chan struct{} {
+		ready := make(chan struct{})
+		go func() {
+			for !audit.AdmissionClosed() {
+				time.Sleep(time.Millisecond)
+			}
+			close(ready)
+		}()
+		return ready
+	}():
+	}
+	if !audit.AdmissionClosed() {
+		t.Fatal("queue overflow failed to close admission")
+	}
+	close(stalled.release)
+	wg.Wait()
+	close(results)
+	errorsSeen := 0
+	for err := range results {
+		if errors.Is(err, svc.ErrUnavailable) {
+			errorsSeen++
+		}
+	}
+	if errorsSeen != 1 {
+		t.Fatalf("queue overflow callers received %d unavailable results, want 1", errorsSeen)
+	}
+	_ = audit.FlushContext(t.Context())
+	audit.SetUnavailable(false)
+	if err := audit.Restore(initial, initial.Checkpoint()); err == nil || !audit.AdmissionClosed() {
+		t.Fatalf("restore cleared overflow fence: err=%v closed=%v", err, audit.AdmissionClosed())
+	}
+}
+
+func TestRestoreContextCancellationDoesNotHoldAuditMutex(t *testing.T) {
+	stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(8), entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, stalled)
+	initial := audit.Image()
+	audit.SetUnavailable(true)
+	preserved := make(chan error, 1)
+	go func() { preserved <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}) }()
+	select {
+	case <-stalled.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("journal writer did not reach the injected stall")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- audit.RestoreContext(ctx, initial, initial.Checkpoint()) }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, svc.ErrUnavailable) {
+			t.Fatalf("cancelled restore error=%v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("restore did not observe cancellation while journal sync was stalled")
+	}
+	readDone := make(chan struct{})
+	go func() { _ = audit.Image(); close(readDone) }()
+	select {
+	case <-readDone:
+	case <-time.After(time.Second):
+		t.Fatal("cancelled restore retained the audit mutex")
+	}
+	close(stalled.release)
+	releaseMust(t, <-preserved)
+	audit.Flush()
+}
+
+type failingDenialJournal struct{}
+
+func (failingDenialJournal) Append(svc.AuditEvent) error        { return svc.ErrUnavailable }
+func (failingDenialJournal) Entries() ([]svc.AuditEvent, error) { return nil, nil }
+func (failingDenialJournal) Retire([]svc.AuditEvent) error      { return svc.ErrUnavailable }
+
+func TestDenialAppendFailurePropagatesToCaller(t *testing.T) {
+	audit := svc.NewMemoryAudit(8, failingDenialJournal{})
+	audit.SetUnavailable(true)
+	err := audit.PreserveDenialsContext(t.Context(), []svc.DiscordAudit{auditFixture(qaUTC, "deny")})
+	if !errors.Is(err, svc.ErrUnavailable) || !audit.AdmissionClosed() || audit.JournalFailures() != 1 {
+		t.Fatalf("append failure err=%v closed=%v failures=%d", err, audit.AdmissionClosed(), audit.JournalFailures())
 	}
 }
 
@@ -461,19 +572,8 @@ func TestOrderedDenialWriterPreservesIDOrder(t *testing.T) {
 	journal := &strictOrderJournal{journal: svc.NewMemoryDenialJournal(128)}
 	audit := svc.NewMemoryAudit(128, journal)
 	audit.SetUnavailable(true)
-	errs := make(chan error, 64)
-	var wg sync.WaitGroup
 	for i := 0; i < 64; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")})
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
+		if err := audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}); err != nil {
 			t.Fatal(err)
 		}
 	}

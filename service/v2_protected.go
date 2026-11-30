@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"time"
@@ -154,8 +155,46 @@ func (s *Server) v2Protected(w http.ResponseWriter, r *http.Request) {
 func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, action string, admin bool) ([]DeviceView, error) {
 	f := s.DiscordV2
 	g, providerErr := f.membership(ctx, b.account)
+	localAuthErr := error(nil)
+	if admin && action == "devices/hwid-reset" {
+		b, localAuthErr = s.v2Resolve(ctx, b)
+	}
 	if !admin {
 		target = b.account
+	}
+	var supportDecision SupportDecision
+	var supportErr error
+	if admin && action == "devices/hwid-reset" && localAuthErr == nil && providerErr == nil && g.permits(nil, true) {
+		// Read the generation under repository serialization, release that lock,
+		// then perform support verification. The final transaction rechecks the
+		// generation and consumes the reference atomically with reset+audit.
+		var generation uint64
+		var found bool
+		if s.SupportVerifier == nil {
+			supportErr = ErrUnavailable
+		} else if err := f.store.UpdateV2(ctx, func(tx V2Transaction) error {
+			subject, err := tx.Account(target, false)
+			if err != nil {
+				return err
+			}
+			if subject != nil {
+				generation, found = subject.DeviceEpoch, true
+			}
+			return nil
+		}); err != nil {
+			supportErr = ErrUnavailable
+		} else if !found {
+			supportErr = ErrNotFound
+		} else {
+			supportDecision, supportErr = s.SupportVerifier.Verify(ctx, target, generation)
+			if supportErr == nil {
+				ref, decodeErr := hex.DecodeString(supportDecision.Reference)
+				if len(ref) != 16 || decodeErr != nil || hex.EncodeToString(ref) != supportDecision.Reference ||
+					supportDecision.Generation != generation || supportDecision.ExpiresAt.IsZero() || !supportDecision.ExpiresAt.After(time.Now()) {
+					supportErr = ErrForbidden
+				}
+			}
+		}
 	}
 	devices := make([]DeviceView, 0, 1)
 	outcome := error(ErrUnauth)
@@ -181,8 +220,11 @@ func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, acti
 		if token == nil || !token.live(now, a, false) {
 			return tx.Audit(event)
 		}
-		if providerErr != nil {
+		if providerErr != nil || localAuthErr != nil {
 			outcome, event.Reason = ErrUnavailable, "provider_unavailable"
+			if localAuthErr != nil {
+				outcome, event.Reason = localAuthErr, "invalidated"
+			}
 			return tx.Audit(event)
 		}
 		if !g.permits(nil, admin) {
@@ -239,32 +281,20 @@ func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, acti
 			// The decision is verified, bound to the device generation, consumed
 			// and audited inside the reset transaction so consumption and the
 			// reset commit or roll back together.
-			var decision SupportDecision
-			var decisionErr error
-			switch {
-			case s.SupportVerifier == nil:
-				decisionErr = ErrUnavailable
-			default:
-				decision, decisionErr = s.SupportVerifier.Verify(ctx, target, subject.DeviceEpoch)
-				if decisionErr == nil && decision.Reference == "" {
-					decisionErr = ErrForbidden
-				} else if decisionErr == nil && (decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(time.Now())) {
-					decisionErr = ErrForbidden
-				}
-			}
-			if decisionErr != nil {
-				if errors.Is(decisionErr, ErrUnavailable) {
+			if supportErr != nil {
+				if errors.Is(supportErr, ErrUnavailable) {
 					outcome, event.Outcome, event.Reason = ErrUnavailable, "deny", "support_unavailable"
 				} else {
 					outcome, event.Outcome, event.Reason = ErrForbidden, "deny", "support_decision"
 				}
 				return tx.Audit(event)
 			}
-			if err := s.SupportVerifier.Consume(ctx, decision, subject.DeviceEpoch); err != nil {
+			if supportDecision.Generation != subject.DeviceEpoch ||
+				tx.ConsumeSupportDecision(supportDecision.Reference, target, subject.DeviceEpoch, supportDecision.ExpiresAt, now.Upper) != nil {
 				outcome, event.Outcome, event.Reason = ErrForbidden, "deny", "support_decision"
 				return tx.Audit(event)
 			}
-			event.Decision = decision.Reference
+			event.Decision = supportDecision.Reference
 			d.HWIDSignal, d.HWIDResetPending = "", true
 			subject.DeviceEpoch++
 		case "devices/revoke":

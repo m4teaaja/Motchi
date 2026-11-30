@@ -72,11 +72,12 @@ type repo struct {
 	v2Unreconciled                    bool
 	v2CommitFault                     string
 	v2Spent                           chan string
+	v2SupportDecisions                map[string]bool
 }
 
 func newRepo(c *clock) *repo {
 	journal := svc.NewMemoryDenialJournal(4096)
-	return &repo{audit: svc.NewMemoryAudit(4096, journal), denialJournal: journal, accounts: map[string]svc.Account{}, devices: map[string]svc.Device{}, challenges: map[string]svc.Challenge{}, sessions: map[string]svc.Session{}, refresh: map[string]svc.Refresh{}, now: func() time.Time { return c.Now() }, v2: make(map[string]svc.V2Account), v2AccessHistory: make(map[[32]byte]v2History), v2RefreshHistory: make(map[[32]byte]v2History)}
+	return &repo{audit: svc.NewMemoryAudit(4096, journal), denialJournal: journal, accounts: map[string]svc.Account{}, devices: map[string]svc.Device{}, challenges: map[string]svc.Challenge{}, sessions: map[string]svc.Session{}, refresh: map[string]svc.Refresh{}, now: func() time.Time { return c.Now() }, v2: make(map[string]svc.V2Account), v2AccessHistory: make(map[[32]byte]v2History), v2RefreshHistory: make(map[[32]byte]v2History), v2SupportDecisions: make(map[string]bool)}
 }
 func (r *repo) CreateChallenge(_ context.Context, c svc.Challenge) error {
 	r.mu.Lock()
@@ -209,21 +210,25 @@ func (r *repo) ListDevices(_ context.Context, id string) ([]svc.Device, error) {
 	}
 	return []svc.Device{d}, nil
 }
-func (r *repo) ResetHWID(ctx context.Context, id, actor, reason, decision string) error {
+func (r *repo) ResetHWID(ctx context.Context, id, actor, reason string, expectedEpoch uint64, decision svc.SupportDecision) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	d, ok := r.devices[id]
 	a := r.accounts[id]
-	if !ok || d.Revoked || a.Disabled {
+	if !ok || d.Revoked || a.Disabled || uint64(a.Epoch) != expectedEpoch || decision.Generation != expectedEpoch || !decision.ExpiresAt.After(time.Now()) {
 		return svc.ErrNotFound
 	}
+	if len(decision.Reference) != 32 || r.v2SupportDecisions[decision.Reference] {
+		return svc.ErrForbidden
+	}
+	r.v2SupportDecisions[decision.Reference] = true
 	d.HWIDSignal = ""
 	d.HWIDResetPending = true
 	r.devices[id] = d
 	a.Epoch++
 	r.accounts[id] = a
 	r.revokeTokens(id)
-	r.audits = append(r.audits, "hwid-reset:"+actor+":"+reason+":"+decision)
+	r.audits = append(r.audits, "hwid-reset:"+actor+":"+reason+":"+decision.Reference)
 	r.auditIDs = append(r.auditIDs, svc.RequestIDFromContext(ctx))
 	return nil
 }
@@ -364,6 +369,11 @@ type fixture struct {
 	private    ed25519.PrivateKey
 	public     ed25519.PublicKey
 	time       *clock
+}
+
+func publicV1Handler(server *svc.Server) http.Handler {
+	server.Config.ListenerMode = svc.PublicListenerV1
+	return server.Handler()
 }
 
 func setup(t *testing.T) fixture {
@@ -564,7 +574,7 @@ func TestProtectedReleaseStreamsVerifiedBytesWithoutCaching(t *testing.T) {
 	out := f.login(t, false)
 	inv := &inventory{channel: svc.Beta}
 	inv.makeBlob("signed fixture")
-	server := httptest.NewServer((&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: inv}).Handler())
+	server := httptest.NewServer(publicV1Handler(&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: inv}))
 	defer server.Close()
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/releases/targets/"+inv.blob.SHA256+".motchi.exe", nil)
 	req.Header.Set("Authorization", "Bearer "+out.AccessToken)
@@ -586,7 +596,7 @@ func TestProtectedReleaseStreamsVerifiedBytesWithoutCaching(t *testing.T) {
 	corrupt.blob.Open = func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader("corrupt fixture")), nil
 	}
-	corruptServer := httptest.NewServer((&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: corrupt}).Handler())
+	corruptServer := httptest.NewServer(publicV1Handler(&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: corrupt}))
 	defer corruptServer.Close()
 	req, _ = http.NewRequest(http.MethodGet, corruptServer.URL+"/v1/releases/targets/"+corrupt.blob.SHA256+".motchi.exe", nil)
 	req.Header.Set("Authorization", "Bearer "+out.AccessToken)
@@ -613,7 +623,7 @@ func TestEntitlementWithdrawalDuringSpoolStopsBeforeResponseStart(t *testing.T) 
 		f.provider.mu.Unlock()
 		return io.NopCloser(strings.NewReader("must not be delivered")), nil
 	}
-	server := httptest.NewServer((&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: inv}).Handler())
+	server := httptest.NewServer(publicV1Handler(&svc.Server{Identity: f.identity, Repo: f.repository, Inventory: inv}))
 	defer server.Close()
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/v1/releases/targets/"+inv.blob.SHA256+".motchi.exe", nil)
 	req.Header.Set("Authorization", "Bearer "+out.AccessToken)
@@ -631,7 +641,7 @@ func TestEntitlementWithdrawalDuringSpoolStopsBeforeResponseStart(t *testing.T) 
 func TestLegacyLoginIsUnavailableAndDiscordRoutesAreFixtureOnly(t *testing.T) {
 	f := setup(t)
 	app := &svc.Server{Identity: f.identity, Repo: f.repository}
-	server := httptest.NewServer(app.Handler())
+	server := httptest.NewServer(publicV1Handler(app))
 	defer server.Close()
 	response, e := http.Post(server.URL+"/v1/sessions", "application/json", strings.NewReader(`{"username":"legacy","password":"must not exist"}`))
 	if e != nil {

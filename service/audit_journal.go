@@ -9,17 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 )
 
-// FileDenialJournal uses one pre-provisioned, private local file outside the
-// database's storage and failure domain, plus a separately retained head file
-// that records a monotonic checkpoint. One process owns both. A partial frame,
+// FileDenialJournal uses one pre-provisioned private local file outside the
+// database's storage and failure domain, a replace-atomic local head, and a
+// required independently protected JournalCheckpointStore. One process owns
+// the files. A partial frame,
 // integrity failure, truncated tail, empty file or failed sync fences the
-// journal pending recovery. The head file is the owned QA stand-in for an
-// externally protected checkpoint holder: it carries a monotonic generation
-// that advances only on retirement, so interrupted append and retirement
-// transitions are recoverable on reopen instead of fencing forever.
+// journal pending recovery. The local head mirrors the external checkpoint but
+// never authorizes or replaces it.
 type FileDenialJournal struct {
 	mu         sync.Mutex
 	file       *os.File
@@ -28,6 +28,20 @@ type FileDenialJournal struct {
 	generation uint64      // monotonic, advances only on retirement
 	head       AuditAnchor // latest anchor within the current generation
 	broken     bool
+	checkpoint JournalCheckpointStore
+}
+
+// JournalCheckpointStore must be backed by independently protected monotonic
+// storage (for example a separate access-controlled database or hardware
+// monotonic service). A sibling file is not an acceptable implementation.
+type JournalCheckpoint struct {
+	Generation uint64
+	Head       AuditAnchor
+}
+
+type JournalCheckpointStore interface {
+	Load() (JournalCheckpoint, error)
+	Advance(expected, next JournalCheckpoint) error
 }
 
 // denialJournalHeadSuffix names the independently retained head record.
@@ -52,8 +66,11 @@ type journalHead struct {
 	Digest     string `json:"d"`
 }
 
-func OpenDenialJournal(path string, limit int) (*FileDenialJournal, error) {
+func OpenDenialJournal(path string, limit int, checkpoint JournalCheckpointStore) (*FileDenialJournal, error) {
 	if limit < 1 || limit > 65536 {
+		return nil, ErrUnavailable
+	}
+	if checkpoint == nil {
 		return nil, ErrUnavailable
 	}
 	info, err := os.Lstat(path)
@@ -70,7 +87,7 @@ func OpenDenialJournal(path string, limit int) (*FileDenialJournal, error) {
 		_ = f.Close()
 		return nil, ErrUnavailable
 	}
-	j := &FileDenialJournal{file: f, headPath: headPath, memory: NewMemoryDenialJournal(limit)}
+	j := &FileDenialJournal{file: f, headPath: headPath, memory: NewMemoryDenialJournal(limit), checkpoint: checkpoint}
 	opened, statErr := f.Stat()
 	if statErr != nil || !os.SameFile(info, opened) || !j.load() {
 		_ = f.Close()
@@ -83,43 +100,76 @@ func OpenDenialJournal(path string, limit int) (*FileDenialJournal, error) {
 // accepting both the current envelope (journalFrame) and the parent flat
 // AuditRecord format. legacy reports the parent format, whose stored record
 // hash used the pre-omitempty Decision serialization.
-func parseFrame(body []byte) (generation uint64, record AuditRecord, legacy, ok bool) {
+func parseFrame(body []byte) (generation, sequence uint64, record AuditRecord, legacy, ok bool) {
 	var env journalFrame
 	if err := json.Unmarshal(body, &env); err == nil && env.Record.ID != 0 {
 		canonical, err := json.Marshal(env)
 		if err != nil || !bytes.Equal(body, canonical) {
-			return 0, AuditRecord{}, false, false
+			return 0, 0, AuditRecord{}, false, false
 		}
-		return env.Generation, env.Record, false, true
+		if env.Sequence == 0 {
+			return 0, 0, AuditRecord{}, false, false
+		}
+		return env.Generation, env.Sequence, env.Record, false, true
 	}
 	var rec AuditRecord
 	if err := json.Unmarshal(body, &rec); err == nil && rec.ID != 0 {
 		canonical, err := marshalLegacyRecord(rec)
 		if err != nil || !bytes.Equal(body, canonical) {
-			return 0, AuditRecord{}, false, false
+			return 0, 0, AuditRecord{}, false, false
 		}
-		return 0, rec, true, true
+		return 0, 0, rec, true, true
 	}
-	return 0, AuditRecord{}, false, false
+	return 0, 0, AuditRecord{}, false, false
 }
 
-// load reads the retained monotonic checkpoint, then rebuilds the journal
+// load reads the independently protected monotonic checkpoint, then rebuilds the journal
 // chain from the current generation's zero anchor and verifies it against the
-// checkpoint. It recovers the two recoverable crash boundaries: a journal ahead
-// of the checkpoint (interrupted append, re-synced forward) and frames from an
-// older generation (interrupted retirement, truncated). The checkpoint prefix
+// checkpoint. It recovers a durable append whose local sidecar lagged and
+// finishes retirement only when the independent generation advanced. The checkpoint prefix
 // is authenticated at its exact sequence position, so a forged or rolled-back
 // head that does not match the recomputed chain fences reopen.
 func (j *FileDenialJournal) load() bool {
-	generation, checkpoint, ok := j.readHead()
+	protected, err := j.checkpoint.Load()
+	if err != nil {
+		return false
+	}
+	generation, localHead, ok := j.readHead()
 	if !ok {
 		return false
 	}
+	if generation > protected.Generation {
+		return false
+	}
+	if generation < protected.Generation {
+		// The external monotonic checkpoint proves retirement committed before
+		// local head replacement. If the process stopped in that narrow window,
+		// the new generation must still be empty; install its head and finish the
+		// truncation only after checking the journal file identity at open.
+		if protected.Head != (AuditAnchor{}) || j.file.Truncate(0) != nil || j.file.Sync() != nil {
+			return false
+		}
+		if _, err := j.file.Seek(0, io.SeekStart); err != nil {
+			return false
+		}
+		if j.writeHead(protected.Generation, AuditAnchor{}) != nil {
+			return false
+		}
+		j.generation = protected.Generation
+		j.head = AuditAnchor{}
+		j.memory = NewMemoryDenialJournal(j.memory.limit)
+		return true
+	}
+	if localHead.Sequence > protected.Head.Sequence ||
+		localHead.Sequence == protected.Head.Sequence && localHead != protected.Head {
+		return false
+	}
+	checkpoint := protected.Head
 	j.generation = generation
 	j.head = AuditAnchor{}
 	checkpointVerified := checkpoint.Sequence == 0
 	rd := bufio.NewReaderSize(j.file, 4096)
-	stale := false
+	staleRetiredFrames := false
 	for {
 		frame, err := rd.ReadSlice('\n')
 		if err == io.EOF && len(frame) == 0 {
@@ -128,15 +178,21 @@ func (j *FileDenialJournal) load() bool {
 		if err != nil {
 			return false
 		}
-		frameGeneration, record, legacy, ok := parseFrame(frame[:len(frame)-1])
+		frameGeneration, frameSequence, record, legacy, ok := parseFrame(frame[:len(frame)-1])
 		if !ok {
 			return false
 		}
 		if frameGeneration != generation {
-			if frameGeneration < generation {
-				stale = true
+			if frameGeneration < generation && checkpoint.Sequence == 0 && localHead == checkpoint {
+				staleRetiredFrames = true
 				break
 			}
+			return false
+		}
+		if legacy {
+			frameSequence = j.head.Sequence + 1
+		}
+		if frameSequence != j.head.Sequence+1 {
 			return false
 		}
 		if record.ID <= j.head.EventID || !validAuditEvent(record.DiscordAudit) || record.Outcome != "deny" ||
@@ -160,9 +216,9 @@ func (j *FileDenialJournal) load() bool {
 			checkpointVerified = true
 		}
 	}
-	if stale {
-		// Retirement advanced the checkpoint past these frames; finish the
-		// interrupted truncate and reopen at the retained checkpoint.
+	if staleRetiredFrames {
+		// The independent monotonic store proves the retirement generation was
+		// committed before this truncation. A rolled-back pair cannot satisfy it.
 		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
 			return false
 		}
@@ -179,25 +235,45 @@ func (j *FileDenialJournal) load() bool {
 		return false
 	}
 	if j.head.Sequence > checkpoint.Sequence {
-		// The journal is ahead of the retained checkpoint: an append was
-		// interrupted before its head sync. Re-sync the head forward.
-		return j.writeHead(generation, j.head) == nil
+		// Frames beyond independently protected state are uncommitted. They are
+		// never blessed by a local sidecar or truncated automatically.
+		return false
 	}
-	return j.head.Sequence == checkpoint.Sequence && j.head.EventID == checkpoint.EventID && j.head.Digest == checkpoint.Digest
+	if j.head != checkpoint || j.file.Sync() != nil {
+		return false
+	}
+	if localHead != checkpoint {
+		return j.writeHead(generation, checkpoint) == nil
+	}
+	return true
 }
 
 func (j *FileDenialJournal) readHead() (uint64, AuditAnchor, bool) {
-	raw, err := os.ReadFile(j.headPath)
-	if err != nil || len(raw) > 4096 {
+	info, err := os.Lstat(j.headPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 4096 {
 		return 0, AuditAnchor{}, false
 	}
-	if len(raw) == 0 {
-		// A freshly provisioned, empty journal and head pair.
-		return 0, AuditAnchor{}, true
+	f, err := os.Open(j.headPath)
+	if err != nil {
+		return 0, AuditAnchor{}, false
+	}
+	opened, statErr := f.Stat()
+	if statErr != nil || !os.SameFile(info, opened) {
+		_ = f.Close()
+		return 0, AuditAnchor{}, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 4097))
+	closeErr := f.Close()
+	if err != nil || closeErr != nil || len(raw) != int(info.Size()) || len(raw) > 4096 {
+		return 0, AuditAnchor{}, false
 	}
 	// Current format: {g, s, e, d}.
 	var rec journalHead
 	if json.Unmarshal(raw, &rec) == nil && rec.Digest != "" {
+		canonical, err := json.Marshal(rec)
+		if err != nil || !bytes.Equal(raw, canonical) || rec.Sequence == 0 && (rec.EventID != 0 || rec.Digest != strings.Repeat("0", 64)) || rec.Sequence > 0 && rec.EventID == 0 {
+			return 0, AuditAnchor{}, false
+		}
 		digest, err := hex.DecodeString(rec.Digest)
 		if err != nil || len(digest) != 32 {
 			return 0, AuditAnchor{}, false
@@ -212,6 +288,10 @@ func (j *FileDenialJournal) readHead() (uint64, AuditAnchor, bool) {
 		Digest            string
 	}
 	if json.Unmarshal(raw, &legacy) == nil && legacy.Digest != "" {
+		canonical, err := json.Marshal(legacy)
+		if err != nil || !bytes.Equal(raw, canonical) || legacy.Sequence == 0 && legacy.EventID != 0 || legacy.Sequence > 0 && legacy.EventID == 0 {
+			return 0, AuditAnchor{}, false
+		}
 		digest, err := hex.DecodeString(legacy.Digest)
 		if err != nil || len(digest) != 32 {
 			return 0, AuditAnchor{}, false
@@ -260,9 +340,17 @@ func (j *FileDenialJournal) writeHead(generation uint64, head AuditAnchor) error
 	keep = true
 	// Best-effort directory sync for rename durability; unavailable on some
 	// platforms where a directory handle cannot be opened (e.g. Windows).
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	return nil
 }
@@ -297,6 +385,11 @@ func (j *FileDenialJournal) Append(e AuditEvent) error {
 		return ErrUnavailable
 	}
 	next := AuditAnchor{j.head.Sequence + 1, record.ID, record.Hash}
+	currentCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head}
+	if j.checkpoint.Advance(currentCheckpoint, JournalCheckpoint{Generation: j.generation, Head: next}) != nil {
+		j.broken = true
+		return ErrUnavailable
+	}
 	if j.writeHead(j.generation, next) != nil {
 		j.broken = true
 		return ErrUnavailable
@@ -331,7 +424,9 @@ func (j *FileDenialJournal) Retire(expected []AuditEvent) error {
 	// Advance the monotonic generation before truncating so an interrupted
 	// retirement is recoverable on reopen: the stale frames carry the old
 	// generation and are discarded.
-	if j.writeHead(j.generation+1, AuditAnchor{}) != nil {
+	oldCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head}
+	newCheckpoint := JournalCheckpoint{Generation: j.generation + 1, Head: AuditAnchor{}}
+	if j.checkpoint.Advance(oldCheckpoint, newCheckpoint) != nil || j.writeHead(newCheckpoint.Generation, newCheckpoint.Head) != nil {
 		j.broken = true
 		return ErrUnavailable
 	}

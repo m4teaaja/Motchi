@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,17 +22,68 @@ func newJournalFiles(t *testing.T) string {
 	if err := os.WriteFile(file, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	// The independently retained head record is pre-provisioned alongside the
-	// journal frames (owned QA stand-in for an external checkpoint holder).
-	if err := os.WriteFile(file+".head", nil, 0600); err != nil {
+	// Provision a canonical genesis anchor; empty journal/head pairs are not a
+	// valid initialization signal and must never reopen admission.
+	genesis, err := json.Marshal(struct {
+		Generation uint64 `json:"g"`
+		Sequence   uint64 `json:"s"`
+		EventID    uint64 `json:"e"`
+		Digest     string `json:"d"`
+	}{0, 0, 0, strings.Repeat("0", 64)})
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(file+".head", genesis, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkpointStores.Store(file, &testJournalCheckpoint{value: svc.JournalCheckpoint{Generation: 0}})
 	return file
+}
+
+type testJournalCheckpoint struct {
+	mu    sync.Mutex
+	value svc.JournalCheckpoint
+}
+
+func (c *testJournalCheckpoint) Load() (svc.JournalCheckpoint, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.value, nil
+}
+
+func (c *testJournalCheckpoint) Advance(expected, next svc.JournalCheckpoint) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.value != expected {
+		return svc.ErrConflict
+	}
+	c.value = next
+	return nil
+}
+
+var checkpointStores sync.Map
+
+func openJournal(t *testing.T, path string, limit int) (*svc.FileDenialJournal, error) {
+	t.Helper()
+	value, ok := checkpointStores.Load(path)
+	if !ok {
+		return nil, svc.ErrUnavailable
+	}
+	return svc.OpenDenialJournal(path, limit, value.(svc.JournalCheckpointStore))
+}
+
+func journalCheckpoint(t *testing.T, path string) *testJournalCheckpoint {
+	t.Helper()
+	value, ok := checkpointStores.Load(path)
+	if !ok {
+		t.Fatal("fixture checkpoint not registered")
+	}
+	return value.(*testJournalCheckpoint)
 }
 
 func TestDenialJournalSurvivesPrimaryAndProcessOutage(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +101,7 @@ func TestDenialJournalSurvivesPrimaryAndProcessOutage(t *testing.T) {
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	j, err = svc.OpenDenialJournal(file, 4)
+	j, err = openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +136,7 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 			if err := os.WriteFile(file+".head", nil, 0600); err != nil {
 				t.Fatal(err)
 			}
-			j, err := svc.OpenDenialJournal(file, 1)
+			j, err := openJournal(t, file, 1)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,7 +174,7 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if j, err = svc.OpenDenialJournal(file, 1); !errors.Is(err, svc.ErrUnavailable) {
+			if j, err = openJournal(t, file, 1); !errors.Is(err, svc.ErrUnavailable) {
 				if j != nil {
 					_ = j.Close()
 				}
@@ -139,7 +191,7 @@ func TestDenialJournalRejectsTruncatedTailAndEmptyFile(t *testing.T) {
 	for _, change := range []string{"tail", "empty"} {
 		t.Run(change, func(t *testing.T) {
 			file := newJournalFiles(t)
-			j, err := svc.OpenDenialJournal(file, 4)
+			j, err := openJournal(t, file, 4)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,7 +223,7 @@ func TestDenialJournalRejectsTruncatedTailAndEmptyFile(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+			if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
 				if j != nil {
 					_ = j.Close()
 				}
@@ -187,7 +239,7 @@ func journalDenial(unix int64) svc.DiscordAudit {
 
 func TestDenialJournalRecoversAppendCrashBoundary(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +261,7 @@ func TestDenialJournalRecoversAppendCrashBoundary(t *testing.T) {
 	if err = os.WriteFile(file+".head", headAfterFirst, 0600); err != nil {
 		t.Fatal(err)
 	}
-	j, err = svc.OpenDenialJournal(file, 4)
+	j, err = openJournal(t, file, 4)
 	if err != nil {
 		t.Fatalf("interrupted append fenced restart: %v", err)
 	}
@@ -224,7 +276,7 @@ func TestDenialJournalRecoversAppendCrashBoundary(t *testing.T) {
 	if err = j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	j, err = svc.OpenDenialJournal(file, 4)
+	j, err = openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +288,7 @@ func TestDenialJournalRecoversAppendCrashBoundary(t *testing.T) {
 
 func TestDenialJournalRecoversRetirementCrashBoundary(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,18 +304,25 @@ func TestDenialJournalRecoversRetirementCrashBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	staleHead, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err = j.Retire([]svc.AuditEvent{e1, e2}); err != nil {
 		t.Fatal(err)
 	}
 	if err = j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate an interrupted retirement: the head advanced generations but the
-	// journal truncate did not complete. Restore the stale frames and reopen.
+	// Simulate a crash after the external monotonic checkpoint advanced but
+	// before local head replacement or journal truncation.
 	if err = os.WriteFile(file, journalBytes, 0600); err != nil {
 		t.Fatal(err)
 	}
-	j, err = svc.OpenDenialJournal(file, 4)
+	if err = os.WriteFile(file+".head", staleHead, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err = openJournal(t, file, 4)
 	if err != nil {
 		t.Fatalf("interrupted retirement fenced restart: %v", err)
 	}
@@ -279,7 +338,7 @@ func TestDenialJournalRecoversRetirementCrashBoundary(t *testing.T) {
 
 func TestDenialJournalRejectsSidecarCorruption(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +351,7 @@ func TestDenialJournalRejectsSidecarCorruption(t *testing.T) {
 	if err = os.WriteFile(file+".head", []byte("not-json"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+	if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
 		if j != nil {
 			_ = j.Close()
 		}
@@ -302,7 +361,7 @@ func TestDenialJournalRejectsSidecarCorruption(t *testing.T) {
 
 func TestDenialJournalRejectsHeadRollback(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,11 +390,48 @@ func TestDenialJournalRejectsHeadRollback(t *testing.T) {
 	if err = os.WriteFile(file+".head", headAfterFirst, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+	if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
 		if j != nil {
 			_ = j.Close()
 		}
 		t.Fatalf("rolled-back checkpoint reopened: %v", err)
+	}
+}
+
+func TestDenialJournalRejectsConsistentJournalAndHeadRollback(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := openJournal(t, file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	oldJournal, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHead, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file, oldJournal, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", oldHead, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("paired rollback passed the independent monotonic checkpoint: %v", err)
 	}
 }
 
@@ -345,7 +441,7 @@ func TestDenialJournalRejectsHeadRollback(t *testing.T) {
 // and fence reopen instead of re-syncing the head forward.
 func TestDenialJournalRejectsForgedCheckpointPrefix(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +476,13 @@ func TestDenialJournalRejectsForgedCheckpointPrefix(t *testing.T) {
 	if err = os.WriteFile(file+".head", forged, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+	cp := journalCheckpoint(t, file)
+	cp.mu.Lock()
+	protected := cp.value
+	copy(protected.Head.Digest[:], digest)
+	cp.value = protected
+	cp.mu.Unlock()
+	if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
 		if j != nil {
 			_ = j.Close()
 		}
@@ -393,7 +495,7 @@ func TestDenialJournalRejectsForgedCheckpointPrefix(t *testing.T) {
 // provision.
 func TestDenialJournalRejectsTornHeadWrite(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +508,7 @@ func TestDenialJournalRejectsTornHeadWrite(t *testing.T) {
 	if err = os.WriteFile(file+".head", []byte(`{"g":0,"s":`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+	if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
 		if j != nil {
 			_ = j.Close()
 		}
@@ -419,7 +521,7 @@ func TestDenialJournalRejectsTornHeadWrite(t *testing.T) {
 // next append to do so. Removing the recovery head rewrite makes this fail.
 func TestDenialJournalRecoveryResyncsHeadImmediately(t *testing.T) {
 	file := newJournalFiles(t)
-	j, err := svc.OpenDenialJournal(file, 4)
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +542,7 @@ func TestDenialJournalRecoveryResyncsHeadImmediately(t *testing.T) {
 	if err = os.WriteFile(file+".head", headAfterFirst, 0600); err != nil {
 		t.Fatal(err)
 	}
-	j, err = svc.OpenDenialJournal(file, 4)
+	j, err = openJournal(t, file, 4)
 	if err != nil {
 		t.Fatalf("interrupted append fenced restart: %v", err)
 	}
@@ -513,7 +615,11 @@ func TestDenialJournalMigratesParentFormat(t *testing.T) {
 	if err = os.WriteFile(file+".head", headJSON, 0600); err != nil {
 		t.Fatal(err)
 	}
-	j, err := svc.OpenDenialJournal(file, 4)
+	cp := journalCheckpoint(t, file)
+	cp.mu.Lock()
+	cp.value = svc.JournalCheckpoint{Generation: 0, Head: svc.AuditAnchor{Sequence: 1, EventID: 1, Digest: hash}}
+	cp.mu.Unlock()
+	j, err := openJournal(t, file, 4)
 	if err != nil {
 		t.Fatalf("parent-format journal rejected: %v", err)
 	}
@@ -522,8 +628,96 @@ func TestDenialJournalMigratesParentFormat(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].DiscordAudit != event {
 		t.Fatalf("migrated entries differ: %v, %d", err, len(entries))
 	}
-	// A subsequent append uses the current format and remains recoverable.
+	// A subsequent append uses the current format and remains recoverable after
+	// a close/reopen, not merely in the writer's in-memory cache.
 	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
 		t.Fatalf("append after migration failed: %v", err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = openJournal(t, file, 4)
+	if err != nil {
+		t.Fatalf("reopen after migrated-format append failed: %v", err)
+	}
+	defer j.Close()
+	entries, err = j.Entries()
+	if err != nil || len(entries) != 2 || entries[0].ID != 1 || entries[1].ID != 2 {
+		t.Fatalf("reopened migrated journal entries=%v err=%v", entries, err)
+	}
+}
+
+func TestDenialJournalRejectsEmptyProvisioningPair(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "empty-journal")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file+".head", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err := openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("empty journal and head reopened as a fresh store: %v", err)
+	}
+}
+
+func TestDenialJournalValidatesFrameSequence(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := openJournal(t, file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed := bytes.Replace(raw, []byte(`"s":1`), []byte(`"s":2`), 1)
+	if bytes.Equal(changed, raw) {
+		t.Fatal("fixture did not contain the frame sequence")
+	}
+	if err = os.WriteFile(file, changed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err = openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("journal accepted a skipped frame sequence: %v", err)
+	}
+}
+
+func TestDenialJournalReplacesHeadAtomically(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := openJournal(t, file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(before, after) {
+		t.Fatal("head update modified the checkpoint file in place instead of replacing it atomically")
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

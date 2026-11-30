@@ -271,10 +271,45 @@ func TestV2CompositionRequiresDurableOrExplicitQAWiring(t *testing.T) {
 // MOTCHI_V2_QA_REPOSITORY=1 all hold.
 func TestV2PublicHandlerRequiresDurability(t *testing.T) {
 	h := newAuthTest(t) // non-durable repo, V2QA=true, development, flag=true
+	h.server.Config.ListenerMode = svc.PublicListenerV2
 	for _, path := range []string{qaMe, "/v1/releases/metadata/timestamp.json"} {
 		r, w := h.req("GET", path, "", "", nil)
 		h.server.Handler().ServeHTTP(w, r)
-		checkV2Wire(t, w, 404, "not_found", 603)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unauthorized V2 composition reached route dispatch for %s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestV2ListenerModeFencesLegacyBearerWhenCompositionIsMissing(t *testing.T) {
+	f := setup(t)
+	session := f.login(t, false)
+	app := &svc.Server{Identity: f.identity, Repo: f.repository, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2}}
+	r := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+	r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+	w := httptest.NewRecorder()
+	app.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("V2 listener with failed/nil composition dispatched legacy bearer: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestV2ListenerModeFencesLegacyBearerWhenCompositionIsUnauthorized(t *testing.T) {
+	f := setup(t)
+	session := f.login(t, false)
+	h := newAuthTest(t)
+	flow, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &svc.Server{Identity: f.identity, Repo: f.repository, DiscordV2: flow,
+		Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2QA: true}}
+	r := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+	r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+	w := httptest.NewRecorder()
+	app.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("V2 listener with unauthorized non-durable composition dispatched legacy bearer: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 
@@ -291,6 +326,9 @@ func TestV2ProductionConstructorRequiresDurability(t *testing.T) {
 	}
 	if _, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, nil, h.clock.now); !errors.Is(err, svc.ErrInvalid) {
 		t.Fatalf("QA constructor supplied a live transport for nil: %v", err)
+	}
+	if _, err := svc.NewDiscordV2QAWithTime(h.cfg, h.repo, h.discord, h.transport, nil); !errors.Is(err, svc.ErrInvalid) {
+		t.Fatalf("QA constructor accepted a nil qualified clock: %v", err)
 	}
 }
 

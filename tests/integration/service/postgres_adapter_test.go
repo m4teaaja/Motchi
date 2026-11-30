@@ -146,7 +146,7 @@ func TestPostgresRetentionUsesBoundedBatchesAndSeparateAuditOperation(t *testing
 	}
 }
 
-func TestPostgresV2AuditMigrationRunsAfterLegacySchema(t *testing.T) {
+func TestPostgresV2AuditAndSupportDecisionMigrationsRunAfterLegacySchema(t *testing.T) {
 	script := &sqlScript{steps: []sqlStep{
 		{query: "CREATE TABLE IF NOT EXISTS motchi_schema_migrations"},
 		{query: "SELECT pg_advisory_xact_lock(774118203)", row: []driver.Value{""}},
@@ -163,6 +163,14 @@ func TestPostgresV2AuditMigrationRunsAfterLegacySchema(t *testing.T) {
 			}
 			return nil
 		}},
+		{query: "CREATE TABLE public.support_decisions"},
+		{query: "CREATE INDEX support_decisions_expiry"},
+		{query: "INSERT INTO motchi_schema_migrations", args: 1, check: func(a []driver.NamedValue) error {
+			if a[0].Value != int64(4) {
+				return errors.New("unexpected support decision migration version")
+			}
+			return nil
+		}},
 	}}
 	db := sql.OpenDB(script)
 	defer db.Close()
@@ -171,6 +179,6 @@ func TestPostgresV2AuditMigrationRunsAfterLegacySchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	if script.commits != 1 || len(script.steps) != 0 {
-		t.Fatal("V2 audit schema was not applied atomically")
+		t.Fatal("V2 audit and support decision schemas were not applied atomically")
 	}
 }

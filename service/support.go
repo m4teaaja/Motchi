@@ -21,8 +21,9 @@ type SupportDecision struct {
 }
 
 // SupportDecisionVerifier confirms a legitimate support decision exists for a
-// subject before an HWID reset proceeds, and consumes it so it cannot be
-// replayed. The real Discord-ticket verification is BLOCKED / NOT_RUN (no live
+// subject before an HWID reset proceeds. The repository owns single-use
+// consumption in the reset transaction, so verifier I/O cannot run under the
+// repository lock. The real Discord-ticket verification is BLOCKED / NOT_RUN (no live
 // ticket lookup is shipped); owned QA wires the deterministic
 // StaticSupportVerifier. A nil verifier fails reset closed.
 type SupportDecisionVerifier interface {
@@ -31,17 +32,12 @@ type SupportDecisionVerifier interface {
 	// It may perform bounded external I/O and must honor ctx. It performs no
 	// persistent mutation.
 	Verify(context.Context, string, uint64) (SupportDecision, error)
-	// Consume atomically marks a decision reference used so it cannot be
-	// replayed. It fails on a missing, expired, already-consumed reference or a
-	// generation that no longer matches, and is called inside the reset
-	// transaction so consumption and the reset commit or roll back together.
-	Consume(context.Context, SupportDecision, uint64) error
 }
 
 // StaticSupportVerifier is the deterministic QA substitute for the BLOCKED
 // Discord-ticket verification. Verify issues a fresh random reference bound to
-// the supplied device generation with a bounded expiry; Consume marks it
-// single-use and rejects a mismatched generation.
+// the supplied device generation with a bounded expiry. Consume remains a
+// helper for verifier-only unit tests; service resets consume in repository state.
 type StaticSupportVerifier struct {
 	mu       sync.Mutex
 	Allowed  map[string]bool

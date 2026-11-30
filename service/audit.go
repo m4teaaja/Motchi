@@ -19,6 +19,7 @@ const AuditRetention = 90 * 24 * time.Hour
 type AuditWriter interface {
 	Commit(context.Context, []DiscordAudit, func()) error
 	PreserveDenials([]DiscordAudit) error
+	PreserveDenialsContext(context.Context, []DiscordAudit) error
 	AdmissionClosed() bool
 }
 
@@ -40,6 +41,10 @@ type AuditRelease struct {
 type AuditEvent struct {
 	ID uint64
 	DiscordAudit
+}
+type denialAppend struct {
+	event AuditEvent
+	ack   chan error
 }
 type AuditAnchor struct {
 	Sequence, EventID uint64
@@ -70,6 +75,7 @@ func (image AuditImage) Checkpoint() AuditCheckpoint {
 // external checkpoint must authenticate both ends of a restored image.
 type MemoryAudit struct {
 	mu              sync.Mutex
+	restoreGate     chan struct{}
 	journal         DenialJournal
 	limit           int
 	down, pending   bool
@@ -80,7 +86,7 @@ type MemoryAudit struct {
 	// denials is the bounded, FIFO queue into the single journal writer. The
 	// writer owns every journal append so reserved denial IDs reach disk in ID
 	// order and a slow journal sync never blocks the repository owner.
-	denials chan AuditEvent
+	denials chan denialAppend
 	// flush carries drain-acknowledgement requests to the writer. The writer
 	// drains queued denials before acknowledging, so a restore cannot reopen
 	// admission before an in-flight denial lands.
@@ -92,11 +98,12 @@ type MemoryAudit struct {
 const denialQueueCap = 64
 
 func NewMemoryAudit(limit int, journal DenialJournal) *MemoryAudit {
-	a := &MemoryAudit{limit: limit, journal: journal}
+	a := &MemoryAudit{limit: limit, journal: journal, restoreGate: make(chan struct{}, 1)}
+	a.restoreGate <- struct{}{}
 	if journal == nil {
 		a.pending = true
 	} else {
-		a.denials = make(chan AuditEvent, denialQueueCap)
+		a.denials = make(chan denialAppend, denialQueueCap)
 		a.flush = make(chan chan struct{}, 1)
 		go a.runWriter()
 		events, err := journal.Entries()
@@ -118,11 +125,13 @@ func NewMemoryAudit(limit int, journal DenialJournal) *MemoryAudit {
 func (a *MemoryAudit) runWriter() {
 	for {
 		select {
-		case e := <-a.denials:
-			if a.journal.Append(e) != nil {
+		case request := <-a.denials:
+			err := a.journal.Append(request.event)
+			if err != nil {
 				a.closed.Store(true)
 				a.journalFailures.Add(1)
 			}
+			request.ack <- err
 		case ack := <-a.flush:
 			a.drain()
 			close(ack)
@@ -135,11 +144,13 @@ func (a *MemoryAudit) runWriter() {
 func (a *MemoryAudit) drain() {
 	for {
 		select {
-		case e := <-a.denials:
-			if a.journal.Append(e) != nil {
+		case request := <-a.denials:
+			err := a.journal.Append(request.event)
+			if err != nil {
 				a.closed.Store(true)
 				a.journalFailures.Add(1)
 			}
+			request.ack <- err
 		default:
 			return
 		}
@@ -150,22 +161,32 @@ func (a *MemoryAudit) drain() {
 // the restore/reopen barrier: callers must flush before reading the journal or
 // closing the underlying store.
 func (a *MemoryAudit) Flush() {
-	if a.journal == nil {
-		return
-	}
-	ack := make(chan struct{})
-	a.flush <- ack
-	<-ack
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = a.FlushContext(ctx)
 }
 
-// flushLocked is Flush for callers that already hold the audit lock.
-func (a *MemoryAudit) flushLocked() {
+// FlushContext waits for the ordered writer without holding the audit-state
+// mutex. A stalled fsync therefore cannot block unrelated repository callers.
+func (a *MemoryAudit) FlushContext(ctx context.Context) error {
 	if a.journal == nil {
-		return
+		return ErrUnavailable
 	}
 	ack := make(chan struct{})
-	a.flush <- ack
-	<-ack
+	select {
+	case a.flush <- ack:
+	case <-ctx.Done():
+		return ErrUnavailable
+	}
+	select {
+	case <-ack:
+		if a.journalFailures.Load() != 0 {
+			return ErrUnavailable
+		}
+		return nil
+	case <-ctx.Done():
+		return ErrUnavailable
+	}
 }
 
 func (a *MemoryAudit) SetUnavailable(down bool) {
@@ -307,8 +328,11 @@ func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply 
 		// Reserve denial IDs and enqueue them to the single ordered writer
 		// under the audit lock, then release it. The writer appends in ID
 		// order without blocking the repository owner on journal sync.
-		a.reserveDenialsLocked(records)
+		_, _ = a.reserveDenialsLocked(records)
 		a.mu.Unlock()
+		// The transaction owner returns ErrUnavailable and releases its
+		// repository serialization before observing this best-effort drain. The
+		// admission fence remains closed until reconciliation acknowledges it.
 		return ErrUnavailable
 	}
 	for _, event := range records {
@@ -322,10 +346,16 @@ func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply 
 }
 
 func (a *MemoryAudit) PreserveDenials(events []DiscordAudit) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return a.PreserveDenialsContext(ctx, events)
+}
+
+func (a *MemoryAudit) PreserveDenialsContext(ctx context.Context, events []DiscordAudit) error {
 	a.mu.Lock()
-	fenced := a.reserveDenialsLocked(events)
+	acks, overflow := a.reserveDenialsLocked(events)
 	a.mu.Unlock()
-	if fenced {
+	if !a.awaitDenials(ctx, acks, overflow) {
 		return ErrUnavailable
 	}
 	return nil
@@ -335,8 +365,9 @@ func (a *MemoryAudit) PreserveDenials(events []DiscordAudit) error {
 // enqueues them to the single ordered writer, all under the audit lock. An
 // invalid denial cannot be journaled and fences admission immediately. It
 // returns whether an invalid event fenced admission.
-func (a *MemoryAudit) reserveDenialsLocked(events []DiscordAudit) bool {
-	fenced := false
+func (a *MemoryAudit) reserveDenialsLocked(events []DiscordAudit) ([]chan error, bool) {
+	var acks []chan error
+	overflow := false
 	for _, event := range events {
 		if event.Outcome != "deny" {
 			continue
@@ -347,28 +378,51 @@ func (a *MemoryAudit) reserveDenialsLocked(events []DiscordAudit) bool {
 		if !validAuditEvent(event) {
 			a.closed.Store(true)
 			a.journalFailures.Add(1)
-			fenced = true
+			overflow = true
 			continue
 		}
-		a.enqueueLocked(AuditEvent{a.image.LastEventID, event})
+		ack, ok := a.enqueueLocked(AuditEvent{a.image.LastEventID, event})
+		if !ok {
+			overflow = true
+		} else {
+			acks = append(acks, ack)
+		}
 	}
-	return fenced
+	return acks, overflow
 }
 
 // enqueueLocked hands a denial to the ordered writer without blocking. A nil
 // journal or a full queue fences admission instead of stalling the caller.
-func (a *MemoryAudit) enqueueLocked(e AuditEvent) {
+func (a *MemoryAudit) enqueueLocked(e AuditEvent) (chan error, bool) {
 	if a.journal == nil {
 		a.closed.Store(true)
 		a.journalFailures.Add(1)
-		return
+		return nil, false
 	}
+	ack := make(chan error, 1)
 	select {
-	case a.denials <- e:
+	case a.denials <- denialAppend{event: e, ack: ack}:
+		return ack, true
 	default:
 		a.closed.Store(true)
 		a.journalFailures.Add(1)
+		return nil, false
 	}
+}
+
+func (a *MemoryAudit) awaitDenials(ctx context.Context, acks []chan error, overflow bool) bool {
+	ok := !overflow
+	for _, ack := range acks {
+		select {
+		case err := <-ack:
+			if err != nil {
+				ok = false
+			}
+		case <-ctx.Done():
+			ok = false
+		}
+	}
+	return ok
 }
 
 func (a *MemoryAudit) Image() AuditImage {
@@ -429,16 +483,45 @@ func (a *MemoryAudit) Prune(now time.Time, retention time.Duration, checkpoint A
 // Restore verifies independent anchors, then merges all retained journal entries
 // idempotently. A failed verification leaves mandatory admission fenced.
 func (a *MemoryAudit) Restore(image AuditImage, trusted AuditCheckpoint) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.closed.Store(true)
-	if a.down || len(image.Records) > a.limit || !verifyAuditImage(image, trusted) || a.journal == nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return a.RestoreContext(ctx, image, trusted)
+}
+
+// RestoreContext is the cancellable restore/reconciliation barrier. It closes
+// admission before waiting and never holds the audit mutex while the journal
+// writer acknowledges its drain.
+func (a *MemoryAudit) RestoreContext(ctx context.Context, image AuditImage, trusted AuditCheckpoint) error {
+	select {
+	case <-a.restoreGate:
+		defer func() { a.restoreGate <- struct{}{} }()
+	case <-ctx.Done():
 		return ErrUnavailable
 	}
-	// Reopen barrier: wait for the ordered writer to drain in-flight denials
-	// before reading the journal, so a restore cannot reopen admission before
-	// a reserved denial lands.
-	a.flushLocked()
+	a.mu.Lock()
+	a.closed.Store(true)
+	invalid := a.down || len(image.Records) > a.limit || !verifyAuditImage(image, trusted) || a.journal == nil || a.journalFailures.Load() != 0
+	a.mu.Unlock()
+	if invalid {
+		return ErrUnavailable
+	}
+	// Drain outside the audit lock, then acquire it only after observing an
+	// empty queue. New reservations require the same lock, so the queue remains
+	// empty until reconciliation has installed the restored state.
+	for {
+		if err := a.FlushContext(ctx); err != nil {
+			return ErrUnavailable
+		}
+		a.mu.Lock()
+		if len(a.denials) == 0 {
+			break
+		}
+		a.mu.Unlock()
+	}
+	defer a.mu.Unlock()
+	if a.down || a.journalFailures.Load() != 0 {
+		return ErrUnavailable
+	}
 	entries, err := a.journal.Entries()
 	if err != nil {
 		return ErrUnavailable
@@ -477,6 +560,9 @@ func (a *MemoryAudit) Restore(image AuditImage, trusted AuditCheckpoint) error {
 		a.image.LastEventID = max(a.image.LastEventID, e.ID)
 	}
 	a.pending = false
+	if a.journalFailures.Load() != 0 {
+		return ErrUnavailable
+	}
 	a.closed.Store(false)
 	return nil
 }

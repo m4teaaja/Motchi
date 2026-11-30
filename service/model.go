@@ -99,7 +99,7 @@ type Repository interface {
 	RevokeSession(context.Context, []byte) error
 	Refresh(context.Context, []byte) (Refresh, Account, Device, error)
 	ListDevices(context.Context, string) ([]Device, error)
-	ResetHWID(context.Context, string, string, string, string) error
+	ResetHWID(context.Context, string, string, string, uint64, SupportDecision) error
 	BindHWID(context.Context, Device, int64) error
 	RevokeDevice(context.Context, string, string, string) error
 	DisableAccount(context.Context, string, string, string) error

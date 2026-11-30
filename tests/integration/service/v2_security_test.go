@@ -186,11 +186,13 @@ func TestV2AdminAuditsDenialAndRollsBackResetWithoutAudit(t *testing.T) {
 	path := qaAdmin + "devices/hwid-reset"
 	h.repo.audit.SetUnavailable(true)
 	checkV2Wire(t, h.protected("POST", path, qaReason, s.AccessToken), 503, "not_ready", 602)
+	h.repo.audit.Flush()
 	denials, _ := h.repo.denialJournal.Entries()
 	if n := len(denials); n != 1 || denials[0].Action != "admin.devices/hwid-reset" {
 		t.Fatal("unavailable audit did not preserve the denied reset")
 	}
 	checkV2Wire(t, h.protected("POST", path, qaReason, admin.AccessToken), 503, "not_ready", 602)
+	h.repo.audit.Flush()
 	h.repo.setAuditUnavailable(h.t, false)
 	if a := h.repo.v2[qaAccount]; a.Device.HWIDResetPending || a.DeviceEpoch != before {
 		t.Fatal("reset escaped failed audit")
@@ -327,7 +329,7 @@ func TestV2ResetRejectsEmptyExpiredAndReusedDecision(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.server.SupportVerifier = decisionVerifier{
-			verify: func(context.Context, string, uint64) (svc.SupportDecision, error) { return stale, nil },
+			verify:  func(context.Context, string, uint64) (svc.SupportDecision, error) { return stale, nil },
 			consume: func(ctx context.Context, d svc.SupportDecision, g uint64) error { return v.Consume(ctx, d, g) },
 		}
 		checkV2Wire(t, h.protected("POST", qaAdmin+"devices/hwid-reset", qaReason, admin), 403, "forbidden", 401)
@@ -373,9 +375,70 @@ func TestV2ResetRejectsReplayedDecisionAtRoute(t *testing.T) {
 	if !h.repo.v2[qaAccount].Device.HWIDResetPending {
 		t.Fatal("first reset did not clear the binding")
 	}
+	if !h.repo.v2SupportDecisions[first.Reference] {
+		t.Fatal("successful reset did not consume its verified support decision")
+	}
 	// The device generation advanced and the reference is single-use: the same
 	// reference must now be rejected.
 	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 403, "forbidden", 401)
+}
+
+func TestV2ResetDecisionCanRetryAfterTransactionRollback(t *testing.T) {
+	h := newAuthTest(t)
+	h.issueSession(true, "new")
+	admin := h.issueSession(false, "admin").AccessToken
+	path := qaAdmin + "devices/hwid-reset"
+	v := &svc.StaticSupportVerifier{Allowed: map[string]bool{qaAccount: true}}
+	decision, err := v.Verify(context.Background(), qaAccount, h.repo.v2[qaAccount].DeviceEpoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.server.SupportVerifier = decisionVerifier{
+		verify:  func(context.Context, string, uint64) (svc.SupportDecision, error) { return decision, nil },
+		consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
+	}
+	h.repo.audit.SetUnavailable(true)
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 503, "not_ready", 602)
+	h.repo.audit.Flush()
+	if h.repo.v2SupportDecisions[decision.Reference] {
+		t.Fatal("rolled-back reset consumed the support decision")
+	}
+	h.repo.setAuditUnavailable(t, false)
+	checkV2Wire(t, h.protected("POST", path, qaReason, admin), 204, "", 0)
+	if !h.repo.v2SupportDecisions[decision.Reference] {
+		t.Fatal("committed reset did not consume the support decision")
+	}
+}
+
+func TestLegacyResetRejectsMissingAndStaleSupportDecision(t *testing.T) {
+	f := setup(t)
+	f.provider.roles["discord-user-1"] = []string{"admin-role"}
+	admin := f.login(t, true)
+	account, err := f.repository.AccountByDiscord(context.Background(), admin.Account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := decisionVerifier{
+		verify: func(context.Context, string, uint64) (svc.SupportDecision, error) {
+			return svc.SupportDecision{ExpiresAt: time.Now().Add(time.Minute), Generation: uint64(account.Epoch)}, nil
+		},
+		consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
+	}
+	service := &svc.AdminService{Identity: f.identity, Repo: f.repository, SupportVerifier: verifier}
+	if err := service.ResetDeviceHWID(context.Background(), admin.AccessToken, admin.Account, "approved support request"); !errors.Is(err, svc.ErrForbidden) {
+		t.Fatalf("legacy reset accepted missing decision reference: %v", err)
+	}
+	verifier.verify = func(context.Context, string, uint64) (svc.SupportDecision, error) {
+		return svc.SupportDecision{Reference: strings.Repeat("cd", 16), ExpiresAt: time.Now().Add(time.Minute), Generation: uint64(account.Epoch) - 1}, nil
+	}
+	service.SupportVerifier = verifier
+	if err := service.ResetDeviceHWID(context.Background(), admin.AccessToken, admin.Account, "approved support request"); !errors.Is(err, svc.ErrForbidden) {
+		t.Fatalf("legacy reset accepted stale-generation decision: %v", err)
+	}
+	current, err := f.repository.AccountByDiscord(context.Background(), admin.Account)
+	if err != nil || current.Epoch != account.Epoch {
+		t.Fatalf("rejected reset changed account epoch: %d err=%v", current.Epoch, err)
+	}
 }
 
 func TestV2CredentialNamespacesAreIsolated(t *testing.T) {

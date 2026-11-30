@@ -95,6 +95,10 @@ type V2Transaction interface {
 	Access([32]byte) (*V2Account, error)
 	Predecessor([32]byte) (*V2Account, error)
 	Account(discordID string, create bool) (*V2Account, error)
+	// ConsumeSupportDecision records a verified, expiring support reference in
+	// the same transaction as the protected reset. It is idempotently rejected
+	// after the first committed use and is rolled back with the reset.
+	ConsumeSupportDecision(reference, subject string, generation uint64, expiresAt, now time.Time) error
 	// AcceptTime rejects unreconciled state and a lower bound beneath the
 	// durable accepted floor. Advance the floor atomically with this commit.
 	AcceptTime(V2Time) error
