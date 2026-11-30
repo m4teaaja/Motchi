@@ -117,12 +117,45 @@ jobs:
         run: |
           $bad = gofmt -l build tests
           if ($bad) { $bad; throw 'gofmt differences' }
-      - name: go vet
+      - name: go vet and test every Go module
         shell: pwsh
-        run: go vet ./...
-      - name: go test (contracts, golden corpus, foundation checks)
-        shell: pwsh
-        run: go test -count=1 ./...
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $allowlistPath = 'build/ci/foundation/go-modules.txt'
+          if (-not (Test-Path -LiteralPath $allowlistPath -PathType Leaf)) { throw "Go module allowlist not found: $allowlistPath" }
+
+          # Negative control: adding a tracked go.mod without updating the allowlist, or removing a listed module, must fail this job.
+          $trackedFiles = @(git ls-files)
+          if ($LASTEXITCODE -ne 0) { throw "git ls-files failed ($LASTEXITCODE)" }
+          $moduleDirs = @($trackedFiles | Where-Object {
+            $_ -match '(^|/)go\.mod$' -and
+            $_ -notmatch '(^|/)out/' -and
+            $_ -notmatch '(^|/)vendor/' -and
+            $_ -notmatch '(^|/)(third_party|third-party)/'
+          } | ForEach-Object {
+            $dir = $_ -replace '(^|/)go\.mod$', ''
+            if (-not $dir) { '.' } else { $dir }
+          } | Sort-Object -Unique)
+
+          $allowlist = @(Get-Content -LiteralPath $allowlistPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+          if (@($allowlist | Sort-Object -Unique).Count -ne $allowlist.Count) { throw 'Go module allowlist contains duplicate entries' }
+          $missing = @($allowlist | Where-Object { $_ -notin $moduleDirs })
+          $unlisted = @($moduleDirs | Where-Object { $_ -notin $allowlist })
+          if ($missing.Count -or $unlisted.Count) {
+            throw "Go module allowlist mismatch. Missing modules: [$($missing -join ', ')]; unlisted modules: [$($unlisted -join ', ')]"
+          }
+          if (-not $moduleDirs.Count) { throw 'No tracked Go modules discovered' }
+
+          foreach ($dir in $moduleDirs) {
+            Write-Host "Checking Go module: $dir"
+            Push-Location $dir
+            try {
+              go vet ./...
+              if ($LASTEXITCODE -ne 0) { throw "go vet failed in $dir ($LASTEXITCODE)" }
+              go test -count=1 ./...
+              if ($LASTEXITCODE -ne 0) { throw "go test failed in $dir ($LASTEXITCODE)" }
+            } finally { Pop-Location }
+          }
 
   c-header-linux:
     name: c-header-linux (${{ matrix.compiler }})
