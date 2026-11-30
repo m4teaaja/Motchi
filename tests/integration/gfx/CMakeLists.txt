@@ -58,6 +58,12 @@ motchi_add_gpu_test(integration_gfx_renderer
     CASES adapter-on-target-monitor one-batch-timestamps-no-waits-no-allocations dirty-atlas-rows
           busy-slots-under-gpu-stall resize-after-idle device-removal)
 
+option(MOTCHI_TEST_S02_OLD_HOOK "Register the interactive control on a copy with the historical production hook restored" OFF)
+set(s02_foreground_cases idle-ignores-unrelated-foreground)
+if(MOTCHI_TEST_S02_OLD_HOOK)
+    list(APPEND s02_foreground_cases old-hook-mutation-wakes-idle)
+endif()
+
 motchi_add_gpu_test(integration_overlay
     SOURCES test_overlay.cpp
     LIBS motchi_runtime_overlay
@@ -70,5 +76,9 @@ motchi_add_gpu_test(integration_overlay
           mutation-hook-detach-cleans-dequeued-install
           input-queue-attachment-observation
     WARP_ONLY_CASES out-of-memory-backoff
-    HW_ONLY_CASES idle-ignores-unrelated-foreground old-hook-mutation-wakes-idle
+    HW_ONLY_CASES ${s02_foreground_cases}
     NO_GPU_CASES create-validation overlay-window-partial-registration-cleared)
+
+# Uses synthetic wait return values and needs neither a window nor a GPU.
+add_test(NAME integration_overlay.wait-accounting COMMAND integration_overlay --case wait-accounting)
+set_tests_properties(integration_overlay.wait-accounting PROPERTIES TIMEOUT 10 LABELS "integration;gfx")

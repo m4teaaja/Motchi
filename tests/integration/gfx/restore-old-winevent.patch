@@ -1,0 +1,50 @@
+diff --git a/client/runtime/overlay/include/motchi/overlay/overlay_window.h b/client/runtime/overlay/include/motchi/overlay/overlay_window.h
+--- a/client/runtime/overlay/include/motchi/overlay/overlay_window.h
++++ b/client/runtime/overlay/include/motchi/overlay/overlay_window.h
+@@ -40,6 +40,6 @@
+     // True while any tracking hook is installed. The location and destroy hooks are installed as a pair, but
+     // a partial registration (location failed, destroy succeeded) still counts as tracking so that disable
+     // clears the surviving handle and the thread-local route.
+-    [[nodiscard]] bool tracking() const { return hooks_[0] != nullptr || hooks_[1] != nullptr; }
++    [[nodiscard]] bool tracking() const { return hooks_[0] || hooks_[1] || hooks_[2]; }
+     // True once after the target moved, the display or DPI changed, or the target was destroyed.
+     bool takeTargetChanged();
+@@ -78,7 +78,7 @@
+     HWND hwnd_ = nullptr;
+     HWND target_ = nullptr;
+     DWORD targetPid_ = 0;
+-    HWINEVENTHOOK hooks_[2] = {};
++    HWINEVENTHOOK hooks_[3] = {};
+     log::Log* log_ = nullptr;
+     bool changed_ = true;
+     bool shown_ = false;
+diff --git a/client/runtime/overlay/src/overlay_window.cpp b/client/runtime/overlay/src/overlay_window.cpp
+--- a/client/runtime/overlay/src/overlay_window.cpp
++++ b/client/runtime/overlay/src/overlay_window.cpp
+@@ -94,6 +94,6 @@
+ bool OverlayWindow::setTracking(bool on) {
+     if (on) {
+-        if (hooks_[0] && hooks_[1]) {
++        if (hooks_[0] && hooks_[1] && hooks_[2]) {
+             t_tracked = this;  // re-arm the route after a prior disable whose OS deregistration failed
+             return true;
+         }
+@@ -113,6 +113,9 @@
+         if (!hooks_[1])
+             hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
+                                         targetPid_, 0, WINEVENT_OUTOFCONTEXT);
++        if (!hooks_[2])
++            hooks_[2] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
++                                        &OverlayWindow::winEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
+         if (tracking()) t_tracked = this;
+         changed_ = true;
+         return tracking();
+@@ -147,5 +150,8 @@
+             // The event can arrive while the target is still inside its destruction (IsWindow still true).
+             if (event == EVENT_OBJECT_DESTROY) self->targetGone_ = true;
+         }
++        return;
+     }
++    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND)
++        self->changed_ = true;
+ }

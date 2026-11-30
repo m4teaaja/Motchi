@@ -10,6 +10,7 @@
 // leaking, a bounded device-loss budget, and no development commands or fault injection.
 // Copyright (c) 2026 The Motchi authors. MIT License; see NOTICE-A.md in this library.
 #include "motchi/overlay/overlay.h"
+#include "motchi/overlay/detail/wait_accounting.h"
 
 #include <algorithm>
 #include <array>
@@ -262,10 +263,10 @@ void Render::pumpMessages() {
 void Render::loop() {
     while (!core_.stopRequested.load(std::memory_order_acquire)) {
         HANDLE handles[5];
-        DWORD count = 0;
-        handles[count++] = core_.stopEvent.get();
-        handles[count++] = core_.wakeEvent.get();
-        handles[count++] = core_.timer.get();
+        handles[detail::Stop] = core_.stopEvent.get();
+        handles[detail::Request] = core_.wakeEvent.get();
+        handles[detail::Timer] = core_.timer.get();
+        DWORD count = detail::FirstDevice;
         DWORD removedIndex = MAXDWORD, budgetIndex = MAXDWORD;
         if (gpu_ && gpuReady_) {
             removedIndex = count;
@@ -276,20 +277,8 @@ void Render::loop() {
             }
         }
         const DWORD w = MsgWaitForMultipleObjectsEx(count, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        core_.bump([w, count](OverlayCounters& c) {
-            ++c.wakeups;
-            // A message (QS_ALLINPUT) returns WAIT_OBJECT_0 + count; the overlay's own wait handles return
-            // WAIT_OBJECT_0 .. WAIT_OBJECT_0 + count - 1. selfWakeups covers the stop/wake/timer handles and
-            // the device's removed/budget handles (OS-signaled DXGI handles, not scheduler work). The idle
-            // guarantee is about scheduler idleness: a settled overlay never arms its own timer and never
-            // signals stop/wake, so selfWakeups must not grow while idle. An external WinEvent or window
-            // message is counted under messageWakeups instead, and still counts toward OD-09 idle overhead.
-            // wakeups (self + message) is the measured idle overhead: zero frames, presents and selfWakeups
-            // mean no render work and no self-initiated wake, not zero CPU cost (the thread still waits here).
-            if (w == WAIT_OBJECT_0 + count) ++c.messageWakeups;
-            else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + count) ++c.selfWakeups;
-        });
-        if (w == WAIT_OBJECT_0) break;  // stop requested
+        core_.bump([w, count](OverlayCounters& c) { detail::accountWait(c, w, count); });
+        if (w == WAIT_OBJECT_0 + detail::Stop) break;
         if (w == WAIT_FAILED) {
             disable(Clock::seconds(), "render-thread wait failed", MOTCHI_RT_E_INTERNAL);
             Sleep(50);  // bounded: the stop event still ends the loop

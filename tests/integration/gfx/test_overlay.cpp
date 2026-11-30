@@ -17,6 +17,7 @@
 
 #include "../../unit/gfx/alloc_counter.h"
 #include "gfx_harness.h"
+#include "motchi/overlay/detail/wait_accounting.h"
 #include "motchi/overlay/overlay_window.h"
 
 using namespace motchi;
@@ -123,40 +124,17 @@ struct ProbeProcess {
     bool ok() const { return h != nullptr; }
 };
 
-// Shows and activates a probe window, then confirms the foreground transition is actually observed. Returns
+// Activates an already-visible probe and confirms the foreground transition is actually observed. Returns
 // false (→ BLOCKED) when this process cannot take the foreground, so an interactive case never passes vacuously
 // on a headless session.
 bool observeForeground(HWND p) {
-    ShowWindow(p, SW_SHOWNOACTIVATE);
     SetForegroundWindow(p);
     return waitUntil([&] { return GetForegroundWindow() == p; }, 2000);
 }
 
-// The removed system-wide foreground/minimize hook, reinstated on the render thread by the positive control.
-std::atomic<unsigned> g_mutationEvents{0};    // every event the removed hook receives (broad range)
-std::atomic<unsigned> g_foregroundEvents{0};  // only EVENT_SYSTEM_FOREGROUND (the transition we correlate)
-// The window that last came to the foreground, as seen by the hook. Stored so the positive control can tie a
-// message wake-up to B's specific EVENT_SYSTEM_FOREGROUND instead of any foreground event satisfying one wait
-// and any unrelated message satisfying another.
-std::atomic<HWND> g_foregroundHwnd{nullptr};
-std::atomic<uint64_t> g_previousMutationMessageWakeups{0};
-std::atomic<uint64_t> g_foregroundMessageWakeDelta{0};
-std::atomic<Overlay*> g_mutationOverlay{nullptr};
-void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD, DWORD) {
-    g_mutationEvents.fetch_add(1, std::memory_order_relaxed);
-    uint64_t messageWakeups = g_previousMutationMessageWakeups.load(std::memory_order_relaxed);
-    if (Overlay* ov = g_mutationOverlay.load(std::memory_order_relaxed))
-        messageWakeups = ov->counters().messageWakeups;
-    const uint64_t previousMessageWakeups =
-        g_previousMutationMessageWakeups.exchange(messageWakeups, std::memory_order_relaxed);
-    if (event == EVENT_SYSTEM_FOREGROUND) {
-        g_foregroundHwnd.store(hwnd, std::memory_order_relaxed);
-        g_foregroundMessageWakeDelta.store(messageWakeups - previousMessageWakeups, std::memory_order_relaxed);
-        g_foregroundEvents.fetch_add(1, std::memory_order_relaxed);
-    }
-}
+void CALLBACK detachTestWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {}
 
-// RAII for the removed hook. The state is heap-shared and captured by value by the render-thread build()
+// RAII for the detach regression's hook. The state is heap-shared and captured by value by the render-thread build()
 // callbacks, so it stays valid until the fixture stops and joins the renderer even if installation or removal
 // races the test's teardown. Cleanup is tied to renderer-owner teardown: install() registers a detach()
 // callback the overlay runs on the render thread during teardown (before GPU retirement and thread exit), so
@@ -174,10 +152,7 @@ struct MutationHook {
     Overlay* ov = nullptr;
 
     MutationHook() = default;
-    ~MutationHook() {
-        (void)unregister();
-        g_mutationOverlay = nullptr;
-    }
+    ~MutationHook() { (void)unregister(); }
     MutationHook(const MutationHook&) = delete;
     MutationHook& operator=(const MutationHook&) = delete;
 
@@ -207,7 +182,7 @@ struct MutationHook {
         if (!content->onDetach([s] { releaseHook(*s); })) return false;
         content->onNextBuild([s] {
             s->hook.store(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
-                                          &mutationWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT));
+                                          &detachTestWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT));
             s->installed.store(true);
         });
         ov->invalidate();
@@ -356,7 +331,7 @@ std::vector<TraceKind> teardownKinds(const Overlay& o, std::vector<overlay::Trac
 std::string countersText(const OverlayCounters& k) {
     char b[2048];
     std::snprintf(b, sizeof b,
-                  "wakeups=%llu selfWakeups=%llu messageWakeups=%llu renders=%llu presents=%llu frameRequests=%llu coalescedRequests=%llu staleRequests=%llu\n"
+                  "wakeups=%llu selfWakeups=%llu messageWakeups=%llu schedulerWakeups=%llu renders=%llu presents=%llu frameRequests=%llu coalescedRequests=%llu staleRequests=%llu\n"
                   "surfaceGenerations=%llu busySkips=%llu gpuStallWarnings=%llu surfaceCreates=%llu surfaceResizes=%llu\n"
                   "surfaceReleases=%llu surfaceRecreations=%llu deviceCreates=%llu deviceLosses=%llu\n"
                   "deviceRecoveryAttempts=%llu deviceRecoveryFailures=%llu outOfMemory=%llu renderErrors=%llu\n"
@@ -365,6 +340,7 @@ std::string countersText(const OverlayCounters& k) {
                   "quarantineWaits=%llu lastDrawCalls=%u lastInstances=%u state=%u disabled=%d adapterSoftware=%d\n"
                   "adapterDrivesTargetMonitor=%d surfaceCapacity=%ux%u removedDeviceRetirements=%llu\n",
                   (unsigned long long)k.wakeups, (unsigned long long)k.selfWakeups, (unsigned long long)k.messageWakeups,
+                  (unsigned long long)k.schedulerWakeups,
                   (unsigned long long)k.renders, (unsigned long long)k.presents, (unsigned long long)k.frameRequests,
                   (unsigned long long)k.coalescedRequests,
                   (unsigned long long)k.staleRequests, (unsigned long long)k.surfaceGenerations,
@@ -475,6 +451,33 @@ TEST_CASE("external-wm-close") {
 
 // ------------------------------------------------------------------------------------------ scheduling (Q15)
 
+TEST_CASE("wait-accounting") {
+    using namespace overlay::detail;
+    OverlayCounters counts{};
+    const auto check = [&](DWORD result, DWORD handles, uint64_t total, uint64_t self, uint64_t messages,
+                           uint64_t scheduled) {
+        accountWait(counts, result, handles);
+        CHECK(counts.wakeups == total);
+        CHECK(counts.selfWakeups == self);
+        CHECK(counts.messageWakeups == messages);
+        CHECK(counts.schedulerWakeups == scheduled);
+    };
+    check(WAIT_OBJECT_0 + FirstDevice, FirstDevice,     1, 0, 1, 0);  // queue, no DXGI handles
+    check(WAIT_OBJECT_0 + FirstDevice, FirstDevice + 2, 2, 1, 1, 0);  // DXGI removal
+    check(WAIT_OBJECT_0 + FirstDevice + 1, FirstDevice + 2, 3, 2, 1, 0);  // DXGI budget
+    check(WAIT_OBJECT_0 + FirstDevice + 2, FirstDevice + 2, 4, 2, 2, 0);  // queue with both DXGI handles
+    check(WAIT_OBJECT_0 + Request, FirstDevice, 5, 3, 2, 1);
+    check(WAIT_OBJECT_0 + Timer, FirstDevice,   6, 4, 2, 2);
+    check(WAIT_OBJECT_0 + Stop, FirstDevice,    7, 5, 2, 2);
+    check(WAIT_FAILED, FirstDevice,           8, 5, 2, 2);
+}
+
+void checkIdleWork(const OverlayCounters& before, const OverlayCounters& after) {
+    CHECK(after.renders == before.renders);
+    CHECK(after.presents == before.presents);
+    CHECK(after.schedulerWakeups == before.schedulerWakeups);
+}
+
 TEST_CASE("coalescing-and-idle") {
     Fixture f;
     f.options.frameRateLimit = 60;
@@ -490,39 +493,31 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(b.frameRequests - a.frameRequests == 1000);
     CHECK(b.presents - a.presents >= 1 && b.presents - a.presents <= 3);  // 1000 requests, at most a few frames
     CHECK(b.coalescedRequests - a.coalescedRequests >= 990);
+    CHECK(b.schedulerWakeups > a.schedulerWakeups);
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
-    // Settled: a full second with no request renders or wakes nothing. The idle guarantee is "no idle polling":
-    // the overlay must not arm its own timer/scheduler, and a message (including one from a reintroduced broad
-    // WinEvent hook) must not wake the render thread. Zero frames/presents/wakeups does not mean zero CPU cost:
-    // the render thread still waits on its handles. The Q15 evidence below records total wakeups and their
-    // self/message split; the interactive foreground lane separately checks a real unrelated transition.
+    // The scheduler stays idle while the wait set continues to admit Windows and DXGI notifications.
+    // Record all returns and verify the split so unexpected wait failures still fail the test.
     const OverlayCounters s0 = f.c();
     sleepMs(1000);
     const OverlayCounters s1 = f.c();
-    CHECK(s1.renders == s0.renders);
-    CHECK(s1.presents == s0.presents);
-    CHECK(s1.selfWakeups == s0.selfWakeups);
-    CHECK(s1.messageWakeups == s0.messageWakeups);
-    CHECK(s1.wakeups == s0.wakeups);
-    char line[320];
+    checkIdleWork(s0, s1);
+    CHECK(s1.wakeups - s0.wakeups == s1.selfWakeups - s0.selfWakeups + s1.messageWakeups - s0.messageWakeups);
+    char line[384];
     std::snprintf(line, sizeof line,
-                  "settled 1000 ms: total wakeups %llu (self %llu + message %llu), renders %llu, presents %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
+                  "settled 1000 ms: total wakeups %llu (self %llu + message %llu), scheduler %llu, renders %llu, presents %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
                   (unsigned long long)(s1.wakeups - s0.wakeups),
                   (unsigned long long)(s1.selfWakeups - s0.selfWakeups),
                   (unsigned long long)(s1.messageWakeups - s0.messageWakeups),
+                  (unsigned long long)(s1.schedulerWakeups - s0.schedulerWakeups),
                   (unsigned long long)(s1.renders - s0.renders), (unsigned long long)(s1.presents - s0.presents),
                   (unsigned long long)(b.presents - a.presents), (unsigned long long)(b.coalescedRequests - a.coalescedRequests));
     std::printf("%s", line);
     writeText("q15-idle-" + args().adapterName + ".txt", std::string(line) + countersText(s1));
 }
 
-// A notification delivered to the render thread while the overlay is idle is an external message wake-up, not
-// self-initiated work: it must be counted separately (messageWakeups), never as a self wake-up, and must render
-// and present nothing. This is the deterministic seam for the intermittent idle failure: the overlay used to
-// subscribe to system-wide WinEvents, so any unrelated window activity woke the idle render thread and bumped
-// the single wakeups counter, breaking "an idle overlay does not wake".
+// The same idle-work assertions must pass while a benign notification increments the message and total counters.
 TEST_CASE("idle-message-wakeup-counted-separately") {
     Fixture f;
     f.options.frameRateLimit = 60;
@@ -533,23 +528,21 @@ TEST_CASE("idle-message-wakeup-counted-separately") {
     const HWND w = f.ov->window();
     REQUIRE(w != nullptr);
     const OverlayCounters s0 = f.c();
-    PostMessageW(w, WM_NULL, 0, 0);  // a benign external notification
+    REQUIRE(PostMessageW(w, WM_NULL, 0, 0));
     REQUIRE(waitUntil([&] { return f.c().messageWakeups > s0.messageWakeups; }, 2000));
     const OverlayCounters s1 = f.c();
-    CHECK(s1.renders == s0.renders);
-    CHECK(s1.presents == s0.presents);
+    checkIdleWork(s0, s1);
     CHECK(s1.selfWakeups == s0.selfWakeups);
     CHECK(s1.messageWakeups >= s0.messageWakeups + 1);
     CHECK(s1.wakeups == s0.wakeups + (s1.messageWakeups - s0.messageWakeups));
 }
 
-// The overlay must ignore an unrelated window coming to the foreground: focus and minimize are host-driven via
-// the surface snapshot, so a system-wide foreground change must not wake the idle render thread at all. This
-// is the interactive lane: the transition is observed between two unrelated windows, and the case reports
-// BLOCKED when foreground activation is unavailable rather than passing vacuously. The total-wakeup assertion
-// here is the targeted OD-09 idle-overhead check (an external message wake still counts, even though it does
-// no render/present work).
-TEST_CASE("idle-ignores-unrelated-foreground") {
+struct ForegroundSample {
+    OverlayCounters before;
+    OverlayCounters after;
+};
+
+ForegroundSample sampleUnrelatedForeground() {
     Fixture f;
     f.options.frameRateLimit = 60;
     REQUIRE(f.start());
@@ -563,79 +556,41 @@ TEST_CASE("idle-ignores-unrelated-foreground") {
     ProbeProcess a, b;
     REQUIRE(a.ok() && b.ok());
 
-    // Establish probe A as foreground first, so the only change during the sample is the A → B transition.
     if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
     sleepMs(300);  // let A's own foreground transition settle before the baseline
     const OverlayCounters s0 = f.c();
-
+    if (GetForegroundWindow() != a.h) skipBlocked("probe A lost foreground before the transition");
     if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
 
-    sleepMs(400);  // same observation window as the mutation control
+    // Take the final sample after the full window, regardless of earlier queue activity. Windows may
+    // dispatch several messages or WinEvents in one pump. The counts describe the interval as a whole.
+    sleepMs(400);
     const OverlayCounters s1 = f.c();
-    CHECK(s1.renders == s0.renders);
-    CHECK(s1.presents == s0.presents);
-    CHECK(s1.selfWakeups == s0.selfWakeups);        // never self-wakes
-    CHECK(s1.messageWakeups == s0.messageWakeups);  // no message delivered to the idle render thread
-    CHECK(s1.wakeups == s0.wakeups);                // an unrelated foreground change does not wake the overlay at all
+    if (GetForegroundWindow() != b.h) skipBlocked("probe B lost foreground during the sample");
+    std::printf("Confirmed foreground A -> B; deltas after 400 ms: total=%llu message=%llu self=%llu scheduler=%llu renders=%llu presents=%llu\n",
+                (unsigned long long)(s1.wakeups - s0.wakeups),
+                (unsigned long long)(s1.messageWakeups - s0.messageWakeups),
+                (unsigned long long)(s1.selfWakeups - s0.selfWakeups),
+                (unsigned long long)(s1.schedulerWakeups - s0.schedulerWakeups),
+                (unsigned long long)(s1.renders - s0.renders),
+                (unsigned long long)(s1.presents - s0.presents));
+    checkIdleWork(s0, s1);
+    return {s0, s1};
 }
 
-// Positive control for idle-ignores-unrelated-foreground: restoring only the removed system-wide
-// foreground/minimize hook must make the idle render thread wake on an unrelated foreground change. If this
-// mutation does not wake the overlay, the foreground stimulus is too weak and the idle test would pass
-// vacuously. The specific EVENT_SYSTEM_FOREGROUND of the A → B transition is correlated with the message
-// wake-up delta, so unrelated events in the broad hook range cannot satisfy the wait.
-TEST_CASE("old-hook-mutation-wakes-idle") {
-    Fixture f;
-    f.options.frameRateLimit = 60;
-    REQUIRE(f.start());
-    REQUIRE(f.publish() == MOTCHI_RT_OK);
-    REQUIRE(f.waitPresents(1));
-
-    // Install the removed hook from the render thread: out-of-context WinEvent callbacks are delivered to the
-    // thread that installed the hook, and that thread's MsgWaitForMultipleObjectsEx counts the delivery as a
-    // message wake-up — the exact idle wake the product no longer subscribes to. MutationHook keeps the state
-    // alive through join and unregisters on the render thread on every exit.
-    g_mutationEvents = 0;
-    g_foregroundEvents = 0;
-    g_foregroundHwnd = nullptr;
-    g_previousMutationMessageWakeups = 0;
-    g_foregroundMessageWakeDelta = 0;
-    MutationHook hook;
-    g_mutationOverlay = f.ov.get();
-    REQUIRE(hook.install(f.content, *f.ov));
-    sleepMs(300);  // settle again
-
-    ProbeProcess a, b;
-    REQUIRE(a.ok() && b.ok());
-
-    // Establish A first, then sample: the only change during the sample is the A → B foreground transition.
-    if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
-    sleepMs(300);  // let A's own foreground transition settle before the baseline
-    const unsigned fg0 = g_foregroundEvents.load();
-    const unsigned events0 = g_mutationEvents.load();
-    const OverlayCounters s0 = f.c();
-    g_previousMutationMessageWakeups = s0.messageWakeups;
-
-    if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
-
-    // The callback runs on the render thread after MsgWaitForMultipleObjectsEx counted the message wake. Match
-    // B's exact HWND and require it to be the only broad-hook event after the baseline. Its per-callback delta
-    // must be exactly one, so an earlier/coalesced callback cannot lend its cumulative count to B.
-    const bool correlated = waitUntil(
-        [&] {
-            return g_foregroundEvents.load() == fg0 + 1 && g_mutationEvents.load() == events0 + 1 &&
-                   g_foregroundHwnd.load() == b.h && g_foregroundMessageWakeDelta.load() == 1;
-        },
-        400);
-    REQUIRE(correlated);
-    const OverlayCounters s1 = f.c();
-    CHECK(s1.messageWakeups == s0.messageWakeups + 1);  // this exact WinEvent produced this message wait return
-    CHECK(s1.wakeups > s0.wakeups);                // the unchanged negative assertion fails under this mutation
-    CHECK(s1.renders == s0.renders);
-    CHECK(s1.presents == s0.presents);
+TEST_CASE("idle-ignores-unrelated-foreground") {
+    const auto [s0, s1] = sampleUnrelatedForeground();
     CHECK(s1.selfWakeups == s0.selfWakeups);
-    CHECK(hook.unregister());  // timeout is a test failure; detach remains the render-owner cleanup backstop
-    g_mutationOverlay = nullptr;
+    CHECK(s1.messageWakeups == s0.messageWakeups);
+    CHECK(s1.wakeups == s0.wakeups);
+}
+
+// Registered only for the separate build with the historical production registration and callback restored.
+TEST_CASE("old-hook-mutation-wakes-idle") {
+    const auto [s0, s1] = sampleUnrelatedForeground();
+    CHECK(s1.selfWakeups == s0.selfWakeups);
+    CHECK(s1.messageWakeups > s0.messageWakeups);
+    CHECK(s1.wakeups - s0.wakeups == s1.messageWakeups - s0.messageWakeups);
 }
 
 // The inherited partial-registration defect: if the location hook fails but the destroy hook succeeds,

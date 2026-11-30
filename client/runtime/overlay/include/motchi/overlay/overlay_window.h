@@ -17,8 +17,8 @@ namespace motchi::overlay {
 
 // Click-through, non-activating popup owned by the target window, presenting DirectComposition content.
 // Every method runs on the thread that created it (the overlay render thread), which pumps its messages.
-// Tracking hooks are installed only while the overlay is visible, so an idle overlay receives no window
-// events at all. No display affinity is set: normal capture visibility.
+// While visible, the overlay tracks target-process location and destroy events. Normal window messages
+// can still wake the owner while waiting. No display affinity is set: normal capture visibility.
 class OverlayWindow {
 public:
     OverlayWindow() = default;
