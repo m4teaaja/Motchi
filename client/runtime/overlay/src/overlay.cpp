@@ -279,8 +279,11 @@ void Render::loop() {
         core_.bump([w, count](OverlayCounters& c) {
             ++c.wakeups;
             // A message (QS_ALLINPUT) returns WAIT_OBJECT_0 + count; the overlay's own wait handles return
-            // WAIT_OBJECT_0 .. WAIT_OBJECT_0 + count - 1. The idle guarantee is about the latter: a settled
-            // overlay never arms its own timer/scheduler, so selfWakeups must not grow while idle.
+            // WAIT_OBJECT_0 .. WAIT_OBJECT_0 + count - 1. selfWakeups covers the stop/wake/timer handles and
+            // the device's removed/budget handles (OS-signaled DXGI handles, not scheduler work). The idle
+            // guarantee is about scheduler idleness: a settled overlay never arms its own timer and never
+            // signals stop/wake, so selfWakeups must not grow while idle. An external WinEvent or window
+            // message is counted under messageWakeups instead, and still counts toward OD-09 idle overhead.
             if (w == WAIT_OBJECT_0 + count) ++c.messageWakeups;
             else if (w >= WAIT_OBJECT_0 && w < WAIT_OBJECT_0 + count) ++c.selfWakeups;
         });

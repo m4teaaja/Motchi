@@ -92,8 +92,8 @@ bool OverlayWindow::clientOrigin(POINT& out) const {
 }
 
 void OverlayWindow::setTracking(bool on) {
-    if (on == tracking()) return;
     if (on) {
+        if (hooks_[0] && hooks_[1]) return;  // both hooks already live: nothing to re-arm
         // Only the target's own process is tracked, and only for the two facts the overlay needs while it is
         // visible: the target moving (re-place the overlay) and the target being destroyed without a prior
         // stop (a host contract breach). Focus and minimize are host-driven: the host publishes them in the
@@ -101,17 +101,24 @@ void OverlayWindow::setTracking(bool on) {
         // There is deliberately no system-wide foreground/minimize hook: subscribing to it would wake the
         // idle render thread on every unrelated application's focus change, violating the low-idle-overhead
         // requirement (OD-09) without providing any behaviour the host snapshot does not already drive.
-        hooks_[0] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-                                    &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
-        hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
-                                    targetPid_, 0, WINEVENT_OUTOFCONTEXT);
+        //
+        // Install only the hooks that are missing, so a partial registration (one hook failed) is retried
+        // without overwriting — and leaking — the handle that did succeed.
+        if (!hooks_[0])
+            hooks_[0] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                        &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
+        if (!hooks_[1])
+            hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
+                                        targetPid_, 0, WINEVENT_OUTOFCONTEXT);
         t_tracked = this;
         changed_ = true;
     } else {
-        for (auto& h : hooks_) {
-            if (h) UnhookWinEvent(h);
-            h = nullptr;
-        }
+        // Disable is unconditional. After a partial registration the location slot may be null while the
+        // destroy hook is live, so `tracking()` alone is not a safe skip: a live handle and the thread-local
+        // route must always be cleared, and never left dangling after the window is gone.
+        if (hooks_[0]) UnhookWinEvent(hooks_[0]);
+        if (hooks_[1]) UnhookWinEvent(hooks_[1]);
+        hooks_[0] = hooks_[1] = nullptr;
         if (t_tracked == this) t_tracked = nullptr;
     }
 }

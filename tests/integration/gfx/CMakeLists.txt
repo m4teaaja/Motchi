@@ -6,10 +6,13 @@
 #   gpu-hw    the hardware adapter that drives the target window's monitor. A run without one reports
 #             BLOCKED (exit code 3) and therefore fails: CI must exclude this label explicitly (see the S02
 #             handoff for the proposed test-preset filter) instead of letting it skip silently.
-# motchi_add_gpu_test(<exe> SOURCES ... LIBS ... CASES ... [WARP_ONLY_CASES ...] [NO_GPU_CASES ...])
+# motchi_add_gpu_test(<exe> SOURCES ... LIBS ... CASES ... [WARP_ONLY_CASES ...] [HW_ONLY_CASES ...]
+#                     [NO_GPU_CASES ...])
 # Evidence records are written to <build>/test/evidence/gfx; expected records come from tests/visual/gfx/expected.
+# HW_ONLY_CASES register in the gpu-hw lane with an extra "interactive" label: they need a real interactive
+# desktop (foreground activation), so they are excluded from hosted CI together with gpu-hw and run by the lead.
 function(motchi_add_gpu_test exe)
-    cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;CASES;WARP_ONLY_CASES;NO_GPU_CASES" ${ARGN})
+    cmake_parse_arguments(ARG "" "" "SOURCES;LIBS;CASES;WARP_ONLY_CASES;HW_ONLY_CASES;NO_GPU_CASES" ${ARGN})
     file(TO_NATIVE_PATH "${MOTCHI_TEST_DIR}/evidence/gfx" MOTCHI_GFX_EVIDENCE_DIR_NATIVE)
     file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}/tests/visual/gfx/expected" MOTCHI_GFX_EXPECT_DIR_NATIVE)
     motchi_add_test_executable(${exe} SOURCES ${ARG_SOURCES} LIBS ${ARG_LIBS} dbghelp NO_TEST)
@@ -38,6 +41,15 @@ function(motchi_add_gpu_test exe)
         add_test(NAME ${_name} COMMAND ${exe} --case ${c})
         set_tests_properties(${_name} PROPERTIES TIMEOUT 60 LABELS "integration;gfx;desktop")
     endforeach()
+    # Interactive-only cases: real foreground activation is required, so they run on the hardware adapter in
+    # the lead's interactive session and carry the gpu-hw label that hosted CI already excludes.
+    foreach(c ${ARG_HW_ONLY_CASES})
+        set(_name "${exe}.hw.${c}")
+        add_test(NAME ${_name} COMMAND ${exe} --adapter hardware --case ${c}
+                 --out "${MOTCHI_GFX_EVIDENCE_DIR_NATIVE}" --expect "${MOTCHI_GFX_EXPECT_DIR_NATIVE}")
+        set_tests_properties(${_name} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
+                             LABELS "integration;gfx;desktop;gpu-hw;interactive")
+    endforeach()
 endfunction()
 
 motchi_add_gpu_test(integration_gfx_renderer
@@ -50,11 +62,12 @@ motchi_add_gpu_test(integration_overlay
     SOURCES test_overlay.cpp
     LIBS motchi_runtime_overlay
     CASES ready window-identity main-window-selection external-wm-close coalescing-and-idle
-          idle-message-wakeup-counted-separately idle-ignores-unrelated-foreground
+          idle-message-wakeup-counted-separately
           frame-rate-limit-and-animation no-allocations-after-warmup focus minimize-restore maximize-resize
           dpi-change framebuffer-tolerance surface-release-recreate device-removed-while-rendering
           device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery failed-submit-signal
           target-destroyed-before-stop stop-sequence stop-quarantine stop-before-ready restart-cycles
           input-queue-attachment-observation
     WARP_ONLY_CASES out-of-memory-backoff
-    NO_GPU_CASES create-validation)
+    HW_ONLY_CASES idle-ignores-unrelated-foreground old-hook-mutation-wakes-idle
+    NO_GPU_CASES create-validation overlay-window-partial-registration-cleared)

@@ -36,9 +36,23 @@ public:
     [[nodiscard]] bool clientOrigin(POINT& out) const;
 
     void setTracking(bool on);
-    [[nodiscard]] bool tracking() const { return hooks_[0] != nullptr; }
-    // True once after the target moved, the display or DPI changed, or focus/minimize changed.
+    // True while any tracking hook is installed. The location and destroy hooks are installed as a pair, but
+    // a partial registration (location failed, destroy succeeded) still counts as tracking so that disable
+    // clears the surviving handle and the thread-local route.
+    [[nodiscard]] bool tracking() const { return hooks_[0] != nullptr || hooks_[1] != nullptr; }
+    // True once after the target moved, the display or DPI changed, or the target was destroyed.
     bool takeTargetChanged();
+
+    // Test-only seam (internal header, not a cross-session contract): direct access to the two WinEvent hook
+    // slots, for the partial-registration regression test. It reproduces "location hook failed, destroy hook
+    // succeeded" and asserts that disable clears both. Product code never calls these.
+    [[nodiscard]] HWINEVENTHOOK hookSlot(int index) const { return hooks_[index]; }
+    void clearHookSlot(int index) {
+        if (hooks_[index]) {
+            UnhookWinEvent(hooks_[index]);
+            hooks_[index] = nullptr;
+        }
+    }
 
     // Shows the window at `rect` (screen px) without activating it.
     void place(const RECT& rect);

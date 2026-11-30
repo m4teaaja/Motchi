@@ -16,6 +16,7 @@
 
 #include "../../unit/gfx/alloc_counter.h"
 #include "gfx_harness.h"
+#include "motchi/overlay/overlay_window.h"
 
 using namespace motchi;
 using namespace motchi::gfxtest;
@@ -38,6 +39,45 @@ struct RejectQueueSignals {
 };
 
 std::string countersText(const OverlayCounters& k);
+
+// ------------------------------------------------------------------------------------------ foreground probes
+
+// A top-level window that is not the overlay's host: the "unrelated window" the idle overlay must ignore.
+// Created hidden so its creation cannot itself fire a foreground transition before the baseline is sampled.
+struct ProbeWindow {
+    HWND h = nullptr;
+    explicit ProbeWindow(const wchar_t* label) {
+        static const wchar_t kCls[] = L"MotchiS02ForegroundProbe";
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof wc;
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kCls;
+        RegisterClassExW(&wc);  // harmless if already registered
+        h = CreateWindowExW(0, kCls, label, WS_POPUP, 40, 40, 220, 160, nullptr, nullptr,
+                            GetModuleHandleW(nullptr), nullptr);
+    }
+    ~ProbeWindow() {
+        if (h && IsWindow(h)) DestroyWindow(h);
+    }
+    ProbeWindow(const ProbeWindow&) = delete;
+    ProbeWindow& operator=(const ProbeWindow&) = delete;
+};
+
+// Shows and activates an unrelated window, then confirms the foreground transition is actually observed.
+// Returns false (→ BLOCKED) when this process cannot take the foreground, so an interactive case never passes
+// vacuously on a headless session.
+bool observeForeground(HWND p) {
+    ShowWindow(p, SW_SHOWNOACTIVATE);
+    SetForegroundWindow(p);
+    return waitUntil([&] { return GetForegroundWindow() == p; }, 2000);
+}
+
+// The removed system-wide foreground/minimize hook, reinstated on the render thread by the mutation test.
+std::atomic<unsigned> g_mutationEvents{0};
+void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
+    g_mutationEvents.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct Fixture {
     explicit Fixture(int w = 960, int h = 540) : host(w, h) {}
@@ -284,10 +324,12 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
-    // Settled: a full second with no request renders nothing, presents nothing and never self-wakes. The idle
-    // guarantee is "no idle polling": the overlay must not arm its own timer/scheduler while nothing is
-    // pending, so selfWakeups (wake event/timer/removed/budget) stays flat. wakeups additionally counts
-    // window-message wake-ups (WinEvent/display/DPI), which are external and drive no work here.
+    // Settled: a full second with no request renders nothing, presents nothing and never self-wakes — the
+    // CPU/GPU idle cost is zero (no frame build, no present, no scheduler timer). The idle guarantee is "no
+    // idle polling": the overlay must not arm its own timer/scheduler while nothing is pending, so
+    // selfWakeups (stop/wake/timer and the device's removed/budget handles) stays flat. The stronger
+    // total-wakeup assertion (wakeups stays flat) lives in the interactive idle-ignores-unrelated-foreground
+    // lane, where a real foreground transition proves no external message wakes the settled overlay.
     const OverlayCounters s0 = f.c();
     sleepMs(1000);
     const OverlayCounters s1 = f.c();
@@ -329,7 +371,11 @@ TEST_CASE("idle-message-wakeup-counted-separately") {
 }
 
 // The overlay must ignore an unrelated window coming to the foreground: focus and minimize are host-driven via
-// the surface snapshot, so a system-wide foreground change must not wake the idle render thread at all.
+// the surface snapshot, so a system-wide foreground change must not wake the idle render thread at all. This
+// is the interactive lane: the transition is observed between two unrelated windows, and the case reports
+// BLOCKED when foreground activation is unavailable rather than passing vacuously. The total-wakeup assertion
+// here is the targeted OD-09 idle-overhead check (an external message wake still counts, even though it does
+// no render/present work).
 TEST_CASE("idle-ignores-unrelated-foreground") {
     Fixture f;
     f.options.frameRateLimit = 60;
@@ -337,18 +383,119 @@ TEST_CASE("idle-ignores-unrelated-foreground") {
     REQUIRE(f.publish() == MOTCHI_RT_OK);
     REQUIRE(f.waitPresents(1));
     sleepMs(300);  // settle: tracking installed, scheduler idle
-    const HWND probe = CreateWindowExW(0, L"STATIC", L"Motchi idle-foreground probe", WS_POPUP | WS_VISIBLE,
-                                       12, 12, 160, 120, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    REQUIRE(probe != nullptr);
+
+    // Probes are created hidden so their creation cannot itself fire a foreground transition before the
+    // baseline is sampled.
+    ProbeWindow a(L"Motchi idle-foreground probe A");
+    ProbeWindow b(L"Motchi idle-foreground probe B");
+    REQUIRE(a.h != nullptr && b.h != nullptr);
+
     const OverlayCounters s0 = f.c();
-    SetForegroundWindow(probe);  // fires EVENT_SYSTEM_FOREGROUND system-wide
-    sleepMs(400);                // allow the event to be delivered if any code subscribed to it
+
+    // An observed transition between two unrelated windows proves the foreground events were actually
+    // delivered; otherwise the case is BLOCKED.
+    if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
+    if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
+
+    sleepMs(400);  // allow any system-wide foreground event to be delivered if some code still subscribed
     const OverlayCounters s1 = f.c();
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
-    CHECK(s1.selfWakeups == s0.selfWakeups);  // never self-wakes
-    CHECK(s1.wakeups == s0.wakeups);          // an unrelated foreground change does not wake the overlay at all
-    DestroyWindow(probe);
+    CHECK(s1.selfWakeups == s0.selfWakeups);        // never self-wakes
+    CHECK(s1.messageWakeups == s0.messageWakeups);  // no message delivered to the idle render thread
+    CHECK(s1.wakeups == s0.wakeups);                // an unrelated foreground change does not wake the overlay at all
+}
+
+// Positive control for idle-ignores-unrelated-foreground: restoring only the removed system-wide
+// foreground/minimize hook must make the idle render thread wake on an unrelated foreground change. If this
+// mutation does not wake the overlay, the foreground stimulus is too weak and the idle test would pass
+// vacuously.
+TEST_CASE("old-hook-mutation-wakes-idle") {
+    Fixture f;
+    f.options.frameRateLimit = 60;
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+
+    // Install the removed hook from the render thread: out-of-context WinEvent callbacks are delivered to the
+    // thread that installed the hook, and that thread's MsgWaitForMultipleObjectsEx counts the delivery as a
+    // message wake-up — the exact idle wake the product no longer subscribes to.
+    std::atomic<bool> installed{false};
+    HWINEVENTHOOK hook = nullptr;  // written by the render thread inside build(), then observed via installed
+    g_mutationEvents = 0;
+    f.content.onNextBuild([&] {
+        hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, &mutationWinEvent, 0, 0,
+                               WINEVENT_OUTOFCONTEXT);
+        installed.store(true);
+    });
+    f.ov->invalidate();
+    REQUIRE(waitUntil([&] { return installed.load(); }, 5000));
+    REQUIRE(hook != nullptr);
+    sleepMs(300);  // settle again
+
+    ProbeWindow a(L"Motchi mutation probe A");
+    ProbeWindow b(L"Motchi mutation probe B");
+    REQUIRE(a.h != nullptr && b.h != nullptr);
+
+    const OverlayCounters s0 = f.c();
+    if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
+    if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
+
+    // The hook received the foreground events and the idle render thread woke with no render/present.
+    REQUIRE(waitUntil([&] { return g_mutationEvents.load() > 0; }, 3000));
+    const OverlayCounters s1 = f.c();
+    CHECK(s1.messageWakeups > s0.messageWakeups);  // the delivered WinEvent woke the render thread
+    CHECK(s1.renders == s0.renders);
+    CHECK(s1.presents == s0.presents);
+    CHECK(s1.selfWakeups == s0.selfWakeups);
+
+    // Unhook on the render thread before the stop so the fixture teardown is clean.
+    std::atomic<bool> uninstalled{false};
+    f.content.onNextBuild([&] {
+        if (hook) UnhookWinEvent(hook);
+        hook = nullptr;
+        uninstalled.store(true);
+    });
+    f.ov->invalidate();
+    (void)waitUntil([&] { return uninstalled.load(); }, 5000);
+}
+
+// The inherited partial-registration defect: if the location hook fails but the destroy hook succeeds,
+// tracking() must still report true, and disable must clear the surviving destroy hook and the thread-local
+// route instead of early-returning and leaking both.
+TEST_CASE("overlay-window-partial-registration-cleared") {
+    HWND target = CreateWindowExW(0, L"STATIC", L"Motchi tracking target", WS_OVERLAPPED, 0, 0, 120, 120,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    REQUIRE(target != nullptr);
+    overlay::OverlayWindow ow;
+    REQUIRE(ow.create(target, nullptr));
+    ow.setTracking(true);
+    REQUIRE(ow.tracking());
+    REQUIRE(ow.hookSlot(0) != nullptr);
+    REQUIRE(ow.hookSlot(1) != nullptr);
+
+    // Simulate "location registration failed, destroy registration succeeded".
+    ow.clearHookSlot(0);
+    CHECK(ow.hookSlot(0) == nullptr);
+    CHECK(ow.hookSlot(1) != nullptr);
+    CHECK(ow.tracking());  // the surviving hook still counts as tracking (old code returned false here)
+
+    // Disable must clear the surviving hook and the route even though the location slot is null.
+    ow.setTracking(false);
+    CHECK(ow.hookSlot(0) == nullptr);
+    CHECK(ow.hookSlot(1) == nullptr);  // old code early-returned and left this live
+    CHECK(!ow.tracking());
+
+    // Re-enable installs both hooks again without leaking the prior handle.
+    ow.setTracking(true);
+    CHECK(ow.hookSlot(0) != nullptr);
+    CHECK(ow.hookSlot(1) != nullptr);
+    CHECK(ow.tracking());
+
+    ow.destroy();
+    CHECK(!ow.tracking());
+    CHECK(ow.hookSlot(0) == nullptr && ow.hookSlot(1) == nullptr);
+    DestroyWindow(target);
 }
 
 TEST_CASE("frame-rate-limit-and-animation") {
