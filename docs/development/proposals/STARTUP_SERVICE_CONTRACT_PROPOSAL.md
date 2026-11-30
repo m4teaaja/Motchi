@@ -1,6 +1,6 @@
 # Startup / Service contract proposal and decision record
 
-**Disposition** · Fourth-pass REWORK corrections in the owned standalone QA contract draft, 2026-11-30. The independent review must be renewed on this revision before integration. Exact-image launch, authenticated pairing, live Discord/PostgreSQL composition and canonical distribution remain gated. Existing Startup/Pipe V1, HTTP V1 and Runtime V1 bytes and corpora are frozen. Runtime ABI 1.0 continues with its errata. [ADR-004](../../architecture/decisions/ADR-004-loader.md) · [ADR-006](../../architecture/decisions/ADR-006-backend.md) · [ADR-007](../../architecture/decisions/ADR-007-startup.md)
+**Disposition** · Fifth-pass REWORK corrections in the owned standalone QA contract draft, 2026-11-30. The independent review must be renewed on this revision before integration. Exact-image launch, authenticated pairing, live Discord/PostgreSQL composition and canonical distribution remain gated. Existing Startup/Pipe V1, HTTP V1 and Runtime V1 bytes and corpora are frozen. Runtime ABI 1.0 continues with its errata. [ADR-004](../../architecture/decisions/ADR-004-loader.md) · [ADR-006](../../architecture/decisions/ADR-006-backend.md) · [ADR-007](../../architecture/decisions/ADR-007-startup.md)
 
 | Topic | Status | Disposition |
 | --- | --- | --- |
@@ -58,17 +58,24 @@ All rows are **DECIDED** for this QA contract version.
 | Pin Discord calls to the exact enrolled HTTPS endpoints. Refuse server-side redirects, use form-encoded token redemption and suppress credential-bearing diagnostics on success and failure. | DECIDED | Credentials stay within the enrolled exchange and diagnostics retain only bounded outcome data. |
 | Model callback `code` and `error` as distinct alternatives. Stage and claim `code=access_denied` as opaque input. | DECIDED | Only the provider's `error=access_denied` alternative represents denial. |
 
+## Fifth-pass decisions
+
+| Choice | Status | Rationale |
+| --- | --- | --- |
+| Require separate approval of the provider-verified Discord username and ID from the bound browser before device binding or session issuance. Preserve independent local-code confirmation before OAuth redemption. | DECIDED | A callback carrying the disclosed OAuth state and S256 commitment can reach the original browser. Showing the verified account gives the user a chance to reject it. |
+| Map live provider timeout, 429 and 5xx to 503 with Retry-After 10. Map refused 3xx and malformed responses to generic 401 without a retry hint. Terminate and clear the claim in every case. | DECIDED | Temporary provider outages can advise a fresh explicit attempt. Provider failures cannot replay the spent claim or create a device or session. |
+
 ## Provider and consumer handoff
 
 - S06 wires helper-owned auth, Startup/Pipe V2 transfer, pairing and exact-image proof. The draft closes staged work on CANCEL without acknowledgement and rejects started. V2 requires cleanup ACK and accepts a correlated started outcome.
 - S07 wires guarded HTTP V2, replaces the nonce-only proof, reserves all four buckets atomically, and qualifies durable audit and signed inventory. Count every root attempt against delivery admission, including the terminal probe.
 - S08 adopts the four-byte request and typed result, awaits consume off the UI thread, correlates instance readiness and preserves the explicit recovery actions. The frozen V1 post-CANCEL rule remains confined to V1.
-- Renew the checklist on the exact corrected Git commit SHA when authorized maintainers record it. Each reviewer records the same full SHA, verdict and evidence. Prior feedback and passing goldens do not satisfy these gates.
-  - [ ] **S06 helper/provider · BLOCKED.** Review local code display and cleanup, proof-bound polling, authoritative refresh results versus lost/gateway responses, interactive recovery and custody.
-  - [ ] **S07 service/provider · BLOCKED.** Review bound browser and forwarded-link rejection, enrolled provider exchange and diagnostic suppression, provider-side S256 downgrade tests, commit/rollback and gateway behavior, dispatch rollover and sustained source fairness, durable audit and tagged inventory joins.
-  - [ ] **S08 Startup consumer · BLOCKED.** Review off-thread browser confirmation, refresh 301/602 recovery with explicit Retry, protected-302 cleanup, first CANCEL deadline and Retry quarantine.
+- Each S06, S07 and S08 alignment pass records its reviewer, verdict, evidence and the same full corrected contract commit SHA in its alignment handoff, then links that record in its checklist item. Repeat exact-SHA sign-off for any change to the contract candidate. Prior feedback and passing goldens do not satisfy these gates.
+  - [ ] **S06 helper/provider · BLOCKED.** Review local code display and cleanup, proof-bound polling through account approval, provider retry hints for fresh attempts, authoritative refresh results versus lost/gateway responses, interactive recovery and custody.
+  - [ ] **S07 service/provider · BLOCKED.** Review bound browser, forwarded-link rejection and wrong-account refusal, enrolled provider failure mapping and terminal cleanup, diagnostic suppression, provider-side S256 downgrade tests, commit/rollback and gateway behavior, dispatch rollover and sustained source fairness, durable audit and tagged inventory joins.
+  - [ ] **S08 Startup consumer · BLOCKED.** Review off-thread browser confirmation and account decision, refresh 301/602 recovery with explicit Retry, protected-302 cleanup, first CANCEL deadline and Retry quarantine.
   - [ ] **Independent review · BLOCKED.** Verify the corrected SHA, new goldens, V1 byte identity and evidence for the owned standalone QA scope.
 - S09 independently validates the composed owned fixture before acceptance. Exact image and paired-process clock/lease evidence, browser redirect and OAuth composition, PostgreSQL recovery, and trusted ingress/scale-out remain open technical gates.
-- **Live S07 real-browser gate · NOT_RUN.** Submit both forms in a real browser, including Chromium. Verify the exact Origin on both POSTs, the Discord navigation under the start CSP without a Referer, query and referrer suppression on the callback 303, and the confirmation 204 with cookie clearance. Record redacted evidence on the composed S07 revision.
+- **Live S07 real-browser gate · NOT_RUN.** Submit the start, local-code and account decision forms in a real browser, including Chromium. Verify the exact Origin on each POST, the Discord navigation under the start CSP without a Referer, query and referrer suppression on the callback 303, and the decision 204 with cookie clearance. Verify the disclosed-link wrong-account case and that rejection prevents device binding and issuance. Record redacted evidence on the composed S07 revision.
 
 [Startup V2 and Pipe binding](../../../contracts/startup/STARTUP_V2.md) · [HTTP V2 and goldens](../../../contracts/http/HTTP_V2.md)

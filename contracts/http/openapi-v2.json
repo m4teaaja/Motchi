@@ -74,8 +74,15 @@
     "/v2/sessions/discord": {
       "post": {
         "operationId": "discordExchange",
+        "x-motchi-provider-failures": {
+          "timeout": {"status": 503, "retryAfter": 10},
+          "rate_limited": {"status": 503, "retryAfter": 10},
+          "server_error": {"status": 503, "retryAfter": 10},
+          "refused_redirect": {"status": 401},
+          "malformed_response": {"status": 401}
+        },
         "security": [],
-        "description": "After atomic claim, redeem server-side with an HTTPS POST to the exact enrolled Discord token endpoint. Send application/x-www-form-urlencoded with grant_type=authorization_code, code, code_verifier, the exact enrolled redirect_uri, client_id and client_secret. Use only the exact enrolled HTTPS endpoints for token, identity and bot membership/roles requests, verify TLS identity and refuse all 3xx. Suppress credential-bearing URLs, queries, headers, bodies and raw provider or transport errors in all diagnostics, including failures.",
+        "description": "After local-code confirmation and atomic claim, redeem server-side with an HTTPS POST to the exact enrolled Discord token endpoint. Send application/x-www-form-urlencoded with grant_type=authorization_code, code, code_verifier, the exact enrolled redirect_uri, client_id and client_secret. Use only the exact enrolled HTTPS endpoints for token, identity and bot membership/roles requests, verify TLS identity and refuse all 3xx. Suppress credential-bearing URLs, queries, headers, bodies and raw provider or transport errors in all diagnostics, including failures. A live provider failure terminates the claim and erases the in-flight materials. Only explicit browser approval of the exact verified identity permits a later poll to bind a device or issue a session.",
         "requestBody": {
           "required": true,
           "content": {
@@ -109,7 +116,7 @@
             }
           },
           "202": {
-            "description": "Live proof-bound transaction awaiting browser callback or local-device confirmation. Empty, no content type or Location. Challenge remains unspent.",
+            "description": "Live proof-bound transaction awaiting callback, local-code confirmation or approval of the verified account. Empty, no content type or Location. The OAuth claim is spent before provider work and never repeated.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -324,7 +331,7 @@
       "get": {
         "operationId": "discordBrowserCallback",
         "security": [],
-        "description": "Browser only, no Origin header required. Query-free GET serves the static, same-origin local-device confirmation form. A query requires exactly one state, iss and one of code or error after strict single form decoding. Only the same browser cookie may stage the code or deny the challenge. Binding is independent of source IP. Never capture the query.",
+        "description": "Browser only, no Origin header required. Query-free GET serves the same-origin local-code, waiting, or verified-account approval view. Only the live bound browser can see the account view. A query requires exactly one state, iss and one of code or error after strict single form decoding. Only the same browser cookie may stage the code or deny the challenge. Binding is independent of source IP. Never capture the query.",
         "x-motchi-query-sets": [
           [],
           [
@@ -396,7 +403,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Query-free static local-device confirmation form.",
+            "description": "Query-free confirmation view using fixed templates. The live verified view shows the escaped provider-verified username and canonical ID, and offers explicit Approve and Reject actions for that ID.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -476,7 +483,7 @@
       "post": {
         "operationId": "discordBrowserConfirm",
         "security": [],
-        "description": "Require the bound browser cookie and independent local confirmation code after callback. A match makes the staged code claimable exactly once.",
+        "description": "Require the live bound browser and exact Motchi Origin for either step. The independent local code makes the OAuth code claimable once. After identity lookup, an explicit approve or reject action must submit the exact displayed provider-verified ID. Approval alone permits binding and issuance. Rejection or an ID mismatch terminates the claim.",
         "parameters": [
           {
             "name": "Origin",
@@ -504,24 +511,71 @@
           "content": {
             "application/x-www-form-urlencoded": {
               "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "code"
-                ],
-                "properties": {
-                  "code": {
-                    "type": "string",
-                    "pattern": "^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$"
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "code"
+                    ],
+                    "properties": {
+                      "code": {
+                        "type": "string",
+                        "pattern": "^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$"
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["approve"],
+                    "properties": {
+                      "approve": {"$ref": "#/components/schemas/DiscordId"}
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["reject"],
+                    "properties": {
+                      "reject": {"$ref": "#/components/schemas/DiscordId"}
+                    }
                   }
-                }
+                ]
               }
             }
           }
         },
         "responses": {
+          "200": {
+            "description": "Local code accepted. Waiting HTML links to the query-free callback and retains the cookie binding.",
+            "headers": {
+              "X-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/NoSniff"
+              },
+              "Referrer-Policy": {
+                "$ref": "#/components/headers/SameOriginReferrer"
+              },
+              "Content-Security-Policy": {
+                "$ref": "#/components/headers/BrowserConfirmFormCsp"
+              }
+            },
+            "content": {
+              "text/html; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "204": {
-            "description": "Empty. Successful local confirmation spends the binding and clears its cookie.",
+            "description": "Empty. A valid explicit account decision spends the binding and clears its cookie.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -2272,7 +2326,8 @@
       "unresolved_source": 1,
       "account": 1
     },
-    "browser_form_bytes": 17
+    "browser_form_bytes": 17,
+    "browser_confirm_form_bytes": 28
   },
   "x-motchi-version-isolation": {
     "retained_v1_release_auth": "v2_only",

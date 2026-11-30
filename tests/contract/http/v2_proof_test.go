@@ -173,12 +173,22 @@ func TestV2ProofGoldens(t *testing.T) {
 		t.Run(v.Name, func(t *testing.T) {
 			tx := callbackTransaction{phase: "pending", start: fixtures.BrowserCommitments.Start, confirm: fixtures.BrowserCommitments.Confirm}
 			for i, step := range v.Steps {
+				tx.retryAfter, tx.shownAccount, tx.boundAccount, tx.issuedAccount = 0, "", "", ""
 				if status := tx.apply(step); status != step.Status || tx.phase != step.Phase ||
-					step.ClaimedCode != tx.claimed && step.Event == "poll" && status == 0 {
-					t.Fatalf("step %d %s: status %d, phase %s, claimed %q", i+1, step.Event, status, tx.phase, tx.claimed)
+					step.ClaimedCode != tx.claimed && step.Event == "poll" && status == 0 ||
+					step.ShownAccount != tx.shownAccount || step.BoundAccount != tx.boundAccount || step.IssuedAccount != tx.issuedAccount ||
+					step.ProviderOutcome != "" && step.RetryAfter != tx.retryAfter {
+					t.Fatalf("step %d %s: status %d, phase %s, claimed %q, shown %q, bound %q, issued %q, retry hint %d",
+						i+1, step.Event, status, tx.phase, tx.claimed, tx.shownAccount, tx.boundAccount, tx.issuedAccount, tx.retryAfter)
 				}
 				if tx.phase != "staged" && tx.phase != "available" && tx.unclaimed != "" || tx.phase != "claimed" && tx.claimed != "" {
 					t.Fatalf("step %d retained code in phase %s", i+1, tx.phase)
+				}
+				if tx.oauthToken != (tx.phase == "identifying") {
+					t.Fatalf("step %d has unexpected OAuth token custody in phase %s", i+1, tx.phase)
+				}
+				if (tx.phase == "spent" || tx.phase == "denied" || tx.phase == "expired") && (tx.browser != "" || tx.account != "") {
+					t.Fatalf("step %d retained browser binding or identity in terminal phase %s", i+1, tx.phase)
 				}
 			}
 		})
@@ -186,15 +196,19 @@ func TestV2ProofGoldens(t *testing.T) {
 }
 
 type callbackStep struct {
-	Event, Phase, Code, ClaimedCode, Source, Browser, LocalCode string
-	OAuthError                                                  string `json:"error"`
-	Status, UTC, Mono                                           int
-	WrongState, BadProof, ExchangeFailure                       bool
+	Event, Phase, Code, ClaimedCode, Source, Browser, LocalCode         string
+	OAuthError                                                          string `json:"error"`
+	Account, ShownAccount, BoundAccount, IssuedAccount, ProviderOutcome string
+	Status, UTC, Mono, RetryAfter                                       int
+	WrongState, BadProof                                                bool
 }
 
 type callbackTransaction struct {
-	phase, browser, unclaimed, claimed string
-	start, confirm                     string
+	phase, browser, unclaimed, claimed                 string
+	start, confirm                                     string
+	account, shownAccount, boundAccount, issuedAccount string
+	retryAfter                                         int
+	oauthToken                                         bool
 }
 
 func matchesBrowserCommitment(domain, code, commitment string) bool {
@@ -203,18 +217,41 @@ func matchesBrowserCommitment(domain, code, commitment string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(commitment)) == 1
 }
 
+func (tx *callbackTransaction) terminate(phase string) {
+	tx.phase, tx.browser, tx.unclaimed, tx.claimed, tx.account = phase, "", "", "", ""
+	tx.oauthToken = false
+}
+
+func providerFailureStatus(outcome string) (status, retryAfter int) {
+	switch outcome {
+	case "timeout", "rate_limited", "server_error":
+		return 503, 10
+	case "refused_redirect", "malformed_response", "denied":
+		return 401, 0
+	default:
+		return -1, 0
+	}
+}
+
+func (tx *callbackTransaction) failProvider(outcome string) int {
+	tx.terminate("spent")
+	status, retryAfter := providerFailureStatus(outcome)
+	tx.retryAfter = retryAfter
+	return status
+}
+
 func (tx *callbackTransaction) apply(s callbackStep) int {
 	expired := s.UTC >= 120 || s.Mono >= 120
 	if s.Event == "restart" {
-		tx.phase, tx.browser, tx.unclaimed, tx.claimed = "expired", "", "", ""
+		tx.terminate("expired")
 		return 0
 	}
 	if expired {
 		switch tx.phase {
 		case "pending", "staged", "available":
-			tx.phase, tx.browser, tx.unclaimed = "expired", "", ""
-		case "claimed":
-			tx.phase, tx.claimed = "spent", ""
+			tx.terminate("expired")
+		case "claimed", "identifying", "awaiting_approval", "approved", "issuing":
+			tx.terminate("spent")
 		}
 	}
 	switch s.Event {
@@ -232,7 +269,7 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 		}
 		if !s.WrongState && tx.browser != "" && s.Browser == tx.browser && tx.phase == "pending" {
 			if s.OAuthError == "access_denied" {
-				tx.phase, tx.browser = "denied", ""
+				tx.terminate("denied")
 			} else {
 				tx.phase, tx.unclaimed = "staged", s.Code
 			}
@@ -242,34 +279,77 @@ func (tx *callbackTransaction) apply(s callbackStep) int {
 		if tx.phase != "staged" || s.Browser != tx.browser {
 			return 401
 		}
-		tx.browser = ""
 		if !matchesBrowserCommitment("MOTCHI-DISCORD-CONFIRM-V2:", s.LocalCode, tx.confirm) {
-			tx.phase, tx.unclaimed = "denied", ""
+			tx.terminate("denied")
 			return 401
 		}
 		tx.phase = "available"
+		return 200
+	case "view":
+		if tx.phase == "awaiting_approval" && tx.browser == s.Browser {
+			tx.shownAccount = tx.account
+		}
+		return 200
+	case "approve", "reject":
+		if tx.phase != "awaiting_approval" || tx.browser != s.Browser {
+			return 401
+		}
+		if tx.account != s.Account {
+			tx.terminate("spent")
+			return 401
+		}
+		if s.Event == "reject" {
+			tx.terminate("spent")
+			return 204
+		}
+		tx.phase, tx.browser = "approved", ""
 		return 204
 	case "poll":
 		if s.BadProof || expired {
 			return 401
 		}
 		switch tx.phase {
-		case "pending", "staged":
+		case "pending", "staged", "awaiting_approval":
 			return 202
 		case "available":
 			tx.phase, tx.claimed, tx.unclaimed = "claimed", tx.unclaimed, ""
 			return 0 // Code claimed and challenge spent before external work.
+		case "approved":
+			tx.phase = "issuing"
+			return 0
 		default:
 			return 401
 		}
-	case "finish":
+	case "redeem":
 		if tx.phase != "claimed" {
 			return 401
 		}
-		tx.phase, tx.claimed = "spent", ""
-		if expired || s.ExchangeFailure {
+		if s.ProviderOutcome != "" {
+			return tx.failProvider(s.ProviderOutcome)
+		}
+		tx.phase, tx.claimed, tx.oauthToken = "identifying", "", true
+		return 0
+	case "identify":
+		if tx.phase != "identifying" {
 			return 401
 		}
+		if s.ProviderOutcome != "" {
+			return tx.failProvider(s.ProviderOutcome)
+		}
+		if !validDiscordID(s.Account) {
+			return tx.failProvider("malformed_response")
+		}
+		tx.phase, tx.oauthToken, tx.account = "awaiting_approval", false, s.Account
+		return 202
+	case "finish":
+		if tx.phase != "issuing" {
+			return 401
+		}
+		if s.ProviderOutcome != "" {
+			return tx.failProvider(s.ProviderOutcome)
+		}
+		tx.boundAccount, tx.issuedAccount = tx.account, tx.account
+		tx.terminate("spent")
 		return 201
 	default:
 		return -1

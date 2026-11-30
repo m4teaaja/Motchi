@@ -393,10 +393,15 @@
         {"event":"poll","status":202,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","source":"browser","browser":"local"},
         {"event":"callback","status":303,"phase":"staged","code":"second","source":"other","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","source":"helper","claimedCode":"first"},
         {"event":"poll","status":401,"phase":"claimed"},
-        {"event":"finish","status":201,"phase":"spent"},
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"},
         {"event":"poll","status":401,"phase":"spent"},
         {"event":"callback","status":303,"phase":"spent","code":"late","browser":"local"}
       ]
@@ -416,9 +421,14 @@
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"access_denied","browser":"local"},
         {"event":"poll","status":202,"phase":"staged"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"access_denied"},
-        {"event":"finish","status":201,"phase":"spent"}
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"}
       ]
     },
     {
@@ -427,9 +437,14 @@
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
         {"event":"callback","status":303,"phase":"staged","error":"access_denied","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
-        {"event":"finish","status":201,"phase":"spent"}
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"}
       ]
     },
     {
@@ -440,9 +455,14 @@
         {"event":"callback","status":303,"phase":"pending","error":"access_denied","wrongState":true,"browser":"local"},
         {"event":"poll","status":202,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"right","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"right"},
-        {"event":"finish","status":201,"phase":"spent"}
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"}
       ]
     },
     {
@@ -453,9 +473,14 @@
         {"event":"poll","status":202,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
         {"event":"poll","status":401,"phase":"staged","badProof":true},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
-        {"event":"finish","status":201,"phase":"spent"}
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"}
       ]
     },
     {
@@ -487,8 +512,13 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","utc":119,"mono":119},
+        {"event":"redeem","status":0,"phase":"identifying","utc":119,"mono":119},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678","utc":119,"mono":119},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678","utc":119,"mono":119},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678","utc":119,"mono":119},
+        {"event":"poll","status":0,"phase":"issuing","utc":119,"mono":119},
         {"event":"finish","status":401,"phase":"spent","utc":120,"mono":119}
       ]
     },
@@ -497,8 +527,13 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","utc":119,"mono":119},
+        {"event":"redeem","status":0,"phase":"identifying","utc":119,"mono":119},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678","utc":119,"mono":119},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678","utc":119,"mono":119},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678","utc":119,"mono":119},
+        {"event":"poll","status":0,"phase":"issuing","utc":119,"mono":119},
         {"event":"finish","status":401,"phase":"spent","utc":119,"mono":120}
       ]
     },
@@ -507,9 +542,14 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","utc":119,"mono":119,"browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","utc":119,"mono":119},
-        {"event":"finish","status":201,"phase":"spent","utc":119,"mono":119}
+        {"event":"redeem","status":0,"phase":"identifying","utc":119,"mono":119},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678","utc":119,"mono":119},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678","utc":119,"mono":119},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678","utc":119,"mono":119},
+        {"event":"poll","status":0,"phase":"issuing","utc":119,"mono":119},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678","utc":119,"mono":119}
       ]
     },
     {
@@ -517,9 +557,9 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
-        {"event":"finish","status":401,"phase":"spent","exchangeFailure":true},
+        {"event":"redeem","status":401,"phase":"spent","providerOutcome":"denied"},
         {"event":"poll","status":401,"phase":"spent"},
         {"event":"callback","status":303,"phase":"spent","code":"second","browser":"local"}
       ]
@@ -529,9 +569,14 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","status":303,"phase":"staged","code":"first","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
-        {"event":"finish","status":201,"phase":"spent"},
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"},
         {"event":"poll","status":401,"phase":"spent"}
       ]
     },
@@ -549,7 +594,7 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","phase":"staged","status":303,"code":"first","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","phase":"claimed","status":0,"claimedCode":"first"},
         {"event":"tick","phase":"spent","status":0,"utc":119,"mono":120},
         {"event":"finish","phase":"spent","status":401,"utc":119,"mono":120}
@@ -560,7 +605,7 @@
       "steps": [
         {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
         {"event":"callback","phase":"staged","status":303,"code":"first","browser":"local"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"poll","phase":"claimed","status":0,"claimedCode":"first"},
         {"event":"restart","phase":"expired","status":0},
         {"event":"finish","phase":"expired","status":401}
@@ -586,10 +631,15 @@
         {"event":"poll","status":202,"phase":"staged"},
         {"event":"confirm","browser":"other","localCode":"CDEFGHJKMNPQ","status":401,"phase":"staged"},
         {"event":"poll","status":202,"phase":"staged"},
-        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":204,"phase":"available"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
         {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":401,"phase":"available"},
         {"event":"poll","status":0,"phase":"claimed","claimedCode":"owner-code"},
-        {"event":"finish","status":201,"phase":"spent"}
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"view","status":200,"phase":"awaiting_approval","browser":"local","shownAccount":"123456789012345678"},
+        {"event":"approve","status":204,"phase":"approved","browser":"local","account":"123456789012345678"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":201,"phase":"spent","boundAccount":"123456789012345678","issuedAccount":"123456789012345678"}
       ]
     },
     {
@@ -611,6 +661,133 @@
         {"event":"callback","browser":"local","code":"owner-code","status":303,"phase":"staged"},
         {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":401,"phase":"expired","mono":120},
         {"event":"poll","status":401,"phase":"expired"}
+      ]
+    },
+    {
+      "name": "disclosed-link-callback-shows-wrong-account-without-binding-or-issuing",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"wrong-account-code","source":"other","status":303,"phase":"staged"},
+        {"event":"approve","browser":"local","account":"987654321098765432","status":401,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"wrong-account-code"},
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"987654321098765432"},
+        {"event":"view","browser":"other","status":200,"phase":"awaiting_approval"},
+        {"event":"view","browser":"local","status":200,"phase":"awaiting_approval","shownAccount":"987654321098765432"},
+        {"event":"approve","browser":"other","account":"987654321098765432","status":401,"phase":"awaiting_approval"},
+        {"event":"poll","status":202,"phase":"awaiting_approval"},
+        {"event":"finish","status":401,"phase":"awaiting_approval"},
+        {"event":"reject","browser":"local","account":"987654321098765432","status":204,"phase":"spent"},
+        {"event":"approve","browser":"local","account":"987654321098765432","status":401,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "approval-of-different-account-terminates-verified-claim",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"wrong-account-code","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"wrong-account-code"},
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"987654321098765432"},
+        {"event":"view","browser":"local","status":200,"phase":"awaiting_approval","shownAccount":"987654321098765432"},
+        {"event":"approve","browser":"local","account":"123456789012345678","status":401,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-timeout-spends-and-clears-claim",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"redeem","status":503,"phase":"spent","providerOutcome":"timeout","retryAfter":10},
+        {"event":"callback","browser":"local","code":"replayed","status":303,"phase":"spent"},
+        {"event":"view","browser":"local","status":200,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-rate_limited-spends-and-clears-claim",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"redeem","status":503,"phase":"spent","providerOutcome":"rate_limited","retryAfter":10},
+        {"event":"callback","browser":"local","code":"replayed","status":303,"phase":"spent"},
+        {"event":"view","browser":"local","status":200,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-server_error-spends-and-clears-claim",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"redeem","status":503,"phase":"spent","providerOutcome":"server_error","retryAfter":10},
+        {"event":"callback","browser":"local","code":"replayed","status":303,"phase":"spent"},
+        {"event":"view","browser":"local","status":200,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-refused_redirect-spends-and-clears-claim",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"redeem","status":401,"phase":"spent","providerOutcome":"refused_redirect","retryAfter":0},
+        {"event":"callback","browser":"local","code":"replayed","status":303,"phase":"spent"},
+        {"event":"view","browser":"local","status":200,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-malformed_response-spends-and-clears-claim",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":401,"phase":"spent","providerOutcome":"malformed_response","retryAfter":0},
+        {"event":"callback","browser":"local","code":"replayed","status":303,"phase":"spent"},
+        {"event":"view","browser":"local","status":200,"phase":"spent"},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-failure-after-approval-clears-identity-and-blocks-issuance",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first"},
+        {"event":"redeem","status":0,"phase":"identifying"},
+        {"event":"identify","status":202,"phase":"awaiting_approval","account":"123456789012345678"},
+        {"event":"approve","browser":"local","account":"123456789012345678","status":204,"phase":"approved"},
+        {"event":"poll","status":0,"phase":"issuing"},
+        {"event":"finish","status":503,"phase":"spent","providerOutcome":"server_error","retryAfter":10},
+        {"event":"poll","status":401,"phase":"spent"}
+      ]
+    },
+    {
+      "name": "provider-timeout-at-original-cutoff-returns-expired",
+      "steps": [
+        {"event":"bind","browser":"local","localCode":"0123456789AB","status":303,"phase":"pending"},
+        {"event":"callback","browser":"local","code":"first","status":303,"phase":"staged"},
+        {"event":"confirm","browser":"local","localCode":"CDEFGHJKMNPQ","status":200,"phase":"available"},
+        {"event":"poll","status":0,"phase":"claimed","claimedCode":"first","mono":119},
+        {"event":"redeem","status":0,"phase":"identifying","mono":119},
+        {"event":"identify","status":401,"phase":"spent","providerOutcome":"timeout","mono":120,"retryAfter":0},
+        {"event":"poll","status":401,"phase":"spent","mono":120}
       ]
     }
   ]

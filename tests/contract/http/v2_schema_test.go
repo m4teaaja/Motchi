@@ -370,6 +370,22 @@ func TestV2BrowserFormsSchema(t *testing.T) {
 		body := obj(t, op["requestBody"], "form body")
 		form := obj(t, obj(t, body["content"], "content")[formMime], "form")
 		schema := obj(t, form["schema"], "schema")
+		if check.path == confirmPath {
+			variants := schema["oneOf"].([]any)
+			if len(variants) != 3 {
+				t.Fatal("confirmation requires three distinct form alternatives")
+			}
+			for i, action := range []string{"approve", "reject"} {
+				decision := obj(t, variants[i+1], action)
+				fields := obj(t, decision["properties"], "decision fields")
+				if decision["additionalProperties"] != false || len(fields) != 1 ||
+					!reflect.DeepEqual(names(decision["required"]), []string{action}) ||
+					refName(fields[action]) != "DiscordId" {
+					t.Fatalf("%s must submit exactly one canonical Discord ID", action)
+				}
+			}
+			schema = obj(t, variants[0], "local code")
+		}
 		code := obj(t, obj(t, schema["properties"], "form fields")["code"], "code")
 		if body["required"] != true || schema["additionalProperties"] != false ||
 			!reflect.DeepEqual(names(schema["required"]), []string{"code"}) || code["pattern"] != "^[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$" {

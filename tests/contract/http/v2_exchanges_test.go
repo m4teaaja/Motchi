@@ -3,6 +3,8 @@ package http_test
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"html"
 	"net/url"
 	"regexp"
 	"sort"
@@ -27,9 +29,12 @@ const (
 	providerLocation     = "https://discord.com/oauth2/authorize?client_id=123456789012345678&code_challenge=JiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiY&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fmotchi.example%2Fv2%2Fsessions%2Fdiscord%2Fcallback&response_type=code&scope=identify&state=IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM"
 	startHTML            = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Motchi sign-in</title><form method=\"post\" action=\"/v2/sessions/discord/start\"><label>Enter the start code shown in Motchi on this computer <input name=\"code\" autocomplete=\"off\" required></label><button>Open Discord</button></form></html>"
 	callbackHTML         = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Confirm Motchi sign-in</title><form method=\"post\" action=\"/v2/sessions/discord/confirm\"><p>Continue only if you started this sign-in in Motchi on this computer. Use the confirmation code displayed in that helper.</p><label>Confirmation code <input name=\"code\" autocomplete=\"off\" required></label><button>Confirm this device</button></form></html>"
+	waitingHTML          = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Verify Discord account</title><p>Waiting for Discord account verification.</p><a href=\"/v2/sessions/discord/callback\">Check account</a></html>"
+	accountHTML          = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Approve Discord account</title><p>Approve only your intended Discord account.</p><p>@%s (Discord ID %s)</p><form method=\"post\" action=\"/v2/sessions/discord/confirm\"><button name=\"approve\" value=\"%s\">Approve this account</button><button name=\"reject\" value=\"%s\">Reject this account</button></form></html>"
 )
 
 var browserForm = regexp.MustCompile(`^code=[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$`)
+var discordAccountID = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var settingBinding = regexp.MustCompile(`^__Host-motchi-discord=([A-Za-z0-9_-]{43}); Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=([1-9][0-9]{0,2})$`)
 
 const clearBinding = "__Host-motchi-discord=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
@@ -38,11 +43,22 @@ func browserRoute(path string) bool {
 	return path == callbackPath || path == startPath || path == confirmPath
 }
 
+func validDiscordID(id string) bool {
+	_, err := strconv.ParseUint(id, 10, 64)
+	return err == nil && discordAccountID.MatchString(id)
+}
+
+func accountDecisionForm(body string) bool {
+	action, id, _ := strings.Cut(body, "=")
+	return (action == "approve" || action == "reject") && validDiscordID(id)
+}
+
 type exchangeV2 struct {
-	Target, Diagnostic, RefreshRetry         string
-	Name, Method, Path, Request, Body, Error string
-	Status, Startup, ArtifactBytes           int
-	Headers                                  map[string]string
+	Target, Diagnostic, RefreshRetry            string
+	Name, Method, Path, Request, Body, Error    string
+	AccountID, AccountUsername, ProviderOutcome string
+	Status, Startup, ArtifactBytes              int
+	Headers                                     map[string]string
 }
 
 func contentSchema(t *testing.T, m map[string]any) string {
@@ -120,6 +136,21 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		return "headers"
 	}
 	retry := h["Retry-After"]
+	if v.ProviderOutcome != "" {
+		failures := obj(t, op["x-motchi-provider-failures"], "provider failures")
+		result := obj(t, failures[v.ProviderOutcome], v.ProviderOutcome)
+		status, retryAfter := providerFailureStatus(v.ProviderOutcome)
+		if status != v.Status || integer(result, "status") != status {
+			return "provider_mapping"
+		}
+		if retryAfter == 0 {
+			if result["retryAfter"] != nil {
+				return "provider_mapping"
+			}
+		} else if integer(result, "retryAfter") != retryAfter || retry != strconv.Itoa(retryAfter) {
+			return "provider_mapping"
+		}
+	}
 	if v.Status == 429 || v.Status == 503 {
 		n, err := strconv.Atoi(retry)
 		if err != nil || n < 1 || n > 3600 || strconv.Itoa(n) != retry {
@@ -173,15 +204,26 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	if browser && v.Status == 200 {
 		want := callbackHTML
 		wantCSP := confirmCSP
-		if v.Path == startPath {
+		switch v.Path {
+		case startPath:
 			want = startHTML
 			wantCSP = startCSP
+		case confirmPath:
+			want = waitingHTML
+		case callbackPath:
+			if v.AccountID != "" && validDiscordID(v.AccountID) {
+				want = fmt.Sprintf(accountHTML, html.EscapeString(v.AccountUsername), v.AccountID, v.AccountID, v.AccountID)
+			}
+		}
+		validRequest := v.Request == ""
+		if v.Path == confirmPath {
+			validRequest = v.Method == "POST" && browserForm.MatchString(v.Request)
 		}
 		if v.Target != "" && v.Target != v.Path || v.Body != want ||
-			v.Request != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
+			!validRequest || v.Startup != 0 || v.ArtifactBytes != 0 {
 			return "callback_response"
 		}
-		if h["Content-Type"] != "text/html; charset=utf-8" || h["Content-Security-Policy"] != wantCSP {
+		if h["Content-Type"] != "text/html; charset=utf-8" || h["Content-Security-Policy"] != wantCSP || h["Set-Cookie"] != "" {
 			return "headers"
 		}
 		return ""
@@ -191,7 +233,7 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		if h["Set-Cookie"] != clearBinding || h["Content-Type"] != "" {
 			return "headers"
 		}
-		if !browserForm.MatchString(v.Request) || v.Body != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
+		if !accountDecisionForm(v.Request) || v.Body != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
 			return "browser_form"
 		}
 		return ""
@@ -387,13 +429,19 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 		return "405"
 	}
 	if browserRoute(path) && r.Method == "POST" {
-		if r.BodyBytes > integer(limits, "browser_form_bytes") {
+		limit := integer(limits, "browser_form_bytes")
+		validForm := browserForm.MatchString(r.FormBody)
+		if path == confirmPath {
+			limit = integer(limits, "browser_confirm_form_bytes")
+			validForm = validForm || accountDecisionForm(r.FormBody)
+		}
+		if r.BodyBytes > limit {
 			return "413"
 		}
 		if r.ContentEncoding != "" || r.ContentType != formMime {
 			return "415"
 		}
-		if r.OriginFields != 1 || r.Origin != browserFixtureOrigin || r.BodyBytes != len(r.FormBody) || !browserForm.MatchString(r.FormBody) {
+		if r.OriginFields != 1 || r.Origin != browserFixtureOrigin || r.BodyBytes != len(r.FormBody) || !validForm {
 			return "400"
 		}
 		return "admitted"
@@ -446,7 +494,8 @@ func TestV2IngressGoldens(t *testing.T) {
 	rawLimits := obj(t, api["x-motchi-limits"], "limits")
 	for name, want := range map[string]int{"request_line_bytes": 256, "request_header_bytes": 16384, "request_header_count": 64,
 		"request_json_bytes": 16384, "response_json_bytes": 4096, "error_body_bytes": 1024, "json_max_depth": 12,
-		"callback_request_line_bytes": 8192, "callback_decoded_code_bytes": 2048, "discord_poll_seconds": 10, "browser_form_bytes": 17} {
+		"callback_request_line_bytes": 8192, "callback_decoded_code_bytes": 2048, "discord_poll_seconds": 10,
+		"browser_form_bytes": 17, "browser_confirm_form_bytes": 28} {
 		if got := integer(rawLimits, name); got != want {
 			t.Fatalf("%s: got %d want %d", name, got, want)
 		}
