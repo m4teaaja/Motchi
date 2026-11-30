@@ -85,13 +85,15 @@ Worktrees are under `%USERPROFILE%\Documents\Motchi-worktrees\`. These checkpoin
 
 | Session | Worktree / branch / base | State |
 | --- | --- | --- |
-| S08 startup UX | `feature/UX-01-02-startup` `674424f` | Sol re-review after first fix: REWORK (1 P0, independent host-thread arbitration for 120 s deadline; 3 P1, session-expired recovery, stale-generation events counted against mailbox capacity, owner-decision references in handoff). Luna fix pass running. |
-| S06 provisioning | `feature/PRV-01-02-provision` `724b0f2` | Sol fix pass finished. Launch remains disabled by design; exact-image execution and authenticated helper binding are BLOCKED. S05 trust inputs now come from the shell. Awaiting Sol re-review. |
+| S08 startup UX | `feature/UX-01-02-startup` | Round 3 done at WIP `c990caf`; V2 alignment not yet accepted. |
+| S06 provisioning | `feature/PRV-01-02-provision` | V2 alignment not started. Launch remains disabled; exact-image execution and authenticated helper binding are BLOCKED. |
 | S07 Discord service | `feature/SVC-01-03-service` `f0faf8c` | Sol fix for eight P1 findings resumed after a Codex usage-limit interruption at 01:08; owner reset the limit around 01:10. |
 | OD-09 overlay lifetime | `feature/HOST-OD09-overlay-lifetime` `f105763` | Sol re-review queued last; lead verification and re-review remain. |
 | S02 idle wakeup (R-S02-2) | `fix/S02-idle-wakeup` | Sol investigation queued after the S06 re-review. Determine product vs test cause; do not weaken the idle-overhead acceptance. |
 
 ### Known pitfalls (learned the hard way, do not repeat)
+
+- OD-09 is ACCEPTED: the root cause was a fixture defect in owner topmost-promotion timing, not a product defect. Lead rerun PASS: Debug/Release non-hw 81/81, interactive `gpu-hw` 40/40, selftest 32/32, deps/paths 626 inputs, cmake-graph 52, zero violations; standalone non-topmost-owner lane PASS. CI #34 green at `358b1ab`, merged `b3e81fc`. Monitor migration, DPI, focus and minimize real transitions remain NOT_RUN; game remains BLOCKED. A hidden/background hardware-lane run is BLOCKED (exit 3): these lanes require a foreground interactive session. Hosted CI does not run `gpu-hw`, an explicit coverage gap.
 
 - **One Sol at a time.** I once started five. Queue Sol work in a single script.
 - Check the Codex output BEFORE telling the owner something is done. A Codex run that stops at the usage limit exits with a normal-looking code. Look for `hit your usage limit` in the log.
@@ -108,25 +110,30 @@ Worktrees are under `%USERPROFILE%\Documents\Motchi-worktrees\`. These checkpoin
 
 ## Roadmap adjustments 2026-11-30
 
-- S13a is an early, read-only OD-01 feasibility review of existing PoCs against first-execution trust and host approval. Its draft deliverable is `docs/research/OD01_FEASIBILITY_REVIEW.md`. It authorizes no implementation or QA; S13 and exact-artifact QA remain gated, and footprint, host or test-environment changes require explicit approval and independent review.
-- The S06/S07/S08 shared Startup/Pipe V1 and service HTTP contract proposal is drafted on `feature/CONTRACT-startup-service-proposal`. It covers device-session auth, cancellation acknowledgement, single-use handoff, route/error taxonomy, admission keys and per-startup request budget, audit model, and signed immutable inventory. Sol reviews both this proposal and the S13a draft; then the steward applies the contract with golden fixtures and an ADR amendment after provider/consumer review. S06/S07/S08 are not accepted or merged before code aligns.
+- S13a is an early, read-only OD-01 feasibility review of existing PoCs against first-execution trust and host approval. Sol review returned REWORK; revised draft `77fbdb5` on `docs/OD01-feasibility` awaits final Sol review and lists five decisive experiments. OD-01 remains technically unresolved; this review authorizes no implementation or QA.
+- Startup/Pipe V2 and HTTP V2 are accepted for owned standalone QA after six Sol passes and five independent reviews (final ACCEPT WITH EDITS; P2 edits applied); merged at `ac563b2` and `77b6767`, CI #31/#33 green, 679 Go contract tests, with V1 bytes frozen. Live browser/provider qualification is NOT_RUN. The Discord portal is configured with redirect `<public base>/v2/sessions/discord/callback`.
+- CI discovers and tests every Go module from `build/ci/foundation/go-modules.txt` (`8a50b09`, CI #30 green).
 - S09a starts once S06/S07/S08 compose on the amended contract. It exercises one allowed signed startup, one zero-byte denial, one cancellation and a second fresh download. It is not acceptance; full S09 matrix, evidence and independent review remain required.
-- S07 follow-up is composed service qualification: normal startup (four metadata requests and one artifact request) under production-shaped default admission limits; abusive callers exhaust only their own bucket, with per-account/device/source keys and F-01 attempt charging; durable mandatory security/admin audit that fails closed; routine telemetry outside the serialized hash-chain transaction; retain per-request artifact spool/re-hash until immutable inventory bytes are bound and verified at snapshot activation. Per-request authorization and zero-byte denial remain unchanged; CI runs nested service Go modules.
+- S07 progress: A (config loader, stale reservations) and A2 (V2 admission, golden replay) are done at WIP `a72f114` / `1c69d6d`; A3 (browser login provider side) is handed to Sol. A4 sessions/refresh/me/admin routes and B audit/inventory remain. S06 V2 alignment has not started; S08 round 3 is done at WIP `c990caf`. Nothing in S06/S07/S08 is accepted.
+- S07 follow-up is composed service qualification: normal startup (four metadata requests and one artifact request) under production-shaped default admission limits; abusive callers exhaust only their own bucket, with per-account/device/source keys and F-01 attempt charging; durable mandatory security/admin audit that fails closed; routine telemetry outside the serialized hash-chain transaction; retain per-request artifact spool/re-hash until immutable inventory bytes are bound and verified at snapshot activation. Per-request authorization and zero-byte denial remain unchanged.
 - Maintain one evidence record per revision, with targeted checks during development and complete applicable suites only at integration and final-artifact boundaries. Do not rerun unchanged verification; run timing and hardware lanes on suitable hardware. Independent review and exact-SHA CI remain mandatory. The dashboard uses one line per session pointing to its handoff/evidence record.
 
 ## Next action
 
 The owner resumed the campaign on 2026-11-30. Continue in this order, with exactly one Sol task at a time:
 
-1. In parallel, finish the S06/S07/S08 fix and re-review loops and the S02 idle-wakeup investigation, while drafting the S13a feasibility review and shared S06/S07/S08 contract proposal. Keep S06 launch disabled until exact-image execution and authenticated helper binding are proven.
-2. Sol reviews both drafts. After provider/consumer review, golden fixtures and an ADR amendment, the contract steward applies the shared Startup/Pipe V1 and service HTTP contract.
-3. Align S06, S07 and S08 code to the amended contract. Accept and merge them one by one, with full verification at each acceptance boundary; S06 launch remains disabled until its exact-image and authenticated-binding gates pass.
-4. Run S09a: one allowed signed startup, one zero-byte denial, one cancellation and a second fresh download. Record it as an early integration slice, not acceptance.
-5. Complete the composed S07 service follow-ups: production-shaped admission/request-budget checks, per-caller buckets and F-01 charging, durable fail-closed security/admin audit, routine telemetry outside the serialized hash-chain transaction, immutable inventory snapshot verification before any spool/re-hash removal, unchanged per-request authorization and zero-byte denial, and CI for nested Go modules.
-6. Run the full S09 matrix with its evidence and independent review.
-7. Run S10 and S11, then S12.
-8. Run S13 only after S13a has a result, the host is approved and independent review is complete; retain exact-artifact QA and supported-bootstrap gates.
-9. Run campaign-scoped S14 validation.
-10. Complete final integration review and full relevant verification, preserve evidence, merge `integration/autonomous-dev` into `main` under owner decision A, verify healthy `main`, then clean up branches under decision C. Do not merge incomplete work. Public production distribution remains NO-GO; Beta/Stable publication is owner-only.
+1. Complete S07 A3 (browser login provider side; handed to Sol).
+2. Complete S07 A4 (sessions, refresh, `/me` and admin routes).
+3. Complete S07 B (audit and inventory).
+4. Align S06 to V2; keep launch disabled until exact-image execution and authenticated helper binding are proven.
+5. Align S08 to V2.
+6. Run Sol reviews, then accept S06, S07 and S08 one by one with full verification at each acceptance boundary. Nothing in those sessions is accepted yet.
+7. Run S09a: one allowed signed startup, one zero-byte denial, one cancellation and a second fresh download. Record it as an early integration slice, not acceptance.
+8. Complete S07 composed qualification: production-shaped admission/request-budget checks, per-caller buckets and F-01 charging, durable fail-closed security/admin audit, routine telemetry outside the serialized hash-chain transaction, immutable inventory snapshot verification before any spool/re-hash removal, unchanged per-request authorization and zero-byte denial. CI now covers all Go modules; keep that coverage current.
+9. Run the full S09 matrix with evidence and independent review.
+10. Run S10 and S11, then S12. Resolve the S02 idle-wakeup investigation on a suitable quiet machine.
+11. Finish S13a final Sol review. Run S13 only after S13a has a result, the host is approved and independent review is complete; retain exact-artifact QA and supported-bootstrap gates.
+12. Run campaign-scoped S14 validation.
+13. Complete final integration review and full relevant verification, preserve evidence, merge `integration/autonomous-dev` into `main` under owner decision A, verify healthy `main`, then clean up branches under decision C. Do not merge incomplete work. Public production distribution remains NO-GO; Beta/Stable publication is owner-only.
 
 Owner action: log in to Discord in Chrome when the S07 shape is stable for live checks. Until then S07 uses the deterministic fake `DiscordClient`; live Discord is NOT_RUN. The existing CT 600 Tailscale Funnel domain is sufficient for campaign development, integration and QA. A dedicated VPS, purchased domain, website, forum and public production infrastructure are out of scope and are not blockers. Keep the backend endpoint configurable for later migration.

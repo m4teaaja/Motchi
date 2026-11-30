@@ -2,6 +2,16 @@
 
 Owner asleep. Low-usage mode: at most two concurrent Codex agents, at most one Sol, sequential preferred. The lead keeps its own context small; evidence lives in handoffs and `out/` logs. This file is the morning handoff. Dashboard: [status](AUTONOMOUS_DEVELOPMENT_STATUS.md). Resume: [orchestrator handoff](ORCHESTRATOR_HANDOFF.md).
 
+## Morning summary
+
+**State:** Campaign resumed; S06/S07/S08 remain WIP and unaccepted. Codex's 5 h usage limit was reached at 03:02, reset at 06:12, then work resumed automatically.
+
+**Accepted:** Startup/Pipe V2 + HTTP V2 for owned standalone QA (six Sol passes, five independent reviews; ACCEPT WITH EDITS, P2 edits applied), merged `ac563b2` / `77b6767`, CI #31/#33 green, 679 Go contract tests, V1 bytes frozen. CI tests every Go module (`8a50b09`, #30 green). OD-09 ACCEPTED: fixture defect, not product defect; CI #34 green at `358b1ab`, merged `b3e81fc`; standalone and interactive hardware checks PASS.
+
+**Blockers:** Live browser/provider qualification NOT_RUN. S13a review REWORK; revised draft `77fbdb5` awaits final Sol review and keeps OD-01 unresolved. S06 V2 alignment not started; S07/S08 remain unaccepted. OD-09 monitor migration, DPI, focus/minimize transitions NOT_RUN; game BLOCKED. `gpu-hw` requires foreground interactive shell; hidden/background run BLOCKED (exit 3), and hosted CI omits it.
+
+**Next actions:** S07 A3 (Sol) → A4 sessions/refresh/me/admin routes → B audit/inventory → S06 alignment → S08 alignment → Sol reviews → accept sessions one by one → S09a. Then composed S07 qualification, full S09, S10/S11, S12, S13a final review, gated S13, and S14.
+
 ## Starting state (2026-11-30 00:40)
 
 Integration `03a826f`. Accepted: S00, S01, S02, S03, S04, S05, contract errata 1.0.1. Drafts uncommitted and paused: S06, S07, S08, OD-09. `main` unchanged at `ceef719`.
