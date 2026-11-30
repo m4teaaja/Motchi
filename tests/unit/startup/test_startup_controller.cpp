@@ -111,6 +111,7 @@ VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonc
     handoff.validForMs = 5'000;
     handoff.signedExpiryUnixMs = 1'796'070'000'000ULL;
     handoff.publishedMs = published;
+    handoff.pipePairId = published + nonce + 29;
     handoff.signedDeadlineMs = published + 5'000;
     return handoff;
 }
@@ -136,6 +137,7 @@ struct V1OnlyProvider final : Provider {
 struct DowngradeProbe final : Provider, VerifiedLaunchAdapter {
     bool beginCalled = false;
     bool enqueueVerifiedLaunch(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
+    void retireTransportAfterOutcomeRejection(uint32_t) noexcept override {}
     bool beginAuthentication(uint32_t) noexcept override { beginCalled = true; return true; }
     bool authenticateDevice(uint32_t, AuthenticationRequestMode, bool) noexcept override { return false; }
     bool selectBuild(uint32_t, uint8_t) noexcept override { return true; }
@@ -184,7 +186,10 @@ TEST_CASE("startup V2: artifact offer waits asynchronously for host-arbitrated c
     CHECK(provider.consumes == 1);
     CHECK(provider.launches == 0);
     CHECK(controller.readyConsumed(generation - 1, handoff.nonce) == EventResult::Late);
-    CHECK(controller.readyConsumed(generation, handoff.nonce, {generation, handoff.nonce, 1}) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId + 1, 1}) == EventResult::Invalid);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId, 1}) == EventResult::Applied);
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Invalid);
     CHECK(controller.view() == View::Starting);
     CHECK(provider.launches == 1);
@@ -232,7 +237,7 @@ TEST_CASE("startup V2: matching cancellation ACK is single-use and stale/future 
     CHECK(controller.cancelled(cancelledGeneration + 1) == EventResult::Invalid);
     CHECK(controller.cancelled(cancelledGeneration) == EventResult::Applied);
     CHECK(controller.cancelled(cancelledGeneration) == EventResult::Late);
-    CHECK(!controller.awaitingCleanup());
+    CHECK(controller.awaitingCleanup());
 }
 
 TEST_CASE("startup V2: cancellation ACK at the cleanup boundary cannot complete cleanup") {
@@ -363,6 +368,9 @@ TEST_CASE("startup V2: remembered service retry starts a fresh auth challenge an
     const auto failed = controller.generation();
     CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_SERVICE_UNAVAILABLE, true, Stage::VerifyMetadata}) ==
           EventResult::Applied);
+    CHECK(controller.cancelled(failed) == EventResult::Applied);
+    controller.cancellation()->recordHostRetirement(failed);
+    (void)controller.poll();
     CHECK(controller.retry());
     CHECK(controller.generation() == failed + 1);
     CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
@@ -382,6 +390,10 @@ TEST_CASE("startup V2: remembered authentication 301 retries as explicit interac
     CHECK(controller.begin());
     CHECK(controller.failed(controller.generation(),
         {MOTCHI_STARTUP_V2_ERR_AUTHENTICATION_FAILED, true, Stage::None}) == EventResult::Applied);
+    const uint32_t failed = controller.generation();
+    CHECK(controller.cancelled(failed) == EventResult::Applied);
+    controller.cancellation()->recordHostRetirement(failed);
+    (void)controller.poll();
     CHECK(controller.retry());
     CHECK(provider.authMode == AuthenticationRequestMode::Interactive);
     CHECK(!provider.remember);
@@ -801,7 +813,7 @@ TEST_CASE("startup: host arbiter falls back to Continue when Ready is queued acr
     CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     (void)controller.poll();
     CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
-    CHECK(controller.awaitingCleanup());
+    CHECK(!controller.awaitingCleanup());
     CHECK(controller.cancellation()->requestedGeneration() == generation);
     CHECK(controller.cancellation()->acknowledge(generation));
     (void)controller.poll();
@@ -1264,7 +1276,8 @@ TEST_CASE("startup: the started launch outcome is emitted exactly once after hos
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
     const auto handoff = validV2Handoff(allowed[0], now);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
-    CHECK(controller.readyConsumed(generation, handoff.nonce, {generation, handoff.nonce, 77}) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId, 77}) == EventResult::Applied);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
     (void)controller.poll();
@@ -1291,7 +1304,8 @@ TEST_CASE("startup V2: rejected started outcome explicitly retires the transport
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
     const auto handoff = validV2Handoff(stable[0], now);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
-    CHECK(controller.readyConsumed(generation, handoff.nonce, {generation, handoff.nonce, 78}) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId, 78}) == EventResult::Applied);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
     CHECK(provider.launchOutcomes == 1);
@@ -1330,8 +1344,8 @@ TEST_CASE("startup: the abort decision resolves before the cancellation fence is
     const auto handoff = validHandoff(allowed[0]);
     CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
-    // Suspend the next clock sample (requestCleanup's latch) so the abort decision resolves but the
-    // fence publication is held open; the host must observe the abort, never a provisional Ready.
+    // Pause the arbiter after it reads the provisional Ready candidate. Exit must be
+    // serialized before publication, and the arbiter must observe Abort after resampling.
     {
         std::lock_guard lock(clockMutex);
         now = 1;
@@ -1339,20 +1353,21 @@ TEST_CASE("startup: the abort decision resolves before the cancellation fence is
         clockSampled = false;
         releaseClockSample = false;
     }
-    bool exited = false;
-    std::thread exitThread([&] { exited = controller.exit(); });
+    HostOutcome arbitrated = HostOutcome::Pending;
+    std::thread arbiter([&] { arbitrated = controller.hostOutcome(); });
     {
         std::unique_lock lock(clockMutex);
         clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; });
     }
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.exit());
+    CHECK(controller.outcome() == HostOutcome::Pending);
     {
         std::lock_guard lock(clockMutex);
         releaseClockSample = true;
     }
     clockCv.notify_all();
-    exitThread.join();
-    CHECK(exited);
+    arbiter.join();
+    CHECK(arbitrated == HostOutcome::AbortMinecraftStartup);
     (void)controller.poll();
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
     CHECK(controller.cancellation()->requestedGeneration() == generation);
@@ -1384,18 +1399,107 @@ TEST_CASE("startup V2: a duplicate consume ACK in the readiness batch fences Rea
     ack.kind = EventKind::ReadyConsumed;
     ack.generation = generation;
     ack.nonce = handoff.nonce;
-    ack.custody = {generation, handoff.nonce, 17};
+    ack.custody = {generation, handoff.nonce, handoff.pipePairId, 17};
     CHECK(events.post(ack));
     CHECK(events.postRuntimeResult(generation, handoff.nonce, true));
     CHECK(events.post(ack));  // duplicate ACK in the same batch
     CHECK(events.drain(controller) == 3);
-    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.hostOutcome() == HostOutcome::Pending);
     (void)controller.poll();
-    CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+    CHECK(controller.outcome() == HostOutcome::Pending);
+    CHECK(controller.view() == View::Cancelling);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION);
     CHECK(controller.cancellation()->requestedGeneration() == generation);
     CHECK(provider.launchOutcomes == 0);
     events.detach();
     DestroyWindow(window);
+}
+
+TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim") {
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
+                                  nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(window != nullptr);
+    StartupEventQueue events;
+    CHECK(events.attach(window));
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now, 82);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    events.setGenerationFloor(generation);
+    ProviderEvent ack;
+    ack.kind = EventKind::ReadyConsumed;
+    ack.generation = generation;
+    ack.nonce = handoff.nonce;
+    ack.custody = {generation, handoff.nonce, handoff.pipePairId, 17};
+    CHECK(events.post(ack));
+    CHECK(events.drain(controller) == 1);
+    CHECK(controller.view() == View::Starting);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    // A future-generation message in a later mailbox dispatch faults while Ready is provisional.
+    ProviderEvent future;
+    future.kind = EventKind::Progress;
+    future.generation = generation + 1;
+    future.progress = {Stage::Download, 1, 2};
+    CHECK(events.post(future));
+    {
+        std::lock_guard lock(clockMutex);
+        pauseClockSample = true;
+        clockSampled = false;
+        releaseClockSample = false;
+    }
+    HostOutcome arbiterOutcome = HostOutcome::Pending;
+    std::thread arbiter([&] { arbiterOutcome = controller.hostOutcome(); });
+    {
+        std::unique_lock lock(clockMutex);
+        CHECK(clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; }));
+    }
+    std::thread faultDispatch([&] { CHECK(events.drain(controller) == 1); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        std::lock_guard lock(clockMutex);
+        releaseClockSample = true;
+    }
+    clockCv.notify_all();
+    arbiter.join();
+    faultDispatch.join();
+    CHECK(arbiterOutcome == HostOutcome::Pending);
+    CHECK(controller.hostOutcome() == HostOutcome::Pending);
+    CHECK(controller.outcome() == HostOutcome::Pending);
+    CHECK(controller.view() == View::Cancelling);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    CHECK(provider.launchOutcomes == 0);
+    events.detach();
+    DestroyWindow(window);
+}
+
+TEST_CASE("startup V2: retirement proofs keep an immutable exact generation and receipt time") {
+    auto cancellation = std::make_shared<Cancellation>();
+    cancellation->requestRetirement(7);
+    cancellation->recordHostRetirement(7, 9);
+    cancellation->recordHostRetirement(6, 1); // stale proof must not replace generation 7
+    CHECK(cancellation->hostRetiredBefore(7, 10));
+    CHECK(!cancellation->hostRetiredBefore(7, 9));
+    cancellation->recordHelperRetirement(7, 11);
+    cancellation->recordHelperRetirement(7, 2); // duplicate must not rewrite its timestamp
+    CHECK(!cancellation->helperRetiredBefore(7, 11));
+    cancellation->requestRetirement(8);
+    cancellation->recordHostRetirement(8, 20);
+    cancellation->recordHelperRetirement(7, 1); // prior generation is not proof for 8
+    CHECK(!cancellation->retiredByHost(7));
+    CHECK(!cancellation->hostRetiredBefore(8, 20));
+    CHECK(!cancellation->helperRetiredBefore(8, 30));
 }
 
 TEST_CASE("startup V2: a late host retirement records 803 instead of silently unlocking Retry") {
@@ -1426,6 +1530,64 @@ TEST_CASE("startup V2: a late host retirement records 803 instead of silently un
     CHECK(controller.retry());
     CHECK(controller.generation() == failed + 1);
     CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
+}
+
+TEST_CASE("startup V2: an early retryable auth failure waits for pair retirement") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    const uint32_t failed = controller.generation();
+    CHECK(controller.failed(failed, {MOTCHI_STARTUP_ERR_NETWORK_UNREACHABLE, true, Stage::None}) ==
+          EventResult::Applied);
+    CHECK(controller.awaitingCleanup());
+    CHECK(!controller.retryAvailable());
+    CHECK(!controller.retry());
+    CHECK(controller.cancelled(failed) == EventResult::Applied);
+    controller.cancellation()->recordHostRetirement(failed);
+    (void)controller.poll();
+    CHECK(controller.view() == View::Error);
+    CHECK(controller.retryAvailable());
+    CHECK(controller.retry());
+    CHECK(controller.generation() == failed + 1);
+}
+
+TEST_CASE("startup V2: helper cancellation before UI polling is adopted for the fenced generation") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    const uint32_t generation = controller.generation();
+    CHECK(controller.exit());
+    CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+    // The host can publish CANCEL before the UI thread processes its outcome.
+    CHECK(controller.cancelled(generation) == EventResult::Applied);
+    CHECK(controller.awaitingCleanup());
+    controller.cancellation()->recordHostRetirement(generation);
+    (void)controller.poll();
+    CHECK(!controller.awaitingCleanup());
+    CHECK(controller.view() == View::Terminal);
+}
+
+TEST_CASE("startup V2: EOF retirement recorded before the failure remains bound to its attempt") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    const uint32_t generation = controller.generation();
+    // The adapter can observe EOF and full host retirement before the failure frame reaches UI.
+    controller.cancellation()->recordHelperRetirement(generation, 1);
+    controller.cancellation()->recordHostRetirement(generation, 2);
+    CHECK(controller.failed(generation, {MOTCHI_STARTUP_ERR_NETWORK_UNREACHABLE, true, Stage::None}) ==
+          EventResult::Applied);
+    (void)controller.poll();
+    CHECK(controller.view() == View::Error);
+    CHECK(!controller.awaitingCleanup());
+    CHECK(controller.retry());
+    CHECK(controller.generation() == generation + 1);
 }
 
 TEST_CASE("startup V2: proven local helper retirement after EOF admits Retry without a wire ACK") {

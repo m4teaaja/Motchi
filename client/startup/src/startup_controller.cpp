@@ -73,13 +73,11 @@ bool Cancellation::acknowledge(uint32_t generation) noexcept {
 }
 
 bool Cancellation::acceptCancelledFrame(uint32_t generation, uint64_t atMs) noexcept {
-    if (generation == 0 || requested_.load() != generation) return false;
-    acknowledgedMs_.store(atMs);
-    auto previous = acknowledged_.load();
-    while (previous < generation) {
-        if (acknowledged_.compare_exchange_weak(previous, generation)) return true;
-    }
-    return false;
+    if (generation == 0) return false;
+    std::lock_guard lock(proofMutex_);
+    if (requested_.load() != generation || acknowledgedProof_.generation >= generation) return false;
+    acknowledgedProof_ = {generation, atMs};
+    return true;
 }
 
 void StartupEventQueue::detach() noexcept {
@@ -208,6 +206,9 @@ size_t StartupEventQueue::drain(StartupController& controller) noexcept {
 }
 StartupController::~StartupController() {
     (void)exit();
+    // Resolve the exit request and publish the provider fence before stopping the
+    // scheduler. A closing HWND must not own the last opportunity to retire work.
+    (void)hostOutcome();
     {
         std::lock_guard lock(arbiterMutex_);
         stopArbiter_ = true;
@@ -220,6 +221,7 @@ bool StartupController::nextGeneration(bool keepSelection) noexcept {
     if (outcome_ != HostOutcome::Pending || generation_ == UINT32_MAX) return false;
     ++generation_;
     fenceGeneration_.store(generation_);
+    cancellation_->beginAttempt(generation_);
     if (events_) events_->setGenerationFloor(generation_);
     progress_ = {};
     error_ = {};
@@ -239,12 +241,17 @@ EventResult StartupController::classify(uint32_t generation) noexcept {
 }
 
 uint64_t StartupController::armHostDeadline() noexcept {
+    std::unique_lock<std::mutex> schedulerLock(arbiterMutex_, std::defer_lock);
+    const bool productionClock = clock_ == startupMonotonicMs;
+    if (productionClock) schedulerLock.lock();
+    const uint64_t alreadyArmed = deadlineMs_.load();
+    if (alreadyArmed != 0) return !productionClock || arbiterThread_.joinable() ? alreadyArmed : 0;
     const auto now = clock_();
     const auto deadline = now > UINT64_MAX - kOverallStartupDeadlineMs ? UINT64_MAX :
         now + kOverallStartupDeadlineMs;
     uint64_t unarmed = 0;
     const bool armed = deadlineMs_.compare_exchange_strong(unarmed, deadline);
-    if (armed && clock_ == startupMonotonicMs && !arbiterThread_.joinable()) {
+    if (armed && productionClock) {
         try {
             arbiterThread_ = std::thread([this] {
                 std::unique_lock lock(arbiterMutex_);
@@ -257,14 +264,17 @@ uint64_t StartupController::armHostDeadline() noexcept {
                 }
             });
         } catch (...) {
-            // The caller can still drive the same arbiter. The host can inspect this state and
-            // keep its JVM suspension scheduler alive if thread creation is unavailable.
+            // Production cannot suspend unless the deadline arbiter is running.
+            uint64_t expected = deadline;
+            deadlineMs_.compare_exchange_strong(expected, 0);
+            return 0;
         }
     }
     return armed ? deadline : unarmed;
 }
 
 HostOutcome StartupController::hostOutcome() noexcept {
+    std::lock_guard admission(admissionMutex_);
     const auto deadline = deadlineMs_.load();
     for (;;) {
         // Read a candidate first, then sample the clock. Commit only if that exact candidate is
@@ -278,8 +288,8 @@ HostOutcome StartupController::hostOutcome() noexcept {
         if (state != candidate) continue;
         if (expired) {
             if (decision_.compare_exchange_strong(state, Decision::Continue)) {
-                outcome_.store(HostOutcome::ContinueWithoutMotchi);
                 publishRetirementFence();
+                outcome_.store(HostOutcome::ContinueWithoutMotchi);
                 return HostOutcome::ContinueWithoutMotchi;
             }
             continue;
@@ -297,8 +307,8 @@ HostOutcome StartupController::hostOutcome() noexcept {
             const Decision target = state == Decision::ContinueRequested ? Decision::Continue : Decision::Abort;
             Decision expected = state;
             if (decision_.compare_exchange_strong(expected, target)) {
-                outcome_.store(toHostOutcome(target));
                 publishRetirementFence();
+                outcome_.store(toHostOutcome(target));
                 return toHostOutcome(target);
             }
             continue;
@@ -309,9 +319,8 @@ HostOutcome StartupController::hostOutcome() noexcept {
 
 bool StartupController::beforeDeadline() noexcept {
     if (outcome_ != HostOutcome::Pending) return false;
-    // Injected clocks have no independent scheduler; unit and visual fixtures explicitly drive
-    // the same arbiter from their deterministic polling point. Production uses the host worker.
-    if (clock_ != startupMonotonicMs) (void)hostOutcome();
+    // Admission checks never run the arbiter inline: that could wait behind its final
+    // fence transition. The host worker or explicit poll owns arbitration.
     const Decision candidate = decision_.load();
     if (candidate == Decision::Continue || candidate == Decision::Abort ||
         candidate == Decision::ReadyCommitted || candidate == Decision::ContinueRequested ||
@@ -323,7 +332,7 @@ bool StartupController::beforeDeadline() noexcept {
 
 bool StartupController::begin() noexcept {
     if (view_ != View::Dormant) return false;
-    (void)armHostDeadline();
+    if (armHostDeadline() == 0 && clock_ == startupMonotonicMs) return false;
     if (!beforeDeadline()) return false;
     channelCount_ = 0;
     selected_ = 0;
@@ -343,6 +352,8 @@ bool StartupController::setAuthenticationRequest(AuthenticationRequestMode mode,
 }
 
 bool StartupController::startAuthentication(bool keepSelection) noexcept {
+    std::lock_guard admission(admissionMutex_);
+    if (decision_.load() != Decision::Pending && decision_.load() != Decision::ReadyClaimed) return false;
     if (!nextGeneration(keepSelection)) return false;
     operation_ = Operation::Authentication;
     channelCount_ = 0;
@@ -361,6 +372,8 @@ bool StartupController::startAuthentication(bool keepSelection) noexcept {
 }
 
 bool StartupController::startProvisioning(uint8_t channel) noexcept {
+    std::lock_guard admission(admissionMutex_);
+    if (decision_.load() != Decision::Pending && decision_.load() != Decision::ReadyClaimed) return false;
     if (!nextGeneration(true)) return false;
     operation_ = Operation::Provisioning;
     selected_ = channel;
@@ -442,7 +455,7 @@ void StartupController::requestCleanup(bool retireConnection) noexcept {
     cleanupDeadlineMs_ = cleanupStartedMs_ > UINT64_MAX - MOTCHI_STARTUP_V2_CLEANUP_MS ? UINT64_MAX :
         cleanupStartedMs_ + MOTCHI_STARTUP_V2_CLEANUP_MS;
     if (deadlineMs_.load() != 0) cleanupDeadlineMs_ = std::min(cleanupDeadlineMs_, deadlineMs_.load());
-    cancellation_->requested_.store(generation_);
+    cancellation_->requestRetirement(generation_);
 }
 
 void StartupController::pollCleanup() noexcept {
@@ -471,6 +484,9 @@ void StartupController::protocolViolation() noexcept {
         return;
     }
     if (!beforeDeadline()) return;
+    Decision ready = Decision::ReadyClaimed;
+    (void)decision_.compare_exchange_strong(ready, Decision::Pending);
+    std::lock_guard admission(admissionMutex_);
     requestCleanup(true);
     error_ = {MOTCHI_STARTUP_ERR_PROTOCOL_VIOLATION, false, Stage::None};
     failedOperation_ = Operation::Authentication;
@@ -480,6 +496,7 @@ void StartupController::protocolViolation() noexcept {
 void StartupController::failLocally() noexcept {
     error_ = {MOTCHI_STARTUP_ERR_INTERNAL, false, Stage::None};
     failedOperation_ = operation_;
+    if (v2Flow_) requestCleanup(true);
     view_ = awaitingCleanup() ? View::Cancelling : View::Error;
     generationTerminal_ = true;
 }
@@ -623,6 +640,9 @@ bool StartupController::validHandoff(const VerifiedHandoff& handoff) const noexc
         handoff.digest != decltype(handoff.digest){} && handoff.nonce != HandoffNonce{} &&
         usedNonceCount_ != usedNonces_.size() && std::find(usedNonces_.begin(), nonceEnd, handoff.nonce) == nonceEnd;
     if (!common) return false;
+    if (v2Flow_ && (handoff.pipePairId == 0 || usedPipePairCount_ == usedPipePairs_.size() ||
+        std::find(usedPipePairs_.begin(), usedPipePairs_.begin() + usedPipePairCount_, handoff.pipePairId) !=
+            usedPipePairs_.begin() + usedPipePairCount_)) return false;
     if (handoff.signedExpiryUnixMs == 0 || handoff.signedDeadlineMs == 0 || handoff.publishedMs == 0) {
         if (v2Flow_) return false;
         return handoff.validForMs != 0 && handoff.validForMs <= MOTCHI_STARTUP_V2_HANDOFF_VALIDITY_MS &&
@@ -654,6 +674,7 @@ EventResult StartupController::artifactOffered(uint32_t generation, const Verifi
     pendingHandoff_ = handoff;
     pendingHandoffExpiryMs_ = expires;
     usedNonces_[usedNonceCount_++] = handoff.nonce;
+    if (v2Flow_) usedPipePairs_[usedPipePairCount_++] = handoff.pipePairId;
     view_ = View::OfferPending;
     if (!launch_ || !launch_->enqueueConsumeReady(generation, pendingHandoff_, expires)) {
         requestCleanup();
@@ -684,7 +705,7 @@ EventResult StartupController::readyConsumed(uint32_t generation, const HandoffN
         retireExpiredOffer();
         return EventResult::Late;
     }
-    if (!custody.matches(generation, nonce)) return EventResult::Invalid;
+    if (!custody.matches(generation, nonce, pendingHandoff_.pipePairId)) return EventResult::Invalid;
     consumedAckAccepted_ = true;
     if (!launch_ || !launch_->enqueueVerifiedLaunch(generation, pendingHandoff_, pendingHandoffExpiryMs_)) {
         requestCleanup();
@@ -704,12 +725,16 @@ EventResult StartupController::cancelled(uint32_t generation) noexcept {
 EventResult StartupController::cancelled(uint32_t generation, uint64_t receivedMs) noexcept {
     if (generation == 0 || generation > generation_) return EventResult::Invalid;
     if (generation < generation_) return EventResult::Late;
+    // The host deadline arbiter can publish retirement before the UI poll observes its
+    // outcome. Adopt that exact fence before classifying a matching helper proof.
+    if (cleanupGeneration_ == 0 && cancellation_->requestedGeneration() == generation)
+        requestCleanup(true);
     if (cleanupGeneration_ == 0) {
         const bool active = operationActive_ || view_ == View::Authenticating || view_ == View::Progress ||
             view_ == View::OfferPending || view_ == View::ConsumePending || view_ == View::Starting;
         return active ? EventResult::Invalid : EventResult::Late;
     }
-    if (generation != cleanupGeneration_ || cancellation_->acknowledged_.load() == generation)
+    if (generation != cleanupGeneration_ || cancellation_->acknowledged(generation))
         return EventResult::Late;
     if (receivedMs >= cleanupDeadlineMs_) {
         pollCleanup();
@@ -762,11 +787,10 @@ EventResult StartupController::failed(uint32_t generation, Error error, uint8_t 
         deviceSession_ = false;
         retrySelectionAfterAuthentication_ = retryChannel_ != 0;
         requestCleanup(true);
-    } else if (v2Flow_ && (view_ == View::OfferPending || view_ == View::ConsumePending ||
-                           view_ == View::Starting)) {
-        // Fence an ordinary V2 consume/launch failure: the host may still own custody and must
-        // prove retirement before Retry is admitted.
-        requestCleanup();
+    } else if (v2Flow_) {
+        // Every failure can leave the authenticated pipe pair alive, including early auth,
+        // progress, and retryable transport errors. Fence it before exposing Retry.
+        requestCleanup(true);
     }
     operationActive_ = false;
     if (error.code == MOTCHI_STARTUP_V2_ERR_AUTHENTICATION_FAILED &&
@@ -794,7 +818,7 @@ void StartupController::recordCleanupFailure(Error error) noexcept {
     cleanupDeadlineMs_ = 0;
     error_ = error;
     failedOperation_ = operation_;
-    view_ = View::Error;
+    view_ = outcome_ == HostOutcome::Pending ? View::Error : View::Terminal;
 }
 
 void StartupController::publishRetirementFence() noexcept {

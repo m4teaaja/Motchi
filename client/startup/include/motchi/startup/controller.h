@@ -62,7 +62,10 @@ public:
     // to retire without touching UI-thread state, so the fence survives HWND teardown.
     void requestRetirement(uint32_t generation) noexcept {
         if (generation == 0) return;
-        requested_.store(generation);
+        uint32_t active = activeGeneration_.load();
+        while (active < generation && !activeGeneration_.compare_exchange_weak(active, generation)) {}
+        uint32_t previous = requested_.load();
+        while (previous < generation && !requested_.compare_exchange_weak(previous, generation)) {}
     }
     // Host-owned retirement proof. The trusted launch/host adapter records that it has fully
     // retired its owned attempt and custody for `generation`. The controller blocks Retry until
@@ -70,63 +73,77 @@ public:
     void recordHostRetirement(uint32_t generation, uint64_t atMs = UINT64_MAX) noexcept {
         if (generation == 0) return;
         if (atMs == UINT64_MAX) atMs = clockNow();
-        hostRetiredMs_.store(atMs);
-        auto previous = hostRetired_.load();
-        while (previous < generation) {
-            if (hostRetired_.compare_exchange_weak(previous, generation)) return;
-        }
+        std::lock_guard lock(proofMutex_);
+        if (activeGeneration_.load() != generation || hostProof_.generation >= generation) return;
+        hostProof_ = {generation, atMs};
     }
     [[nodiscard]] bool retiredByHost(uint32_t generation) const noexcept {
-        return generation == 0 || hostRetired_.load() >= generation;
+        if (generation == 0) return true;
+        std::lock_guard lock(proofMutex_);
+        return hostProof_.generation == generation;
     }
     // Helper-owned local retirement proof after a closed transport (EOF), where no wire CANCELLED
     // can arrive. Counts the same as a matching CANCELLED for recovery.
     void recordHelperRetirement(uint32_t generation, uint64_t atMs = UINT64_MAX) noexcept {
         if (generation == 0) return;
         if (atMs == UINT64_MAX) atMs = clockNow();
-        helperRetiredMs_.store(atMs);
-        auto previous = helperRetired_.load();
-        while (previous < generation) {
-            if (helperRetired_.compare_exchange_weak(previous, generation)) return;
-        }
+        std::lock_guard lock(proofMutex_);
+        if (activeGeneration_.load() != generation || helperProof_.generation >= generation) return;
+        helperProof_ = {generation, atMs};
     }
     // True once the helper has proven retirement either by a matching CANCELLED frame or by
     // local retirement after EOF.
     [[nodiscard]] bool helperRetired(uint32_t generation) const noexcept {
-        return generation == 0 || acknowledged_.load() >= generation || helperRetired_.load() >= generation;
+        if (generation == 0) return true;
+        std::lock_guard lock(proofMutex_);
+        return (acknowledgedProof_.generation == generation) || (helperProof_.generation == generation);
+    }
+    [[nodiscard]] bool acknowledged(uint32_t generation) const noexcept {
+        std::lock_guard lock(proofMutex_);
+        return acknowledgedProof_.generation == generation;
     }
     [[nodiscard]] bool helperRetiredBefore(uint32_t generation, uint64_t deadline) const noexcept {
         if (generation == 0) return true;
-        if (acknowledged_.load() >= generation) return acknowledgedMs_.load() < deadline;
-        return helperRetired_.load() >= generation && helperRetiredMs_.load() < deadline;
+        std::lock_guard lock(proofMutex_);
+        return (acknowledgedProof_.generation == generation && acknowledgedProof_.atMs < deadline) ||
+               (helperProof_.generation == generation && helperProof_.atMs < deadline);
     }
     [[nodiscard]] bool hostRetiredBefore(uint32_t generation, uint64_t deadline) const noexcept {
-        return generation == 0 || (hostRetired_.load() >= generation && hostRetiredMs_.load() < deadline);
+        if (generation == 0) return true;
+        std::lock_guard lock(proofMutex_);
+        return hostProof_.generation == generation && hostProof_.atMs < deadline;
     }
 
 private:
     friend class StartupController;
+    void beginAttempt(uint32_t generation) noexcept {
+        uint32_t active = activeGeneration_.load();
+        while (active < generation && !activeGeneration_.compare_exchange_weak(active, generation)) {}
+    }
+    struct RetirementProof { uint32_t generation = 0; uint64_t atMs = 0; };
     [[nodiscard]] bool acceptCancelledFrame(uint32_t generation, uint64_t atMs) noexcept;
     [[nodiscard]] uint64_t clockNow() const noexcept { return clockFn_ ? clockFn_() : startupMonotonicMs(); }
     void setClock(MonotonicClock clock) noexcept { clockFn_ = clock; }
     MonotonicClock clockFn_ = startupMonotonicMs;
     std::atomic<uint32_t> requested_{0};
-    std::atomic<uint32_t> acknowledged_{0};
+    std::atomic<uint32_t> activeGeneration_{0};
     std::atomic<bool> pipeV2StrictAck_{false};
-    std::atomic<uint32_t> hostRetired_{0};
-    std::atomic<uint32_t> helperRetired_{0};
-    std::atomic<uint64_t> acknowledgedMs_{0};
-    std::atomic<uint64_t> hostRetiredMs_{0};
-    std::atomic<uint64_t> helperRetiredMs_{0};
+    mutable std::mutex proofMutex_;
+    RetirementProof acknowledgedProof_{};
+    RetirementProof hostProof_{};
+    RetirementProof helperProof_{};
 };
 
 using HandoffNonce = std::array<uint8_t, 16>;
 struct CustodyReceipt final {
     uint32_t generation = 0;
     HandoffNonce nonce{};
+    uint64_t pipePairId = 0;
     uint64_t leaseId = 0;
-    [[nodiscard]] bool matches(uint32_t expectedGeneration, const HandoffNonce& expectedNonce) const noexcept {
-        return generation == expectedGeneration && nonce == expectedNonce && leaseId != 0;
+    [[nodiscard]] bool matches(uint32_t expectedGeneration, const HandoffNonce& expectedNonce,
+                               uint64_t expectedPairId) const noexcept {
+        return generation == expectedGeneration && nonce == expectedNonce &&
+               pipePairId != 0 && pipePairId == expectedPairId && leaseId != 0;
     }
 };
 struct VerifiedHandoff final {
@@ -141,6 +158,8 @@ struct VerifiedHandoff final {
     uint64_t signedExpiryUnixMs = 0;
     uint64_t signedDeadlineMs = 0;
     uint64_t publishedMs = 0;
+    // S06's authenticated fresh-pair receipt, echoed by custody before readiness is accepted.
+    uint64_t pipePairId = 0;
 };
 
 class VerifiedLaunchAdapter {
@@ -158,7 +177,7 @@ public:
     }
     // Called after a started outcome cannot be enqueued. The adapter must retire the pair so a
     // helper cannot remain in custody waiting for a terminal wire outcome.
-    virtual void retireTransportAfterOutcomeRejection(uint32_t) noexcept {}
+    virtual void retireTransportAfterOutcomeRejection(uint32_t) noexcept = 0;
     // Enqueue the single provider LAUNCH_OUTCOME after the corresponding local Runtime V1
     // readiness/failure result has been correlated. Never waits for pipe I/O.
     [[nodiscard]] virtual bool enqueueLaunchOutcome(uint32_t, uint8_t) noexcept { return false; }
@@ -344,6 +363,9 @@ private:
     std::atomic<uint64_t> deadlineMs_{0};
     std::atomic<Decision> decision_{Decision::Pending};
     std::mutex arbiterMutex_;
+    // Admission and retirement share this gate. No adapter submission can pass a stale
+    // preflight check while the host publishes its retirement fence.
+    std::mutex admissionMutex_;
     std::condition_variable arbiterWake_;
     bool stopArbiter_ = false;
     std::thread arbiterThread_;
@@ -380,7 +402,9 @@ private:
     uint32_t retirementGeneration_ = 0;
     std::atomic<bool> launchOutcomeSent_{false};
     std::array<HandoffNonce, 64> usedNonces_{};
+    std::array<uint64_t, 64> usedPipePairs_{};
     size_t usedNonceCount_ = 0;
+    size_t usedPipePairCount_ = 0;
 };
 
 }  // namespace motchi::startup

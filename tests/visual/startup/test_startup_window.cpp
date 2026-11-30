@@ -36,6 +36,7 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         return true;
     }
     bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
+    void retireTransportAfterOutcomeRejection(uint32_t) noexcept override {}
     bool selectBuild(uint32_t, uint8_t channel) noexcept override { selected = channel; return true; }
 };
 
@@ -125,6 +126,7 @@ VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonc
     handoff.validForMs = 60'000;
     handoff.signedExpiryUnixMs = 1'796'070'000'000ULL;
     handoff.publishedMs = published;
+    handoff.pipePairId = published + nonce + 31;
     handoff.signedDeadlineMs = published + handoff.validForMs;
     return handoff;
 }
@@ -226,8 +228,11 @@ TEST_CASE("startup UI: Remember Me defaults off and an explicit choice is sent a
     SendMessageW(window, WM_CLOSE, 0, 0);
     arbitrateHostAndRefresh(window, controller);
     CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+    controller.cancellation()->recordHostRetirement(controller.generation());
+    (void)controller.poll();
     refreshStartupWindow(window);
     pumpMessages(window);
+    CHECK(!IsWindow(window));
 }
 
 TEST_CASE("startup UI: error state exposes exactly the three named actions, no credential controls, and countdown") {
@@ -376,6 +381,7 @@ TEST_CASE("startup UI: destruction cancels and detaches while the adapter still 
             CHECK(DestroyWindow(destroyOwner ? owner : window));
             CHECK(!IsWindow(window));
             CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+            (void)controller.poll();
             CHECK(controller.awaitingCleanup());
             CHECK(cancel->requestedGeneration() == event.generation);
             CHECK(!events->post(event));
@@ -395,18 +401,28 @@ TEST_CASE("startup UI: close waits for matching cleanup or the bounded deadline"
         SendMessageW(window, WM_CLOSE, 0, 0);
         CHECK(IsWindow(window));
         CHECK(controller.hostOutcome() == HostOutcome::AbortMinecraftStartup);
+        (void)controller.poll();
         if (acknowledge) {
             CHECK(controller.cancelled(controller.generation() + 1) == EventResult::Invalid);
             CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+            controller.cancellation()->recordHostRetirement(controller.generation());
+            (void)controller.poll();
+            CHECK(!controller.awaitingCleanup());
         } else {
             now = kCleanupDeadlineMs - 1;
             refreshStartupWindow(window);
             pumpMessages(window);
             CHECK(IsWindow(window));
             ++now;
+            (void)controller.poll();
+            CHECK(!controller.awaitingCleanup());
         }
+        (void)controller.poll();
         refreshStartupWindow(window);
         pumpMessages(window);
+        CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
+        CHECK(!controller.awaitingCleanup());
+        CHECK(controller.view() == View::Terminal);
         CHECK(!IsWindow(window));
     }
 }
@@ -436,6 +452,7 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         consumed.kind = EventKind::ReadyConsumed;
         consumed.generation = generation;
         consumed.nonce = handoff.nonce;
+        consumed.custody = {generation, handoff.nonce, handoff.pipePairId, 43};
         CHECK(events->post(consumed));
         CHECK(events->postRuntimeResult(generation, handoff.nonce, true));
         now = 1 + kOverallStartupDeadlineMs - (expired ? 0u : 1u);
@@ -582,14 +599,20 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
         const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
         CHECK(HIWORD(defid) == DC_HASDEFID);
         CHECK(LOWORD(defid) == GetDlgCtrlID(cont));
-        std::vector<int> order;
-        for (HWND item = GetNextDlgTabItem(window, nullptr, FALSE); item && order.size() < 16;
-             item = GetNextDlgTabItem(window, item, FALSE))
-            order.push_back(GetDlgCtrlID(item));
         const std::vector<int> expectedOrder{GetDlgCtrlID(cont), GetDlgCtrlID(exit)};
-        CHECK(order.size() == expectedOrder.size());
-        if (order.size() == expectedOrder.size()) CHECK(order == expectedOrder);
-        CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(retry)) == order.end());
+        const auto tabCycle = [&] {
+            std::vector<int> order;
+            HWND first = GetNextDlgTabItem(window, nullptr, FALSE);
+            HWND item = first;
+            if (!first) return order;
+            do {
+                order.push_back(GetDlgCtrlID(item));
+                item = GetNextDlgTabItem(window, item, FALSE);
+            } while (item && item != first && order.size() <= 16);
+            return order;
+        };
+        auto order = tabCycle();
+        CHECK(order == expectedOrder);
         DestroyWindow(window);
     }
     // Retryable error: Retry is the default action, and a DPI change keeps names and styling.
@@ -607,17 +630,31 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
         CHECK(!isDefaultButton(cont));
         const LRESULT defid = SendMessageW(window, DM_GETDEFID, 0, 0);
         CHECK(LOWORD(defid) == GetDlgCtrlID(retry));
-        constexpr UINT dpi = 144;
-        RECT suggested{0, 0, MulDiv(600, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
-                       MulDiv(630, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI)};
-        SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
-        pumpMessages(window);
-        CHECK(accessibleName(retry) == L"Retry");
-        CHECK(accessibleName(cont) == L"Continue without Motchi");
-        CHECK(isDefaultButton(retry));
-        RECT retryRect{};
-        GetWindowRect(retry, &retryRect);
-        CHECK((retryRect.right - retryRect.left) == MulDiv(104, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI));
+        const auto tabCycle = [&] {
+            std::vector<int> order;
+            HWND first = GetNextDlgTabItem(window, nullptr, FALSE);
+            HWND item = first;
+            if (!first) return order;
+            do {
+                order.push_back(GetDlgCtrlID(item));
+                item = GetNextDlgTabItem(window, item, FALSE);
+            } while (item && item != first && order.size() <= 16);
+            return order;
+        };
+        const std::vector<int> expectedOrder{GetDlgCtrlID(retry), GetDlgCtrlID(cont), GetDlgCtrlID(button(window, L"Exit"))};
+        for (const UINT dpi : {96u, 144u}) {
+            RECT suggested{0, 0, MulDiv(600, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
+                           MulDiv(630, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI)};
+            SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+            pumpMessages(window);
+            CHECK(accessibleName(retry) == L"Retry");
+            CHECK(accessibleName(cont) == L"Continue without Motchi");
+            CHECK(isDefaultButton(retry));
+            CHECK(tabCycle() == expectedOrder);
+            RECT retryRect{};
+            GetWindowRect(retry, &retryRect);
+            CHECK((retryRect.right - retryRect.left) == MulDiv(104, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI));
+        }
         DestroyWindow(window);
     }
     if (SUCCEEDED(com)) CoUninitialize();
