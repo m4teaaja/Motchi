@@ -31,23 +31,60 @@ var (
 type DiscordClock func() (time.Time, time.Duration)
 
 type DiscordV2 struct {
-	store    DiscordRepository
-	provider discordProvider
-	rest     DiscordREST
-	clock    DiscordClock
-	epoch    string
-	closed   atomic.Bool
-	fenceMu  sync.Mutex
-	fences   map[string]struct{}
+	store         V2Repository
+	provider      discordProvider
+	rest          DiscordREST
+	timeMu        sync.Mutex
+	lastMono      time.Duration
+	lastUTC       time.Time
+	qualifiedTime V2Clock
+	crossEpoch    bool
+	observation   atomic.Uint64
+	epoch         string
+	closed        atomic.Bool
+	fenceMu       sync.Mutex
+	fences        map[string]struct{}
 }
 
 // NewDiscordV2 wires the enrolled Discord profile. Nil transport and REST use
 // the actual TLS transport and REST adapter. Overrides are for owned QA fixtures.
-func NewDiscordV2(cfg Config, store DiscordRepository, rest DiscordREST, transport http.RoundTripper, clock DiscordClock) (*DiscordV2, error) {
-	if store == nil || !validPublicOrigin(cfg.PublicURL) || cfg.DiscordRedirectURI != cfg.PublicURL+discordCallback ||
+func NewDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock DiscordClock) (*DiscordV2, error) {
+	if clock == nil {
+		anchor := time.Now()
+		return newDiscordV2(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
+			now := time.Now()
+			return now.UTC(), now.UTC(), now.Sub(anchor), true
+		}, false)
+	}
+	return NewDiscordV2WithTime(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
+		utc, mono := clock()
+		return utc, utc, mono, true
+	})
+}
+
+// V2Clock supplies qualified lower and upper UTC bounds and local elapsed time.
+// Samples must be nonblocking, including when taken under a store guard.
+// Invalid continuity must return ok=false. The durable repository must also
+// establish its accepted floor and reconcile restores before accepting time.
+type V2Clock func() (lower, upper time.Time, elapsed time.Duration, ok bool)
+
+func NewDiscordV2WithTime(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock) (*DiscordV2, error) {
+	return newDiscordV2(cfg, store, rest, transport, clock, true)
+}
+
+func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock, crossEpoch bool) (*DiscordV2, error) {
+	if store == nil || clock == nil || !validPublicOrigin(cfg.PublicURL) || cfg.DiscordRedirectURI != cfg.PublicURL+discordCallback ||
 		!validDiscordID(cfg.DiscordClientID) || !validDiscordID(cfg.DiscordGuildID) || !validProviderCredential(cfg.DiscordClientSecret) ||
 		!validProviderCredential(cfg.DiscordBotToken) || !proofIdentifier.MatchString(cfg.ProofIssuer) || !proofIdentifier.MatchString(cfg.ProofAudience) {
 		return nil, ErrInvalid
+	}
+	roles := []string{cfg.DiscordRoleCustomer, cfg.DiscordRoleBetaTester, cfg.DiscordRoleDeveloper, cfg.DiscordRoleAdmin}
+	seen := make(map[string]bool, len(roles))
+	for _, id := range roles {
+		if !validDiscordID(id) || seen[id] {
+			return nil, ErrInvalid
+		}
+		seen[id] = true
 	}
 	if transport == nil {
 		transport = &http.Transport{DisableKeepAlives: true}
@@ -56,14 +93,12 @@ func NewDiscordV2(cfg Config, store DiscordRepository, rest DiscordREST, transpo
 	if rest == nil {
 		rest = p
 	}
-	if clock == nil {
-		anchor := time.Now()
-		clock = func() (time.Time, time.Duration) {
-			now := time.Now()
-			return now.UTC(), now.Sub(anchor)
-		}
+	epoch, err := randomToken()
+	if err != nil {
+		return nil, ErrUnavailable
 	}
-	return &DiscordV2{store: store, provider: p, rest: rest, clock: clock, epoch: requestID(), fences: make(map[string]struct{})}, nil
+	return &DiscordV2{store: store, provider: p, rest: rest, qualifiedTime: clock,
+		crossEpoch: crossEpoch, epoch: hex.EncodeToString(epoch), fences: make(map[string]struct{})}, nil
 }
 
 // Close fences the clock epoch and erases all its browser claims. The caller
@@ -76,6 +111,9 @@ func (f *DiscordV2) Close(ctx context.Context) error {
 func refuseDiscordRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func canonicalB64(s string, size int) ([]byte, bool) {
+	if len(s) != base64.RawURLEncoding.EncodedLen(size) {
+		return nil, false
+	}
 	b, err := base64.RawURLEncoding.Strict().DecodeString(s)
 	return b, err == nil && len(b) == size && base64.RawURLEncoding.EncodeToString(b) == s
 }
@@ -86,11 +124,11 @@ func validDiscordID(s string) bool {
 }
 
 type discordChallengeInput struct {
-	Operation string `json:"operation"`
-	Key       string `json:"devicePublicKey"`
-	PKCE      string `json:"pkceChallenge"`
-	Start     string `json:"browserStartCommitment"`
-	Confirm   string `json:"browserConfirmCommitment"`
+	Operation string  `json:"operation"`
+	Key       string  `json:"devicePublicKey"`
+	PKCE      *string `json:"pkceChallenge,omitempty"`
+	Start     *string `json:"browserStartCommitment,omitempty"`
+	Confirm   *string `json:"browserConfirmCommitment,omitempty"`
 }
 
 func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Challenge, error) {
@@ -98,10 +136,23 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 		return Challenge{}, ErrUnavailable
 	}
 	key, keyOK := canonicalB64(in.Key, 32)
-	pkce, pkceOK := canonicalB64(in.PKCE, 32)
-	start, startOK := canonicalB64(in.Start, 32)
-	confirm, confirmOK := canonicalB64(in.Confirm, 32)
-	if in.Operation != "discord" || !keyOK || !pkceOK || !startOK || !confirmOK {
+	var pkce, start, confirm []byte
+	switch in.Operation {
+	case "discord":
+		if in.PKCE == nil || in.Start == nil || in.Confirm == nil {
+			return Challenge{}, ErrInvalid
+		}
+		var pkceOK, startOK, confirmOK bool
+		pkce, pkceOK = canonicalB64(*in.PKCE, 32)
+		start, startOK = canonicalB64(*in.Start, 32)
+		confirm, confirmOK = canonicalB64(*in.Confirm, 32)
+		keyOK = keyOK && pkceOK && startOK && confirmOK
+	case "refresh":
+		keyOK = keyOK && in.PKCE == nil && in.Start == nil && in.Confirm == nil
+	default:
+		keyOK = false
+	}
+	if !keyOK {
 		return Challenge{}, ErrInvalid
 	}
 	id, err := randomToken()
@@ -116,12 +167,21 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 	if err != nil {
 		return Challenge{}, ErrUnavailable
 	}
-	utc, mono := f.clock()
-	c := Challenge{ID: base64.RawURLEncoding.EncodeToString(id[:16]), Nonce: nonce, State: base64.RawURLEncoding.EncodeToString(state), ExpiresAt: utc.Add(claimLifetime).UTC().Truncate(time.Second)}
+	now, err := f.timeSample()
+	if err != nil {
+		return Challenge{}, err
+	}
+	c := Challenge{ID: base64.RawURLEncoding.EncodeToString(id[:16]), Nonce: nonce, State: base64.RawURLEncoding.EncodeToString(state), ExpiresAt: now.Lower.Add(claimLifetime).UTC().Truncate(time.Second)}
+	if !c.ExpiresAt.After(now.Upper) {
+		return Challenge{}, ErrUnavailable
+	}
 	cfg := f.provider.config
-	claim := DiscordClaim{Challenge: c, Epoch: f.epoch, MonoUntil: mono + claimLifetime, Issuer: cfg.ProofIssuer, Audience: cfg.ProofAudience,
-		PublicKey: [32]byte(key), PKCE: [32]byte(pkce), Start: [32]byte(start), Confirm: [32]byte(confirm)}
-	if err := f.store.CreateDiscord(ctx, claim, utc, mono); err != nil {
+	claim := DiscordClaim{Challenge: c, Epoch: f.epoch, MonoUntil: now.Mono + claimLifetime, Operation: in.Operation, Issuer: cfg.ProofIssuer, Audience: cfg.ProofAudience,
+		PublicKey: [32]byte(key)}
+	copy(claim.PKCE[:], pkce)
+	copy(claim.Start[:], start)
+	copy(claim.Confirm[:], confirm)
+	if err := f.store.CreateDiscord(ctx, claim, now.Upper, now.Mono); err != nil {
 		return Challenge{}, err
 	}
 	if f.closed.Load() {
@@ -138,8 +198,11 @@ func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
 	if c == nil || f.closed.Load() || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
 		return 0
 	}
-	utc, mono := f.clock()
-	return min(c.ExpiresAt.Sub(utc.UTC()), c.MonoUntil-mono)
+	now, err := f.timeSample()
+	if err != nil {
+		return 0
+	}
+	return min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
 }
 
 func (f *DiscordV2) cleanup(id string) {
@@ -170,7 +233,10 @@ func (f *DiscordV2) live(c *DiscordClaim) bool {
 }
 
 func (f *DiscordV2) audit(ctx context.Context, c *DiscordClaim, action, outcome, reason string) DiscordAudit {
-	utc, _ := f.clock()
+	_, _ = f.timeSample()
+	f.timeMu.Lock()
+	utc := f.lastUTC
+	f.timeMu.Unlock()
 	digest := sha256.Sum256([]byte(c.ID))
 	subject := hex.EncodeToString(digest[:16])
 	actor := subject
@@ -202,16 +268,21 @@ func (p discordPoll) syntactic() bool {
 
 func (p discordPoll) verifies(c *DiscordClaim) bool {
 	key, _ := canonicalB64(p.Key, 32)
-	proof, _ := canonicalB64(p.Proof, 64)
-	id, _ := canonicalB64(c.ID, 16)
-	state, _ := canonicalB64(c.State, 32)
 	pkce := sha256.Sum256([]byte(p.Verifier))
-	if c.State != p.State || !hmac.Equal(c.PublicKey[:], key) || !hmac.Equal(c.PKCE[:], pkce[:]) {
+	return c.Operation == "discord" && hmac.Equal(c.PKCE[:], pkce[:]) &&
+		verifyV2Proof(c, p.State, p.Proof, key, pkce)
+}
+
+func verifyV2Proof(c *DiscordClaim, stateText, proofText string, key []byte, binding [32]byte) bool {
+	if c.State != stateText || !hmac.Equal(c.PublicKey[:], key) {
 		return false
 	}
+	proof, _ := canonicalB64(proofText, 64)
+	id, _ := canonicalB64(c.ID, 16)
+	state, _ := canonicalB64(c.State, 32)
 	var transcript []byte
-	for _, field := range [][]byte{[]byte("MOTCHI-DEVICE-PROOF-V2"), []byte(c.Issuer), []byte(c.Audience), []byte("discord"), id, c.Nonce, state,
-		[]byte(c.ExpiresAt.Format(time.RFC3339)), c.PublicKey[:], c.PKCE[:]} {
+	for _, field := range [][]byte{[]byte("MOTCHI-DEVICE-PROOF-V2"), []byte(c.Issuer), []byte(c.Audience), []byte(c.Operation), id, c.Nonce, state,
+		[]byte(c.ExpiresAt.Format(time.RFC3339)), c.PublicKey[:], binding[:]} {
 		transcript = binary.BigEndian.AppendUint16(transcript, uint16(len(field)))
 		transcript = append(transcript, field...)
 	}
@@ -361,77 +432,8 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 
 func hwidDigest(key []byte, value string) string {
 	h := hmac.New(sha256.New, key)
-	_, _ = h.Write([]byte(value))
+	_, _ = h.Write([]byte("v2.hwid:" + value))
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, cfg IdentityConfig, hwid string, remember bool) (AuthResult, error) {
-	if f.remaining(&work) <= 0 || ctx.Err() != nil {
-		return AuthResult{}, f.claimFailure(ctx, work.ID, ErrUnavailable)
-	}
-	memberCtx, cancel := context.WithTimeout(ctx, providerBudget)
-	m, err := f.rest.Membership(memberCtx, work.Identity.UserID)
-	if memberCtx.Err() != nil {
-		err = ErrUnavailable
-	}
-	cancel()
-	if err != nil {
-		return AuthResult{}, f.claimFailure(ctx, work.ID, err)
-	}
-	channels := cfg.Roles.Channels(m.RoleIDs)
-	if !m.InGuild || len(channels) == 0 {
-		return AuthResult{}, f.claimFailure(ctx, work.ID, ErrForbidden)
-	}
-	access, err := randomToken()
-	if err != nil {
-		return AuthResult{}, ErrUnavailable
-	}
-	refresh, err := randomToken()
-	if err != nil {
-		return AuthResult{}, ErrUnavailable
-	}
-	var output AuthResult
-	var outcome error = ErrUnauth
-	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if !f.live(c) || c.Phase != DiscordIssuing || c.Identity != work.Identity || ctx.Err() != nil {
-			return nil
-		}
-		utc, _ := f.clock()
-		in := DiscordIssuance{At: utc.UTC(), PublicKey: c.PublicKey, HWIDDigest: hwid, AccessDigest: sha256.Sum256(access),
-			Remember: remember, Cap: min(cfg.SessionCap, 3), AccessUntil: utc.Add(min(cfg.AccessTTL, 5*time.Minute)).UTC().Truncate(time.Second),
-			RefreshUntil: utc.Add(min(cfg.RefreshTTL, 30*24*time.Hour)).UTC().Truncate(time.Second), RefreshDigest: sha256.Sum256(refresh),
-			Live: func() bool { return f.remaining(&work) > 0 && ctx.Err() == nil }}
-		audit := f.audit(ctx, c, "discord.issue", "allow", "approved")
-		var device string
-		device, outcome = tx.Issue(in, audit)
-		if outcome != nil {
-			if !errors.Is(outcome, ErrUnauth) && !errors.Is(outcome, ErrCapacity) {
-				return outcome
-			}
-			audit.Outcome, audit.Reason = "deny", "device_or_session_policy"
-			if err := tx.Audit(audit); err != nil {
-				return err
-			}
-		} else {
-			output = AuthResult{AccessToken: base64.RawURLEncoding.EncodeToString(access), Account: c.Identity.UserID,
-				Device: device, Entitlements: channels, ExpiresAt: in.AccessUntil}
-			if remember {
-				output.RefreshToken = base64.RawURLEncoding.EncodeToString(refresh)
-			}
-		}
-		c.Terminate()
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, ErrUnauth) {
-			return AuthResult{}, ErrUnauth
-		}
-		if f.remaining(&work) <= 0 {
-			return AuthResult{}, ErrUnauth
-		}
-		return AuthResult{}, ErrUnavailable
-	}
-	return output, outcome
 }
 
 // Detect clock jumps or explicit invalidation while a provider is in flight.
@@ -464,7 +466,7 @@ func codeCommitment(kind, code string) [32]byte {
 
 // Go's JSON decoder substitutes U+FFFD for unpaired UTF-16 escapes. Reject
 // those wire strings before decoding, along with duplicate keys and bad UTF-8.
-func strictDiscordJSON(b []byte) bool {
+func strictV2JSON(b []byte) bool {
 	if !validJSONBytes(b) {
 		return false
 	}

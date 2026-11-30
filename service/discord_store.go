@@ -23,7 +23,7 @@ const (
 // Epoch and MonoUntil belong to the service instance that issued the challenge.
 type DiscordClaim struct {
 	Challenge
-	Epoch, Issuer, Audience                  string
+	Epoch, Issuer, Audience, Operation       string
 	MonoUntil                                time.Duration
 	PublicKey, PKCE, Start, Confirm, Browser [32]byte
 	Phase                                    DiscordPhase
@@ -50,26 +50,7 @@ type DiscordAudit struct {
 	Action, Outcome, Reason   string
 }
 
-type DiscordIssuance struct {
-	At, AccessUntil, RefreshUntil time.Time
-	PublicKey                     [32]byte
-	HWIDDigest                    string
-	AccessDigest, RefreshDigest   [32]byte
-	Remember                      bool
-	Cap                           int
-	// Live must still hold at the atomic commit point. The transaction
-	// also checks cancellation and acquires any account serialization first.
-	Live func() bool
-}
-
-type DiscordTransaction interface {
-	Audit(DiscordAudit) error
-	// Issue stages account/device registration or rebind, predecessor retirement,
-	// access issuance and optional refresh issuance for the approved account.
-	// It also appends issuance and any registration/rebind audits. Check current
-	// disable/revoke/key/HWID state under the same serialization boundary.
-	Issue(DiscordIssuance, DiscordAudit) (deviceID string, err error)
-}
+type DiscordTransaction interface{ V2Transaction }
 
 // DiscordRepository is the V2 interactive transaction boundary. Create
 // enforces unique IDs, states and start digests until the original cutoff,

@@ -1,0 +1,248 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"time"
+)
+
+func (s *Server) v2Authorize(ctx context.Context, b v2Bearer, channel *Channel, delivery bool) (v2Grant, error) {
+	f := s.DiscordV2
+	g, providerErr := f.membership(ctx, b.account)
+	outcome := error(ErrUnauth)
+	err := f.store.UpdateV2(ctx, func(tx V2Transaction) error {
+		now, err := f.acceptTime(tx)
+		if err != nil {
+			return err
+		}
+		a, err := tx.Access(b.digest)
+		if err != nil || !b.sameAccount(a) {
+			return err
+		}
+		t := a.access(b.digest)
+		if t == nil || !t.live(now, a, false) {
+			event := v2Audit(ctx, now, s.Config.V2BindingKey, b.account, b.account, "bearer.authorization", "deny", "invalidated")
+			return tx.Audit(event)
+		}
+		if providerErr != nil {
+			outcome = ErrUnavailable
+			return nil
+		}
+		if err := g.observe(ctx, tx, a, now, s.Config.V2BindingKey); err != nil {
+			return err
+		}
+		if !g.permits(channel, false) || delivery && g.mask&7 == 0 {
+			outcome = ErrForbidden
+		} else {
+			outcome = nil
+		}
+		return nil
+	})
+	if err != nil {
+		return g, ErrUnavailable
+	}
+	return g, outcome
+}
+
+func (s *Server) v2Guard(ctx context.Context, b v2Bearer, channel *Channel, delivery bool, g v2Grant, commit func(v2Grant) error) error {
+	f := s.DiscordV2
+	return f.store.GuardV2(ctx, b.digest, func(a *V2Account, floor time.Time) error {
+		now, err := f.timeSample()
+		if err != nil || now.Lower.Before(floor) || ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		if !b.sameAccount(a) {
+			return ErrUnauth
+		}
+		t := a.access(b.digest)
+		if t == nil || !t.live(now, a, false) {
+			return ErrUnauth
+		}
+		if a.GrantEpoch != g.epoch || a.GrantRevision < g.revision {
+			return ErrUnavailable
+		}
+		g.mask = a.GrantMask
+		if !g.permits(channel, false) || delivery && g.mask&7 == 0 {
+			return ErrForbidden
+		}
+		return commit(g)
+	})
+}
+
+func (s *Server) v2FinalError(ctx context.Context, b v2Bearer, err error) error {
+	if errors.Is(err, ErrUnauth) {
+		// Preserve the denial outside the response-start and snapshot guards.
+		// A retired/expired digest cannot become valid again in this epoch.
+		if _, auditErr := s.v2Resolve(ctx, b); !errors.Is(auditErr, ErrUnauth) {
+			return ErrUnavailable
+		}
+	}
+	return err
+}
+
+func v2ProtectedError(w http.ResponseWriter, err error) {
+	var api *APIError
+	if errors.As(err, &api) {
+		fail(w, api.Status, api.Code, api.RetryAfter)
+		return
+	}
+	fromErr(w, err)
+}
+
+func (s *Server) v2Protected(w http.ResponseWriter, r *http.Request) {
+	target, action, admin := v2AdminPath(r.URL.Path)
+	if !admin {
+		action = "session.revoke"
+	}
+	if r.Method == http.MethodPost {
+		var in struct {
+			Reason string `json:"reason"`
+		}
+		if !decodeJSONBody(w, r, &in, strictV2JSON) {
+			return
+		}
+		if len(in.Reason) < 8 || len(in.Reason) > 256 {
+			fail(w, 400, "invalid_request", 0)
+			return
+		}
+		// Audit a bounded action category. Free-form reason may carry PII.
+	}
+	b, err := s.v2Lookup(r)
+	if err != nil {
+		v2ProtectedError(w, err)
+		return
+	}
+	ctx := r.Context()
+	lane := LaneRequest{ID: RequestIDFromContext(ctx), Source: clientSource(r), Account: b.account}
+	if !s.protectedLane.Acquire(ctx, lane) {
+		fromErr(w, ErrUnavailable)
+		return
+	}
+	defer s.protectedLane.ReleaseAndDispatch(lane.ID)
+	devices, err := s.v2ProtectedCommit(ctx, b, target, action, admin)
+	if err != nil {
+		v2ProtectedError(w, err)
+		return
+	}
+	if action == "devices" {
+		writeJSON(w, 200, struct {
+			Devices []DeviceView `json:"devices"`
+		}{Devices: devices})
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, action string, admin bool) ([]DeviceView, error) {
+	f := s.DiscordV2
+	g, providerErr := f.membership(ctx, b.account)
+	if !admin {
+		target = b.account
+	}
+	devices := make([]DeviceView, 0, 1)
+	outcome := error(ErrUnauth)
+	mutationAttempt := false
+	err := f.store.UpdateV2(ctx, func(tx V2Transaction) error {
+		now, err := f.acceptTime(tx)
+		if err != nil {
+			return err
+		}
+		a, err := tx.Access(b.digest)
+		if err != nil {
+			return err
+		}
+		kind := action
+		if admin {
+			kind = "admin." + action
+		}
+		event := v2Audit(ctx, now, s.Config.V2BindingKey, b.account, target, kind, "deny", "invalidated")
+		if !b.sameAccount(a) {
+			return tx.Audit(event)
+		}
+		token := a.access(b.digest)
+		if token == nil || !token.live(now, a, false) {
+			return tx.Audit(event)
+		}
+		if providerErr != nil {
+			outcome, event.Reason = ErrUnavailable, "provider_unavailable"
+			return tx.Audit(event)
+		}
+		if !g.permits(nil, admin) {
+			outcome, event.Reason = ErrForbidden, "current_grant"
+			if err := tx.Audit(event); err != nil {
+				return err
+			}
+			return g.observe(ctx, tx, a, now, s.Config.V2BindingKey)
+		}
+		if err := g.observe(ctx, tx, a, now, s.Config.V2BindingKey); err != nil {
+			return err
+		}
+		fence := *token
+		before := *a
+		tx.BeforeCommit(func() error { return f.fenceV2Token(now, &before, fence, false) })
+		event.Outcome, event.Reason = "allow", "authorized"
+		if !admin {
+			mutationAttempt = true
+			*token = V2Token{}
+			outcome = nil
+			return tx.Audit(event)
+		}
+
+		subject, err := tx.Account(target, false)
+		if err != nil {
+			return err
+		}
+		if subject == nil {
+			outcome, event.Outcome, event.Reason = ErrNotFound, "deny", "unknown_account"
+			return tx.Audit(event)
+		}
+		d := &subject.Device
+		if action == "devices" {
+			if d.ID != "" {
+				devices = append(devices, DeviceView{ID: d.ID, HWIDRegistered: d.HWIDSignal != "",
+					Revoked: d.Revoked, RegisteredAt: d.RegisteredAt.UTC().Truncate(time.Second)})
+			}
+			outcome = nil
+			return tx.Audit(event)
+		}
+		if subject.Disabled || action != "disable" && (d.Revoked || d.HWIDResetPending && action == "devices/hwid-reset") {
+			outcome, event.Outcome, event.Reason = ErrForbidden, "deny", "binding_state"
+			return tx.Audit(event)
+		}
+		if d.ID == "" && action != "disable" {
+			outcome, event.Outcome, event.Reason = ErrNotFound, "deny", "unknown_device"
+			return tx.Audit(event)
+		}
+		switch action {
+		case "devices/hwid-reset":
+			d.HWIDSignal, d.HWIDResetPending = "", true
+			subject.DeviceEpoch++
+		case "devices/revoke":
+			d.Revoked = true
+			subject.DeviceEpoch++
+		case "disable":
+			subject.Disabled = true
+			subject.AccountEpoch++
+		}
+		mutationAttempt = true
+		clear(subject.Access[:])
+		subject.Refresh = V2Refresh{}
+		outcome = nil
+		return tx.Audit(event)
+	})
+	if err != nil {
+		if errors.Is(err, ErrV2NotCommitted) && errors.Is(err, ErrUnauth) {
+			_, auditErr := s.v2Resolve(ctx, b)
+			if auditErr == nil {
+				auditErr = ErrUnavailable
+			}
+			return nil, auditErr
+		}
+		if mutationAttempt && !errors.Is(err, ErrV2NotCommitted) {
+			return nil, &APIError{Status: 500, Code: "internal_error"}
+		}
+		return nil, ErrUnavailable
+	}
+	return devices, outcome
+}

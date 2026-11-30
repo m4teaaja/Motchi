@@ -253,6 +253,9 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 	var outcome error
 	var terminalID string
 	visit := func(c *DiscordClaim, tx DiscordTransaction) error {
+		if c != nil && c.Operation != "discord" {
+			c = nil
+		}
 		wasActive := c != nil && c.Phase != DiscordTerminal
 		live := f.live(c)
 		if wasActive {
@@ -419,7 +422,7 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 
 func (s *Server) discordChallenge(w http.ResponseWriter, r *http.Request) {
 	var in discordChallengeInput
-	if !decodeDiscordBody(w, r, &in) {
+	if !decodeV2AuthBody(w, r, &in) {
 		return
 	}
 	c, err := s.DiscordV2.challenge(r.Context(), in)
@@ -430,7 +433,7 @@ func (s *Server) discordChallenge(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, map[string]any{"challengeId": c.ID, "challenge": base64.RawURLEncoding.EncodeToString(c.Nonce), "state": c.State, "expiresAt": c.ExpiresAt})
 }
 
-func decodeDiscordBody(w http.ResponseWriter, r *http.Request, out any) bool {
+func decodeV2AuthBody(w http.ResponseWriter, r *http.Request, out any) bool {
 	if len(r.Header.Values("Authorization")) != 0 {
 		fail(w, 400, "invalid_request", 0)
 		return false
@@ -439,20 +442,20 @@ func decodeDiscordBody(w http.ResponseWriter, r *http.Request, out any) bool {
 		fail(w, 415, "unsupported_media_type", 0)
 		return false
 	}
-	return decodeJSONBody(w, r, out, strictDiscordJSON)
+	return decodeJSONBody(w, r, out, strictV2JSON)
 }
 
 func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 	f, ctx := s.DiscordV2, r.Context()
 	var in discordPoll
-	if !decodeDiscordBody(w, r, &in) {
+	if !decodeV2AuthBody(w, r, &in) {
 		return
 	}
 	if !in.syntactic() {
 		discordError(w, ErrInvalid)
 		return
 	}
-	if err := s.Identity.defaults(); err != nil {
+	if len(s.Config.V2BindingKey) < 32 {
 		discordError(w, ErrUnavailable)
 		return
 	}
@@ -472,7 +475,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	releaseLane := func() { s.authLane.ReleaseAndDispatch(laneID) }
 	defer func() { releaseLane() }()
-	digest := hwidDigest(s.Identity.Config.HWIDHMACKey, in.HWID)
+	digest := hwidDigest(s.Config.V2BindingKey, in.HWID)
 	work, err := f.pollWork(ctx, in, digest)
 	if err != nil {
 		discordError(w, err)
@@ -501,7 +504,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			releaseLane = func() { s.authLane.ReleaseAndDispatch(laneID) }
-			out, err := f.issue(workCtx, work, s.Identity.Config, digest, in.Remember)
+			out, err := f.issue(workCtx, work, s.Config.V2BindingKey, digest, in.Remember)
 			if err != nil {
 				f.cleanup(work.ID)
 				discordError(w, err)

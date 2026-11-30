@@ -15,7 +15,7 @@ import (
 )
 
 type proofGolden struct {
-	Issuer, Audience, Operation, ID, Nonce, State, Expiry, Ed25519Public, Context, Transcript, Signature, Verifier string
+	Issuer, Audience, Operation, ID, Nonce, State, Expiry, Ed25519Public, Context, Transcript, Signature, Verifier, Predecessor string
 }
 
 func decodedBrowser(t *testing.T, s string) []byte {

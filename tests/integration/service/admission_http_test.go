@@ -20,7 +20,7 @@ func TestHTTPV2DefaultColdStartupFitsSixDeliveryUnits(t *testing.T) {
 	live := f.login(t, false)
 	inv := &inventory{channel: svc.Beta}
 	inv.makeBlob("cold-start-artifact")
-	h := (&svc.Server{Identity: f.identity, Inventory: inv}).Handler()
+	h := (&svc.Server{Identity: f.identity, Inventory: inv}).FixtureHandler()
 	for _, path := range []string{
 		"/v2/me",
 		"/v1/releases/metadata/timestamp.json",

@@ -44,6 +44,9 @@ func RequestIDFromContext(ctx context.Context) string {
 }
 
 type ServerConfig struct {
+	// V2BindingKey is independently provisioned for the V2 environment.
+	// It is immutable for the lifetime of the environment's stored bindings.
+	V2BindingKey                                       []byte
 	Readiness                                          Readiness
 	RequestTimeout                                     time.Duration
 	SpoolDirectory                                     string
@@ -68,7 +71,7 @@ type Server struct {
 	initOnce                           sync.Once
 	protectedSlots                     chan struct{}
 	authLane, lookupLane, deliveryLane *ConcurrencyLane
-	browserLane                        *ConcurrencyLane
+	browserLane, protectedLane         *ConcurrencyLane
 	browserIngress                     *Admission
 	// V1LoginFixture is only consulted by FixtureHandler for synthetic V1
 	// consumer tests. Production identity is Discord.
@@ -77,6 +80,7 @@ type Server struct {
 
 func (s *Server) init() {
 	s.initOnce.Do(func() {
+		s.Config.V2BindingKey = bytes.Clone(s.Config.V2BindingKey)
 		if s.Config.LoginIngress == nil {
 			s.Config.LoginIngress = NewAdmission(AdmissionConfig{PerAlias: 80, PerAccount: 80, PerSource: 12, Shared: 120, MaxBuckets: 8192}, nil)
 		}
@@ -90,6 +94,7 @@ func (s *Server) init() {
 			s.Config.BearerMissIngress = NewAdmission(AdmissionConfig{PerSource: 96, Shared: 512, MaxBuckets: 8192}, nil)
 		}
 		s.protectedSlots = slots(s.Config.ProtectedInFlight, 16)
+		s.protectedLane = NewConcurrencyLane(LaneCaps{Shared: min(16, cap(s.protectedSlots)), Source: 2, Account: 2})
 		authShared := s.Config.LoginInFlight
 		if authShared <= 0 {
 			authShared = 8
@@ -98,9 +103,9 @@ func (s *Server) init() {
 		if deliveryShared <= 0 {
 			deliveryShared = 8
 		}
-		s.authLane = NewConcurrencyLane(LaneCaps{Shared: authShared, Source: 2, Account: 1})
+		s.authLane = NewConcurrencyLane(LaneCaps{Shared: min(8, authShared), Source: 2, Account: 1})
 		s.lookupLane = NewConcurrencyLane(LaneCaps{Shared: 8, Source: 2})
-		s.deliveryLane = NewConcurrencyLane(LaneCaps{Shared: deliveryShared, Source: 2, Account: 2})
+		s.deliveryLane = NewConcurrencyLane(LaneCaps{Shared: min(8, deliveryShared), Source: 2, Account: 2})
 		s.browserLane = NewConcurrencyLane(LaneCaps{Shared: 4, Source: 1, Account: 1})
 		s.browserIngress = NewAdmission(AdmissionConfig{PerSource: 12, Shared: 120, MaxBuckets: 120}, nil)
 		if s.Config.RequestTimeout <= 0 {
@@ -161,8 +166,9 @@ func (s *Server) InternalHTTPServer(address string) *http.Server {
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 	path := r.URL.Path
-	browser := s.DiscordV2 != nil && browserPath(path)
-	interactive := s.DiscordV2 != nil && (path == discordPollPath || path == "/v2/device/challenges")
+	v2 := s.DiscordV2 != nil && !fixture
+	browser := v2 && browserPath(path)
+	interactive := v2 && v2AuthPath(path)
 	lineOK := withinLimits(r)
 	var callbackQuery string
 	var hasCallbackQuery bool
@@ -189,24 +195,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		fail(w, 400, "invalid_request", 0)
 		return
 	}
-	if (browser || interactive) && r.Host != strings.TrimPrefix(s.DiscordV2.provider.config.PublicURL, "https://") {
+	if v2 && (r.Host != strings.TrimPrefix(s.DiscordV2.provider.config.PublicURL, "https://") ||
+		r.TLS == nil || r.URL.RawPath != "" || r.RequestURI != path || strings.ContainsRune(path, '?') || strings.HasSuffix(path, "/") && path != "/" ||
+		len(r.Header.Values("Host")) != 0 || len(r.Header.Values("Proxy-Authorization")) != 0) {
 		fail(w, 400, "invalid_request", 0)
 		return
 	}
-	if len(r.Header.Values("Range")) != 0 || !browser && !interactive && len(r.Header.Values("Content-Encoding")) != 0 || len(r.TransferEncoding) > 0 {
+	if len(r.Header.Values("Range")) != 0 || len(r.TransferEncoding) > 0 || !v2 && len(r.Header.Values("Content-Encoding")) != 0 {
 		fail(w, 400, "invalid_request", 0)
 		return
 	}
 	method := routeMethod(path, fixture)
-	if browser || interactive {
-		switch path {
-		case discordStart:
-			method = "GET, POST"
-		case discordCallback:
-			method = http.MethodGet
-		default:
-			method = http.MethodPost
-		}
+	if v2 {
+		method = publicV2Method(path)
+	} else if (s.DiscordV2 != nil || !fixture) && strings.HasPrefix(path, "/v2/") {
+		method = ""
 	}
 	if method == "" {
 		fail(w, 404, "not_found", 0)
@@ -217,38 +220,35 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 		fail(w, 405, "method_not_allowed", 0)
 		return
 	}
+	if v2 {
+		auth := r.Header.Values("Authorization")
+		if len(auth) > 1 || len(auth) == 1 && strings.Contains(auth[0], ",") {
+			fail(w, 400, "invalid_request", 0)
+			return
+		}
+		if !browser && !interactive && strings.HasPrefix(path, "/v2/") && r.Method == http.MethodPost &&
+			(!exactMediaType(r, "application/json") || len(r.Header.Values("Content-Encoding")) != 0) {
+			fail(w, 415, "unsupported_media_type", 0)
+			return
+		}
+	}
+	if v2 && !browser && !interactive && len(r.Header.Values("Content-Encoding")) != 0 {
+		fail(w, 400, "invalid_request", 0)
+		return
+	}
 	timeout := s.Config.RequestTimeout
-	if browser || interactive {
+	if v2 {
 		timeout = min(timeout, 15*time.Second)
 	}
 	ctx, cancel := context.WithTimeout(context.WithValue(r.Context(), requestIDKey{}, id), timeout)
 	defer cancel()
 	r = r.WithContext(ctx)
-	if browser || interactive {
-		controller := http.NewResponseController(w)
-		deadline, _ := ctx.Deadline()
-		_ = controller.SetReadDeadline(deadline)
-		_ = controller.SetWriteDeadline(deadline)
-	}
-	if browser {
-		s.discordBrowser(w, r, callbackQuery, hasCallbackQuery)
-		return
-	}
-	if interactive {
-		if err := s.Config.LoginIngress.admitIngress(clientSource(r)); err != nil {
-			discordError(w, err)
-			return
-		}
-		if path == discordPollPath {
-			s.discordPoll(w, r)
-			return
-		}
-		if !s.authLane.Acquire(ctx, LaneRequest{ID: id + "-auth", Source: clientSource(r)}) {
-			discordError(w, ErrUnavailable)
-			return
-		}
-		defer s.authLane.ReleaseAndDispatch(id + "-auth")
-		s.discordChallenge(w, r)
+	controller := http.NewResponseController(w)
+	deadline, _ := ctx.Deadline()
+	_ = controller.SetReadDeadline(deadline)
+	_ = controller.SetWriteDeadline(deadline)
+	if v2 {
+		s.publicV2(w, r, callbackQuery, hasCallbackQuery)
 		return
 	}
 	lane := s.Config.ProtectedIngress
@@ -284,10 +284,6 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 			return
 		}
 	}
-	controller := http.NewResponseController(w)
-	deadline, _ := ctx.Deadline()
-	_ = controller.SetReadDeadline(deadline)
-	_ = controller.SetWriteDeadline(deadline)
 	switch {
 	case path == "/v1/sessions":
 		s.loginV1(w, r, fixture)
@@ -306,9 +302,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 	case strings.HasPrefix(path, "/v2/startup/check/"):
 		s.startupCheck(w, r)
 	case strings.HasPrefix(path, "/v1/releases/metadata/"):
-		s.metadata(w, r)
+		s.release(w, r, false, false)
 	case strings.HasPrefix(path, "/v1/releases/targets/"):
-		s.target(w, r)
+		s.release(w, r, false, true)
 	default:
 		s.admin(w, r)
 	}
@@ -504,61 +500,95 @@ func (s *Server) startupCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"account": a.DiscordID, "device": d.ID, "channel": channel, "authorized": true})
 }
-func (s *Server) metadata(w http.ResponseWriter, r *http.Request) {
-	auth, token, release, e := s.admitDelivery(r)
-	if e != nil {
-		fromErr(w, e)
-		return
+func (s *Server) release(w http.ResponseWriter, r *http.Request, v2, target bool) {
+	ctx := r.Context()
+	var channels []Channel
+	var finish func(InventorySnapshot, *Channel, func()) error
+	if v2 {
+		b, release, err := s.v2AdmitDelivery(r)
+		if err != nil {
+			v2ProtectedError(w, err)
+			return
+		}
+		defer release()
+		g, err := s.v2Authorize(ctx, b, nil, true)
+		if err != nil {
+			fromErr(w, err)
+			return
+		}
+		channels = g.channels()
+		finish = func(snapshot InventorySnapshot, channel *Channel, commit func()) error {
+			g, err := s.v2Authorize(ctx, b, channel, true)
+			if err != nil {
+				return err
+			}
+			err = snapshot.WithActive(ctx, func() error {
+				return s.v2Guard(ctx, b, channel, true, g, func(v2Grant) error { commit(); return nil })
+			})
+			return s.v2FinalError(ctx, b, err)
+		}
+	} else {
+		auth, token, release, err := s.admitDelivery(r)
+		if err != nil {
+			fromErr(w, err)
+			return
+		}
+		defer release()
+		channels = auth.channels
+		finish = func(snapshot InventorySnapshot, channel *Channel, commit func()) error {
+			if _, err := s.Identity.authorizeKnown(ctx, token, auth, channel, false); err != nil {
+				return err
+			}
+			return snapshot.WithActive(ctx, func() error {
+				if _, err := s.Identity.localSession(ctx, token); err != nil {
+					return err
+				}
+				commit()
+				return nil
+			})
+		}
 	}
-	defer release()
-	key := strings.TrimPrefix(r.URL.Path, "/v1/releases/metadata/")
-	if !metadataName.MatchString(key) {
+	prefix, matcher, max, contentType := "/v1/releases/metadata/", metadataName, int64(maxMetadata), "application/json"
+	if target {
+		prefix, matcher, max, contentType = "/v1/releases/targets/", targetName, maxTarget, "application/octet-stream"
+	}
+	key := strings.TrimPrefix(r.URL.Path, prefix)
+	if !matcher.MatchString(key) {
 		fail(w, 404, "not_found", 0)
 		return
 	}
-	snapshot, e := s.deliverySnapshot(r.Context())
-	if e != nil {
-		fromErr(w, e)
+	snapshot, err := s.deliverySnapshot(ctx)
+	if err != nil {
+		fromErr(w, err)
 		return
 	}
-	b, e := snapshot.Metadata(r.Context(), key)
-	if e != nil {
-		fromErr(w, e)
-		return
+	var blob InventoryBlob
+	var channel *Channel
+	if target {
+		b, c, err := snapshot.Target(ctx, key)
+		if err != nil {
+			fromErr(w, err)
+			return
+		}
+		if !hasChannel(channels, c) {
+			fromErr(w, ErrForbidden)
+			return
+		}
+		if b.SHA256 != strings.SplitN(key, ".", 2)[0] {
+			fail(w, 503, "not_ready", 1)
+			return
+		}
+		blob, channel = b, &c
+	} else {
+		blob, err = snapshot.Metadata(ctx, key)
+		if err != nil {
+			fromErr(w, err)
+			return
+		}
 	}
-	s.deliver(w, r, snapshot, b, maxMetadata, "application/json", auth, token, nil)
-}
-func (s *Server) target(w http.ResponseWriter, r *http.Request) {
-	auth, token, release, e := s.admitDelivery(r)
-	if e != nil {
-		fromErr(w, e)
-		return
-	}
-	defer release()
-	key := strings.TrimPrefix(r.URL.Path, "/v1/releases/targets/")
-	if !targetName.MatchString(key) {
-		fail(w, 404, "not_found", 0)
-		return
-	}
-	snapshot, e := s.deliverySnapshot(r.Context())
-	if e != nil {
-		fromErr(w, e)
-		return
-	}
-	b, c, e := snapshot.Target(r.Context(), key)
-	if e != nil {
-		fromErr(w, e)
-		return
-	}
-	if !hasChannel(auth.channels, c) {
-		fromErr(w, ErrForbidden)
-		return
-	}
-	if b.SHA256 != strings.SplitN(key, ".", 2)[0] {
-		fail(w, 503, "not_ready", 1)
-		return
-	}
-	s.deliver(w, r, snapshot, b, maxTarget, "application/octet-stream", auth, token, &c)
+	s.deliver(w, r, blob, max, contentType, v2, func(commit func()) error {
+		return finish(snapshot, channel, commit)
+	})
 }
 
 func (s *Server) admitDelivery(r *http.Request) (authorization, string, func(), error) {
@@ -810,7 +840,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
-func (s *Server) deliver(w http.ResponseWriter, r *http.Request, snapshot InventorySnapshot, b InventoryBlob, max int64, contentType string, auth authorization, token string, channel *Channel) {
+func (s *Server) deliver(w http.ResponseWriter, r *http.Request, b InventoryBlob, max int64, contentType string, abortStream bool, finish func(func()) error) {
 	ctx := r.Context()
 	if ctx.Err() != nil || b.Size < 1 || b.Size > max || b.Open == nil || len(b.SHA256) != 64 {
 		fail(w, 503, "not_ready", 1)
@@ -853,22 +883,16 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, snapshot Invent
 		fail(w, 503, "not_ready", 1)
 		return
 	}
-	if _, e = s.Identity.authorizeKnown(ctx, token, auth, channel, false); e != nil {
-		fromErr(w, e)
-		return
-	}
 	committed := false
-	if e = snapshot.WithActive(ctx, func() error {
-		// This is the last potentially blocking check before response start.
-		if _, err := s.Identity.localSession(ctx, token); err != nil {
-			return err
-		}
+	if e = finish(func() {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Content-Length", strconv.FormatInt(b.Size, 10))
 		w.WriteHeader(200)
 		committed = true
-		return nil
 	}); e != nil {
+		if committed && abortStream {
+			panic(http.ErrAbortHandler)
+		}
 		if !committed {
 			fromErr(w, e)
 		}
@@ -878,7 +902,9 @@ func (s *Server) deliver(w http.ResponseWriter, r *http.Request, snapshot Invent
 		fromErr(w, ErrUnavailable)
 		return
 	}
-	_, _ = io.CopyN(contextWriter{ctx, w}, spool, b.Size)
+	if _, err := io.CopyN(contextWriter{ctx, w}, spool, b.Size); err != nil && abortStream {
+		panic(http.ErrAbortHandler)
+	}
 }
 
 type contextWriter struct {
@@ -972,11 +998,13 @@ func routeLabel(r *http.Request) string {
 		return "discord_confirm"
 	case r.URL.Path == "/v2/sessions/discord":
 		return "discord_login"
-	case r.URL.Path == "/v2/sessions/refresh":
+	case r.URL.Path == v2ChallengePath:
+		return "device_challenge"
+	case r.URL.Path == v2RefreshPath:
 		return "session_refresh"
 	case r.URL.Path == "/v1/sessions/current" || r.URL.Path == "/v2/sessions/current":
 		return "session_revoke"
-	case r.URL.Path == "/v1/me":
+	case r.URL.Path == "/v1/me" || r.URL.Path == v2MePath:
 		return "session_me"
 	case strings.HasPrefix(r.URL.Path, "/v1/releases/metadata/"):
 		return "release_metadata"

@@ -137,7 +137,7 @@ func (p discordProvider) request(ctx context.Context, method, endpoint, body, au
 	if err != nil {
 		return ErrUnavailable
 	}
-	if len(b) > maxProviderJSON || !strictDiscordJSON(b) || json.Unmarshal(b, fields) != nil || *fields == nil {
+	if len(b) > maxProviderJSON || !strictV2JSON(b) || json.Unmarshal(b, fields) != nil || *fields == nil {
 		return ErrUnauth
 	}
 	return nil

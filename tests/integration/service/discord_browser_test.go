@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -254,7 +255,7 @@ func (h *browserTest) start() {
 	h.flow = flow
 	h.server = &svc.Server{Identity: &svc.IdentityService{Repo: h.repo, Discord: h.discord, Config: svc.IdentityConfig{
 		Roles: svc.RoleIDs{Customer: "1", BetaTester: "2", Developer: "3", Admin: "4"}, HWIDHMACKey: make([]byte, 32)}},
-		DiscordV2: flow, Repo: h.repo, Config: svc.ServerConfig{Telemetry: h.events}}
+		DiscordV2: flow, Repo: h.repo, Config: svc.ServerConfig{Telemetry: h.events, V2BindingKey: make([]byte, 32)}}
 }
 
 func (h *browserTest) provider(ctx context.Context, ch chan providerCall, value string) (providerAnswer, error) {
@@ -278,6 +279,7 @@ func (h *browserTest) provider(ctx context.Context, ch chan providerCall, value 
 func (h *browserTest) req(method, path, body, cookie string, customize func(*http.Request)) (*http.Request, *httptest.ResponseRecorder) {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.Host = "motchi.example"
+	r.TLS = &tls.ConnectionState{}
 	r.RemoteAddr = fmt.Sprintf("192.0.2.%d:12345", h.source.Add(1))
 	if method == http.MethodPost {
 		r.Header.Set("Content-Type", "application/json")
@@ -684,7 +686,7 @@ func (h *browserTest) issued(w *httptest.ResponseRecorder, c *testClaim, account
 	h.repo.mu.Lock()
 	defer h.repo.mu.Unlock()
 	last := h.repo.browserLog[len(h.repo.browserLog)-1]
-	if last.Action != "discord.issue" || last.Outcome != "allow" || last.RequestID != w.Header().Get("X-Request-ID") || h.repo.devices[account].ID != body.Device {
+	if last.Action != "discord.issue" || last.Outcome != "allow" || last.RequestID != w.Header().Get("X-Request-ID") || h.repo.v2[account].Device.ID != body.Device {
 		h.t.Fatal("device/session was not coupled to issuance audit")
 	}
 	if h.repo.browser[c.ID].Phase != svc.DiscordTerminal {

@@ -97,13 +97,18 @@ func (a *Admission) ReserveDelivery(account, device, source string) (*Reservatio
 	if account == "" || device == "" || source == "" {
 		return nil, false
 	}
-	return a.reserveDelivery(account, device, source)
+	r, err := a.reserveDelivery(account, device, source)
+	return r, err == nil
 }
 
-func (a *Admission) reserveDelivery(account, device, source string) (*Reservation, bool) {
+func (a *Admission) reserveDelivery(account, device, source string) (*Reservation, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.clock.Now()
+	retry := func() error {
+		remaining := a.windowStart(now).Add(a.cfg.Window).Sub(now)
+		return &APIError{Status: 429, Code: "rate_limited", RetryAfter: min(3600, max(1, int((remaining+time.Second-1)/time.Second)))}
+	}
 	type dimension struct {
 		buckets    map[string]bucket
 		key        string
@@ -118,11 +123,11 @@ func (a *Admission) reserveDelivery(account, device, source string) (*Reservatio
 	}
 	shared := a.current(a.shared, now)
 	if shared.count >= a.cfg.Shared {
-		return nil, false
+		return nil, retry()
 	}
 	for _, d := range dimensions {
 		if a.current(d.buckets[d.key], now).count >= d.limit {
-			return nil, false
+			return nil, retry()
 		}
 	}
 	newKeys := 0
@@ -146,7 +151,7 @@ func (a *Admission) reserveDelivery(account, device, source string) (*Reservatio
 			}
 		}
 		if len(a.accounts)+len(a.devices)+len(a.sources)+newKeys > a.cfg.MaxBuckets {
-			return nil, false
+			return nil, ErrUnavailable
 		}
 	}
 	for _, d := range dimensions {
@@ -156,7 +161,7 @@ func (a *Admission) reserveDelivery(account, device, source string) (*Reservatio
 	}
 	a.shared = a.charge(shared)
 	r.sharedGen = a.shared.generation
-	return r, true
+	return r, nil
 }
 
 func (a *Admission) reserve(alias, account, source string, shared bool) (*Reservation, bool) {
@@ -225,7 +230,7 @@ func (a *Admission) admitIngress(source string) error {
 	now := a.clock.Now()
 	if a.current(a.shared, now).count >= a.cfg.Shared || a.current(a.sources[source], now).count >= a.cfg.PerSource {
 		remaining := a.windowStart(now).Add(a.cfg.Window).Sub(now)
-		return &APIError{Status: 429, Code: "rate_limited", RetryAfter: max(1, int((remaining+time.Second-1)/time.Second))}
+		return &APIError{Status: 429, Code: "rate_limited", RetryAfter: min(3600, max(1, int((remaining+time.Second-1)/time.Second)))}
 	}
 	return ErrUnavailable
 }
