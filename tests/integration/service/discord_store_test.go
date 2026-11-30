@@ -105,12 +105,12 @@ func (tx *browserTx) Audit(e svc.DiscordAudit) error {
 	return nil
 }
 
-func (tx *browserTx) Issue(in svc.DiscordIssuance, audit svc.DiscordAudit) error {
+func (tx *browserTx) Issue(in svc.DiscordIssuance, audit svc.DiscordAudit) (string, error) {
 	r := tx.repo
 	id := tx.claim.Identity.UserID
 	a := r.accounts[id]
 	if a.Disabled || tx.claim.Phase != svc.DiscordIssuing || !in.Live() {
-		return svc.ErrUnauth
+		return "", svc.ErrUnauth
 	}
 	if a.ID == "" {
 		a = svc.Account{ID: id, DiscordID: id, Epoch: 1}
@@ -122,12 +122,12 @@ func (tx *browserTx) Issue(in svc.DiscordIssuance, audit svc.DiscordAudit) error
 		d = svc.Device{ID: hex.EncodeToString(digest[:16]), AccountID: id, PublicKey: in.PublicKey[:], HWIDSignal: in.HWIDDigest, RegisteredAt: in.At}
 		mutation = "discord.device_registered"
 	} else if d.Revoked || !hmac.Equal(d.PublicKey, in.PublicKey[:]) {
-		return svc.ErrUnauth
+		return "", svc.ErrUnauth
 	} else if d.HWIDResetPending {
 		d.HWIDSignal, d.HWIDResetPending = in.HWIDDigest, false
 		mutation = "discord.device_rebound"
 	} else if !hmac.Equal([]byte(d.HWIDSignal), []byte(in.HWIDDigest)) {
-		return svc.ErrUnauth
+		return "", svc.ErrUnauth
 	}
 	active := 0
 	for _, s := range r.sessions {
@@ -136,17 +136,17 @@ func (tx *browserTx) Issue(in svc.DiscordIssuance, audit svc.DiscordAudit) error
 		}
 	}
 	if active >= in.Cap {
-		return svc.ErrCapacity
+		return "", svc.ErrCapacity
 	}
 	if mutation != "" {
 		event := audit
 		event.Action = mutation
 		if err := tx.Audit(event); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if err := tx.Audit(audit); err != nil {
-		return err
+		return "", err
 	}
 	tx.live = in.Live
 	tx.commit = func() {
@@ -162,5 +162,5 @@ func (tx *browserTx) Issue(in svc.DiscordIssuance, audit svc.DiscordAudit) error
 			r.refresh[string(in.RefreshDigest[:])] = svc.Refresh{Digest: in.RefreshDigest[:], AccountID: id, DeviceID: d.ID, ExpiresAt: in.RefreshUntil, Generation: 1}
 		}
 	}
-	return nil
+	return d.ID, nil
 }

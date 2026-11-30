@@ -251,8 +251,17 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 	status := http.StatusOK
 	var nextAccount string
 	var outcome error
+	var terminalID string
 	visit := func(c *DiscordClaim, tx DiscordTransaction) error {
+		wasActive := c != nil && c.Phase != DiscordTerminal
 		live := f.live(c)
+		if wasActive {
+			defer func() {
+				if c.Phase == DiscordTerminal {
+					terminalID = c.ID
+				}
+			}()
+		}
 		bound := !hasQuery || live && selector.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], selector.Browser[:])
 		if live && bound && c.Identity.UserID != "" && c.Identity.UserID != allowedAccount {
 			nextAccount = c.Identity.UserID
@@ -289,6 +298,9 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 	if lookup == (DiscordSelector{}) {
 		_ = visit(nil, nil)
 	} else if err := f.store.UpdateDiscord(ctx, lookup, visit); err != nil {
+		if terminalID != "" {
+			f.cleanup(terminalID)
+		}
 		return "", ErrUnavailable
 	}
 	if nextAccount != "" || outcome != nil {
@@ -355,10 +367,9 @@ func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx Disco
 		return tx.Audit(f.audit(ctx, c, "discord.callback", "deny", "browser_binding"))
 	}
 	if in.Error == "access_denied" {
-		if err := tx.Audit(f.audit(ctx, c, "discord.callback", "deny", "access_denied")); err != nil {
-			return err
-		}
+		audit := f.audit(ctx, c, "discord.callback", "deny", "access_denied")
 		c.Terminate()
+		return tx.Audit(audit)
 	} else {
 		c.Phase, c.Code = DiscordStaged, in.Code
 	}
@@ -367,11 +378,12 @@ func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx Disco
 
 func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, in confirmInput) (int, error) {
 	deny := func(reason string, terminal bool) (int, error) {
-		if err := tx.Audit(f.audit(ctx, c, "discord.confirm", "deny", reason)); err != nil {
-			return 0, ErrUnavailable
-		}
+		audit := f.audit(ctx, c, "discord.confirm", "deny", reason)
 		if terminal {
 			c.Terminate()
+		}
+		if err := tx.Audit(audit); err != nil {
+			return 0, ErrUnavailable
 		}
 		return 0, ErrUnauth
 	}
@@ -393,10 +405,11 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 		return deny("account_binding", true)
 	}
 	if in.Action == "reject" {
-		if err := tx.Audit(f.audit(ctx, c, "discord.confirm", "deny", "account_rejected")); err != nil {
+		audit := f.audit(ctx, c, "discord.confirm", "deny", "account_rejected")
+		c.Terminate()
+		if err := tx.Audit(audit); err != nil {
 			return 0, ErrUnavailable
 		}
-		c.Terminate()
 	} else {
 		c.Phase, c.Browser, c.Decision = DiscordApproved, [32]byte{}, [32]byte{}
 		c.Identity.Username = ""

@@ -108,7 +108,7 @@ func TestDiscordBrowserWireGoldens(t *testing.T) {
 			}
 		})
 	}
-	if count != 55 {
+	if count != 64 {
 		t.Fatalf("replayed %d A3 HTTP wire goldens", count)
 	}
 }
@@ -399,4 +399,64 @@ func TestDiscordCallbackSingleDecode(t *testing.T) {
 	}
 	call.answer <- providerAnswer{outcome: "denied"}
 	h.check(receiveBrowser(t, done), 401)
+}
+
+func TestDiscordClaimCannotIssueTwice(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.approved(nil)
+	body := jsonText(h.proof(c, nil, false))
+	h.check(h.request("POST", qaPoll, body, ""), 201)
+	h.check(h.request("POST", qaPoll, body, ""), 401)
+	if h.tokenCalls.Load() != 1 || h.memberCalls.Load() != 1 || len(h.repo.sessions) != 1 {
+		t.Fatal("single-use claim repeated exchange, membership or session issuance")
+	}
+}
+
+func TestDiscordBrowserAndAuthAdmissionAreIndependent(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.create(qaStartCode, qaConfirmCode)
+	sameSource := func(r *http.Request) {
+		r.RemoteAddr = "192.0.2.111:1234"
+		r.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", h.source.Load()))
+	}
+	for range 12 {
+		h.check(h.request("GET", qaStart, "", "", sameSource), 200)
+	}
+	w := h.request("GET", qaStart, "", "", sameSource)
+	h.check(w, 429)
+	if retry, err := strconv.Atoi(w.Header().Get("Retry-After")); err != nil || retry < 1 || retry > 60 {
+		t.Fatal("browser rejection did not return the bounded window remainder")
+	}
+	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "", sameSource), 202)
+}
+
+func TestDiscordEntitlementDenialAuditsBeforeReply(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.approved(nil)
+	h.discord.roles[qaAccount] = nil
+	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+	h.check(w, 403)
+	h.phase(c, "spent")
+	if len(h.repo.devices) != 0 || len(h.repo.sessions) != 0 || len(h.repo.browserLog) == 0 {
+		t.Fatal("entitlement denial produced a mutation or skipped audit")
+	}
+	event := h.repo.browserLog[len(h.repo.browserLog)-1]
+	if event.Outcome != "deny" || event.RequestID != w.Header().Get("X-Request-ID") || event.Actor == qaAccount {
+		t.Fatal("denial audit did not correlate the response and opaque actor")
+	}
+}
+
+func TestDiscordFailedDenialAuditErasesStagedCode(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.create(qaStartCode, qaConfirmCode)
+	h.bind(c, c.start, 303)
+	h.callback(c, "first", c.cookie)
+	h.repo.auditDown = true
+	h.check(h.request("POST", qaConfirm, "code="+qaStartCode, c.cookie), 503)
+	h.phase(c, "spent")
+	h.repo.auditDown = false
+	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
+	if h.tokenCalls.Load() != 0 {
+		t.Fatal("a code survived failed confirmation and audit")
+	}
 }

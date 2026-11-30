@@ -68,7 +68,7 @@ type DiscordTransaction interface {
 	// access issuance and optional refresh issuance for the approved account.
 	// It also appends issuance and any registration/rebind audits. Check current
 	// disable/revoke/key/HWID state under the same serialization boundary.
-	Issue(DiscordIssuance, DiscordAudit) error
+	Issue(DiscordIssuance, DiscordAudit) (deviceID string, err error)
 }
 
 // DiscordRepository is the V2 interactive transaction boundary. Create

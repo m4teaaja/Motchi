@@ -124,6 +124,10 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 	if err := f.store.CreateDiscord(ctx, claim, utc, mono); err != nil {
 		return Challenge{}, err
 	}
+	if f.closed.Load() {
+		f.cleanup(c.ID)
+		return Challenge{}, ErrUnavailable
+	}
 	// A helper that disappears must not leave a staged code resident indefinitely.
 	claimID := c.ID
 	time.AfterFunc(f.remaining(&claim), func() { f.cleanup(claimID) })
@@ -141,12 +145,16 @@ func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
 func (f *DiscordV2) cleanup(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_ = f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, _ DiscordTransaction) error {
+	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, _ DiscordTransaction) error {
 		if c != nil && c.Epoch == f.epoch {
 			c.Terminate()
 		}
 		return nil
 	})
+	if err != nil {
+		// An unconfirmed cleanup fences all claims in this epoch.
+		f.closed.Store(true)
+	}
 }
 
 // Inspect liveness at the serialization point. Expiration erases all retained
@@ -167,8 +175,9 @@ func (f *DiscordV2) audit(ctx context.Context, c *DiscordClaim, action, outcome,
 	subject := hex.EncodeToString(digest[:16])
 	actor := subject
 	if c.Identity.UserID != "" {
-		account := sha256.Sum256([]byte("discord:" + c.Identity.UserID))
-		actor = hex.EncodeToString(account[:16])
+		account := hmac.New(sha256.New, []byte(f.epoch))
+		_, _ = account.Write([]byte("discord:" + c.Identity.UserID))
+		actor = hex.EncodeToString(account.Sum(nil)[:16])
 	}
 	return DiscordAudit{At: utc.UTC(), RequestID: RequestIDFromContext(ctx), Actor: actor, Subject: subject, Action: action, Outcome: outcome, Reason: reason}
 }
@@ -229,13 +238,19 @@ func (f *DiscordV2) fence(id string) (func(), error) {
 func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (DiscordClaim, error) {
 	var work DiscordClaim
 	var outcome error
+	var expired bool
 	submission := sha256.Sum256([]byte(strconv.FormatBool(p.Remember) + ":" + hwid))
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: p.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
 		outcome = ErrUnauth
 		if c == nil {
 			return nil
 		}
-		if !f.live(c) || c.Phase == DiscordExchanging || c.Phase == DiscordIssuing {
+		wasActive := c.Phase != DiscordTerminal
+		if !f.live(c) {
+			expired = wasActive
+			return tx.Audit(f.audit(ctx, c, "discord.poll", "deny", "spent_or_expired"))
+		}
+		if c.Phase == DiscordExchanging || c.Phase == DiscordIssuing {
 			return tx.Audit(f.audit(ctx, c, "discord.poll", "deny", "spent_or_expired"))
 		}
 		if !p.verifies(c) || c.Phase >= DiscordExchanging && !hmac.Equal(c.Submission[:], submission[:]) {
@@ -254,6 +269,9 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 		return nil
 	})
 	if err != nil {
+		if expired {
+			f.cleanup(p.ID)
+		}
 		return DiscordClaim{}, err
 	}
 	return work, outcome
@@ -273,6 +291,10 @@ func (f *DiscordV2) auditConcurrentPoll(ctx context.Context, id string) error {
 }
 
 func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier string) error {
+	if f.remaining(work) <= 0 || ctx.Err() != nil {
+		work.Code = ""
+		return f.claimFailure(ctx, work.ID, ErrUnavailable)
+	}
 	token, err := f.provider.redeem(ctx, work.Code, verifier)
 	work.Code = ""
 	if err != nil {
@@ -344,6 +366,9 @@ func hwidDigest(key []byte, value string) string {
 }
 
 func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, cfg IdentityConfig, hwid string, remember bool) (AuthResult, error) {
+	if f.remaining(&work) <= 0 || ctx.Err() != nil {
+		return AuthResult{}, f.claimFailure(ctx, work.ID, ErrUnavailable)
+	}
 	memberCtx, cancel := context.WithTimeout(ctx, providerBudget)
 	m, err := f.rest.Membership(memberCtx, work.Identity.UserID)
 	if memberCtx.Err() != nil {
@@ -377,7 +402,8 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, cfg IdentityCo
 			RefreshUntil: utc.Add(min(cfg.RefreshTTL, 30*24*time.Hour)).UTC().Truncate(time.Second), RefreshDigest: sha256.Sum256(refresh),
 			Live: func() bool { return f.remaining(&work) > 0 && ctx.Err() == nil }}
 		audit := f.audit(ctx, c, "discord.issue", "allow", "approved")
-		outcome = tx.Issue(in, audit)
+		var device string
+		device, outcome = tx.Issue(in, audit)
 		if outcome != nil {
 			if !errors.Is(outcome, ErrUnauth) && !errors.Is(outcome, ErrCapacity) {
 				return outcome
@@ -388,7 +414,7 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, cfg IdentityCo
 			}
 		} else {
 			output = AuthResult{AccessToken: base64.RawURLEncoding.EncodeToString(access), Account: c.Identity.UserID,
-				Device: deviceID(c.PublicKey[:]), Entitlements: channels, ExpiresAt: in.AccessUntil}
+				Device: device, Entitlements: channels, ExpiresAt: in.AccessUntil}
 			if remember {
 				output.RefreshToken = base64.RawURLEncoding.EncodeToString(refresh)
 			}

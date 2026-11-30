@@ -24,6 +24,9 @@ type Config struct {
 	PostgresPort                                               int
 }
 
+func (Config) String() string     { return "service.Config{redacted}" }
+func (c Config) GoString() string { return c.String() }
+
 var requiredConfig = []string{
 	"DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET", "DISCORD_BOT_TOKEN", "DISCORD_GUILD_ID",
 	"DISCORD_ROLE_CUSTOMER", "DISCORD_ROLE_BETA_TESTER", "DISCORD_ROLE_DEVELOPER", "DISCORD_ROLE_ADMIN",

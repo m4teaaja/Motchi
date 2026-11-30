@@ -125,9 +125,12 @@ func (s *Server) handler(fixture bool) http.Handler {
 }
 func (s *Server) HTTPServer(address string) *http.Server {
 	handler := s.Handler()
-	return &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: s.Config.RequestTimeout, WriteTimeout: s.Config.RequestTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaders,
+	server := &http.Server{Addr: address, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: s.Config.RequestTimeout, WriteTimeout: s.Config.RequestTimeout, IdleTimeout: 60 * time.Second, MaxHeaderBytes: maxHeaders}
+	if s.DiscordV2 != nil {
 		// net/http's exceptional diagnostics are free-form and may include client bytes.
-		ErrorLog: log.New(io.Discard, "", 0)}
+		server.ErrorLog = log.New(io.Discard, "", 0)
+	}
+	return server
 }
 func (s *Server) InternalHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

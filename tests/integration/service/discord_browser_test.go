@@ -319,13 +319,17 @@ func sha64(s string) string     { hash := sha256.Sum256([]byte(s)); return b64(h
 func jsonText(value any) string { b, _ := json.Marshal(value); return string(b) }
 
 func (h *browserTest) create(start, confirm string) *testClaim {
+	return h.createWithVerifier(start, confirm, qaVerifier)
+}
+
+func (h *browserTest) createWithVerifier(start, confirm, verifier string) *testClaim {
 	h.t.Helper()
 	seed := sha256.Sum256([]byte("A3 disposable test device"))
 	key := ed25519.NewKeyFromSeed(seed[:])
 	w := h.request("POST", qaChallenge, jsonText(map[string]string{"operation": "discord", "devicePublicKey": b64(key.Public().(ed25519.PublicKey)),
-		"pkceChallenge": sha64(qaVerifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:" + start), "browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:" + confirm)}), "")
+		"pkceChallenge": sha64(verifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:" + start), "browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:" + confirm)}), "")
 	h.check(w, 201)
-	c := &testClaim{key: key, verifier: qaVerifier, start: start, confirm: confirm}
+	c := &testClaim{key: key, verifier: verifier, start: start, confirm: confirm}
 	if err := json.Unmarshal(w.Body.Bytes(), c); err != nil || len(c.ID) != 22 || len(c.Nonce) != 43 || len(c.State) != 43 {
 		h.t.Fatal("malformed challenge response")
 	}
@@ -357,7 +361,7 @@ func (h *browserTest) proof(c *testClaim, remember *bool, bad bool) map[string]a
 func (h *browserTest) check(w *httptest.ResponseRecorder, status int) {
 	h.t.Helper()
 	if w.Code != status {
-		h.t.Fatalf("status %d, want %d (body %q)", w.Code, status, w.Body.String())
+		h.t.Fatalf("status %d, want %d", w.Code, status)
 	}
 	if id := w.Header().Get("X-Request-ID"); len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		h.t.Fatal("missing common response headers")
