@@ -65,6 +65,13 @@ All rows are **DECIDED** for this QA contract version.
 | Require separate approval of the provider-verified Discord username and ID from the bound browser before device binding or session issuance. Preserve independent local-code confirmation before OAuth redemption. | DECIDED | A callback carrying the disclosed OAuth state and S256 commitment can reach the original browser. Showing the verified account gives the user a chance to reject it. |
 | Map live provider timeout, 429 and 5xx to 503 with Retry-After 10. Map refused 3xx and malformed responses to generic 401 without a retry hint. Terminate and clear the claim in every case. | DECIDED | Temporary provider outages can advise a fresh explicit attempt. Provider failures cannot replay the spent claim or create a device or session. |
 
+## Final P2 review decisions
+
+| Choice | Status | Rationale |
+| --- | --- | --- |
+| Bind both approval and rejection forms to the live claim with a hidden, one-use token. Check it against the cookie-selected claim before evaluating the decision or account ID. | DECIDED | If another same-account sign-in replaces the cookie, the old form receives generic 401 and leaves the current claim and cookie intact. |
+| Map live non-timeout DNS, TLS, connection reset and transport-truncated body failures to 503 / Startup 602 with Retry-After 10. Expiry and received 429, 5xx or 3xx status take precedence as specified in HTTP V2. | DECIDED | Transport failure terminates the spent claim. The fixed hint applies only to a fresh explicit attempt with TLS verification enforced. |
+
 ## Provider and consumer handoff
 
 - S06 wires helper-owned auth, Startup/Pipe V2 transfer, pairing and exact-image proof. The draft closes staged work on CANCEL without acknowledgement and rejects started. V2 requires cleanup ACK and accepts a correlated started outcome.
@@ -76,6 +83,6 @@ All rows are **DECIDED** for this QA contract version.
   - [ ] **S08 Startup consumer · BLOCKED.** Review off-thread browser confirmation and account decision, refresh 301/602 recovery with explicit Retry, protected-302 cleanup, first CANCEL deadline and Retry quarantine.
   - [ ] **Independent review · BLOCKED.** Verify the corrected SHA, new goldens, V1 byte identity and evidence for the owned standalone QA scope.
 - S09 independently validates the composed owned fixture before acceptance. Exact image and paired-process clock/lease evidence, browser redirect and OAuth composition, PostgreSQL recovery, and trusted ingress/scale-out remain open technical gates.
-- **Live S07 real-browser gate · NOT_RUN.** Submit the start, local-code and account decision forms in a real browser, including Chromium. Verify the exact Origin on each POST, the Discord navigation under the start CSP without a Referer, query and referrer suppression on the callback 303, and the decision 204 with cookie clearance. Verify the disclosed-link wrong-account case and that rejection prevents device binding and issuance. Record redacted evidence on the composed S07 revision.
+- **Live S07 real-browser gate · NOT_RUN.** Submit the start, local-code and account decision forms in a real browser, including Chromium. Verify the exact Origin on each POST, the Discord navigation under the start CSP without a Referer, query and referrer suppression on the callback 303, and the decision 204 with cookie clearance. Verify the disclosed-link wrong-account case and that rejection prevents device binding and issuance. Verify that an old decision form fails after a newer same-account tab replaces the cookie and that the newer decision still succeeds. Record redacted evidence on the composed S07 revision.
 
 [Startup V2 and Pipe binding](../../../contracts/startup/STARTUP_V2.md) · [HTTP V2 and goldens](../../../contracts/http/HTTP_V2.md)
