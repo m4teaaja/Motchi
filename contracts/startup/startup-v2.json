@@ -150,6 +150,11 @@
       "name": "exit",
       "source": "ui",
       "new_generation": false
+    },
+    {
+      "name": "protected_session_invalidated",
+      "source": "provider",
+      "new_generation": false
     }
   ],
   "transitions": [
@@ -237,7 +242,8 @@
     {
       "from": "Cancelling",
       "event": "failure",
-      "to": "Failed"
+      "to": "Failed",
+      "guard": "matching_cleanup_803_or_first_cancel_deadline_including_equality"
     },
     {
       "from": "VerifyArtifact",
@@ -259,13 +265,14 @@
     {
       "from": "Cancelling",
       "event": "cancel_complete",
-      "to": "Failed"
+      "to": "Failed",
+      "guard": "before_first_cancel_deadline_both_owners_retired"
     },
     {
       "from": "Failed",
       "event": "retry",
       "to": "Authenticating",
-      "guard": "cleanup_settled_and_host_permits"
+      "guard": "both_owners_retired_no_quarantine_host_before_deadline_and_pair_authenticated"
     },
     {
       "from": "OfferPending",
@@ -286,6 +293,42 @@
       "from": "ConsumePending",
       "event": "failure",
       "to": "Failed"
+    },
+    {
+      "from": "Authenticating",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "VerifyMetadata",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "Download",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "VerifyArtifact",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "OfferPending",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
+    },
+    {
+      "from": "ConsumePending",
+      "event": "protected_session_invalidated",
+      "to": "Cancelling",
+      "guard": "matching_active_generation_startup_302"
     }
   ],
   "channels": [

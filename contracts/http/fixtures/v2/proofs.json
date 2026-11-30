@@ -79,6 +79,210 @@
       ]
     },
     {
+      "name": "wrong-issuer-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "issuer",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-audience-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "audience",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-operation-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "operation",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-challenge-id-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "id",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-challenge-nonce-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "nonce",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-oauth-state-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "state",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-expiry-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "expiry",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-device-key-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "key",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-pkce-verifier-validly-resigned",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "verifier",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "wrong-refresh-predecessor-validly-resigned",
+      "operation": "refresh",
+      "checks": [
+        {
+          "mutation": "predecessor",
+          "status": 401,
+          "resign": true
+        },
+        {
+          "mutation": "accept",
+          "status": 200
+        }
+      ]
+    },
+    {
+      "name": "wrong-signature",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "signature",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "last-second",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "before",
+          "status": 201
+        }
+      ]
+    },
+    {
+      "name": "expiry-equality",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "equality",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "monotonic-expiry-with-utc-still-valid",
+      "operation": "refresh",
+      "checks": [
+        {
+          "mutation": "monotonic",
+          "status": 401
+        }
+      ]
+    },
+    {
+      "name": "bad-proof-cannot-spend",
+      "operation": "discord",
+      "checks": [
+        {
+          "mutation": "signature",
+          "status": 401
+        },
+        {
+          "mutation": "accept",
+          "status": 201
+        }
+      ]
+    },
+    {
       "name": "wrong-issuer",
       "operation": "discord",
       "checks": [
@@ -177,58 +381,471 @@
           "status": 401
         }
       ]
-    },
+    }
+  ],
+  "callbacks": [
     {
-      "name": "wrong-signature",
-      "operation": "discord",
-      "checks": [
+      "name": "pending-keeps-proof-live-first-callback-wins",
+      "steps": [
         {
-          "mutation": "signature",
-          "status": 401
-        }
-      ]
-    },
-    {
-      "name": "last-second",
-      "operation": "discord",
-      "checks": [
-        {
-          "mutation": "before",
-          "status": 201
-        }
-      ]
-    },
-    {
-      "name": "expiry-equality",
-      "operation": "discord",
-      "checks": [
-        {
-          "mutation": "equality",
-          "status": 401
-        }
-      ]
-    },
-    {
-      "name": "monotonic-expiry-with-utc-still-valid",
-      "operation": "refresh",
-      "checks": [
-        {
-          "mutation": "monotonic",
-          "status": 401
-        }
-      ]
-    },
-    {
-      "name": "bad-proof-cannot-spend",
-      "operation": "discord",
-      "checks": [
-        {
-          "mutation": "signature",
-          "status": 401
+          "event": "poll",
+          "status": 202,
+          "phase": "pending"
         },
         {
-          "mutation": "accept",
-          "status": 201
+          "event": "poll",
+          "status": 202,
+          "phase": "pending"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first",
+          "source": "browser"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "second",
+          "source": "other"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "source": "helper",
+          "claimedCode": "first"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "claimed"
+        },
+        {
+          "event": "finish",
+          "status": 201,
+          "phase": "spent"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "spent"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "spent",
+          "code": "late"
+        }
+      ]
+    },
+    {
+      "name": "access-denied-terminates-and-replay-cannot-revive",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "denied",
+          "code": "access_denied"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "denied",
+          "code": "late"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "denied"
+        }
+      ]
+    },
+    {
+      "name": "late-denial-cannot-overwrite-code",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "access_denied"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first"
+        },
+        {
+          "event": "finish",
+          "status": 201,
+          "phase": "spent"
+        }
+      ]
+    },
+    {
+      "name": "wrong-state-cannot-write-or-deny",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "pending",
+          "code": "wrong",
+          "wrongState": true
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "pending",
+          "code": "access_denied",
+          "wrongState": true
+        },
+        {
+          "event": "poll",
+          "status": 202,
+          "phase": "pending"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "right"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "right"
+        },
+        {
+          "event": "finish",
+          "status": 201,
+          "phase": "spent"
+        }
+      ]
+    },
+    {
+      "name": "bad-proof-while-pending-and-available",
+      "steps": [
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "pending",
+          "badProof": true
+        },
+        {
+          "event": "poll",
+          "status": 202,
+          "phase": "pending"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "available",
+          "badProof": true
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first"
+        },
+        {
+          "event": "finish",
+          "status": 201,
+          "phase": "spent"
+        }
+      ]
+    },
+    {
+      "name": "utc-callback-equality",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "expired",
+          "utc": 120,
+          "mono": 119,
+          "code": "too-late"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "expired",
+          "utc": 120,
+          "mono": 119
+        }
+      ]
+    },
+    {
+      "name": "monotonic-callback-equality",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "expired",
+          "utc": 119,
+          "mono": 120,
+          "code": "too-late"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "expired",
+          "utc": 119,
+          "mono": 120
+        }
+      ]
+    },
+    {
+      "name": "poll-equality-erases-code",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "expired",
+          "utc": 120,
+          "mono": 119
+        }
+      ]
+    },
+    {
+      "name": "commit-misses-utc-deadline",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first",
+          "utc": 119,
+          "mono": 119
+        },
+        {
+          "event": "finish",
+          "status": 401,
+          "phase": "spent",
+          "utc": 120,
+          "mono": 119
+        }
+      ]
+    },
+    {
+      "name": "commit-misses-monotonic-deadline",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first",
+          "utc": 119,
+          "mono": 119
+        },
+        {
+          "event": "finish",
+          "status": 401,
+          "phase": "spent",
+          "utc": 119,
+          "mono": 120
+        }
+      ]
+    },
+    {
+      "name": "commit-just-before-both-cutoffs",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first",
+          "utc": 119,
+          "mono": 119
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first",
+          "utc": 119,
+          "mono": 119
+        },
+        {
+          "event": "finish",
+          "status": 201,
+          "phase": "spent",
+          "utc": 119,
+          "mono": 119
+        }
+      ]
+    },
+    {
+      "name": "exchange-failure-spends-and-erases",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first"
+        },
+        {
+          "event": "finish",
+          "status": 401,
+          "phase": "spent",
+          "exchangeFailure": true
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "spent"
+        },
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "spent",
+          "code": "second"
+        }
+      ]
+    },
+    {
+      "name": "lost-success-has-no-token-recovery",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "status": 0,
+          "phase": "claimed",
+          "claimedCode": "first"
+        },
+        {
+          "event": "finish",
+          "status": 201,
+          "phase": "spent"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "spent"
+        }
+      ]
+    },
+    {
+      "name": "restart-invalidates-and-erases-pending-code",
+      "steps": [
+        {
+          "event": "callback",
+          "status": 303,
+          "phase": "available",
+          "code": "first"
+        },
+        {
+          "event": "restart",
+          "status": 0,
+          "phase": "expired"
+        },
+        {
+          "event": "poll",
+          "status": 401,
+          "phase": "expired"
+        }
+      ]
+    },
+    {
+      "name": "expiry-erases-inflight-code",
+      "steps": [
+        {
+          "event": "callback",
+          "phase": "available",
+          "status": 303,
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "phase": "claimed",
+          "status": 0,
+          "claimedCode": "first"
+        },
+        {
+          "event": "tick",
+          "phase": "spent",
+          "status": 0,
+          "utc": 119,
+          "mono": 120
+        },
+        {
+          "event": "finish",
+          "phase": "spent",
+          "status": 401,
+          "utc": 119,
+          "mono": 120
+        }
+      ]
+    },
+    {
+      "name": "restart-erases-inflight-code",
+      "steps": [
+        {
+          "event": "callback",
+          "phase": "available",
+          "status": 303,
+          "code": "first"
+        },
+        {
+          "event": "poll",
+          "phase": "claimed",
+          "status": 0,
+          "claimedCode": "first"
+        },
+        {
+          "event": "restart",
+          "phase": "expired",
+          "status": 0
+        },
+        {
+          "event": "finish",
+          "phase": "expired",
+          "status": 401
         }
       ]
     }

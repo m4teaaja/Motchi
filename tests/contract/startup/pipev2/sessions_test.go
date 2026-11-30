@@ -14,6 +14,8 @@ type session struct {
 	now, host, ttl, signed, cancelAt, stage         int
 	seen                                            map[string]bool
 	spent, fenced, child, disconnected, cleanupSent bool
+	quarantined, hostBusy, ackReceived              bool
+	recovery                                        string
 }
 
 func (s *session) apply(e step) string {
@@ -28,29 +30,61 @@ func (s *session) apply(e step) string {
 	}
 	switch e.Event {
 	case "cancelled":
-		if s.phase == "settled" || s.disconnected {
+		if s.phase == "settled" || s.disconnected || s.ackReceived {
 			return "ignored"
 		}
-		if !s.fenced {
+		if s.phase != "cancelling" {
 			return s.fault()
 		}
-		s.phase, s.child = "settled", false
-		if s.now >= min(s.cancelAt+2000, s.host) {
-			return "timeout"
+		if s.now >= s.cleanupDeadline() {
+			return s.cleanupFailed("timeout")
 		}
-		return "cleaned"
-	case "cleanup803":
-		if !s.fenced || s.phase == "settled" {
-			return s.fault()
-		}
-		s.phase = "settled"
-		return "803"
-	case "cleanup_tick":
-		if s.phase != "cancelling" || s.now < min(s.cancelAt+2000, s.host) {
+		s.ackReceived = true
+		if s.hostBusy {
 			return "waiting"
 		}
-		s.phase = "settled"
-		return "timeout"
+		return s.cleaned()
+	case "host_retired":
+		s.hostBusy = false
+		if s.phase == "cancelling" && s.ackReceived && s.now < s.cleanupDeadline() {
+			return s.cleaned()
+		}
+		return "waiting"
+	case "local_cleanup":
+		if e.Value != "both_owners_retired" || !s.disconnected {
+			return "blocked"
+		}
+		s.quarantined, s.hostBusy, s.child = false, false, false
+		if s.phase == "cancelling" {
+			if s.now >= s.cleanupDeadline() {
+				s.phase, s.recovery = "settled", "803"
+				return "timeout"
+			}
+			return s.cleaned()
+		}
+		return "retired"
+	case "new_pair":
+		if s.phase != "settled" || s.quarantined || !s.disconnected {
+			return "blocked"
+		}
+		s.disconnected = false
+		s.generation, s.seen = 0, map[string]bool{}
+		return "paired"
+	case "recovery_reason":
+		return s.recovery
+	case "cleanup803":
+		if s.phase != "cancelling" {
+			if s.phase == "settled" {
+				return "ignored"
+			}
+			return s.fault()
+		}
+		return s.cleanupFailed("803")
+	case "cleanup_tick":
+		if s.phase != "cancelling" || s.now < s.cleanupDeadline() {
+			return "waiting"
+		}
+		return s.cleanupFailed("timeout")
 	case "provider_cleanup":
 		if s.cleanupSent {
 			return "ignored"
@@ -61,14 +95,22 @@ func (s *session) apply(e step) string {
 		s.cleanupSent = true
 		return "emit_cancelled"
 	case "cancel", "session302":
+		if s.fenced || s.phase == "settled" {
+			return "ignored"
+		}
 		s.phase, s.fenced, s.cancelAt = "cancelling", true, s.now
+		s.hostBusy = s.child || e.Value == "host_busy"
+		s.recovery = "901"
+		if e.Event == "session302" {
+			s.recovery = "302"
+		}
 		return "fenced"
 	case "retry":
-		if s.phase != "settled" || s.now >= s.host {
+		if s.phase != "settled" || s.quarantined || s.disconnected || s.now >= s.host {
 			return "blocked"
 		}
 		s.fenced, s.child, s.spent = false, false, false
-		s.cleanupSent, s.disconnected = false, false
+		s.cleanupSent, s.ackReceived = false, false
 		s.generation++
 		s.phase, s.authMode = "authenticating", "browser"
 		return "authenticating"
@@ -190,6 +232,21 @@ func (s *session) apply(e step) string {
 	default:
 		return "unknown fixture event"
 	}
+}
+
+func (s *session) cleanupDeadline() int {
+	return min(s.cancelAt+2000, s.host)
+}
+
+func (s *session) cleanupFailed(outcome string) string {
+	s.phase, s.recovery = "settled", "803"
+	s.quarantined, s.disconnected = true, true
+	return outcome
+}
+
+func (s *session) cleaned() string {
+	s.phase, s.child = "settled", false
+	return "cleaned"
 }
 
 func (s *session) expired() bool {

@@ -54,7 +54,12 @@ func TestV2ProofGoldens(t *testing.T) {
 			Checks          []struct {
 				Mutation string
 				Status   int
+				Resign   bool
 			}
+		}
+		Callbacks []struct {
+			Name  string
+			Steps []callbackStep
 		}
 	}
 	v2Fixtures(t, "proofs", &fixtures)
@@ -82,6 +87,17 @@ func TestV2ProofGoldens(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The corpus's fixed signature checks byte layout. Binding cases use a
+			// separate deterministic signer so every changed transcript can verify.
+			seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+			signer := ed25519.NewKeyFromSeed(seed[:])
+			for _, check := range v.Checks {
+				if check.Resign {
+					issued.Ed25519Public = base64.RawURLEncoding.EncodeToString(signer.Public().(ed25519.PublicKey))
+					issued.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(signer, transcriptV2(t, issued)))
+					break
+				}
+			}
 			spent := false
 			for _, check := range v.Checks {
 				claim := issued
@@ -93,6 +109,7 @@ func TestV2ProofGoldens(t *testing.T) {
 					claim.Audience = "other.audience"
 				case "operation":
 					claim.Operation = "refresh"
+					claim.Predecessor = proofs["refresh"].Predecessor
 				case "id":
 					claim.ID = flipped(t, claim.ID)
 				case "nonce":
@@ -120,9 +137,24 @@ func TestV2ProofGoldens(t *testing.T) {
 					t.Fatalf("unknown mutation %q", check.Mutation)
 				}
 				claim.Context = proofContext(t, claim)
+				message := transcriptV2(t, claim)
+				if check.Resign {
+					claimSigner := signer
+					if check.Mutation == "key" {
+						other := sha256.Sum256([]byte("Motchi contract test alternate key"))
+						claimSigner = ed25519.NewKeyFromSeed(other[:])
+						claim.Ed25519Public = base64.RawURLEncoding.EncodeToString(claimSigner.Public().(ed25519.PublicKey))
+						message = transcriptV2(t, claim)
+					}
+					claim.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(claimSigner, message))
+					if !ed25519.Verify(decoded(t, claim.Ed25519Public), message, decoded(t, claim.Signature)) {
+						t.Fatal("mismatch must have a valid signature for its claimed key")
+					}
+				}
 				status := 401
 				if !spent && now.Before(expires) && elapsed < 120 &&
-					ed25519.Verify(decoded(t, issued.Ed25519Public), transcriptV2(t, claim), decoded(t, claim.Signature)) {
+					bytes.Equal(transcriptV2(t, issued), message) &&
+					ed25519.Verify(decoded(t, claim.Ed25519Public), message, decoded(t, claim.Signature)) {
 					spent = true
 					status = 201
 					if issued.Operation == "refresh" {
@@ -134,6 +166,83 @@ func TestV2ProofGoldens(t *testing.T) {
 				}
 			}
 		})
+	}
+	for _, v := range fixtures.Callbacks {
+		t.Run(v.Name, func(t *testing.T) {
+			tx := callbackTransaction{phase: "pending"}
+			for i, step := range v.Steps {
+				if status := tx.apply(step); status != step.Status || tx.phase != step.Phase ||
+					step.ClaimedCode != tx.claimed && step.Event == "poll" && status == 0 {
+					t.Fatalf("step %d %s: status %d, phase %s, claimed %q", i+1, step.Event, status, tx.phase, tx.claimed)
+				}
+				if tx.phase != "available" && tx.unclaimed != "" || tx.phase != "claimed" && tx.claimed != "" {
+					t.Fatalf("step %d retained code in phase %s", i+1, tx.phase)
+				}
+			}
+		})
+	}
+}
+
+type callbackStep struct {
+	Event, Phase, Code, ClaimedCode, Source string
+	Status, UTC, Mono                       int
+	WrongState, BadProof, ExchangeFailure   bool
+}
+
+type callbackTransaction struct {
+	phase, unclaimed, claimed string
+}
+
+func (tx *callbackTransaction) apply(s callbackStep) int {
+	expired := s.UTC >= 120 || s.Mono >= 120
+	if s.Event == "restart" {
+		tx.phase, tx.unclaimed, tx.claimed = "expired", "", ""
+		return 0
+	}
+	if expired {
+		switch tx.phase {
+		case "pending", "available":
+			tx.phase, tx.unclaimed = "expired", ""
+		case "claimed":
+			tx.phase, tx.claimed = "spent", ""
+		}
+	}
+	switch s.Event {
+	case "tick":
+		return 0
+	case "callback":
+		if !s.WrongState && tx.phase == "pending" {
+			if s.Code == "access_denied" {
+				tx.phase = "denied"
+			} else {
+				tx.phase, tx.unclaimed = "available", s.Code
+			}
+		}
+		return 303
+	case "poll":
+		if s.BadProof || expired {
+			return 401
+		}
+		switch tx.phase {
+		case "pending":
+			return 202
+		case "available":
+			tx.phase, tx.claimed, tx.unclaimed = "claimed", tx.unclaimed, ""
+			return 0 // Code claimed and challenge spent before external work.
+		default:
+			return 401
+		}
+	case "finish":
+		if tx.phase != "claimed" {
+			return 401
+		}
+		tx.phase, tx.claimed = "spent", ""
+		if expired || s.ExchangeFailure {
+			return 401
+		}
+		return 201
+	default:
+		return -1
 	}
 }
 

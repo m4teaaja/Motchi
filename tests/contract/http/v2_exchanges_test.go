@@ -1,15 +1,24 @@
 package http_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/m4teaaja/Motchi/tests/contract/internal/strictjson"
 )
 
+const callbackPath = "/v2/sessions/discord/callback"
+const callbackHTML = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Motchi sign-in</title><p>Return to Motchi to continue.</p></html>"
+
 type exchangeV2 struct {
+	Target, Diagnostic                       string
 	Name, Method, Path, Request, Body, Error string
 	Status, Startup, ArtifactBytes           int
 	Headers                                  map[string]string
@@ -23,19 +32,58 @@ func contentSchema(t *testing.T, m map[string]any) string {
 func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schemas v2Schemas) string {
 	t.Helper()
 	spec := api
+	callback := v.Path == callbackPath
 	if strings.HasPrefix(v.Path, "/v1/") {
 		spec = legacy
 	}
-	if v.Status >= 300 && v.Status < 400 {
+	if !callback && v.Status >= 300 && v.Status < 400 {
 		if v.Startup != 504 {
 			return "mapping"
 		}
 		return "redirect_refused"
 	}
-	op := obj(t, obj(t, obj(t, spec["paths"], "paths")[v.Path], v.Path)[strings.ToLower(v.Method)], v.Method)
-	r := obj(t, obj(t, op["responses"], "responses")[strconv.Itoa(v.Status)], "status")
-	if v.Status >= 400 {
-		r = obj(t, obj(t, obj(t, spec["components"], "components")["responses"], "responses")[refName(r)], "error response")
+	item := obj(t, obj(t, spec["paths"], "paths")[v.Path], v.Path)
+	method := strings.ToLower(v.Method)
+	if v.Status == 405 {
+		if _, supported := item[method]; supported {
+			return "method_status"
+		}
+		var allowed []string
+		for _, candidate := range []string{"delete", "get", "head", "options", "patch", "post", "put", "trace"} {
+			if _, supported := item[candidate]; supported {
+				allowed = append(allowed, strings.ToUpper(candidate))
+			}
+		}
+		sort.Strings(allowed)
+		if len(allowed) == 0 || v.Headers["Allow"] != strings.Join(allowed, ", ") {
+			return "headers"
+		}
+		method = strings.ToLower(allowed[0])
+	} else if _, has := v.Headers["Allow"]; has {
+		return "headers"
+	}
+	op := obj(t, item[method], method)
+	responses := obj(t, op["responses"], "responses")
+	rawResponse := responses[strconv.Itoa(v.Status)]
+	if rawResponse == nil && v.Status == 405 && strings.HasPrefix(v.Path, "/v1/") {
+		// For unsupported methods, the frozen V1 compatibility document
+		// defines a router response outside the OpenAPI GET operation.
+		rawResponse = map[string]any{"x-error": "method_not_allowed"}
+	}
+	r := obj(t, rawResponse, "status")
+	components := obj(t, spec["components"], "components")
+	if ref := refName(r); ref != "" {
+		r = obj(t, obj(t, components["responses"], "responses")[ref], "error response")
+	}
+	if callback {
+		if v.Headers["Referrer-Policy"] != "no-referrer" {
+			return "headers"
+		}
+		switch v.Diagnostic {
+		case "", callbackPath + " accepted", callbackPath + " completed", callbackPath + " completion", callbackPath + " malformed":
+		default:
+			return "callback_log"
+		}
 	}
 	h := v.Headers
 	common := requestIDRE.MatchString(h["X-Request-ID"]) && h["Cache-Control"] == "no-store" && h["X-Content-Type-Options"] == "nosniff"
@@ -46,6 +94,10 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	if v.Status == 429 || v.Status == 503 {
 		n, err := strconv.Atoi(retry)
 		if err != nil || n < 1 || n > 3600 || strconv.Itoa(n) != retry {
+			return "headers"
+		}
+	} else if v.Status == 202 {
+		if retry != "10" {
 			return "headers"
 		}
 	} else if _, has := h["Retry-After"]; has {
@@ -59,8 +111,28 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	} else if challenge {
 		return "headers"
 	}
-	if v.Status == 405 && h["Allow"] != v.Method {
+	if v.Status == 303 {
+		if h["Location"] != callbackPath || h["Content-Type"] != "" {
+			return "headers"
+		}
+		_, queried := strings.CutPrefix(v.Target, callbackPath+"?")
+		if !queried || v.Body != "" || v.Request != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
+			return "callback_response"
+		}
+		return ""
+	}
+	if _, has := h["Location"]; has {
 		return "headers"
+	}
+	if callback && v.Status == 200 {
+		if v.Target != "" && v.Target != callbackPath || v.Body != callbackHTML ||
+			v.Request != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
+			return "callback_response"
+		}
+		if h["Content-Type"] != "text/html; charset=utf-8" {
+			return "headers"
+		}
+		return ""
 	}
 
 	if v.Status >= 400 {
@@ -70,7 +142,11 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		if h["Content-Type"] != "application/json" {
 			return "headers"
 		}
-		parsed, err := schemas.validate(v.Body, "Error", 1024)
+		wireSchemas := schemas
+		if strings.HasPrefix(v.Path, "/v1/") {
+			wireSchemas = v2Schemas{"Error": load(t, "error-v1.schema.json")}
+		}
+		parsed, err := wireSchemas.validate(v.Body, "Error", 1024)
 		if err != nil {
 			return strictjson.Rule(err)
 		}
@@ -78,7 +154,7 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		if body["requestId"] != h["X-Request-ID"] {
 			return "request_id"
 		}
-		mapping := map[string]int{"authentication_failed": 301, "unauthenticated": 302, "forbidden": 401, "rate_limited": 601, "not_ready": 602}
+		mapping := map[string]int{"invalid_credentials": 301, "authentication_failed": 301, "unauthenticated": 302, "forbidden": 401, "rate_limited": 601, "not_ready": 602}
 		startup := mapping[r["x-error"].(string)]
 		if startup == 0 {
 			startup = 603
@@ -100,6 +176,15 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 		}
 	} else if v.Request != "" {
 		return "unexpected_body"
+	}
+	if v.Status == 202 {
+		if _, has := h["Content-Type"]; has {
+			return "headers"
+		}
+		if v.Body != "" || v.ArtifactBytes != 0 || v.Startup != 0 {
+			return "unexpected_body"
+		}
+		return ""
 	}
 	if v.Status == 204 {
 		if v.Body != "" {
@@ -158,14 +243,20 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 	if !r.TLS {
 		return "closed"
 	}
-	if r.Line > integer(limits, "request_line_bytes") || r.HeaderBytes > integer(limits, "request_header_bytes") ||
+	path, query, hasQuery := strings.Cut(r.Target, "?")
+	callback := path == callbackPath && r.Method == "GET"
+	lineCap := integer(limits, "request_line_bytes")
+	if callback {
+		lineCap = integer(limits, "callback_request_line_bytes")
+	}
+	if r.Line > lineCap || r.HeaderBytes > integer(limits, "request_header_bytes") ||
 		r.FieldCount > integer(limits, "request_header_count") {
 		return "431"
 	}
 	if r.Hosts != 1 || r.AuthFields > 1 || r.CombinedAuth || r.AmbiguousFraming || r.Range || r.Version == 2 && r.InvalidPseudo {
 		return "400"
 	}
-	if !strings.HasPrefix(r.Target, "/") || strings.ContainsAny(r.Target, "%?\\#") {
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "%\\#") || strings.Contains(r.Target, "#") || hasQuery && !callback {
 		return "400"
 	}
 	for _, c := range r.Target {
@@ -173,12 +264,21 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 			return "400"
 		}
 	}
-	for _, part := range strings.Split(r.Target[1:], "/") {
+	for _, part := range strings.Split(path[1:], "/") {
 		if part == "" || part == "." || part == ".." {
 			return "400"
 		}
 	}
-	path := r.Target
+	if callback {
+		if r.AuthFields != 0 {
+			return "400"
+		}
+		if hasQuery {
+			if _, ok := callbackFields(query, integer(limits, "callback_decoded_code_bytes")); !ok {
+				return "400"
+			}
+		}
+	}
 	const prefix = "/v2/admin/accounts/"
 	if strings.HasPrefix(path, prefix) {
 		id, suffix, _ := strings.Cut(strings.TrimPrefix(path, prefix), "/")
@@ -209,11 +309,43 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 	return "admitted"
 }
 
+// Split before decoding to keep escaped delimiters inside their original fields.
+func callbackFields(query string, codeCap int) (map[string]string, bool) {
+	fields := map[string]string{}
+	for _, pair := range strings.Split(query, "&") {
+		rawName, rawValue, found := strings.Cut(pair, "=")
+		name, nameErr := url.QueryUnescape(rawName)
+		value, valueErr := url.QueryUnescape(rawValue)
+		_, duplicate := fields[name]
+		if !found || nameErr != nil || valueErr != nil || duplicate || !utf8.ValidString(value) ||
+			strings.ContainsFunc(value, unicode.IsControl) {
+			return nil, false
+		}
+		switch name {
+		case "code", "error", "iss", "state":
+			fields[name] = value
+		default:
+			return nil, false
+		}
+	}
+	state := fields["state"]
+	decodedState, err := base64.RawURLEncoding.Strict().DecodeString(state)
+	if len(fields) != 3 || fields["iss"] != "https://discord.com" || err != nil || len(decodedState) != 32 {
+		return nil, false
+	}
+	code, hasCode := fields["code"]
+	if hasCode {
+		return fields, len(code) > 0 && len(code) <= codeCap
+	}
+	return fields, fields["error"] == "access_denied"
+}
+
 func TestV2IngressGoldens(t *testing.T) {
 	api := load(t, "openapi-v2.json")
 	rawLimits := obj(t, api["x-motchi-limits"], "limits")
 	for name, want := range map[string]int{"request_line_bytes": 256, "request_header_bytes": 16384, "request_header_count": 64,
-		"request_json_bytes": 16384, "response_json_bytes": 4096, "error_body_bytes": 1024, "json_max_depth": 12} {
+		"request_json_bytes": 16384, "response_json_bytes": 4096, "error_body_bytes": 1024, "json_max_depth": 12,
+		"callback_request_line_bytes": 8192, "callback_decoded_code_bytes": 2048, "discord_poll_seconds": 10} {
 		if got := integer(rawLimits, name); got != want {
 			t.Fatalf("%s: got %d want %d", name, got, want)
 		}

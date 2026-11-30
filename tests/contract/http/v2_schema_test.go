@@ -231,7 +231,7 @@ func TestV2RouteAndSchemaBindings(t *testing.T) {
 	}
 	paths := obj(t, api["paths"], "paths")
 	want := map[string]string{"/v2/device/challenges": "post", "/v2/sessions/discord": "post", "/v2/sessions/refresh": "post", "/v2/me": "get",
-		"/v2/sessions/current": "delete", "/v2/admin/accounts/{discordId}/devices": "get", "/v2/admin/accounts/{discordId}/devices/hwid-reset": "post",
+		callbackPath: "get", "/v2/sessions/current": "delete", "/v2/admin/accounts/{discordId}/devices": "get", "/v2/admin/accounts/{discordId}/devices/hwid-reset": "post",
 		"/v2/admin/accounts/{discordId}/devices/revoke": "post", "/v2/admin/accounts/{discordId}/disable": "post"}
 	if len(paths) != len(want) {
 		t.Fatal("incorrect V2 route count")
@@ -243,7 +243,7 @@ func TestV2RouteAndSchemaBindings(t *testing.T) {
 			t.Errorf("%s: extra methods", path)
 		}
 		security := op["security"].([]any)
-		public := path == "/v2/device/challenges" || path == "/v2/sessions/discord" || path == "/v2/sessions/refresh"
+		public := path == callbackPath || path == "/v2/device/challenges" || path == "/v2/sessions/discord" || path == "/v2/sessions/refresh"
 		if public != (len(security) == 0) {
 			t.Errorf("%s: unexpected security %v", path, security)
 		}
@@ -255,14 +255,19 @@ func TestV2RouteAndSchemaBindings(t *testing.T) {
 		}
 		rs := obj(t, op["responses"], "responses")
 		for _, status := range []string{"400", "404", "405", "413", "415", "429", "431", "500", "503"} {
-			if refName(rs[status]) == "" {
+			response := obj(t, rs[status], status)
+			if path == callbackPath {
+				if refName(obj(t, response["headers"], "callback error headers")["Referrer-Policy"]) != "NoReferrer" {
+					t.Errorf("%s lacks callback referrer policy", status)
+				}
+			} else if refName(response) == "" {
 				t.Errorf("%s lacks %s", path, status)
 			}
 		}
 		if !public && refName(rs["401"]) != "Unauthenticated" {
 			t.Errorf("%s lacks protected 401", path)
 		}
-		if public && path != "/v2/device/challenges" && refName(rs["401"]) != "AuthenticationFailed" {
+		if public && path != callbackPath && path != "/v2/device/challenges" && refName(rs["401"]) != "AuthenticationFailed" {
 			t.Errorf("%s lacks exchange 401", path)
 		}
 	}
@@ -270,10 +275,64 @@ func TestV2RouteAndSchemaBindings(t *testing.T) {
 	if len(retained) != 2 || retained["/v1/releases/metadata/{resource}"] != "openapi-v1.json" || retained["/v1/releases/targets/{target}"] != "openapi-v1.json" {
 		t.Fatal("incorrect retained release routes")
 	}
+	isolation := obj(t, api["x-motchi-version-isolation"], "credential isolation")
+	wantIsolation := map[string]any{
+		"retained_v1_release_auth": "v2_only", "retained_v1_release_wire": "v1",
+		"v1_sessions": "fixture_listener_only", "credential_fallback": false,
+	}
+	if !reflect.DeepEqual(isolation, wantIsolation) {
+		t.Fatal("fixture credential or retained V1 wire isolation changed")
+	}
 	errorSchema := load(t, "error-v2.schema.json")
 	delete(errorSchema, "$schema")
 	delete(errorSchema, "title")
 	if !reflect.DeepEqual(errorSchema, schemasV2(t)["Error"]) {
 		t.Fatal("standalone error schema differs from OpenAPI")
+	}
+}
+
+func TestV2CallbackSchema(t *testing.T) {
+	api := load(t, "openapi-v2.json")
+	paths := obj(t, api["paths"], "paths")
+	poll := obj(t, obj(t, paths["/v2/sessions/discord"], "discord")["post"], "poll")
+	pending := obj(t, obj(t, poll["responses"], "poll responses")["202"], "pending")
+	browser := obj(t, obj(t, paths[callbackPath], "callback")["get"], "callback GET")
+	if browser["x-motchi-log-query"] != false ||
+		!reflect.DeepEqual(browser["x-motchi-query-sets"], []any{[]any{}, []any{"code", "state", "iss"}, []any{"error", "state", "iss"}}) {
+		t.Fatal("callback query alternatives or redaction changed")
+	}
+	callbackResponses := obj(t, browser["responses"], "callback responses")
+	redirect := obj(t, callbackResponses["303"], "callback redirect")
+	page := obj(t, callbackResponses["200"], "completion page")
+	if pending["content"] != nil || redirect["content"] != nil ||
+		obj(t, page["content"], "completion content")["text/html; charset=utf-8"] == nil {
+		t.Fatal("unexpected content on callback or poll response")
+	}
+	components := obj(t, api["components"], "components")
+	headers := obj(t, components["headers"], "header definitions")
+	for _, check := range []struct {
+		response     map[string]any
+		header, want string
+	}{{pending, "Retry-After", "10"}, {redirect, "Location", callbackPath},
+		{redirect, "Referrer-Policy", "no-referrer"}, {page, "Referrer-Policy", "no-referrer"}} {
+		ref := refName(obj(t, check.response["headers"], "response headers")[check.header])
+		h := obj(t, headers[ref], check.header)
+		if h["required"] != true || obj(t, h["schema"], "header schema")["const"] != check.want {
+			t.Errorf("%s must be %q", check.header, check.want)
+		}
+	}
+
+	parameters := map[string]map[string]any{}
+	for _, p := range browser["parameters"].([]any) {
+		param := obj(t, p, "query parameter")
+		if param["in"] != "query" || param["required"] != false {
+			t.Fatal("callback parameters must support the query-free page")
+		}
+		parameters[param["name"].(string)] = obj(t, param["schema"], "parameter schema")
+	}
+	if len(parameters) != 4 || integer(parameters["code"], "x-max-utf8-bytes") != 2048 ||
+		integer(parameters["state"], "x-decoded-bytes") != 32 || parameters["iss"]["const"] != "https://discord.com" ||
+		parameters["error"]["const"] != "access_denied" {
+		t.Fatal("callback parameter contract changed")
 	}
 }
