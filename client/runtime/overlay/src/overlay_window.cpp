@@ -91,9 +91,12 @@ bool OverlayWindow::clientOrigin(POINT& out) const {
     return true;
 }
 
-void OverlayWindow::setTracking(bool on) {
+bool OverlayWindow::setTracking(bool on) {
     if (on) {
-        if (hooks_[0] && hooks_[1]) return;  // both hooks already live: nothing to re-arm
+        if (hooks_[0] && hooks_[1]) {
+            t_tracked = this;  // re-arm the route after a prior disable whose OS deregistration failed
+            return true;
+        }
         // Only the target's own process is tracked, and only for the two facts the overlay needs while it is
         // visible: the target moving (re-place the overlay) and the target being destroyed without a prior
         // stop (a host contract breach). Focus and minimize are host-driven: the host publishes them in the
@@ -110,18 +113,24 @@ void OverlayWindow::setTracking(bool on) {
         if (!hooks_[1])
             hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
                                         targetPid_, 0, WINEVENT_OUTOFCONTEXT);
-        t_tracked = this;
+        if (tracking()) t_tracked = this;
         changed_ = true;
+        return tracking();
     } else {
-        // Disable is unconditional. After a partial registration the location slot may be null while the
-        // destroy hook is live, so `tracking()` alone is not a safe skip: a live handle and the thread-local
-        // route must always be cleared, and never left dangling after the window is gone.
-        if (hooks_[0]) UnhookWinEvent(hooks_[0]);
-        if (hooks_[1]) UnhookWinEvent(hooks_[1]);
-        hooks_[0] = hooks_[1] = nullptr;
+        // Clear the callback route before asking Windows to deregister either handle. A failed OS removal
+        // retains the handle for a later retry; callbacks delivered during that retry see no live owner.
         if (t_tracked == this) t_tracked = nullptr;
+        bool removed = true;
+        for (HWINEVENTHOOK& hook : hooks_) {
+            if (!hook) continue;
+            if (UnhookWinEvent(hook)) hook = nullptr;
+            else removed = false;
+        }
+        return removed && !tracking();
     }
 }
+
+bool OverlayWindow::trackedForTest() const { return t_tracked == this; }
 
 bool OverlayWindow::takeTargetChanged() {
     const bool c = changed_;

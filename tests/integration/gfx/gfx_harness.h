@@ -270,6 +270,15 @@ public:
         nextBuild_ = std::move(fn);
     }
 
+    // Registers render-owner cleanup. Registration closes atomically with detach(): false means teardown
+    // already owns the callback boundary, so callers must not start owner-affine work afterward.
+    bool onDetach(std::function<void()> fn) {
+        std::lock_guard l(mutex_);
+        if (detachStarted_) return false;
+        detachCallbacks_.push_back(std::move(fn));
+        return true;
+    }
+
     void attach(gfx::TextSystem& text) override {
         text_ = &text;
         attached_ = true;
@@ -310,7 +319,22 @@ public:
         if (animateUntil > ctx.now) st.nextFrameAt = ctx.now;  // animate: next frame as soon as allowed
         return st;
     }
-    void detach() noexcept override { detached_ = true; }
+    void detach() noexcept override {
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::lock_guard l(mutex_);
+            if (detachStarted_) return;
+            detachStarted_ = true;
+            callbacks.swap(detachCallbacks_);
+        }
+        for (auto& callback : callbacks) {
+            try {
+                callback();
+            } catch (...) {
+            }
+        }
+        detached_ = true;
+    }
 
     // Observations (test thread).
     uint64_t builds() const {
@@ -379,7 +403,9 @@ private:
     size_t many_ = 0;
     double animateUntil_ = 0;
     bool dirty_ = true;
+    bool detachStarted_ = false;
     std::function<void()> nextBuild_;
+    std::vector<std::function<void()>> detachCallbacks_;
     uint64_t builds_ = 0, surfaceChanges_ = 0, builtGeneration_ = 0, lastFrameGeneration_ = 0;
     overlay::SurfaceSnapshot lastSurface_;
     Vec2 lastViewport_;

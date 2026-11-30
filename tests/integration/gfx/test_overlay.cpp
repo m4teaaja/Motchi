@@ -139,10 +139,14 @@ std::atomic<unsigned> g_foregroundEvents{0};  // only EVENT_SYSTEM_FOREGROUND (t
 // message wake-up to B's specific EVENT_SYSTEM_FOREGROUND instead of any foreground event satisfying one wait
 // and any unrelated message satisfying another.
 std::atomic<HWND> g_foregroundHwnd{nullptr};
+std::atomic<uint64_t> g_foregroundMessageWakeups{0};
+std::atomic<Overlay*> g_mutationOverlay{nullptr};
 void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD, DWORD) {
     g_mutationEvents.fetch_add(1, std::memory_order_relaxed);
     if (event == EVENT_SYSTEM_FOREGROUND) {
         g_foregroundHwnd.store(hwnd, std::memory_order_relaxed);
+        if (Overlay* ov = g_mutationOverlay.load(std::memory_order_relaxed))
+            g_foregroundMessageWakeups.store(ov->counters().messageWakeups, std::memory_order_relaxed);
         g_foregroundEvents.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -158,13 +162,17 @@ struct MutationHook {
         std::atomic<HWINEVENTHOOK> hook{nullptr};
         std::atomic<bool> installed{false};
         std::atomic<bool> removed{false};
+        std::atomic<DWORD> releaseThread{0};
     };
     std::shared_ptr<State> state = std::make_shared<State>();
     TestContent* content = nullptr;
     Overlay* ov = nullptr;
 
     MutationHook() = default;
-    ~MutationHook() { unregister(); }
+    ~MutationHook() {
+        (void)unregister();
+        g_mutationOverlay = nullptr;
+    }
     MutationHook(const MutationHook&) = delete;
     MutationHook& operator=(const MutationHook&) = delete;
 
@@ -172,8 +180,12 @@ struct MutationHook {
     // the teardown detach() reach this; a hook whose first UnhookWinEvent fails is kept for the backstop pass,
     // and any surviving hook is still removed by Windows at thread exit.
     static void releaseHook(State& s) {
+        s.releaseThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
         HWINEVENTHOOK handle = s.hook.exchange(nullptr);
-        if (!handle) return;  // already released
+        if (!handle) {
+            s.removed.store(true);
+            return;  // failed install or already released
+        }
         if (!UnhookWinEvent(handle)) {
             s.hook.store(handle);  // retry on the teardown backstop pass
             return;
@@ -187,7 +199,7 @@ struct MutationHook {
         auto s = state;
         // Tie cleanup to renderer-owner teardown before attempting the install, so the hook is released even
         // if a later build never runs (overlay stopping/stuck) or unregister() times out.
-        content->onDetach([s] { releaseHook(*s); });
+        if (!content->onDetach([s] { releaseHook(*s); })) return false;
         content->onNextBuild([s] {
             s->hook.store(SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
                                           &mutationWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT));
@@ -196,16 +208,16 @@ struct MutationHook {
         ov->invalidate();
         return waitUntil([s] { return s->installed.load(); }, 5000) && state->hook.load() != nullptr;
     }
-    void unregister() {
+    bool unregister() {
         auto s = state;
-        if (!content || !ov || s->removed.load()) return;
+        if (!content || !ov || s->removed.load()) return s->removed.load();
         // Best-effort synchronous release via the build() seam while the overlay is still building. Overwriting
         // a still-pending install callback here also means a late install can never fire after teardown begins.
         // A build timeout is non-fatal: the detach() cleanup registered at install releases the hook during
         // teardown.
         content->onNextBuild([s] { releaseHook(*s); });
         ov->invalidate();
-        (void)waitUntil([s] { return s->removed.load(); }, 5000);
+        return waitUntil([s] { return s->removed.load(); }, 5000);
     }
 };
 
@@ -274,6 +286,28 @@ struct Fixture {
     }
     const int failuresAtStart = failures();
 };
+
+TEST_CASE("mutation-hook-detach-cleans-dequeued-install") {
+    Fixture f;
+    f.options.frameRateLimit = 60;
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+
+    MutationHook hook;
+    REQUIRE(hook.install(f.content, *f.ov));  // the render owner consumed the install build callback
+    const auto state = hook.state;
+    const DWORD owner = f.ov->renderThreadId();
+    CHECK(state->hook.load() != nullptr);
+    CHECK(state->releaseThread.load() == 0);
+
+    // Simulate assertion unwind after the build callback has been dequeued. No later build is needed for
+    // cleanup: provider detach owns it and runs before GPU retirement on the same render thread.
+    CHECK(f.stop() == MOTCHI_RT_OK);
+    CHECK(state->removed.load());
+    CHECK(state->hook.load() == nullptr);
+    CHECK(state->releaseThread.load() == owner);
+}
 
 RECT windowRect(HWND h) {
     RECT r{};
@@ -531,7 +565,7 @@ TEST_CASE("idle-ignores-unrelated-foreground") {
 
     if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
 
-    sleepMs(400);  // allow any system-wide foreground event to be delivered if some code still subscribed
+    sleepMs(400);  // same observation window as the mutation control
     const OverlayCounters s1 = f.c();
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
@@ -558,7 +592,10 @@ TEST_CASE("old-hook-mutation-wakes-idle") {
     // alive through join and unregisters on the render thread on every exit.
     g_mutationEvents = 0;
     g_foregroundEvents = 0;
+    g_foregroundHwnd = nullptr;
+    g_foregroundMessageWakeups = 0;
     MutationHook hook;
+    g_mutationOverlay = f.ov.get();
     REQUIRE(hook.install(f.content, *f.ov));
     sleepMs(300);  // settle again
 
@@ -573,15 +610,23 @@ TEST_CASE("old-hook-mutation-wakes-idle") {
 
     if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
 
-    // The removed hook delivered B's EVENT_SYSTEM_FOREGROUND and woke the idle render thread with no work.
-    REQUIRE(waitUntil([&] { return g_foregroundEvents.load() > fg0; }, 3000));
-    REQUIRE(waitUntil([&] { return f.c().messageWakeups > s0.messageWakeups; }, 3000));
+    // The callback runs on the render thread after MsgWaitForMultipleObjectsEx counted the message wake.
+    // Match that wake to B's exact event, using the same bounded 400 ms sample as the negative case.
+    const bool correlated = waitUntil(
+        [&] {
+            return g_foregroundEvents.load() > fg0 && g_foregroundHwnd.load() == b.h &&
+                   g_foregroundMessageWakeups.load() > s0.messageWakeups;
+        },
+        400);
+    REQUIRE(correlated);
     const OverlayCounters s1 = f.c();
     CHECK(s1.messageWakeups > s0.messageWakeups);  // the delivered WinEvent woke the render thread
+    CHECK(s1.wakeups > s0.wakeups);                // the unchanged negative assertion fails under this mutation
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
     CHECK(s1.selfWakeups == s0.selfWakeups);
-    // hook's destructor unregisters on the render thread; the Fixture then stops and joins it.
+    CHECK(hook.unregister());  // timeout is a test failure; detach remains the render-owner cleanup backstop
+    g_mutationOverlay = nullptr;
 }
 
 // The inherited partial-registration defect: if the location hook fails but the destroy hook succeeds,
@@ -599,16 +644,17 @@ TEST_CASE("overlay-window-partial-registration-cleared") {
     REQUIRE(ow.hookSlot(1) != nullptr);
 
     // Simulate "location registration failed, destroy registration succeeded".
-    ow.clearHookSlot(0);
+    REQUIRE(ow.clearHookSlot(0));  // Windows confirmed the simulated failed slot is deregistered
     CHECK(ow.hookSlot(0) == nullptr);
     CHECK(ow.hookSlot(1) != nullptr);
     CHECK(ow.tracking());  // the surviving hook still counts as tracking (old code returned false here)
 
     // Disable must clear the surviving hook and the route even though the location slot is null.
-    ow.setTracking(false);
+    CHECK(ow.setTracking(false));  // Windows confirmed the surviving handle was deregistered
     CHECK(ow.hookSlot(0) == nullptr);
     CHECK(ow.hookSlot(1) == nullptr);  // old code early-returned and left this live
     CHECK(!ow.tracking());
+    CHECK(!ow.trackedForTest());  // the render-thread route was cleared, not just the handle slots
 
     // Re-enable installs both hooks again without leaking the prior handle.
     ow.setTracking(true);

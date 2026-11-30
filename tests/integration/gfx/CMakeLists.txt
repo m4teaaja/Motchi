@@ -67,6 +67,7 @@ motchi_add_gpu_test(integration_overlay
           dpi-change framebuffer-tolerance surface-release-recreate device-removed-while-rendering
           device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery failed-submit-signal
           target-destroyed-before-stop stop-sequence stop-quarantine stop-before-ready restart-cycles
+          mutation-hook-detach-cleans-dequeued-install
           input-queue-attachment-observation
     WARP_ONLY_CASES out-of-memory-backoff
     HW_ONLY_CASES idle-ignores-unrelated-foreground old-hook-mutation-wakes-idle
