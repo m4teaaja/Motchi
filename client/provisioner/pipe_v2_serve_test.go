@@ -1,0 +1,231 @@
+package provisioner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	policy "github.com/m4teaaja/Motchi/release/policy"
+)
+
+type pipeTestClock struct {
+	utc        time.Time
+	mono, host uint64
+}
+
+func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
+	return c.utc, c.mono, c.host, nil
+}
+
+type pipeTestCustody struct{ calls int }
+
+func (c *pipeTestCustody) Confirm(*StagedArtifact, Ready) error { c.calls++; return nil }
+
+type gateWriteConn struct {
+	net.Conn
+	started, release chan struct{}
+	once             sync.Once
+}
+
+func (c *gateWriteConn) Write(p []byte) (int, error) {
+	if len(p) >= 8 && binary.LittleEndian.Uint16(p[6:8]) == p2ArtifactReady {
+		c.once.Do(func() { close(c.started); <-c.release })
+	}
+	return c.Conn.Write(p)
+}
+
+func TestPipeV2CancelDuringGatedReadyWriteCleansThenAcknowledges(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	digest := hex.EncodeToString(sum[:])
+	target := digest + ".exe"
+	root := t.TempDir()
+	var stagePath string
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		stagePath = path
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	svc := &pipeTestService{target: target, bytes: payload}
+	c := &Coordinator{service: svc, verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Minute)}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, root: root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	started, release := make(chan struct{}), make(chan struct{})
+	gated := &gateWriteConn{Conn: server, started: started, release: release}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	custody := &pipeTestCustody{}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, gated, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, custody, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := readProvider(client)
+	if err != nil || frame[6] != 0x08 {
+		t.Fatalf("entitlements frame: %x %v", frame, err)
+	}
+	frames := make(chan []byte, 32)
+	readerDone := make(chan error, 1)
+	go func() {
+		for {
+			f, e := readProvider(client)
+			if e != nil {
+				readerDone <- e
+				return
+			}
+			frames <- f
+		}
+	}()
+	if err = writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("provider never reached gated ARTIFACT_READY write")
+	}
+	if err = writeController(client, p2Cancel, 2, 4, nil); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	seenReady, seenCancel := false, false
+	for !seenCancel {
+		select {
+		case f := <-frames:
+			typ := binary.LittleEndian.Uint16(f[6:8])
+			if typ == p2ArtifactReady {
+				seenReady = true
+			}
+			if typ == p2Cancelled {
+				seenCancel = true
+				if !seenReady {
+					t.Fatal("CANCELLED preceded in-flight Ready write")
+				}
+				if _, e := os.Stat(stagePath); !errors.Is(e, os.ErrNotExist) {
+					t.Fatalf("CANCELLED preceded staging cleanup: %v", e)
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("provider did not acknowledge cancellation")
+		}
+	}
+	if custody.calls != 0 {
+		t.Fatal("cancelled offer transferred custody")
+	}
+	if err := writeController(client, p2Shutdown, 0, 5, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+}
+
+type pipeTestService struct {
+	target string
+	bytes  []byte
+}
+
+func (s *pipeTestService) AuthorizeTarget(context.Context, Session, Channel, string) (Authorization, error) {
+	return Authorization{TargetName: s.target, Bundle: MetadataBundle{}}, nil
+}
+func (s *pipeTestService) Download(_ context.Context, _ Session, _ string, _ int64, w io.Writer) error {
+	_, err := w.Write(s.bytes)
+	return err
+}
+func (s *pipeTestService) Revoke(context.Context, Session) error { return nil }
+
+type pipeTestVerifier struct {
+	target string
+	bytes  []byte
+	expiry time.Time
+}
+
+func (v pipeTestVerifier) Verify(_ context.Context, r VerificationRequest) (VerifiedTarget, error) {
+	return pipeTestVerified{policy.TargetIdentity{Name: v.target, SHA256: policy.Digest(v.bytes), Length: int64(len(v.bytes))}, r.Host.Channel, v.expiry, v.bytes}, nil
+}
+
+type pipeTestVerified struct {
+	id      policy.TargetIdentity
+	channel Channel
+	expiry  time.Time
+	bytes   []byte
+}
+
+func (v pipeTestVerified) TargetIdentity() policy.TargetIdentity     { return v.id }
+func (v pipeTestVerified) TargetChannel() Channel                    { return v.channel }
+func (v pipeTestVerified) ExpiresAt() time.Time                      { return v.expiry }
+func (v pipeTestVerified) Commit(context.Context) (time.Time, error) { return time.Now(), nil }
+func (v pipeTestVerified) VerifyPayload(b []byte) error {
+	if string(b) != string(v.bytes) {
+		return errors.New("bytes changed")
+	}
+	return nil
+}
+
+func writeController(c net.Conn, kind uint16, g, seq uint32, payload []byte) error {
+	raw := make([]byte, pipeV2Header+len(payload))
+	copy(raw, "MTSP")
+	raw[4] = 2
+	binary.LittleEndian.PutUint16(raw[6:8], kind)
+	binary.LittleEndian.PutUint32(raw[12:16], seq)
+	binary.LittleEndian.PutUint32(raw[16:20], g)
+	binary.LittleEndian.PutUint32(raw[20:24], uint32(len(payload)))
+	copy(raw[24:], payload)
+	for len(raw) > 0 {
+		n, e := c.Write(raw)
+		if e != nil {
+			return e
+		}
+		raw = raw[n:]
+	}
+	return nil
+}
+func readProvider(c net.Conn) ([]byte, error) {
+	var h [pipeV2Header]byte
+	if _, e := io.ReadFull(c, h[:]); e != nil {
+		return nil, e
+	}
+	n := binary.LittleEndian.Uint32(h[20:])
+	if n > pipeV2MaxPayload {
+		return nil, errors.New("oversize provider frame")
+	}
+	out := append([]byte(nil), h[:]...)
+	p := make([]byte, n)
+	if _, e := io.ReadFull(c, p); e != nil {
+		return nil, e
+	}
+	return append(out, p...), nil
+}
+
+var _ = strings.Builder{}

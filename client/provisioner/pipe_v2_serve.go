@@ -1,0 +1,398 @@
+package provisioner
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"net"
+	"time"
+)
+
+// V2Readiness is the host's local Runtime V1 readiness correlation hook; it is
+// a fixture seam until the approved Windows launch boundary exists.
+type V2Readiness interface{ CorrelatedReady(uint32, [16]byte) bool }
+type V2Authenticator func(context.Context, byte, bool) (Session, []Channel, error)
+type v2Input struct {
+	frame pipeV2Frame
+	err   error
+}
+type v2Result struct {
+	artifact *StagedArtifact
+	channels []Channel
+	err      error
+}
+type v2Writer struct {
+	conn net.Conn
+	seq  uint32
+}
+
+func (w *v2Writer) send(kind uint16, g uint32, p []byte) error {
+	if w.seq == math.MaxUint32 {
+		return pipeFault("bad_sequence")
+	}
+	w.seq++
+	raw, err := encodePipeV2Frame(pipeV2Frame{kind: kind, seq: w.seq, generation: g, payload: p})
+	if err != nil {
+		return err
+	}
+	if err = w.conn.SetWriteDeadline(time.Now().Add(pipeWriteTimeout)); err != nil {
+		return err
+	}
+	for len(raw) > 0 {
+		n, e := w.conn.Write(raw)
+		if e != nil {
+			return e
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		raw = raw[n:]
+	}
+	return nil
+}
+
+// ServePipeV2Fixture runs the provider over an already paired owned QA stream.
+// Pair installation, inherited clock qualification and custody proof remain
+// fixture inputs; this function never discovers peers or creates processes.
+func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, auth V2Authenticator, clock PipeV2Clock, custody V2Custody, readiness V2Readiness) error {
+	if parent == nil || conn == nil || c == nil || auth == nil || clock == nil {
+		return pipeFault("invalid_field")
+	}
+	utc, mono, host, err := clock.Sample()
+	if err != nil || utc.IsZero() || host <= mono || host-mono > uint64(MaxAttempt/time.Millisecond) {
+		return failure(StageAuthenticate, CodeInvalidInput, err)
+	}
+	hostDeadline := time.Now().Add(time.Duration(host-mono) * time.Millisecond)
+	ctx, stopDeadline := context.WithDeadline(parent, hostDeadline)
+	ctx, stop := context.WithCancel(ctx)
+	input := make(chan v2Input, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			if e := conn.SetReadDeadline(time.Now().Add(pipeIdleTimeout)); e != nil {
+				select {
+				case input <- v2Input{err: e}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			f, e := readPipeV2Frame(conn, true)
+			select {
+			case input <- v2Input{frame: f, err: e}:
+			case <-ctx.Done():
+				wipe(f.payload)
+				return
+			}
+			if e != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		stop()
+		stopDeadline()
+		_ = conn.Close()
+		<-readerDone
+		cc, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = c.Close(cc)
+		cancel()
+	}()
+	var random [8]byte
+	if _, e := rand.Read(random[:]); e != nil {
+		return e
+	}
+	connection := binary.LittleEndian.Uint64(random[:])
+	if connection == 0 {
+		connection = 1
+	}
+	w := v2Writer{conn: conn}
+	var inSeq, lastGen, activeGen uint32
+	var cancelOp context.CancelFunc
+	var events *Events
+	var result <-chan v2Result
+	var offer *pendingOffer
+	var authMode byte
+	var consumed, cancelling, cancelled bool
+	var cancelDeadline time.Time
+	seenNonces := map[[16]byte]bool{}
+	first := true
+	for {
+		var eventCh <-chan Event
+		if events != nil && !cancelling {
+			eventCh = events.Receive()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case in := <-input:
+			if in.err != nil {
+				wipe(in.frame.payload)
+				if in.err == io.EOF && activeGen == 0 {
+					return nil
+				}
+				return in.err
+			}
+			f := in.frame
+			if inSeq == math.MaxUint32 || f.seq != inSeq+1 {
+				wipe(f.payload)
+				return pipeFault("bad_sequence")
+			}
+			inSeq = f.seq
+			if first {
+				first = false
+				if f.kind != p2Hello {
+					return pipeFault("handshake_required")
+				}
+				if e := w.send(p2HelloAck, 0, make([]byte, 8)); e != nil {
+					return e
+				}
+				continue
+			}
+			if f.generation > lastGen && f.kind != p2DeviceAuth && f.kind != p2Select {
+				wipe(f.payload)
+				return pipeFault("bad_generation")
+			}
+			if f.generation != 0 && f.generation < lastGen {
+				wipe(f.payload)
+				continue
+			}
+			switch f.kind {
+			case p2DeviceAuth:
+				if activeGen != 0 || offer != nil || f.generation <= lastGen {
+					return pipeFault("bad_generation")
+				}
+				mode, remember := f.payload[0], f.payload[1] != 0
+				wipe(f.payload)
+				authMode = mode
+				cancelled = false
+				lastGen, activeGen = f.generation, f.generation
+				opctx, cancel := context.WithCancel(ctx)
+				cancelOp = cancel
+				events = NewEvents()
+				ev := events
+				ch := make(chan v2Result, 1)
+				result = ch
+				go func(g uint32) {
+					chs, e := c.authenticate(opctx, g, []byte{mode, byteBool(remember)}, func(call context.Context, _ DeviceCredential) (Session, []Channel, error) {
+						return auth(call, mode, remember)
+					}, ev)
+					ch <- v2Result{channels: chs, err: e}
+				}(f.generation)
+			case p2Select:
+				if activeGen != 0 || offer != nil || f.generation <= lastGen {
+					return pipeFault("bad_generation")
+				}
+				channel := []Channel{"", Stable, Beta, Dev}[f.payload[0]]
+				wipe(f.payload)
+				cancelled = false
+				lastGen, activeGen = f.generation, f.generation
+				opctx, cancel := context.WithCancel(ctx)
+				cancelOp = cancel
+				events = NewEvents()
+				ev := events
+				ch := make(chan v2Result, 1)
+				result = ch
+				go func(g uint32) { a, e := c.Provision(opctx, g, channel, "", ev); ch <- v2Result{artifact: a, err: e} }(f.generation)
+			case p2Cancel:
+				wipe(f.payload)
+				if f.generation != activeGen || activeGen == 0 || cancelled {
+					continue
+				}
+				if !cancelling {
+					cancelling = true
+					cancelDeadline = time.Now()
+					if _, mono, host, clockErr := clock.Sample(); clockErr == nil && mono < host {
+						cancelDeadline = cancelDeadline.Add(time.Duration(min(uint64(2000), host-mono)) * time.Millisecond)
+					}
+					if cancelOp != nil {
+						cancelOp()
+					}
+					c.Cancel(f.generation)
+				}
+				if offer != nil {
+					closed := make(chan error, 1)
+					go func(o *pendingOffer) { closed <- o.cancel() }(offer)
+					select {
+					case e := <-closed:
+						if e != nil {
+							return failure(StageCancelled, CodeStaging, e)
+						}
+					case <-time.After(max(0, time.Until(cancelDeadline))):
+						return failure(StageCancelled, CodeStaging, context.DeadlineExceeded)
+					}
+					offer = nil
+					if e := w.send(p2Cancelled, f.generation, nil); e != nil {
+						return e
+					}
+					cancelled = true
+					activeGen = 0
+					events = nil
+					result = nil
+					cancelling = false
+				}
+			case p2ConsumeReady:
+				if offer == nil || cancelling || consumed {
+					wipe(f.payload)
+					return pipeFault("unexpected_type")
+				}
+				ack, e := offer.consume(connection, f.generation, f.payload, clock, custody, w.seq+1)
+				wipe(f.payload)
+				if e != nil {
+					return e
+				}
+				if e = w.send(ack.kind, ack.generation, ack.payload); e != nil {
+					return e
+				}
+				consumed = true
+			case p2Outcome:
+				outcome := f.payload[0]
+				wipe(f.payload)
+				if offer == nil || !consumed || f.generation != activeGen {
+					return pipeFault("unexpected_type")
+				}
+				if outcome == 1 && (readiness == nil || !readiness.CorrelatedReady(f.generation, offer.ready.Nonce)) {
+					return pipeFault("unexpected_type")
+				}
+				if !validOfferAt(offer.ready, clock) {
+					return failure(StageVerifyArtifact, CodeMetadataExpired, nil)
+				}
+				if e := offer.artifact.Close(); e != nil {
+					return e
+				}
+				offer = nil
+				activeGen = 0
+				events = nil
+				result = nil
+				consumed = false
+			case p2Shutdown:
+				wipe(f.payload)
+				return nil
+			default:
+				wipe(f.payload)
+				return pipeFault("unexpected_type")
+			}
+		case e := <-eventCh:
+			if e.Generation != activeGen {
+				continue
+			}
+			if e.Kind == EventState {
+				if err := w.send(p2State, e.Generation, []byte{byte(e.Stage), 0, 0, 0}); err != nil {
+					return err
+				}
+			}
+			if e.Kind == EventProgress {
+				p := make([]byte, 24)
+				p[0] = byte(e.Stage)
+				binary.LittleEndian.PutUint64(p[8:], e.Done)
+				binary.LittleEndian.PutUint64(p[16:], e.Total)
+				if err := w.send(p2Progress, e.Generation, p); err != nil {
+					return err
+				}
+			}
+		case r := <-result:
+			if cancelOp != nil {
+				cancelOp()
+				cancelOp = nil
+			}
+			if cancelling {
+				cc, cancel := context.WithDeadline(context.Background(), cancelDeadline)
+				cleanup := make(chan error, 1)
+				go func() { cleanup <- c.settleCancellation(cc, activeGen, r.artifact) }()
+				var e error
+				select {
+				case e = <-cleanup:
+				case <-cc.Done():
+					e = cc.Err()
+				}
+				cancel()
+				if e != nil || !time.Now().Before(cancelDeadline) {
+					return failure(StageCancelled, CodeStaging, e)
+				}
+				if e = w.send(p2Cancelled, activeGen, nil); e != nil {
+					return e
+				}
+				cancelled = true
+				activeGen = 0
+				events = nil
+				result = nil
+				cancelling = false
+				continue
+			}
+			if r.err != nil {
+				var p [24]byte
+				var f *Failure
+				if errors.As(r.err, &f) {
+					binary.LittleEndian.PutUint16(p[:2], uint16(f.Code))
+					if f.Retryable {
+						p[2] = 1
+					}
+					p[3] = byte(f.Stage)
+				} else {
+					binary.LittleEndian.PutUint16(p[:2], uint16(CodeInternal))
+					p[3] = byte(StageAuthenticate)
+				}
+				if e := w.send(p2Error, activeGen, p[:]); e != nil {
+					return e
+				}
+				activeGen = 0
+				events = nil
+				result = nil
+				continue
+			}
+			if r.artifact != nil {
+				var e error
+				offer, e = newPendingOffer(r.artifact, connection, activeGen, clock)
+				if e != nil {
+					return e
+				}
+				if seenNonces[offer.ready.Nonce] {
+					_ = offer.cancel()
+					return pipeFault("nonce_reused")
+				}
+				seenNonces[offer.ready.Nonce] = true
+				frame, e := offer.offerFrame(w.seq + 1)
+				if e != nil {
+					return e
+				}
+				if e = w.send(frame.kind, frame.generation, frame.payload); e != nil {
+					return e
+				}
+				events = nil
+				result = nil
+				continue
+			}
+			p := []byte{authMode, byte(len(r.channels))}
+			for _, ch := range r.channels {
+				p = append(p, channelID(ch))
+			}
+			if e := w.send(p2Entitlements, activeGen, p); e != nil {
+				return e
+			}
+			activeGen = 0
+			events = nil
+			result = nil
+		}
+	}
+}
+func byteBool(v bool) byte {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func validOfferAt(r Ready, clock PipeV2Clock) bool {
+	if clock == nil {
+		return false
+	}
+	utc, mono, host, err := clock.Sample()
+	if err != nil || utc.IsZero() || !utc.Before(time.UnixMilli(int64(r.SignedExpiryUnixMS))) {
+		return false
+	}
+	deadline := min(r.MonotonicDeadlineMS, r.PublicationAnchorMS+uint64(r.ValidFor/time.Millisecond), host)
+	return mono < deadline
+}

@@ -41,6 +41,13 @@ type VerifiedTarget interface {
 	Commit(context.Context) (time.Time, error)
 }
 
+// CurrentTarget is implemented by the S05 verifier result so the helper can
+// recheck trusted time, root identity and accepted floors at publication and
+// nonce claim. Test verifiers may omit it; production construction may not.
+type CurrentTarget interface {
+	Revalidate(time.Time) error
+}
+
 type releaseVerifier struct {
 	root      policy.MetadataIdentity
 	rootBytes []byte
@@ -113,6 +120,32 @@ func (v releaseTarget) Commit(ctx context.Context) (time.Time, error) {
 		}
 	}
 	return v.store.ClockPolicy.Check(v.store.Clock.Now(), state.LastTrustedNano)
+}
+
+func (v releaseTarget) Revalidate(sample time.Time) error {
+	state, err := v.store.Snapshot(context.Background())
+	if err != nil {
+		return err
+	}
+	if state.Root != v.target.Roles.Root || state.Environment != v.target.Custom.Environment {
+		return policy.ErrRollback
+	}
+	accepted, ok := state.Accepted[v.target.Custom.Channel]
+	if !ok || accepted.Target != v.target.Identity || accepted.Roles != v.target.Roles || accepted.Promotion != v.target.Custom.Promotion {
+		return policy.ErrRollback
+	}
+	for _, floor := range state.Accepted {
+		if floor.Roles.Timestamp.Version > v.target.Roles.Timestamp.Version ||
+			floor.Roles.Snapshot.Version > v.target.Roles.Snapshot.Version ||
+			floor.Roles.Targets.Version > v.target.Roles.Targets.Version {
+			return policy.ErrRollback
+		}
+	}
+	now, err := v.store.ClockPolicy.Check(sample, state.LastTrustedNano)
+	if err != nil {
+		return err
+	}
+	return policy.CheckExpiry(now, v.target.Expires)
 }
 
 func releaseFailure(err error) *Failure {

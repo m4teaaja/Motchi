@@ -170,12 +170,15 @@ func (e *Events) publish(event Event) error {
 }
 
 type Ready struct {
-	ProfileID uint32
-	Channel   Channel
-	Size      uint64
-	SHA256    [32]byte
-	Nonce     [16]byte
-	ValidFor  time.Duration
+	ProfileID           uint32
+	Channel             Channel
+	Size                uint64
+	SHA256              [32]byte
+	Nonce               [16]byte
+	ValidFor            time.Duration
+	SignedExpiryUnixMS  uint64
+	MonotonicDeadlineMS uint64
+	PublicationAnchorMS uint64
 }
 
 func (r Ready) Valid() bool {
@@ -232,6 +235,10 @@ func New(service SessionService, auth DeviceAuthenticator, trust ShellTrust) (*C
 		trust.Host.Profile != "standalone-dev-windows-x64" || trust.Host.OSBuild < 22000 ||
 		trust.Host.ABIMajor != 1 || trust.Host.ABIMinor < 0 || trust.Host.ABIMinor > 65535 {
 		return nil, failure(StageAuthenticate, CodeInvalidInput, errors.New("invalid shell trust configuration"))
+	}
+	if transport, ok := service.(*HTTPClient); ok {
+		// Session expiry must use the same enrolled clock as release policy.
+		transport.now = trust.Store.Clock.Now
 	}
 	v := releaseVerifier{root: trust.Root, rootBytes: append([]byte(nil), trust.RootBytes...), store: trust.Store}
 	return newCoordinator(service, auth, v, trust.Host, trust.StagingRoot, trust.Store.Clock.Now)
@@ -415,7 +422,7 @@ func (c *Coordinator) Provision(parent context.Context, generation uint32, chann
 		return nil, err
 	}
 
-	staged, err := createStage(ctx, c.root, id.SHA256)
+	staged, err := createStageFunc(ctx, c.root, id.SHA256)
 	if staged != nil {
 		c.mu.Lock()
 		c.staged = staged
@@ -466,21 +473,32 @@ func (c *Coordinator) Provision(parent context.Context, generation uint32, chann
 	if err != nil {
 		return nil, err
 	}
-	return c.commitReady(ctx, op, staged, id.Length, [32]byte(digest), channel, verified.ExpiresAt(), effective, events)
+	return c.commitReady(ctx, op, staged, id.Length, [32]byte(digest), channel, verified, effective, events)
 }
 
 func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *stagedFile, size int64, digest [32]byte,
-	channel Channel, expires, effective time.Time, events *Events) (*StagedArtifact, error) {
+	channel Channel, verified VerifiedTarget, effective time.Time, events *Events) (*StagedArtifact, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, failure(StageVerifyArtifact, CodeInternal, err)
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	if ctx.Err() != nil {
 		return nil, classify(StageVerifyArtifact, ctx.Err())
 	}
 	now := c.now()
+	expires := verified.ExpiresAt()
+	if !now.Before(expires) {
+		return nil, releaseFailure(policy.ErrExpired)
+	}
+	var revalidate func(time.Time) error
+	if current, ok := verified.(CurrentTarget); ok {
+		revalidate = current.Revalidate
+		if err := revalidate(now); err != nil {
+			return nil, releaseFailure(err)
+		}
+	} else if _, production := c.verifier.(releaseVerifier); production {
+		return nil, failure(StageVerifyArtifact, CodeRollback, errors.New("production target cannot be revalidated"))
+	}
 	if effective.Before(now) {
 		effective = now
 	}
@@ -488,8 +506,18 @@ func (c *Coordinator) commitReady(ctx context.Context, op *operation, staged *st
 	if validFor < time.Millisecond {
 		return nil, releaseFailure(policy.ErrExpired)
 	}
-	r := Ready{ProfileID: 1, Channel: channel, Size: uint64(size), SHA256: digest, Nonce: nonce, ValidFor: validFor}
+	r := Ready{ProfileID: 1, Channel: channel, Size: uint64(size), SHA256: digest, Nonce: nonce, ValidFor: validFor,
+		SignedExpiryUnixMS: uint64(expires.UnixMilli())}
+	staged.mu.Lock()
 	staged.ready, staged.now, staged.readyAt, staged.expires = r, c.now, now, expires
+	staged.monotonicDeadline = time.Now().Add(validFor)
+	staged.revalidate = revalidate
+	staged.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil || c.closed || c.active != op || !c.now().Before(expires) {
+		return nil, failure(StageVerifyArtifact, CodeStartFailed, nil)
+	}
 	public := r
 	if err := events.publish(Event{Generation: op.generation, Kind: EventReady, Stage: StageVerifyArtifact,
 		Done: r.Size, Total: r.Size, Ready: &public}); err != nil {

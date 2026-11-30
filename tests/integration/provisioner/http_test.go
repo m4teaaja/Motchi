@@ -32,7 +32,8 @@ func tlsClient(t *testing.T, s *httptest.Server, trust bool) *provisioner.HTTPCl
 	if trust {
 		roots.AddCert(s.Certificate())
 	}
-	c, err := provisioner.NewHTTPClient(provisioner.HTTPConfig{Origin: s.URL, RootCAs: roots, Timeout: 5 * time.Second})
+	c, err := provisioner.NewHTTPClient(provisioner.HTTPConfig{Origin: s.URL, RootCAs: roots, Timeout: 5 * time.Second,
+		TrustedNow: func() time.Time { return fixtureNow }})
 	must(t, err)
 	t.Cleanup(c.CloseIdleConnections)
 	return c

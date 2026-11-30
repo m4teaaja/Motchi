@@ -16,7 +16,6 @@ const (
 	openReparsePoint = 0x00200000
 	reparsePoint     = 0x00000400
 	backupSemantics  = 0x02000000
-	listDirectory    = 0x00000001
 	readAttributes   = 0x00000080
 )
 
@@ -69,6 +68,10 @@ func acquireLease(root string, fixture bool) (func() error, error) {
 }
 
 func pinStageRoot(ctx context.Context, path string) (func(), error) {
+	return pinStageRootUsing(ctx, path, pinStageDir)
+}
+
+func pinStageRootUsing(ctx context.Context, path string, pinDirectory func(string) (func(), error)) (func(), error) {
 	volume := filepath.VolumeName(path)
 	if len(volume) != 2 || volume[1] != ':' || strings.ContainsAny(path[2:], `:/`) {
 		return nil, errors.New("staging requires an absolute local drive path")
@@ -102,7 +105,7 @@ func pinStageRoot(ctx context.Context, path string) (func(), error) {
 			return nil, errors.New("invalid staging ancestor")
 		}
 		current = filepath.Join(current, part)
-		release, err := pinStageDir(current)
+		release, err := pinDirectory(current)
 		if err != nil {
 			unpin()
 			return nil, fmt.Errorf("ancestor %d of %d: %w", i+1, len(parts), err)
@@ -117,7 +120,9 @@ func pinStageDir(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := syscall.CreateFile(name, listDirectory|readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+	// FILE_READ_ATTRIBUTES is sufficient to pin identity and avoids requiring
+	// directory enumeration rights on traversable profile ancestors.
+	h, err := syscall.CreateFile(name, readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
 		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
 	if err != nil {
 		return nil, err

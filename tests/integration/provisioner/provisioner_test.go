@@ -19,9 +19,10 @@ var fixtureNow = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 var fixtureHost = policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 2}
 
 type fakeVerifier struct {
-	verify  func(provisioner.VerificationRequest)
-	expires time.Time
-	commit  func() error
+	verify     func(provisioner.VerificationRequest)
+	expires    time.Time
+	commit     func() error
+	revalidate func(time.Time) error
 }
 
 func (v fakeVerifier) Verify(_ context.Context, a provisioner.VerificationRequest) (provisioner.VerifiedTarget, error) {
@@ -32,14 +33,15 @@ func (v fakeVerifier) Verify(_ context.Context, a provisioner.VerificationReques
 	if expires.IsZero() {
 		expires = fixtureNow.Add(time.Hour)
 	}
-	return fakeTarget{policy.TargetIdentity{Name: a.TargetName, SHA256: policy.Digest(payload), Length: int64(len(payload))}, a.Host.Channel, expires, v.commit}, nil
+	return fakeTarget{policy.TargetIdentity{Name: a.TargetName, SHA256: policy.Digest(payload), Length: int64(len(payload))}, a.Host.Channel, expires, v.commit, v.revalidate}, nil
 }
 
 type fakeTarget struct {
-	id      policy.TargetIdentity
-	channel provisioner.Channel
-	expires time.Time
-	commit  func() error
+	id         policy.TargetIdentity
+	channel    provisioner.Channel
+	expires    time.Time
+	commit     func() error
+	revalidate func(time.Time) error
 }
 
 func (v fakeTarget) TargetIdentity() policy.TargetIdentity { return v.id }
@@ -54,6 +56,12 @@ func (v fakeTarget) Commit(context.Context) (time.Time, error) {
 func (v fakeTarget) VerifyPayload(b []byte) error {
 	if policy.Digest(b) != v.id.SHA256 || int64(len(b)) != v.id.Length {
 		return errors.New("invalid fixture bytes")
+	}
+	return nil
+}
+func (v fakeTarget) Revalidate(now time.Time) error {
+	if v.revalidate != nil {
+		return v.revalidate(now)
 	}
 	return nil
 }
@@ -375,4 +383,39 @@ func TestExpiredMetadataAndRollbackNeverPublish(t *testing.T) {
 			emptyStage(t, root)
 		})
 	}
+}
+
+func TestTrustRevalidatedAtPublicationAndClaim(t *testing.T) {
+	t.Run("clock regression at publication", func(t *testing.T) {
+		ctx := bounded(t)
+		root := t.TempDir()
+		c := coordinator(t, root, &fixtureService{}, fakeVerifier{revalidate: func(time.Time) error { return policy.ErrClock }})
+		authenticate(t, ctx, c, 1)
+		staged, err := c.Provision(ctx, 2, provisioner.Stable, target, nil)
+		if staged != nil {
+			t.Fatal("clock regression published Ready")
+		}
+		code(t, err, provisioner.CodeMetadataInvalid)
+		emptyStage(t, root)
+	})
+	t.Run("root rotation at claim", func(t *testing.T) {
+		ctx := bounded(t)
+		root := t.TempDir()
+		rotated := false
+		v := fakeVerifier{revalidate: func(time.Time) error {
+			if rotated {
+				return policy.ErrRollback
+			}
+			return nil
+		}}
+		c := coordinator(t, root, &fixtureService{}, v)
+		authenticate(t, ctx, c, 1)
+		staged, err := c.Provision(ctx, 2, provisioner.Stable, target, nil)
+		must(t, err)
+		rotated = true
+		_, err = staged.Claim()
+		code(t, err, provisioner.CodeStartFailed)
+		must(t, staged.Close())
+		emptyStage(t, root)
+	})
 }

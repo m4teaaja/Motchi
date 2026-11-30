@@ -18,6 +18,8 @@ type stagedFile struct {
 	unpinDir, unpinRoot func()
 	ready               Ready
 	readyAt, expires    time.Time
+	monotonicDeadline   time.Time
+	revalidate          func(time.Time) error
 	now                 func() time.Time
 	closed, consumed    bool
 }
@@ -46,6 +48,8 @@ func createStage(ctx context.Context, root, digest string) (*stagedFile, error) 
 	}
 	return s, nil
 }
+
+var createStageFunc = createStage
 
 // Read at most the signed length plus a sentinel, through the same handle
 // used for the writes. A reachability check rejects staging name replacement.
@@ -127,9 +131,10 @@ func (a *StagedArtifact) Claim() (Ready, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		now := s.now()
-		elapsed := now.Sub(s.readyAt)
-		remaining := (s.ready.ValidFor - elapsed).Truncate(time.Millisecond)
-		if !a.owner.closed && !s.closed && !s.consumed && elapsed >= 0 && remaining >= time.Millisecond && now.Before(s.expires) {
+		monoNow := time.Now()
+		remaining := s.monotonicDeadline.Sub(monoNow).Truncate(time.Millisecond)
+		valid := s.revalidate == nil || s.revalidate(now) == nil
+		if !a.owner.closed && !s.closed && !s.consumed && valid && remaining >= time.Millisecond && now.Before(s.expires) {
 			s.consumed = true
 			ready := s.ready
 			ready.ValidFor = remaining

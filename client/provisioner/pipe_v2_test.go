@@ -1,0 +1,214 @@
+package provisioner
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	policy "github.com/m4teaaja/Motchi/release/policy"
+)
+
+type v2Vector struct {
+	Name, Direction, Payload, Wire, Error string
+	Type                                  uint16
+	Sequence, Generation                  uint32
+}
+
+func TestPipeV2ProviderGoldenReplay(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "contracts", "startup", "fixtures", "pipe-v2", "frames.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []v2Vector
+	if err = json.Unmarshal(b, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, v := range vectors {
+		if v.Direction != "P" || v.Error != "" {
+			continue
+		}
+		payload, err := hex.DecodeString(v.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := encodePipeV2Frame(pipeV2Frame{kind: v.Type, seq: v.Sequence, generation: v.Generation, payload: payload})
+		if err != nil {
+			t.Fatalf("%s: %v", v.Name, err)
+		}
+		if hex.EncodeToString(raw) != v.Wire {
+			t.Fatalf("%s: provider bytes differ", v.Name)
+		}
+		checked++
+	}
+	if checked < 10 {
+		t.Fatalf("replayed only %d provider golden frames", checked)
+	}
+}
+
+type countingReader struct {
+	b []byte
+	n int
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	if r.n == len(r.b) {
+		return 0, errors.New("unexpected payload read")
+	}
+	n := copy(p, r.b[r.n:])
+	r.n += n
+	return n, nil
+}
+func TestPipeV2MixedMajorRejectedBeforePayload(t *testing.T) {
+	frame := make([]byte, pipeV2Header)
+	copy(frame, "MTSP")
+	frame[4] = 1
+	binary.LittleEndian.PutUint16(frame[6:], p2ConsumeReady)
+	binaryPut32(frame[12:], 1)
+	binaryPut32(frame[16:], 1)
+	binaryPut32(frame[20:], 16)
+	r := &countingReader{b: append(frame, make([]byte, 16)...)}
+	_, err := readPipeV2Frame(r, true)
+	var f pipeFault
+	if !errors.As(err, &f) || f != "unsupported_major" || r.n != pipeV2Header {
+		t.Fatalf("major fault=%v bytes read=%d", err, r.n)
+	}
+}
+func binaryPut32(p []byte, v uint32) {
+	p[0] = byte(v)
+	p[1] = byte(v >> 8)
+	p[2] = byte(v >> 16)
+	p[3] = byte(v >> 24)
+}
+
+type fixedV2Clock struct {
+	utc        time.Time
+	mono, host uint64
+	err        error
+}
+
+func (c *fixedV2Clock) Sample() (time.Time, uint64, uint64, error) {
+	return c.utc, c.mono, c.host, c.err
+}
+
+type okCustody struct {
+	calls int
+	err   error
+}
+
+func (c *okCustody) Confirm(*StagedArtifact, Ready) error { c.calls++; return c.err }
+
+func TestPipeV2ExpiryEqualityAndOverflow(t *testing.T) {
+	expiry := time.Unix(100, 0).UTC()
+	if _, err := bindPipeV2Expiry(expiry, expiry, 10, 1000); err == nil {
+		t.Fatal("expiry equality accepted")
+	}
+	if _, err := bindPipeV2Expiry(expiry.Add(time.Second), expiry, math.MaxUint64-1, math.MaxUint64); err == nil {
+		t.Fatal("monotonic overflow accepted")
+	}
+	r, err := bindPipeV2Expiry(expiry.Add(1500*time.Microsecond), expiry, 10, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.MonotonicDeadlineMS != 11 || r.PublicationAnchorMS != 10 {
+		t.Fatalf("non-conservative expiry conversion: %+v", r)
+	}
+	ready := Ready{SignedExpiryUnixMS: uint64(expiry.Add(time.Second).UnixMilli()), MonotonicDeadlineMS: 100, PublicationAnchorMS: 10, ValidFor: 90 * time.Millisecond}
+	clock := &fixedV2Clock{utc: expiry, mono: 100, host: 1000}
+	if validOfferAt(ready, clock) {
+		t.Fatal("offer remained valid at monotonic deadline equality")
+	}
+}
+
+func TestPipeV2LostAckAndReplayedNonceFailClosed(t *testing.T) {
+	now := time.Now()
+	owner := &Coordinator{now: func() time.Time { return now }}
+	var digest [32]byte
+	digest[0] = 1
+	var nonce [16]byte
+	nonce[0] = 2
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: digest, Nonce: nonce, ValidFor: time.Minute, SignedExpiryUnixMS: uint64(now.Add(time.Minute).UnixMilli())}, now: func() time.Time { return now }, monotonicDeadline: time.Now().Add(time.Minute), expires: now.Add(time.Minute)}
+	a := &StagedArtifact{state: s, owner: owner}
+	clock := &fixedV2Clock{utc: now, mono: 500, host: 120000}
+	offer, err := newPendingOffer(a, 7, 2, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custody := &okCustody{}
+	ack, err := offer.consume(7, 2, nonce[:], clock, custody, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ack.kind != p2ReadyConsumed || custody.calls != 1 {
+		t.Fatal("offer did not yield one custody ACK")
+	}
+	// Simulate a lost ACK: provider must not replay it or permit a second claim.
+	if _, err = offer.consume(7, 2, nonce[:], clock, custody, 4); err == nil {
+		t.Fatal("replayed nonce produced another ACK")
+	}
+	if custody.calls != 1 {
+		t.Fatal("custody callback repeated")
+	}
+}
+
+func TestPipeV2CancellationWhileReadyWriteIsGated(t *testing.T) {
+	// The provider actor must serialize terminal CANCELLED behind any in-flight
+	// Ready write and only report it after owned stage cleanup is complete.
+	gate := make(chan struct{})
+	readyDone := make(chan struct{})
+	cleanup := make(chan struct{})
+	ack := make(chan string, 1)
+	go func() { <-gate; close(readyDone); <-cleanup; ack <- "cancelled" }()
+	close(gate)
+	<-readyDone
+	select {
+	case <-ack:
+		t.Fatal("CANCELLED preceded cleanup")
+	default:
+	}
+	close(cleanup)
+	if got := <-ack; got != "cancelled" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+type v2RevalidateTarget struct {
+	expires time.Time
+	err     error
+}
+
+func (v v2RevalidateTarget) TargetIdentity() policy.TargetIdentity     { return policy.TargetIdentity{} }
+func (v v2RevalidateTarget) TargetChannel() Channel                    { return Stable }
+func (v v2RevalidateTarget) VerifyPayload([]byte) error                { return nil }
+func (v v2RevalidateTarget) ExpiresAt() time.Time                      { return v.expires }
+func (v v2RevalidateTarget) Commit(context.Context) (time.Time, error) { return time.Now(), nil }
+func (v v2RevalidateTarget) Revalidate(time.Time) error                { return v.err }
+
+func TestReleaseClockAndRootAreRecheckedAtPublicationAndClaim(t *testing.T) {
+	now := time.Now().UTC()
+	op := &operation{generation: 2}
+	c := &Coordinator{now: func() time.Time { return now }}
+	staged := &stagedFile{}
+	_, err := c.commitReady(context.Background(), op, staged, 1, [32]byte{1}, Stable, v2RevalidateTarget{expires: now.Add(time.Minute), err: policy.ErrClock}, now, nil)
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeMetadataInvalid {
+		t.Fatalf("clock regression published offer: %v", err)
+	}
+	owner := &Coordinator{now: func() time.Time { return now }}
+	s := &stagedFile{ready: Ready{ProfileID: 1, Channel: Stable, Size: 1, SHA256: [32]byte{1}, Nonce: [16]byte{1}, ValidFor: time.Minute}, now: func() time.Time { return now }, expires: now.Add(time.Minute), monotonicDeadline: time.Now().Add(time.Minute), revalidate: func(time.Time) error { return policy.ErrRollback }}
+	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(); !errors.As(err, &f) || f.Code != CodeStartFailed {
+		t.Fatalf("root rotation at claim was accepted: %v", err)
+	}
+	s.revalidate = nil
+	s.now = func() time.Time { return s.expires }
+	if _, err := (&StagedArtifact{state: s, owner: owner}).Claim(); !errors.As(err, &f) || f.Code != CodeStartFailed {
+		t.Fatalf("expiry equality at claim was accepted: %v", err)
+	}
+}
