@@ -55,10 +55,10 @@ Stable, Beta and Dev are signed release assignments of one codebase. Eligible re
 | P2 | NOT_RUN | Trusted fixture and exact-byte handoff with verified release floors and failure matrix |
 | P3 | NOT_RUN | Local authorized service, concurrent identity and overload gates, F-01 closed |
 | P4 | NOT_RUN | One accessible cancellation-ready startup surface |
-| P5 | NOT_RUN | Composed signed standalone flow with channel matrix and clean shutdown |
+| P5 | NOT_RUN | S09a early integration slice NOT_RUN after S06/S07/S08 compose on the amended contract; full S09 matrix and acceptance remain required |
 | P6 | NOT_RUN for standalone, BLOCKED for approved game | Recorded resource and tail analysis with acknowledged owner budgets |
 | P7 | NOT_RUN for isolated evidence | Reproducible isolated candidate, promotion/recovery and independent findings |
-| P8 | BLOCKED | S13 needs complete supported bootstrap validation, independent review and exact-artifact game acceptance. S14 needs production evidence and owner-only publication decisions. B 02G remains research evidence for one profile |
+| P8 | BLOCKED | S13a OD-01 feasibility review NOT_RUN and runs early in parallel with S06-S08; S13 remains gated on its result, approved host, independent review and exact-artifact game acceptance. S14 needs production evidence and owner-only publication decisions. B 02G remains research evidence for one profile |
 
 Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session prompts](docs/sessions/SESSION_INDEX.md) for file-level ownership. Each work package has a single primary owner. A gate is evidence-bound to artifact hash, scope and capabilities. A phase can end with independent work complete and an explicit blocked outcome. Do not report an unrun acceptance as complete.
 

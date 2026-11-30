@@ -14,9 +14,11 @@ Start one fresh implementation conversation per assigned prompt after P00. P00 d
 | [S07 · Go service, authentication and persistence engineer](S07-identity-service.md) | SVC-01, SVC-02, SVC-03 | S00. S05 signed fixture before composed delivery acceptance | Security-capable Go/DB model, very high reasoning |
 | [S08 · Win32 startup UX/controller engineer](S08-startup-ux.md) | UX-01, UX-02 | S00; can start with fixtures while S05–S07 run | Strong Windows UI model, medium to high reasoning |
 | [S09 · Integration and independent fixture QA engineer](S09-standalone-integration.md) | INT-01, INT-02 | S04–S08 | Strong cross-stack model, high reasoning |
+| S09a · Early integration slice | One allowed signed startup, zero-byte denial, cancellation and second fresh download | Starts when S06/S07/S08 compose on the amended contract; early slice, not acceptance | Strong cross-stack model, high reasoning |
 | [S10 · Performance and reliability engineer](S10-performance.md) | PERF-01, PERF-02 | S09; runs in parallel with S11 after input freeze | Strong performance model, high reasoning |
 | [S11 · Build, supply-chain and SRE engineer](S11-release-operations.md) | BLD-01, BLD-02, OPS-01 | S09; can run parallel with S10 | Strong build/SRE model, high reasoning |
 | [S12 · Independent architecture, security and readiness reviewer](S12-independent-review.md) | REV-01 | S09–S11 | Most capable review model, very high reasoning, independent of build authors |
+| S13a · OD-01 feasibility review | Read-only review of existing PoCs against first-execution trust and host-approval checklist; draft `docs/research/OD01_FEASIBILITY_REVIEW.md` on `docs/OD01-feasibility` | Early; parallel with S06–S08 completion and before S10/S11 final package and operations qualification | Security-capable independent reviewer |
 | [S13 · Approved platform integration and game QA engineer](S13-approved-game-host.md) | HOST-03 | S12 for acceptance, complete supported OD-01 bootstrap proof and independent host review | Most capable platform model, very high reasoning |
 | [S14 · Release readiness lead with independent acceptance](S14-production-decision.md) | PROD-01 | S12 and S13 exact-artifact evidence, OD-02 environment limits and OD-08/11 owner-only decisions | Most capable security/SRE review model, very high reasoning |
 

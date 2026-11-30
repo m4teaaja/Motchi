@@ -27,12 +27,14 @@ Live dashboard for the campaign resumed by the owner on 2026-11-30. The reposito
 | S06 | PRV-01, PRV-02 | Fix pass finished; launch remains disabled by design. Exact-image execution and authenticated helper binding BLOCKED; S05 verified against shell-supplied trust inputs. Awaits Sol re-review | `feature/PRV-01-02-provision` `724b0f2` (local WIP checkpoint; not accepted/merged/pushed) |
 | S07 | SVC-01..03 | Sol fix (8 P1) resumed after Codex usage-limit interruption at 01:08; owner reset limit around 01:10. Fix/re-review loop active | `feature/SVC-01-03-service` `f0faf8c` (local WIP checkpoint; not accepted/merged/pushed) |
 | S08 | UX-01, UX-02 | Sol re-review after first fix: REWORK (1 P0: independent host-thread arbitration for 120 s deadline; 3 P1: `session_expired` recovery, stale-generation mailbox accounting, owner-decision links in handoff). Luna fix pass running | `feature/UX-01-02-startup` `674424f` (local WIP checkpoint; not accepted/merged/pushed) |
+| S09a | Early integration slice | NOT_RUN; starts when S06/S07/S08 compose on the amended contract; not acceptance | [handoff](ORCHESTRATOR_HANDOFF.md#roadmap-adjustments-2026-11-30) |
 | OD-09 | overlay lifetime validation | Sol re-review queued last; earlier Luna fix pass awaits lead verification and re-review | `feature/HOST-OD09-overlay-lifetime` `f105763` (local WIP checkpoint; not accepted/merged/pushed) |
 | R-S02-2 | idle-wakeup flake | Sol investigation queued after S06 re-review | `fix/S02-idle-wakeup` |
 | S09 | INT-01, INT-02 | NOT_RUN | waits on S04–S08 |
 | S10 | PERF-01, PERF-02 | NOT_RUN | waits on S09; game lane BLOCKED |
 | S11 | BLD-01, BLD-02, OPS-01 | NOT_RUN | waits on S09 |
 | S12 | REV-01 | NOT_RUN | waits on S09–S11 |
+| S13a | OD-01 feasibility review | NOT_RUN; early read-only PoC feasibility assessment; does not authorize implementation or QA | [handoff](ORCHESTRATOR_HANDOFF.md#roadmap-adjustments-2026-11-30) |
 | S13 | HOST-03 | NOT_RUN; engineering task, no owner-decision blocker. Demonstrate and independently review supported bootstrap and complete startup flow, reusing existing PoCs first; waits on engineering dependencies | [OWNER_DECISIONS](../OWNER_DECISIONS.md#od-01--bootstrap-and-game-integration) |
 | S14 | PROD-01 | NOT_RUN; campaign-scoped validation is an engineering task. Dedicated VPS/domain/site/forum/public production infrastructure are out of scope and not blockers. Production distribution remains NO-GO; Beta/Stable publication owner-only | OWNER_DECISIONS OD-02/08/11 |
 
