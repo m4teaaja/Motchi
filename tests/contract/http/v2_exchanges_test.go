@@ -30,7 +30,7 @@ const (
 	startHTML            = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Motchi sign-in</title><form method=\"post\" action=\"/v2/sessions/discord/start\"><label>Enter the start code shown in Motchi on this computer <input name=\"code\" autocomplete=\"off\" required></label><button>Open Discord</button></form></html>"
 	callbackHTML         = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Confirm Motchi sign-in</title><form method=\"post\" action=\"/v2/sessions/discord/confirm\"><p>Continue only if you started this sign-in in Motchi on this computer. Use the confirmation code displayed in that helper.</p><label>Confirmation code <input name=\"code\" autocomplete=\"off\" required></label><button>Confirm this device</button></form></html>"
 	waitingHTML          = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Verify Discord account</title><p>Waiting for Discord account verification.</p><a href=\"/v2/sessions/discord/callback\">Check account</a></html>"
-	accountHTML          = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Approve Discord account</title><p>Approve only your intended Discord account.</p><p>@%s (Discord ID %s)</p><form method=\"post\" action=\"/v2/sessions/discord/confirm\"><button name=\"approve\" value=\"%s\">Approve this account</button><button name=\"reject\" value=\"%s\">Reject this account</button></form></html>"
+	accountHTML          = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Approve Discord account</title><p>Approve only your intended Discord account.</p><p>@%s (Discord ID %s)</p><form method=\"post\" action=\"/v2/sessions/discord/confirm\"><input type=\"hidden\" name=\"claimToken\" value=\"%s\"><button name=\"approve\" value=\"%s\">Approve this account</button><button name=\"reject\" value=\"%s\">Reject this account</button></form></html>"
 )
 
 var browserForm = regexp.MustCompile(`^code=[0-9ABCDEFGHJKMNPQRSTVWXYZ]{12}$`)
@@ -49,16 +49,19 @@ func validDiscordID(id string) bool {
 }
 
 func accountDecisionForm(body string) bool {
-	action, id, _ := strings.Cut(body, "=")
-	return (action == "approve" || action == "reject") && validDiscordID(id)
+	fields, hasTokenField := strings.CutPrefix(body, "claimToken=")
+	token, decision, _ := strings.Cut(fields, "&")
+	action, id, _ := strings.Cut(decision, "=")
+	return hasTokenField && canonicalBrowserToken(token) && (action == "approve" || action == "reject") && validDiscordID(id)
 }
 
 type exchangeV2 struct {
-	Target, Diagnostic, RefreshRetry            string
-	Name, Method, Path, Request, Body, Error    string
-	AccountID, AccountUsername, ProviderOutcome string
-	Status, Startup, ArtifactBytes              int
-	Headers                                     map[string]string
+	Target, Diagnostic, RefreshRetry         string
+	Name, Method, Path, Request, Body, Error string
+	AccountID, AccountUsername, ClaimToken   string
+	ProviderOutcome                          string
+	Status, Startup, ArtifactBytes           int
+	Headers                                  map[string]string
 }
 
 func contentSchema(t *testing.T, m map[string]any) string {
@@ -180,7 +183,7 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 			return "headers"
 		}
 		age, _ := strconv.Atoi(binding[2])
-		if !canonicalBrowserCookie(binding[1]) || age > 120 {
+		if !canonicalBrowserToken(binding[1]) || age > 120 {
 			return "headers"
 		}
 		if !browserForm.MatchString(v.Request) || v.Body != "" || v.Startup != 0 || v.ArtifactBytes != 0 {
@@ -212,7 +215,10 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 			want = waitingHTML
 		case callbackPath:
 			if v.AccountID != "" && validDiscordID(v.AccountID) {
-				want = fmt.Sprintf(accountHTML, html.EscapeString(v.AccountUsername), v.AccountID, v.AccountID, v.AccountID)
+				if !canonicalBrowserToken(v.ClaimToken) {
+					return "callback_response"
+				}
+				want = fmt.Sprintf(accountHTML, html.EscapeString(v.AccountUsername), v.AccountID, v.ClaimToken, v.AccountID, v.AccountID)
 			}
 		}
 		validRequest := v.Request == ""
@@ -240,6 +246,9 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	}
 
 	if v.Status >= 400 {
+		if v.Path == confirmPath && v.Status == 401 && h["Set-Cookie"] != "" {
+			return "headers"
+		}
 		if v.ArtifactBytes != 0 {
 			return "artifact_leak"
 		}
@@ -320,7 +329,7 @@ func checkExchange(t *testing.T, v exchangeV2, api, legacy map[string]any, schem
 	return ""
 }
 
-func canonicalBrowserCookie(value string) bool {
+func canonicalBrowserToken(value string) bool {
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
 	return err == nil && len(raw) == 32 && base64.RawURLEncoding.EncodeToString(raw) == value
 }
@@ -400,7 +409,7 @@ func checkIngress(t *testing.T, r ingressV2, api map[string]any) string {
 		}
 	}
 	if browserRoute(path) && (r.AuthFields != 0 || r.CookieFields > 1 ||
-		r.CookieFields == 1 && !canonicalBrowserCookie(r.BrowserCookie)) {
+		r.CookieFields == 1 && !canonicalBrowserToken(r.BrowserCookie)) {
 		return "400"
 	}
 	if callback {
@@ -495,7 +504,7 @@ func TestV2IngressGoldens(t *testing.T) {
 	for name, want := range map[string]int{"request_line_bytes": 256, "request_header_bytes": 16384, "request_header_count": 64,
 		"request_json_bytes": 16384, "response_json_bytes": 4096, "error_body_bytes": 1024, "json_max_depth": 12,
 		"callback_request_line_bytes": 8192, "callback_decoded_code_bytes": 2048, "discord_poll_seconds": 10,
-		"browser_form_bytes": 17, "browser_confirm_form_bytes": 28} {
+		"browser_form_bytes": 17, "browser_confirm_form_bytes": 83} {
 		if got := integer(rawLimits, name); got != want {
 			t.Fatalf("%s: got %d want %d", name, got, want)
 		}

@@ -76,6 +76,10 @@
         "operationId": "discordExchange",
         "x-motchi-provider-failures": {
           "timeout": {"status": 503, "retryAfter": 10},
+          "dns_failure": {"status": 503, "retryAfter": 10},
+          "tls_failure": {"status": 503, "retryAfter": 10},
+          "connection_reset": {"status": 503, "retryAfter": 10},
+          "truncated_body": {"status": 503, "retryAfter": 10},
           "rate_limited": {"status": 503, "retryAfter": 10},
           "server_error": {"status": 503, "retryAfter": 10},
           "refused_redirect": {"status": 401},
@@ -403,7 +407,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Query-free confirmation view using fixed templates. The live verified view shows the escaped provider-verified username and canonical ID, and offers explicit Approve and Reject actions for that ID.",
+            "description": "Query-free confirmation view using fixed templates. The live verified view shows the escaped provider-verified username and canonical ID, and offers explicit Approve and Reject actions for that ID with a hidden claimToken tied to the live claim and original cookie binding.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -483,7 +487,7 @@
       "post": {
         "operationId": "discordBrowserConfirm",
         "security": [],
-        "description": "Require the live bound browser and exact Motchi Origin for either step. The independent local code makes the OAuth code claimable once. After identity lookup, an explicit approve or reject action must submit the exact displayed provider-verified ID. Approval alone permits binding and issuance. Rejection or an ID mismatch terminates the claim.",
+        "description": "Require the live bound browser and exact Motchi Origin for either step. The independent local code makes the OAuth code claimable once. After identity lookup, the decision body is exactly claimToken=<token>&approve=<id> or claimToken=<token>&reject=<id>. Verify the canonical token against the cookie-selected claim before checking the exact displayed provider-verified ID. A token mismatch returns generic 401 without claim or cookie changes. With a matching token, approval permits binding and issuance, while rejection or an ID mismatch terminates the claim.",
         "parameters": [
           {
             "name": "Origin",
@@ -528,16 +532,18 @@
                   {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["approve"],
+                    "required": ["claimToken", "approve"],
                     "properties": {
+                      "claimToken": {"$ref": "#/components/schemas/DiscordClaimToken"},
                       "approve": {"$ref": "#/components/schemas/DiscordId"}
                     }
                   },
                   {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["reject"],
+                    "required": ["claimToken", "reject"],
                     "properties": {
+                      "claimToken": {"$ref": "#/components/schemas/DiscordClaimToken"},
                       "reject": {"$ref": "#/components/schemas/DiscordId"}
                     }
                   }
@@ -575,7 +581,7 @@
             }
           },
           "204": {
-            "description": "Empty. A valid explicit account decision spends the binding and clears its cookie.",
+            "description": "Empty. A valid explicit account decision spends the claim token and binding and clears its cookie.",
             "headers": {
               "X-Request-ID": {
                 "$ref": "#/components/headers/RequestId"
@@ -1156,6 +1162,11 @@
             "pattern": "^[0-9a-f]{32}$"
           }
         }
+      },
+      "DiscordClaimToken": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_-]{43}$",
+        "x-decoded-bytes": 32
       },
       "DiscordId": {
         "type": "string",
@@ -2327,7 +2338,7 @@
       "account": 1
     },
     "browser_form_bytes": 17,
-    "browser_confirm_form_bytes": 28
+    "browser_confirm_form_bytes": 83
   },
   "x-motchi-version-isolation": {
     "retained_v1_release_auth": "v2_only",
