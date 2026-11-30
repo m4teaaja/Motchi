@@ -54,6 +54,12 @@ type ServerConfig struct {
 	// QAStreamBoundInventory bypasses per-request spooling only for verified
 	// immutable snapshots. Keep false until independent qualification.
 	QAStreamBoundInventory                             bool
+	// V2QA is the explicit QA fixture wiring for a non-durable in-memory V2
+	// repository. It is honored only when the composed repository is not
+	// durable and the configuration also acknowledges MOTCHI_V2_QA_REPOSITORY=1
+	// under MOTCHI_ENV=development. The public production handler must never set
+	// it, so a non-durable repository cannot serve V2 there.
+	V2QA bool
 	LoginIngress, ProtectedIngress, DeliveryIngress    *Admission
 	BearerMissIngress                                  *Admission
 	LoginInFlight, ProtectedInFlight, DeliveryInFlight int
@@ -176,7 +182,7 @@ func (s *Server) InternalHTTPServer(address string) *http.Server {
 }
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, fixture bool) {
 	path := r.URL.Path
-	v2 := s.DiscordV2 != nil && !fixture && s.DiscordV2.RepositoryAuthorized()
+	v2 := s.DiscordV2 != nil && !fixture && s.DiscordV2.RepositoryAuthorized(s.Config.V2QA)
 	browser := v2 && browserPath(path)
 	interactive := v2 && v2AuthPath(path)
 	lineOK := withinLimits(r)

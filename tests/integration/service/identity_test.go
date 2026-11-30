@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,9 +28,31 @@ type clock struct {
 func (c *clock) Now() time.Time          { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
 func (c *clock) Advance(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.now = c.now.Add(d) }
 
+// repoLock wraps the repository mutex with a context-cancellable acquisition
+// used by the service entry points. It models the durable repository's
+// context-honoring transaction wait: a caller whose request is cancelled stops
+// waiting for the lock instead of blocking indefinitely. Direct test inspection
+// continues to use the plain Lock/Unlock.
+type repoLock struct{ mu sync.Mutex }
+
+func (l *repoLock) Lock()   { l.mu.Lock() }
+func (l *repoLock) Unlock() { l.mu.Unlock() }
+
+func (l *repoLock) LockCtx(ctx context.Context) bool {
+	for {
+		if l.mu.TryLock() {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		runtime.Gosched()
+	}
+}
+
 type repo struct {
 	beforeV2Guard                     func()
-	mu                                sync.Mutex
+	mu                                repoLock
 	accounts                          map[string]svc.Account
 	devices                           map[string]svc.Device
 	challenges                        map[string]svc.Challenge
@@ -675,7 +698,7 @@ func TestAdminOnlyHWIDResetAndDeviceRevocation(t *testing.T) {
 	device.HWIDSignal = "fingerprint-hash"
 	f.repository.devices[user.Account] = device
 	f.repository.mu.Unlock()
-	admins := &svc.AdminService{Identity: f.identity, Repo: f.repository}
+	admins := &svc.AdminService{Identity: f.identity, Repo: f.repository, SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{"discord-user-1": true}}}
 	if err := admins.ResetDeviceHWID(context.Background(), user.AccessToken, user.Account, "approved owner request"); err != svc.ErrForbidden {
 		t.Fatalf("non-admin HWID reset=%v", err)
 	}

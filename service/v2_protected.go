@@ -157,6 +157,22 @@ func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, acti
 	if !admin {
 		target = b.account
 	}
+	// An HWID reset requires a verified support decision. Verify and validate
+	// it before acquiring the repository lock; the reference is then consumed
+	// transactionally with the reset so it cannot be replayed.
+	var decision SupportDecision
+	var decisionErr error
+	if admin && action == "devices/hwid-reset" {
+		switch {
+		case s.SupportVerifier == nil:
+			decisionErr = ErrUnavailable
+		default:
+			decision, decisionErr = s.SupportVerifier.Verify(ctx, target)
+			if decisionErr == nil && (decision.Reference == "" || decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(time.Now())) {
+				decisionErr = ErrForbidden
+			}
+		}
+	}
 	devices := make([]DeviceView, 0, 1)
 	outcome := error(ErrUnauth)
 	mutationAttempt := false
@@ -233,19 +249,23 @@ func (s *Server) v2ProtectedCommit(ctx context.Context, b v2Bearer, target, acti
 		}
 		switch action {
 		case "devices/hwid-reset":
-			// HWID reset requires a verified support decision tied to the
-			// subject. An admin bearer alone is never sufficient. A nil
-			// verifier fails closed; a refused decision is audited as a deny.
-			if s.SupportVerifier == nil {
-				outcome, event.Outcome, event.Reason = ErrUnavailable, "deny", "support_unavailable"
+			// An admin bearer alone is never sufficient. A nil verifier fails
+			// closed; a missing, empty, expired or refused decision is audited
+			// as a deny, and the decision is consumed transactionally so a
+			// replayed reference cannot reset again.
+			if decisionErr != nil {
+				if errors.Is(decisionErr, ErrUnavailable) {
+					outcome, event.Outcome, event.Reason = ErrUnavailable, "deny", "support_unavailable"
+				} else {
+					outcome, event.Outcome, event.Reason = ErrForbidden, "deny", "support_decision"
+				}
 				return tx.Audit(event)
 			}
-			reference, verr := s.SupportVerifier.VerifySupportDecision(ctx, target)
-			if verr != nil {
+			if err := s.SupportVerifier.Consume(ctx, decision); err != nil {
 				outcome, event.Outcome, event.Reason = ErrForbidden, "deny", "support_decision"
 				return tx.Audit(event)
 			}
-			event.Decision = reference
+			event.Decision = decision.Reference
 			d.HWIDSignal, d.HWIDResetPending = "", true
 			subject.DeviceEpoch++
 		case "devices/revoke":

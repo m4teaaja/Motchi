@@ -382,3 +382,42 @@ func TestUnrelatedAuthAndReadinessProceedDuringJournalStall(t *testing.T) {
 	close(stalled.release)
 	releaseMust(t, <-done)
 }
+
+func TestAuditReadsProceedDuringJournalStall(t *testing.T) {
+	stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(8), entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, stalled)
+	audit.SetUnavailable(true)
+	done := make(chan error, 1)
+	go func() { done <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}) }()
+	select {
+	case <-stalled.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("denial journal sync did not begin")
+	}
+	// Journal I/O has a single bounded owner: the audit lock is not held across
+	// the append, so image reads and admission checks proceed immediately.
+	_ = audit.Image()
+	if audit.AdmissionClosed() {
+		t.Fatal("admission closed by an unrelated journal sync")
+	}
+	close(stalled.release)
+	releaseMust(t, <-done)
+}
+
+func TestRepoLockCtxCancellation(t *testing.T) {
+	r := newRepo(&clock{now: qaUTC})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	acquired := make(chan bool, 1)
+	go func() { acquired <- r.mu.LockCtx(ctx) }()
+	cancel()
+	select {
+	case ok := <-acquired:
+		if ok {
+			t.Fatal("LockCtx acquired after cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("LockCtx did not observe cancellation")
+	}
+}

@@ -13,7 +13,9 @@ import (
 // The fixture uses the existing identity mutex for claims, audit, revocation,
 // and issuance. Its staged writes model rollback, with process-local evidence.
 func (r *repo) CreateDiscord(ctx context.Context, c svc.DiscordClaim, utc time.Time, mono time.Duration) error {
-	r.mu.Lock()
+	if !r.mu.LockCtx(ctx) {
+		return svc.ErrUnavailable
+	}
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
 		return svc.ErrUnavailable
@@ -38,7 +40,9 @@ func (r *repo) CreateDiscord(ctx context.Context, c svc.DiscordClaim, utc time.T
 }
 
 func (r *repo) InvalidateDiscord(ctx context.Context, epoch string) error {
-	r.mu.Lock()
+	if !r.mu.LockCtx(ctx) {
+		return svc.ErrUnavailable
+	}
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
 		return svc.ErrUnavailable
@@ -53,7 +57,9 @@ func (r *repo) InvalidateDiscord(ctx context.Context, epoch string) error {
 }
 
 func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update func(*svc.DiscordClaim, svc.DiscordTransaction) error) error {
-	r.mu.Lock()
+	if !r.mu.LockCtx(ctx) {
+		return svc.ErrUnavailable
+	}
 	defer r.mu.Unlock()
 	if r.browserFault != nil {
 		return r.browserFault
@@ -102,7 +108,9 @@ func (r *repo) beginV2() *browserTx {
 }
 
 func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error) error {
-	r.mu.Lock()
+	if !r.mu.LockCtx(ctx) {
+		return svc.ErrV2NotCommitted
+	}
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
 		return svc.ErrV2NotCommitted
@@ -134,7 +142,9 @@ func (r *repo) GuardV2(ctx context.Context, digest [32]byte, commit func(*svc.V2
 	if r.beforeV2Guard != nil {
 		r.beforeV2Guard()
 	}
-	r.mu.Lock()
+	if !r.mu.LockCtx(ctx) {
+		return svc.ErrUnavailable
+	}
 	defer r.mu.Unlock()
 	if ctx.Err() != nil || r.v2Unreconciled || r.audit.AdmissionClosed() {
 		return svc.ErrUnavailable

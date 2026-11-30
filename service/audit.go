@@ -174,21 +174,25 @@ func (a *MemoryAudit) append(e AuditEvent) {
 
 func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply func()) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if ctx.Err() != nil || a.down || a.pending || a.closed.Load() || len(records) > a.limit-len(a.image.Records) {
-		if err := a.preserveLocked(records); err != nil {
-			return err
-		}
-		return ErrUnavailable
-	}
-	for _, event := range records {
-		event.At = event.At.UTC()
-		if !validAuditEvent(event) {
-			if err := a.preserveLocked(records); err != nil {
-				return err
+	preserve := ctx.Err() != nil || a.down || a.pending || a.closed.Load() || len(records) > a.limit-len(a.image.Records)
+	if !preserve {
+		for _, event := range records {
+			event.At = event.At.UTC()
+			if !validAuditEvent(event) {
+				preserve = true
+				break
 			}
-			return ErrUnavailable
 		}
+	}
+	if preserve {
+		// Reserve denial IDs under the audit lock, then release it before the
+		// journal append so journal I/O has a single bounded owner and audit
+		// reads never block on it.
+		denials, fenced := a.reserveDenialsLocked(records)
+		a.mu.Unlock()
+		_ = a.persistDenials(denials)
+		_ = fenced
+		return ErrUnavailable
 	}
 	for _, event := range records {
 		a.image.LastEventID++
@@ -196,17 +200,30 @@ func (a *MemoryAudit) Commit(ctx context.Context, records []DiscordAudit, apply 
 		a.append(AuditEvent{a.image.LastEventID, event})
 	}
 	apply()
+	a.mu.Unlock()
 	return nil
 }
 
 func (a *MemoryAudit) PreserveDenials(events []DiscordAudit) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.preserveLocked(events)
+	denials, fenced := a.reserveDenialsLocked(events)
+	a.mu.Unlock()
+	if err := a.persistDenials(denials); err != nil {
+		return err
+	}
+	if fenced {
+		return ErrUnavailable
+	}
+	return nil
 }
 
-func (a *MemoryAudit) preserveLocked(events []DiscordAudit) error {
-	var err error
+// reserveDenialsLocked marks the audit pending and assigns monotonic denial IDs
+// under the audit lock. An invalid denial cannot be journaled and fences
+// admission immediately. It returns the valid denials to persist and whether an
+// invalid event fenced admission.
+func (a *MemoryAudit) reserveDenialsLocked(events []DiscordAudit) ([]AuditEvent, bool) {
+	var denials []AuditEvent
+	fenced := false
 	for _, event := range events {
 		if event.Outcome != "deny" {
 			continue
@@ -214,7 +231,23 @@ func (a *MemoryAudit) preserveLocked(events []DiscordAudit) error {
 		a.pending = true
 		a.image.LastEventID++
 		event.At = event.At.UTC()
-		if !validAuditEvent(event) || a.journal == nil || a.journal.Append(AuditEvent{a.image.LastEventID, event}) != nil {
+		if !validAuditEvent(event) {
+			a.closed.Store(true)
+			a.journalFailures.Add(1)
+			fenced = true
+			continue
+		}
+		denials = append(denials, AuditEvent{a.image.LastEventID, event})
+	}
+	return denials, fenced
+}
+
+// persistDenials appends denial events to the journal without holding the audit
+// lock. A nil journal or an append failure fences admission.
+func (a *MemoryAudit) persistDenials(denials []AuditEvent) error {
+	var err error
+	for _, event := range denials {
+		if a.journal == nil || a.journal.Append(event) != nil {
 			a.closed.Store(true)
 			a.journalFailures.Add(1)
 			err = ErrUnavailable

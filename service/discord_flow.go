@@ -102,9 +102,10 @@ func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 }
 
 // RepositoryAuthorized reports whether this flow's repository composition may
-// serve V2 routes and admission. See V2RepositoryAuthorized.
-func (f *DiscordV2) RepositoryAuthorized() bool {
-	return V2RepositoryAuthorized(f.provider.config, f.store)
+// serve V2 routes and admission. See V2RepositoryAuthorized. The qa argument is
+// true only for the explicit QA fixture wiring.
+func (f *DiscordV2) RepositoryAuthorized(qa bool) bool {
+	return V2RepositoryAuthorized(f.provider.config, f.store, qa)
 }
 
 // Close fences the clock epoch and erases all its browser claims. The caller

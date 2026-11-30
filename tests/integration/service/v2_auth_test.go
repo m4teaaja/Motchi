@@ -230,6 +230,40 @@ func TestV2CompositionFailsClosedWithoutQAAcknowledgement(t *testing.T) {
 	checkV2Wire(t, h.protected("GET", qaMe, "", ""), 404, "not_found", 603)
 }
 
+func TestV2CompositionRequiresDurableOrExplicitQAWiring(t *testing.T) {
+	cases := []struct {
+		name     string
+		env      string
+		qaFlag   bool
+		serverQA bool
+		status   int
+		errCode  string
+		startup  int
+	}{
+		// Each gate input is exercised independently: a non-durable repository
+		// is authorized only when all three (fixture wiring, development env,
+		// QA acknowledgement) hold together.
+		{"development-without-flag", "development", false, true, 404, "not_found", 603},
+		{"production-with-flag", "production", true, true, 404, "not_found", 603},
+		{"development-flag-without-wiring", "development", true, false, 404, "not_found", 603},
+		{"development-flag-with-wiring", "development", true, true, 401, "unauthenticated", 302},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAuthTest(t)
+			h.cfg.Environment = tc.env
+			h.cfg.V2QARepository = tc.qaFlag
+			h.server.Config.V2QA = tc.serverQA
+			flow, err := svc.NewDiscordV2(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.server.DiscordV2 = flow
+			checkV2Wire(t, h.protected("GET", qaMe, "", ""), tc.status, tc.errCode, tc.startup)
+		})
+	}
+}
+
 func TestV2AuthPolicyGoldens(t *testing.T) {
 	goldens := loadBrowserGolden[struct {
 		Auth []struct {

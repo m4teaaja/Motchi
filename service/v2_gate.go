@@ -13,17 +13,20 @@ type DurableV2Repository interface {
 }
 
 // V2RepositoryAuthorized reports whether V2 routes and admission may start for
-// the given repository. A durable repository is authorized in any environment.
-// A non-durable (in-memory QA) repository is authorized only under
-// MOTCHI_ENV=development with the explicit MOTCHI_V2_QA_REPOSITORY=1
-// acknowledgement. Every other composition fails closed: V2 stays disabled and
-// its routes are not served.
-func V2RepositoryAuthorized(cfg Config, repo V2Repository) bool {
+// the given repository composition. A durable repository is authorized in any
+// environment. A non-durable (in-memory QA) repository is authorized only when
+// the caller is the explicit QA fixture wiring (qa is true), under
+// MOTCHI_ENV=development and with the explicit MOTCHI_V2_QA_REPOSITORY=1
+// acknowledgement. The public handler never passes qa, so a non-durable
+// repository fails closed there regardless of environment configuration.
+// Every other composition fails closed: V2 stays disabled and its routes are
+// not served.
+func V2RepositoryAuthorized(cfg Config, repo V2Repository, qa bool) bool {
 	if repo == nil {
 		return false
 	}
 	if _, ok := repo.(DurableV2Repository); ok {
 		return true
 	}
-	return cfg.Environment == "development" && cfg.V2QARepository
+	return qa && cfg.Environment == "development" && cfg.V2QARepository
 }

@@ -257,8 +257,8 @@ func (h *browserTest) start() {
 	h.server = &svc.Server{Identity: &svc.IdentityService{Repo: h.repo, Discord: h.discord, Config: svc.IdentityConfig{
 		Roles: svc.RoleIDs{Customer: "1", BetaTester: "2", Developer: "3", Admin: "4"}, HWIDHMACKey: make([]byte, 32)}},
 		DiscordV2: flow, Repo: h.repo,
-		SupportVerifier: svc.StaticSupportVerifier{Key: make([]byte, 32), Allowed: map[string]bool{qaAccount: true, qaOther: true, "18446744073709551615": true}},
-		Config:          svc.ServerConfig{Telemetry: h.events, V2BindingKey: make([]byte, 32)}}
+		SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{qaAccount: true, qaOther: true, "18446744073709551615": true}},
+		Config:          svc.ServerConfig{Telemetry: h.events, V2BindingKey: make([]byte, 32), V2QA: true}}
 }
 
 func (h *browserTest) provider(ctx context.Context, ch chan providerCall, value string) (providerAnswer, error) {

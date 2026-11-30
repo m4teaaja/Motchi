@@ -174,3 +174,161 @@ func TestDenialJournalRejectsTruncatedTailAndEmptyFile(t *testing.T) {
 		})
 	}
 }
+
+func journalDenial(unix int64) svc.DiscordAudit {
+	return svc.DiscordAudit{At: time.Unix(unix, 0).UTC(), Action: "device.proof", Outcome: "deny", Reason: "bad_proof"}
+}
+
+func TestDenialJournalRecoversAppendCrashBoundary(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	headAfterFirst, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted append: the second frame is durable but its head
+	// sync never completed. Restore the pre-append head and reopen.
+	if err = os.WriteFile(file+".head", headAfterFirst, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err = svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatalf("interrupted append fenced restart: %v", err)
+	}
+	entries, err := j.Entries()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("recovered journal lost frames: %v, %d", err, len(entries))
+	}
+	// The head was re-synced forward, so a further append and reopen succeed.
+	if err = j.Append(svc.AuditEvent{ID: 3, DiscordAudit: journalDenial(22)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if entries, _ = j.Entries(); len(entries) != 3 {
+		t.Fatalf("post-recovery append lost: %d entries", len(entries))
+	}
+}
+
+func TestDenialJournalRecoversRetirementCrashBoundary(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1 := svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}
+	e2 := svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}
+	if err = j.Append(e1); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(e2); err != nil {
+		t.Fatal(err)
+	}
+	journalBytes, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Retire([]svc.AuditEvent{e1, e2}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an interrupted retirement: the head advanced generations but the
+	// journal truncate did not complete. Restore the stale frames and reopen.
+	if err = os.WriteFile(file, journalBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err = svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatalf("interrupted retirement fenced restart: %v", err)
+	}
+	defer j.Close()
+	entries, err := j.Entries()
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("stale retired frames were not discarded: %v, %d", err, len(entries))
+	}
+	if err = j.Append(svc.AuditEvent{ID: 3, DiscordAudit: journalDenial(22)}); err != nil {
+		t.Fatalf("append after recovered retirement failed: %v", err)
+	}
+}
+
+func TestDenialJournalRejectsSidecarCorruption(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(file+".head", []byte("not-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("corrupted head sidecar reopened: %v", err)
+	}
+}
+
+func TestDenialJournalRejectsHeadRollback(t *testing.T) {
+	file := newJournalFiles(t)
+	j, err := svc.OpenDenialJournal(file, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1 := svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}
+	if err = j.Append(e1); err != nil {
+		t.Fatal(err)
+	}
+	headAfterFirst, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Retire([]svc.AuditEvent{e1}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Roll the retained monotonic checkpoint back to the first generation while
+	// the journal still holds a newer-generation frame. The generation mismatch
+	// must fence reopen. (A fully consistent rollback of both files is only
+	// detectable by the externally protected checkpoint holder, not by the
+	// same-directory QA stand-in.)
+	if err = os.WriteFile(file+".head", headAfterFirst, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if j, err = svc.OpenDenialJournal(file, 4); !errors.Is(err, svc.ErrUnavailable) {
+		if j != nil {
+			_ = j.Close()
+		}
+		t.Fatalf("rolled-back checkpoint reopened: %v", err)
+	}
+}

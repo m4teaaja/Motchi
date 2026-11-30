@@ -51,8 +51,10 @@ type DiscordAudit struct {
 	Release                   [3]AuditRelease
 	// Decision is an opaque reference to a verified support decision, present
 	// only for privileged actions that required one (e.g. an HWID reset). It
-	// never carries a free-form reason or any provider PII.
-	Decision string
+	// never carries a free-form reason or any provider PII. It is omitted from
+	// the canonical record encoding when absent so records written before the
+	// field existed keep their original hash.
+	Decision string `json:"Decision,omitempty"`
 }
 
 type DiscordTransaction interface{ V2Transaction }

@@ -392,7 +392,7 @@ func TestHTTPProtectedRoutesAndLiveAuditJoin(t *testing.T) {
 	inv.makeBlob("fixture payload")
 	target := "/v1/releases/targets/" + inv.blob.SHA256 + ".motchi.exe"
 	app := &svc.Server{Identity: f.identity, Inventory: inv,
-		Admin: &svc.AdminService{Identity: f.identity, Repo: f.repository}, Config: svc.ServerConfig{Telemetry: events}}
+		Admin: &svc.AdminService{Identity: f.identity, Repo: f.repository, SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{"discord-user-1": true}}}, Config: svc.ServerConfig{Telemetry: events}}
 	h := app.FixtureHandler()
 	ctx := t.Context()
 	const source = "198.51.100.20"
@@ -673,14 +673,16 @@ func TestSlowProviderOpenReadAndConsumerReleaseDeliverySlot(t *testing.T) {
 			if stage == "consumer" {
 				response = slow
 			}
+			var recovered any
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
 				defer func() {
 					// A stalled consumer after headers aborts the stream; only
 					// the consumer stage is expected to hit ErrAbortHandler.
-					if v := recover(); v != nil && v != http.ErrAbortHandler {
-						panic(v)
+					recovered = recover()
+					if recovered != nil && recovered != http.ErrAbortHandler {
+						panic(recovered)
 					}
 				}()
 				h.ServeHTTP(response, r)
@@ -694,6 +696,9 @@ func TestSlowProviderOpenReadAndConsumerReleaseDeliverySlot(t *testing.T) {
 			if stage == "consumer" {
 				if w.Code != 200 || slow.deadline.IsZero() || w.Body.Len() != 0 {
 					t.Fatal("consumer did not abort an already-authorized response with a write deadline")
+				}
+				if recovered != http.ErrAbortHandler {
+					t.Fatalf("consumer abort did not surface ErrAbortHandler: %v", recovered)
 				}
 			} else if w.Code == 200 || strings.Contains(w.Body.String(), "verified artifact") {
 				t.Fatal("interrupted provider work returned protected bytes")

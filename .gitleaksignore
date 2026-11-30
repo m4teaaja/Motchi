@@ -1,7 +1,3 @@
 # Known false positives: synthetic Discord snowflake fixtures in config tests (not real identifiers).
-263ee33eb9e050fbdf3d04eb4a95d81b4ab94f92:tests/integration/service/config_test.go:discord-client-id:15
-263ee33eb9e050fbdf3d04eb4a95d81b4ab94f92:tests/integration/service/config_test.go:discord-client-id:45
-tests/integration/service/config_test.go:discord-client-id:15
-tests/integration/service/config_test.go:discord-client-id:45
-fbe7db2de5bbb83b373135ff60f9a07debcf48e8:tests/integration/service/config_test.go:discord-client-id:67
-tests/integration/service/config_test.go:discord-client-id:67
+# The config fixtures use the short non-snowflake guild ID "9001", so no
+# discord-client-id exception is required for the config tests.

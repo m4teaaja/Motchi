@@ -12,7 +12,7 @@ import (
 func TestConfigRequiresExactRedirectAndDoesNotExposeValues(t *testing.T) {
 	values := map[string]string{
 		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_CLIENT_SECRET": "fake-client-secret",
-		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "123456789012345678",
+		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "9001",
 		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
 		"DISCORD_REDIRECT_URI": "https://motchi.example/v2/sessions/discord/callback", "MOTCHI_ENV": "qa",
 		"MOTCHI_PUBLIC_URL": "https://motchi.example", "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": "5432",
@@ -42,7 +42,7 @@ func TestConfigLoadsDotEnvOutsideCheckoutAndEnvironmentWins(t *testing.T) {
 	}
 	values := map[string]string{"MOTCHI_ENV_FILE": path}
 	for k, v := range map[string]string{
-		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "123456789012345678",
+		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "9001",
 		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
 		"DISCORD_REDIRECT_URI": "https://motchi.example/v2/sessions/discord/callback", "MOTCHI_PUBLIC_URL": "https://motchi.example",
 		"POSTGRES_HOST": "localhost", "POSTGRES_PORT": "5432", "POSTGRES_DB": "test", "POSTGRES_USER": "user", "POSTGRES_PASSWORD": "fake-password",
@@ -64,7 +64,7 @@ func TestConfigLoadsDotEnvOutsideCheckoutAndEnvironmentWins(t *testing.T) {
 func TestConfigV2QARepositoryFlagIsStrict(t *testing.T) {
 	base := map[string]string{
 		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_CLIENT_SECRET": "fake-client-secret",
-		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "123456789012345678",
+		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "9001",
 		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
 		"DISCORD_REDIRECT_URI": "https://motchi.example/v2/sessions/discord/callback", "MOTCHI_ENV": "development",
 		"MOTCHI_PUBLIC_URL": "https://motchi.example", "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": "5432",
@@ -91,6 +91,42 @@ func TestConfigV2QARepositoryFlagIsStrict(t *testing.T) {
 	}
 	if _, err := load("true"); err == nil || !strings.Contains(err.Error(), "MOTCHI_V2_QA_REPOSITORY") {
 		t.Fatal("non-1/0 value was not rejected")
+	}
+}
+
+func TestConfigV2QARepositoryEnvironmentWinsOverDotEnv(t *testing.T) {
+	dir, err := os.MkdirTemp("", "motchi-config-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "service.env")
+	if err := os.WriteFile(path, []byte("MOTCHI_ENV=production\nMOTCHI_V2_QA_REPOSITORY=0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{"MOTCHI_ENV_FILE": path}
+	for k, v := range map[string]string{
+		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_CLIENT_SECRET": "fake-client-secret",
+		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "9001",
+		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
+		"DISCORD_REDIRECT_URI": "https://motchi.example/v2/sessions/discord/callback", "MOTCHI_PUBLIC_URL": "https://motchi.example",
+		"POSTGRES_HOST": "localhost", "POSTGRES_PORT": "5432", "POSTGRES_DB": "test", "POSTGRES_USER": "user", "POSTGRES_PASSWORD": "fake-password",
+	} {
+		values[k] = v
+	}
+	lookup := func(name string) (string, bool) { v, ok := values[name]; return v, ok }
+	// The dotenv file alone supplies the two V2 gate inputs.
+	got, err := svc.LoadConfigFrom(lookup)
+	if err != nil || got.Environment != "production" || got.V2QARepository {
+		t.Fatalf("dotenv gate baseline: %+v, %v", got, err)
+	}
+	// Environment values override the dotenv values independently, so a
+	// conflicting source pair resolves to the process environment.
+	values["MOTCHI_ENV"] = "development"
+	values["MOTCHI_V2_QA_REPOSITORY"] = "1"
+	got, err = svc.LoadConfigFrom(lookup)
+	if err != nil || got.Environment != "development" || !got.V2QARepository {
+		t.Fatalf("environment did not override dotenv gate inputs: %+v, %v", got, err)
 	}
 }
 

@@ -1,6 +1,9 @@
 package service
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type AdminCommands interface {
 	List(context.Context, string, string) ([]DeviceView, error)
@@ -11,6 +14,9 @@ type AdminCommands interface {
 type AdminService struct {
 	Identity *IdentityService
 	Repo     Repository
+	// SupportVerifier gates the legacy HWID reset. A nil verifier fails the
+	// reset closed; a verified, expiring decision is required and consumed.
+	SupportVerifier SupportDecisionVerifier
 }
 
 func (a *AdminService) authorize(ctx context.Context, token string) (Account, error) {
@@ -51,6 +57,21 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	}
 	account, err := a.Repo.AccountByDiscord(ctx, discordID)
 	if err != nil {
+		return err
+	}
+	// The legacy command is gated by a verified, expiring, single-use support
+	// decision just like the V2 route. An admin bearer alone never suffices.
+	if a.SupportVerifier == nil {
+		return ErrUnavailable
+	}
+	decision, err := a.SupportVerifier.Verify(ctx, discordID)
+	if err != nil {
+		return err
+	}
+	if decision.Reference == "" || decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(time.Now()) {
+		return ErrForbidden
+	}
+	if err := a.SupportVerifier.Consume(ctx, decision); err != nil {
 		return err
 	}
 	if _, err = a.Identity.localSession(ctx, token); err != nil {
