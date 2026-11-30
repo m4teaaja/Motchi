@@ -139,14 +139,19 @@ std::atomic<unsigned> g_foregroundEvents{0};  // only EVENT_SYSTEM_FOREGROUND (t
 // message wake-up to B's specific EVENT_SYSTEM_FOREGROUND instead of any foreground event satisfying one wait
 // and any unrelated message satisfying another.
 std::atomic<HWND> g_foregroundHwnd{nullptr};
-std::atomic<uint64_t> g_foregroundMessageWakeups{0};
+std::atomic<uint64_t> g_previousMutationMessageWakeups{0};
+std::atomic<uint64_t> g_foregroundMessageWakeDelta{0};
 std::atomic<Overlay*> g_mutationOverlay{nullptr};
 void CALLBACK mutationWinEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG, LONG, DWORD, DWORD) {
     g_mutationEvents.fetch_add(1, std::memory_order_relaxed);
+    uint64_t messageWakeups = g_previousMutationMessageWakeups.load(std::memory_order_relaxed);
+    if (Overlay* ov = g_mutationOverlay.load(std::memory_order_relaxed))
+        messageWakeups = ov->counters().messageWakeups;
+    const uint64_t previousMessageWakeups =
+        g_previousMutationMessageWakeups.exchange(messageWakeups, std::memory_order_relaxed);
     if (event == EVENT_SYSTEM_FOREGROUND) {
         g_foregroundHwnd.store(hwnd, std::memory_order_relaxed);
-        if (Overlay* ov = g_mutationOverlay.load(std::memory_order_relaxed))
-            g_foregroundMessageWakeups.store(ov->counters().messageWakeups, std::memory_order_relaxed);
+        g_foregroundMessageWakeDelta.store(messageWakeups - previousMessageWakeups, std::memory_order_relaxed);
         g_foregroundEvents.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -488,20 +493,19 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
-    // Settled: a full second with no request renders nothing, presents nothing and never self-wakes. The idle
-    // guarantee is "no idle polling": the overlay must not arm its own timer/scheduler while nothing is
-    // pending, so selfWakeups (stop/wake/timer and the device's removed/budget handles) stays flat. Zero
-    // frames/presents/selfWakeups means no render work and no self-initiated wake, not zero CPU cost: the
-    // render thread still waits on its handles, and any external message is counted separately. The Q15 idle
-    // overhead is therefore measured as the total wake-up delta (self + message) below, and the stronger
-    // total-wakeup assertion (wakeups stays flat) lives in the interactive idle-ignores-unrelated-foreground
-    // lane, where a real foreground transition proves no external message wakes the settled overlay.
+    // Settled: a full second with no request renders or wakes nothing. The idle guarantee is "no idle polling":
+    // the overlay must not arm its own timer/scheduler, and a message (including one from a reintroduced broad
+    // WinEvent hook) must not wake the render thread. Zero frames/presents/wakeups does not mean zero CPU cost:
+    // the render thread still waits on its handles. The Q15 evidence below records total wakeups and their
+    // self/message split; the interactive foreground lane separately checks a real unrelated transition.
     const OverlayCounters s0 = f.c();
     sleepMs(1000);
     const OverlayCounters s1 = f.c();
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
     CHECK(s1.selfWakeups == s0.selfWakeups);
+    CHECK(s1.messageWakeups == s0.messageWakeups);
+    CHECK(s1.wakeups == s0.wakeups);
     char line[320];
     std::snprintf(line, sizeof line,
                   "settled 1000 ms: total wakeups %llu (self %llu + message %llu), renders %llu, presents %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
@@ -536,6 +540,7 @@ TEST_CASE("idle-message-wakeup-counted-separately") {
     CHECK(s1.presents == s0.presents);
     CHECK(s1.selfWakeups == s0.selfWakeups);
     CHECK(s1.messageWakeups >= s0.messageWakeups + 1);
+    CHECK(s1.wakeups == s0.wakeups + (s1.messageWakeups - s0.messageWakeups));
 }
 
 // The overlay must ignore an unrelated window coming to the foreground: focus and minimize are host-driven via
@@ -593,7 +598,8 @@ TEST_CASE("old-hook-mutation-wakes-idle") {
     g_mutationEvents = 0;
     g_foregroundEvents = 0;
     g_foregroundHwnd = nullptr;
-    g_foregroundMessageWakeups = 0;
+    g_previousMutationMessageWakeups = 0;
+    g_foregroundMessageWakeDelta = 0;
     MutationHook hook;
     g_mutationOverlay = f.ov.get();
     REQUIRE(hook.install(f.content, *f.ov));
@@ -606,21 +612,24 @@ TEST_CASE("old-hook-mutation-wakes-idle") {
     if (!observeForeground(a.h)) skipBlocked("foreground activation unavailable");
     sleepMs(300);  // let A's own foreground transition settle before the baseline
     const unsigned fg0 = g_foregroundEvents.load();
+    const unsigned events0 = g_mutationEvents.load();
     const OverlayCounters s0 = f.c();
+    g_previousMutationMessageWakeups = s0.messageWakeups;
 
     if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
 
-    // The callback runs on the render thread after MsgWaitForMultipleObjectsEx counted the message wake.
-    // Match that wake to B's exact event, using the same bounded 400 ms sample as the negative case.
+    // The callback runs on the render thread after MsgWaitForMultipleObjectsEx counted the message wake. Match
+    // B's exact HWND and require it to be the only broad-hook event after the baseline. Its per-callback delta
+    // must be exactly one, so an earlier/coalesced callback cannot lend its cumulative count to B.
     const bool correlated = waitUntil(
         [&] {
-            return g_foregroundEvents.load() > fg0 && g_foregroundHwnd.load() == b.h &&
-                   g_foregroundMessageWakeups.load() > s0.messageWakeups;
+            return g_foregroundEvents.load() == fg0 + 1 && g_mutationEvents.load() == events0 + 1 &&
+                   g_foregroundHwnd.load() == b.h && g_foregroundMessageWakeDelta.load() == 1;
         },
         400);
     REQUIRE(correlated);
     const OverlayCounters s1 = f.c();
-    CHECK(s1.messageWakeups > s0.messageWakeups);  // the delivered WinEvent woke the render thread
+    CHECK(s1.messageWakeups == s0.messageWakeups + 1);  // this exact WinEvent produced this message wait return
     CHECK(s1.wakeups > s0.wakeups);                // the unchanged negative assertion fails under this mutation
     CHECK(s1.renders == s0.renders);
     CHECK(s1.presents == s0.presents);
