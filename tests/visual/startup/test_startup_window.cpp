@@ -6,6 +6,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <optional>
 
 #include <oleacc.h>
 #include <oleauto.h>
@@ -15,8 +16,10 @@
 #include "motchi/startup_pipe_v2.h"
 #include <commctrl.h>
 #include "../../unit/model/motchi_test.h"
+#include "../../unit/startup/pipe_v2_fixture.h"
 
 using namespace motchi::startup;
+using startup_test::deliverV2Cancelled;
 
 namespace {
 constexpr char kForegroundComboCase[] = "startup UI: opening the combo preserves selection across refresh and Enter submits it";
@@ -26,6 +29,8 @@ uint64_t fakeClock() noexcept { return now; }
 struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     uint8_t selected = 0;
     unsigned launches = 0;
+    unsigned authCalls = 0;
+    bool pairReady = true;
     bool remember = false;
     AuthenticationRequestMode authMode = AuthenticationRequestMode::Interactive;
     bool enqueueVerifiedLaunch(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override {
@@ -34,12 +39,13 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     }
     bool beginAuthentication(uint32_t) noexcept override { return true; }
     AuthenticatedPipePair authenticatedPair(uint64_t previous) noexcept override {
-        return {previous + 1, MOTCHI_SP_V2_MAJOR, 1, 1};
+        return pairReady ? AuthenticatedPipePair{previous + 1, MOTCHI_SP_V2_MAJOR, 1, 1} : AuthenticatedPipePair{};
     }
     bool authenticateDevice(uint32_t, AuthenticatedPipePair, AuthenticationRequestMode mode,
                             bool rememberMe) noexcept override {
         authMode = mode;
         remember = rememberMe;
+        ++authCalls;
         return true;
     }
     bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
@@ -154,7 +160,7 @@ HWND makeErrorWindow(StartupController& controller, int code = MOTCHI_STARTUP_ER
         return nullptr;
     }
     if (controller.awaitingCleanup()) {
-        (void)controller.cancelled(controller.generation());
+        CHECK(deliverV2Cancelled(controller, fakeClock));
         (void)controller.poll();
         controller.cancellation()->recordHostRetirement(controller.generation());
     }
@@ -216,12 +222,55 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     SendMessageW(window, WM_CLOSE, 0, 0);
     arbitrateHostAndRefresh(window, controller);
     CHECK(controller.outcome() == HostOutcome::AbortMinecraftStartup);
-    CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+    CHECK(deliverV2Cancelled(controller, fakeClock));
+    CHECK(controller.cancellation()->acknowledged(controller.generation()));
     controller.cancellation()->recordHostRetirement(controller.generation());
     (void)controller.poll();
     refreshStartupWindow(window);
     pumpMessages(window);
     CHECK(!IsWindow(window));
+}
+
+TEST_CASE("startup UI: a pending pair resumes remembered authorization without a click") {
+    FakeProvider provider;
+    provider.pairReady = false;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Remembered, false));
+    auto events = std::make_shared<StartupEventQueue>();
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, events, false);
+    CHECK(window != nullptr);
+    if (!window) return;
+    CHECK(controller.view() == View::AwaitingPair);
+    CHECK(controller.generation() == 0);
+    CHECK(provider.authCalls == 0);
+    const HWND primary = button(window, L"Continue securely");
+    CHECK(primary != nullptr);
+    CHECK((GetWindowLongPtrW(primary, GWL_STYLE) & WS_VISIBLE) == 0);
+    click(window, L"Continue securely");
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered);
+    CHECK(provider.authCalls == 0);
+
+    provider.pairReady = true;
+    SendMessageW(window, WM_TIMER, 1, 0);
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.generation() == 1);
+    CHECK(provider.authCalls == 1);
+    CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
+    CHECK(!provider.remember);
+    ProviderEvent grants;
+    grants.kind = EventKind::DeviceAuthenticated;
+    grants.generation = controller.generation();
+    grants.pipePairId = controller.pipePairId();
+    grants.authenticationMode = AuthenticationResultMode::ExistingDeviceSession;
+    grants.channelCount = 1;
+    grants.channels[0] = MOTCHI_STARTUP_CHANNEL_STABLE;
+    CHECK(events->post(grants));
+    pumpMessages(window);
+    CHECK(controller.view() == View::SelectBuild);
+    CHECK(controller.usedDeviceSession());
+    CHECK(provider.authCalls == 1);
+    DestroyWindow(window);
 }
 
 TEST_CASE("startup UI: Retry resets a previously selected Beta with identical fresh grants") {
@@ -281,7 +330,8 @@ TEST_CASE("startup UI: Remember Me defaults off and an explicit choice is sent a
     CHECK(provider.remember);
     SendMessageW(window, WM_CLOSE, 0, 0);
     arbitrateHostAndRefresh(window, controller);
-    CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+    CHECK(deliverV2Cancelled(controller, fakeClock));
+    CHECK(controller.cancellation()->acknowledged(controller.generation()));
     controller.cancellation()->recordHostRetirement(controller.generation());
     (void)controller.poll();
     refreshStartupWindow(window);
@@ -352,16 +402,27 @@ TEST_CASE("startup UI: every V2 error class exposes only the three actions and s
         CHECK(controls.retry && controls.continueWithout && controls.exit);
         CHECK(controls.visibleEdits == 0);
         CHECK((IsWindowEnabled(button(window, L"Retry")) != FALSE) == retryable);
+        std::optional<std::wstring_view> expected;
+        switch (code) {
+            case 301: expected = L"Discord sign-in or device authorization failed."; break;
+            case 302: expected = L"Discord authorization expired. Startup will clean up before fresh sign-in."; break;
+            case 601:
+            case 602: expected = L"Motchi could not connect. Check your connection and retry."; break;
+        }
+        bool expectedMessageRendered = false;
         for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
             wchar_t caption[256]{};
             GetWindowTextW(child, caption, static_cast<int>(std::size(caption)));
             const std::wstring text(caption);
+            if (const auto newline = text.find(L'\n'); expected && newline != std::wstring::npos)
+                expectedMessageRendered = std::wstring_view(text).substr(0, newline) == *expected;
             CHECK(text.find(L"token") == std::wstring::npos);
             CHECK(text.find(L"oauth") == std::wstring::npos);
             CHECK(text.find(L"nonce") == std::wstring::npos);
             CHECK(text.find(L"proof") == std::wstring::npos);
             CHECK(text.find(L"code=") == std::wstring::npos);
         }
+        if (expected) CHECK(expectedMessageRendered);
         SendMessageW(window, WM_CLOSE, 0, 0);
         arbitrateHostAndRefresh(window, controller);
     }
@@ -458,7 +519,8 @@ TEST_CASE("startup UI: close waits for matching cleanup or the bounded deadline"
         (void)controller.poll();
         if (acknowledge) {
             CHECK(controller.cancelled(controller.generation() + 1) == EventResult::Invalid);
-            CHECK(controller.cancelled(controller.generation()) == EventResult::Applied);
+            CHECK(deliverV2Cancelled(controller, fakeClock));
+            CHECK(controller.cancellation()->acknowledged(controller.generation()));
             controller.cancellation()->recordHostRetirement(controller.generation());
             (void)controller.poll();
             CHECK(!controller.awaitingCleanup());
@@ -502,6 +564,7 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         now = 60'001;
         VerifiedHandoff handoff = validV2Handoff(controller, channels[0], now, 41);
         CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+        CHECK(provider.dispatchConsumeReady(*events));
         ProviderEvent consumed;
         consumed.kind = EventKind::ReadyConsumed;
         consumed.generation = generation;

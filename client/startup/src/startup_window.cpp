@@ -113,7 +113,7 @@ void update(HWND window) {
 
     if (view == View::Dormant) {
         setStatus(window, L"Choose whether this device may be remembered, then continue to secure authorization.");
-    } else if (view == View::Authenticating) {
+    } else if (view == View::AwaitingPair || view == View::Authenticating) {
         setStatus(window, controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered ?
             L"Checking secure remembered authorization for this device." :
             L"Preparing secure Discord authorization. The helper handles any browser step.");
@@ -288,7 +288,8 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         else if (id == kContinue) (void)controller.continueWithoutMotchi();
         else if (id == kPrimary && controller.view() == View::Dormant) {
             const bool remember = SendMessageW(GetDlgItem(window, kRemember), BM_GETCHECK, 0, 0) == BST_CHECKED;
-            if (controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, remember))
+            if (controller.hasAuthenticationRequest() ||
+                controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, remember))
                 (void)controller.begin();
         }
         else if (id == kPrimary && controller.view() == View::SelectBuild) {

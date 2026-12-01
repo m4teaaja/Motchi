@@ -17,7 +17,7 @@
 
 namespace motchi::startup {
 
-enum class View : uint8_t { Dormant, Authenticating, DiscordLogin, SelectBuild, Progress, OfferPending,
+enum class View : uint8_t { Dormant, AwaitingPair, Authenticating, DiscordLogin, SelectBuild, Progress, OfferPending,
                             ConsumePending, Starting, Error, Cancelling, Terminal };
 enum class Stage : uint8_t { None, VerifyMetadata, Download, VerifyArtifact };
 enum class EventResult : uint8_t { Applied, Late, Invalid };
@@ -55,14 +55,8 @@ class Cancellation final {
 public:
     // A request retires the attempt and its provider connection. The adapter sends CANCEL for
     // outstanding work and completes connection cleanup before acknowledging.
-    [[nodiscard]] uint32_t requestedGeneration() const noexcept {
-        std::lock_guard lock(stateMutex_);
-        return retirement_.generation;
-    }
-    [[nodiscard]] uint64_t retirementDeadline(uint32_t generation) const noexcept {
-        std::lock_guard lock(stateMutex_);
-        return retirement_.generation == generation ? retirement_.deadline : 0;
-    }
+    [[nodiscard]] uint32_t requestedGeneration() const noexcept;
+    [[nodiscard]] uint64_t retirementDeadline(uint32_t generation) const noexcept;
     [[nodiscard]] bool launchAllowed(uint32_t generation, uint64_t expiresMs) const noexcept;
     // Legacy V1/local fixture acknowledgement only. V2 rejects this shortcut; its controller
     // accepts a matching CANCELLED event through StartupEventQueue::drain.
@@ -74,7 +68,7 @@ public:
         if (generation == 0) return;
         if (atMs == UINT64_MAX) atMs = clockNow();
         std::lock_guard lock(proofMutex_);
-        if (activeGeneration_.load() != generation || hostProof_.generation >= generation) return;
+        if (lifecycle_.load().generation() != generation || hostProof_.generation >= generation) return;
         hostProof_ = {generation, atMs};
     }
     [[nodiscard]] bool retiredByHost(uint32_t generation) const noexcept {
@@ -88,7 +82,7 @@ public:
         if (generation == 0) return;
         if (atMs == UINT64_MAX) atMs = clockNow();
         std::lock_guard lock(proofMutex_);
-        if (activeGeneration_.load() != generation || helperProof_.generation >= generation) return;
+        if (lifecycle_.load().generation() != generation || helperProof_.generation >= generation) return;
         helperProof_ = {generation, atMs};
     }
     // True once the helper has proven retirement either by a matching CANCELLED frame or by
@@ -116,21 +110,33 @@ public:
 
 private:
     friend class StartupController;
-    enum class Decision : uint8_t { Pending, ReadyClaimed, Retiring, ContinueRequested, AbortRequested,
+    friend class VerifiedLaunchAdapter;
+    friend class PipeV2Reader;
+    enum class Decision : uint8_t { Pending, LaunchAdmitted, ReadyClaimed, Retiring, ContinueRequested, AbortRequested,
                                     ReadyCommitted, Continue, Abort };
-    void beginAttempt(uint32_t generation) noexcept {
-        activeGeneration_.store(generation);
-    }
-    struct Retirement { uint32_t generation = 0; uint64_t deadline = 0; };
+    // One lock-free word is the authority for attempt identity, launch admission, and the
+    // terminal decision. A nonzero cleanup offset encodes (host deadline - cleanup deadline + 1).
+    struct Lifecycle {
+        uint64_t word;
+        constexpr Lifecycle(uint32_t generation = 0, Decision decision = Decision::Pending,
+                            uint32_t cleanupOffset = 0, bool retired = false, bool abandoned = false) noexcept
+            : word((uint64_t{generation} << 32) | (uint64_t{cleanupOffset} << 6) |
+                   (retired ? 16u : 0u) | (abandoned ? 32u : 0u) | static_cast<uint8_t>(decision)) {}
+        [[nodiscard]] uint32_t generation() const noexcept { return static_cast<uint32_t>(word >> 32); }
+        [[nodiscard]] Decision decision() const noexcept { return static_cast<Decision>(word & 15u); }
+        [[nodiscard]] uint32_t cleanupOffset() const noexcept { return static_cast<uint32_t>(word) >> 6; }
+        [[nodiscard]] bool retired() const noexcept { return (word & 16u) != 0; }
+        [[nodiscard]] bool abandoned() const noexcept { return (word & 32u) != 0; }
+    };
+    static_assert(std::atomic<Lifecycle>::is_always_lock_free);
     struct RetirementProof { uint32_t generation = 0; uint64_t atMs = 0; };
+    [[nodiscard]] bool consumeAllowed(uint32_t generation, uint64_t expiresMs) const noexcept;
     [[nodiscard]] bool acceptCancelledFrame(uint32_t generation, uint64_t atMs) noexcept;
     [[nodiscard]] uint64_t clockNow() const noexcept { return clockFn_ ? clockFn_() : startupMonotonicMs(); }
     void setClock(MonotonicClock clock) noexcept { clockFn_ = clock; }
     MonotonicClock clockFn_ = startupMonotonicMs;
-    mutable std::mutex stateMutex_;
-    Decision decision_ = Decision::Pending;
-    Retirement retirement_{};
-    std::atomic<uint32_t> activeGeneration_{0};
+    std::atomic<uint64_t> deadlineMs_{0};
+    std::atomic<Lifecycle> lifecycle_{};
     std::atomic<bool> pipeV2StrictAck_{false};
     mutable std::mutex proofMutex_;
     RetirementProof acknowledgedProof_{};
@@ -174,8 +180,8 @@ public:
     // V1 fixture submission. V2 executes on the adapter worker through dispatchVerifiedLaunch.
     [[nodiscard]] virtual bool enqueueVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff,
                                                      uint64_t expiresMs) noexcept = 0;
-    // Enqueue CONSUME_READY and wait for READY_CONSUMED on an adapter-owned worker. The host
-    // arbitrates its absolute deadline before accepting the ACK; this call must return promptly.
+    // Called by the consume worker to submit CONSUME_READY. The pipe owner reads the ACK
+    // separately and the host checks custody and the fence before accepting it.
     [[nodiscard]] virtual bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept {
         return false;
     }
@@ -185,7 +191,8 @@ public:
     [[nodiscard]] virtual bool enqueueLaunchOutcome(uint32_t, uint8_t) noexcept { return false; }
 
     // Single-consumer worker entry points. The owned queues can outlive the controller.
-    // The launch worker retains its mailbox reference until dispatch returns.
+    // Workers retain their mailbox reference until dispatch returns.
+    [[nodiscard]] bool dispatchConsumeReady(StartupEventQueue& events) noexcept;
     [[nodiscard]] bool dispatchVerifiedLaunch(StartupEventQueue* events = nullptr) noexcept;
     [[nodiscard]] bool dispatchLaunchOutcome() noexcept;
 
@@ -203,10 +210,19 @@ private:
         uint64_t expiresMs;
         std::shared_ptr<Cancellation> cancellation;
     };
-    struct OutcomeWork { uint32_t generation = 0; uint8_t value = 0; };
-    [[nodiscard]] bool reserveLaunch(uint32_t generation, std::optional<LaunchWork> work) noexcept;
+    struct OutcomeWork {
+        uint32_t generation = 0;
+        uint8_t value = 0;
+        bool v2 = false;
+        std::shared_ptr<Cancellation> cancellation;
+    };
+    enum class Admission { Accepted, Fenced, Expired, Busy };
+    [[nodiscard]] Admission reserveLaunch(LaunchWork work, bool v2) noexcept;
+    [[nodiscard]] bool reserveConsume(LaunchWork work) noexcept;
     void finishLaunch(uint32_t generation, uint8_t outcome) noexcept;
+    void clearAbandonedFixtureOutcome() noexcept;  // queueMutex_ held
     std::mutex queueMutex_;
+    std::optional<LaunchWork> consumeWork_;
     std::optional<LaunchWork> launchWork_;
     OutcomeWork outcomeWork_{};
 };
@@ -241,7 +257,7 @@ public:
 };
 
 enum class EventKind : uint8_t { Authenticated, Progress, ArtifactVerified, Failed, RuntimeResult,
-                                 DeviceAuthenticated, Cancelled, ReadyConsumed };
+                                 DeviceAuthenticated, Cancelled, ReadyConsumed, State, ConsumeSubmissionFailed };
 class StartupController;
 struct ProviderEvent final {
     EventKind kind = EventKind::Failed;
@@ -277,6 +293,8 @@ public:
 
 private:
     friend class StartupController;
+    friend class PipeV2Reader;
+    friend class VerifiedLaunchAdapter;
     void bindPair(uint64_t pairId) noexcept;
     [[nodiscard]] bool retiredPair(uint64_t pairId) const noexcept;
     struct Entry final {
@@ -284,8 +302,11 @@ private:
         Progress latest;
         bool coalesced = false;
         uint32_t admittedGeneration = 0;
+        bool correlatedCancel = false;
     };
-    [[nodiscard]] bool enqueue(const ProviderEvent& event, bool fromRuntime = false) noexcept;
+    enum class Origin { Provider, Host, Pipe };
+    [[nodiscard]] bool enqueue(const ProviderEvent& event, Origin origin = Origin::Provider,
+                               bool correlatedCancel = false) noexcept;
     std::mutex mutex_;
     std::array<Entry, kCapacity> queue_{};
     size_t count_ = 0;
@@ -364,8 +385,8 @@ public:
     [[nodiscard]] bool rememberRequested() const noexcept { return rememberRequested_; }
     [[nodiscard]] bool hasAuthenticationRequest() const noexcept { return authRequestConfigured_; }
     [[nodiscard]] AuthenticationResultMode authenticationResultMode() const noexcept { return authResultMode_; }
-    [[nodiscard]] HostOutcome outcome() const noexcept { return outcome_.load(); }
-    [[nodiscard]] bool jvmWaiting() const noexcept { return outcome_.load() == HostOutcome::Pending; }
+    [[nodiscard]] HostOutcome outcome() const noexcept { return toHostOutcome(cancellation_->lifecycle_.load().decision()); }
+    [[nodiscard]] bool jvmWaiting() const noexcept { return outcome() == HostOutcome::Pending; }
     [[nodiscard]] uint64_t remainingMs() const noexcept;
     [[nodiscard]] bool awaitingCleanup() const noexcept { return cleanupGeneration_ != 0; }
     // Retry is offered only when the retryable error state is visible and both owners have
@@ -381,10 +402,8 @@ public:
 
 private:
     friend class StartupEventQueue;
-    // The cancellation state mutex serializes readiness, consume admission, and retirement.
-    // Only the host arbiter publishes a committed outcome.
     using Decision = Cancellation::Decision;
-    enum class RuntimeResult : uint8_t { None, Ready, Failed };
+    using Lifecycle = Cancellation::Lifecycle;
     [[nodiscard]] static HostOutcome toHostOutcome(Decision decision) noexcept;
     [[nodiscard]] HostOutcome arbitrateHostOutcome() noexcept;
     [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
@@ -405,8 +424,10 @@ private:
     void requestCleanup(bool retireConnection = false) noexcept;
     void pollCleanup() noexcept;
     [[nodiscard]] bool retireForFailure(uint64_t now) noexcept;
-    [[nodiscard]] bool publishRetirementLocked(uint64_t deadline) noexcept;
-    [[nodiscard]] uint64_t cleanupBoundary(uint64_t now) const noexcept;
+    [[nodiscard]] uint32_t cleanupOffset(uint64_t now) const noexcept;
+    [[nodiscard]] EventResult cancelled(uint32_t generation, uint64_t receivedMs, bool correlated) noexcept;
+    [[nodiscard]] EventResult consumeSubmissionFailed(uint32_t generation, const HandoffNonce& nonce) noexcept;
+    void startFailed() noexcept;
     [[nodiscard]] EventResult classifyPair(uint64_t pairId) const noexcept;
     void retireExpiredOffer() noexcept;
     void recordCleanupFailure(Error error) noexcept;
@@ -417,21 +438,14 @@ private:
     VerifiedLaunchAdapter* const launch_;
     const bool fixtureDeadlineWorker_;
     StartupEventQueue* events_ = nullptr;  // UI-thread-owned; unbound before window detach.
-    std::atomic<uint64_t> deadlineMs_{0};
-    // Protected by Cancellation::stateMutex_. The revision invalidates sampled candidates.
-    uint64_t decisionRevision_ = 0;
-    uint64_t requestedCleanupDeadline_ = 0;
-    uint32_t fenceGeneration_ = 0;
-    RuntimeResult runtimeResult_ = RuntimeResult::None;
-    std::mutex arbiterMutex_;
+    std::mutex armMutex_;
     std::condition_variable arbiterWake_;
-    bool stopArbiter_ = false;
+    std::atomic<bool> stopArbiter_{false};
     std::thread arbiterThread_;
     View view_ = View::Dormant;
     Operation operation_ = Operation::Authentication;
     Operation failedOperation_ = Operation::Authentication;
-    std::atomic<HostOutcome> outcome_{HostOutcome::Pending};
-    bool outcomeApplied_ = false;  // UI-thread lifecycle snapshot; host outcome is atomic above.
+    bool outcomeApplied_ = false;
     uint32_t generation_ = 0;
     uint8_t selected_ = 0;
     std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels_{};
