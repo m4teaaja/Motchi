@@ -188,6 +188,15 @@ func ServePipeV1Fixture(ctx context.Context, conn net.Conn, c *Coordinator) erro
 	if !ok {
 		return pipeFault("fixture_http_required")
 	}
+	// V1 carries password credentials. Reject an enrolled V2 transport before
+	// starting the stream reader or wiring the password adapter, so a mistaken
+	// fixture selection cannot issue /v1/sessions to the V2 origin.
+	if http.useV2 {
+		return pipeFault("fixture_http_required")
+	}
+	if _, enrolledV2 := c.auth.(*HTTPV2Authenticator); enrolledV2 {
+		return pipeFault("fixture_http_required")
+	}
 	return servePipeV1(ctx, conn, c, http.authenticateV1)
 }
 

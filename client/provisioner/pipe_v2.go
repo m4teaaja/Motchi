@@ -286,6 +286,7 @@ type pendingOffer struct {
 	connection uint64
 	generation uint32
 	host       uint64
+	deadline   time.Time
 	spent      bool
 }
 
@@ -316,7 +317,8 @@ func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, cl
 	if r.ValidFor < time.Millisecond {
 		return nil, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
-	return &pendingOffer{artifact: a, ready: r, connection: connection, generation: generation, host: host}, nil
+	deadline := time.Now().Add(time.Duration(offerCutoff(r, host)-mono) * time.Millisecond)
+	return &pendingOffer{artifact: a, ready: r, connection: connection, generation: generation, host: host, deadline: deadline}, nil
 }
 
 func (o *pendingOffer) offerFrame(seq uint32) (pipeV2Frame, error) {

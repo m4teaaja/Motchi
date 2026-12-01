@@ -289,6 +289,13 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	if err != nil {
 		var f *Failure
 		if errors.As(err, &f) && f.sessionEstablished {
+			// acceptSession has already retired the successor on a failed /me
+			// check. A transient response therefore cannot retain remembered
+			// mode: Retry must start a fresh interactive flow. Keep definitive
+			// authorization and protected-session outcomes intact.
+			if f.Code == CodeRateLimited || f.Code == CodeUnavailable {
+				return nil, nil, failure(StageAuthenticate, CodeAuthentication, nil)
+			}
 			// The successor was already committed before this failure (e.g. a
 			// protected /v2/me 302), so preserve the typed outcome so the
 			// controller still sees its required cancellation transition.
@@ -403,7 +410,7 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 		return false, 0, mapV2Error(status, headers, data, true, false)
 	}
 	now, clockErr := a.expiryNow()
-	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || clockErr != nil || !validV2Session(*out, now, remember) {
+	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || !validSessionWireShape(data, remember) || clockErr != nil || !validV2Session(*out, now, remember) {
 		wipe(data)
 		return false, 0, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
@@ -515,6 +522,37 @@ func validV2Session(s v2Session, now time.Time, refresh bool) bool {
 		return validEncoded(s.Refresh, 32)
 	}
 	return s.Refresh == ""
+}
+
+// The v2 structs intentionally use slices and strings for convenient semantic
+// checks, but Go decoding otherwise makes absent, null, and zero-value fields
+// indistinguishable. Validate the wire shape before accepting success bodies.
+func validSessionWireShape(raw []byte, remember bool) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	var grants []json.RawMessage
+	grantRaw, ok := fields["entitlements"]
+	if !ok || bytes.Equal(bytes.TrimSpace(grantRaw), []byte("null")) || json.Unmarshal(grantRaw, &grants) != nil {
+		return false
+	}
+	refreshRaw, hasRefresh := fields["refreshToken"]
+	if remember {
+		var refresh string
+		return hasRefresh && !bytes.Equal(bytes.TrimSpace(refreshRaw), []byte("null")) && json.Unmarshal(refreshRaw, &refresh) == nil && refresh != ""
+	}
+	return !hasRefresh
+}
+
+func validMeWireShape(raw []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	var grants []json.RawMessage
+	grantRaw, ok := fields["entitlements"]
+	return ok && !bytes.Equal(bytes.TrimSpace(grantRaw), []byte("null")) && json.Unmarshal(grantRaw, &grants) == nil
 }
 
 func (a *HTTPV2Authenticator) clearRemembered(_ context.Context) error {
@@ -693,7 +731,9 @@ func (a *HTTPV2Authenticator) v2Request(ctx context.Context, method, path string
 	if status != want {
 		return mapV2Error(status, h, data, false, refresh)
 	}
-	if !hasMediaHeaders(h, "application/json") || decodeStrict(data, out) != nil {
+	if !hasMediaHeaders(h, "application/json") || decodeStrict(data, out) != nil ||
+		path == "/v2/me" && !validMeWireShape(data) ||
+		path == "/v2/sessions/refresh" && !validSessionWireShape(data, true) {
 		return failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
 	return nil

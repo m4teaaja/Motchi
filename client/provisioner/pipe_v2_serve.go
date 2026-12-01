@@ -14,7 +14,9 @@ import (
 
 // V2Readiness is the host's local Runtime V1 readiness correlation hook; it is
 // a fixture seam until the approved Windows launch boundary exists.
-type V2Readiness interface{ CorrelatedReady(uint32, [16]byte) bool }
+type V2Readiness interface {
+	CorrelatedReady(context.Context, uint32, [16]byte) bool
+}
 
 // V2Authenticator is a synthetic, nonpersistent authentication callback used
 // only with NewFixture and no coordinator-owned authenticator.
@@ -37,6 +39,7 @@ type v2ConsumeResult struct {
 	deadline time.Time
 	err      error
 }
+type v2ReadinessResult struct{ ready bool }
 type v2Writer struct {
 	conn net.Conn
 	seq  uint32
@@ -199,6 +202,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	readerDone := make(chan struct{})
 	var workers sync.WaitGroup
 	var consumeCh <-chan v2ConsumeResult
+	var readinessCh <-chan v2ReadinessResult
 	var cancelGeneration context.CancelFunc
 	var cancelTimer *time.Timer
 	var cancelDeadline time.Time
@@ -329,8 +333,8 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			// A consume callback may still own staging. Fence the connection
 			// and let Close join the worker before cleanup.
 			cancelCh = nil
-			if consumeCh != nil {
-				return failure(StageCancelled, CodeStaging, errors.New("consume custody did not quiesce"))
+			if consumeCh != nil || readinessCh != nil {
+				return failure(StageCancelled, CodeStaging, errors.New("generation custody did not quiesce"))
 			}
 			if err := cancelCleanup(activeGen, nil); err != nil {
 				return err
@@ -448,7 +452,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				}
 				switch {
 				case offer != nil:
-					if consumeCh == nil {
+					if consumeCh == nil && readinessCh == nil {
 						if err := cancelCleanup(f.generation, offer.artifact); err != nil {
 							return err
 						}
@@ -484,14 +488,24 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			case p2Outcome:
 				outcome := f.payload[0]
 				wipe(f.payload)
-				if offer == nil || !consumed || f.generation != activeGen {
+				if offer == nil || !consumed || f.generation != activeGen || readinessCh != nil {
 					return pipeFault("unexpected_type")
 				}
-				if outcome == 1 && (readiness == nil || !readiness.CorrelatedReady(f.generation, offer.ready.Nonce)) {
-					return pipeFault("unexpected_type")
-				}
-				if !validOfferAt(offer.ready, clock, offer.host) {
+				// The host must report process creation before the signed offer
+				// cutoff. Correlated readiness may settle later, but only within
+				// the original host deadline and generation lifetime.
+				if outcome == 1 && (offer.deadline.IsZero() || !in.readAt.Before(offer.deadline)) {
 					return failure(StageVerifyArtifact, CodeMetadataExpired, nil)
+				}
+				if outcome == 1 {
+					if readiness == nil || generationCtx == nil {
+						return pipeFault("unexpected_type")
+					}
+					g, nonce := f.generation, offer.ready.Nonce
+					ch := make(chan v2ReadinessResult, 1)
+					readinessCh = ch
+					workers.Go(func() { ch <- v2ReadinessResult{ready: readiness.CorrelatedReady(generationCtx, g, nonce)} })
+					continue
 				}
 				if e := c.closeStage(offer.artifact.state); e != nil {
 					return e
@@ -512,6 +526,32 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				wipe(f.payload)
 				return pipeFault("unexpected_type")
 			}
+		case rr := <-readinessCh:
+			readinessCh = nil
+			if cancelling {
+				if offer == nil {
+					return failure(StageCancelled, CodeStaging, errors.New("readiness custody lost"))
+				}
+				if err := cancelCleanup(activeGen, offer.artifact); err != nil {
+					return err
+				}
+				continue
+			}
+			if !rr.ready || ctx.Err() != nil || offer == nil || !consumed {
+				return pipeFault("unexpected_type")
+			}
+			if err := c.closeStage(offer.artifact.state); err != nil {
+				return err
+			}
+			offer = nil
+			activeGen = 0
+			if cancelGeneration != nil {
+				cancelGeneration()
+				cancelGeneration = nil
+			}
+			events = nil
+			result = nil
+			consumed = false
 		case e := <-eventCh:
 			if e.Generation != activeGen {
 				continue

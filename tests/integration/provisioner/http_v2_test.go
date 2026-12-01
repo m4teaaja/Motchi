@@ -482,6 +482,58 @@ func TestHTTPV2RotationSuccessThenProtectedMe401Preserves302(t *testing.T) {
 	}
 }
 
+func TestHTTPV2RotationTransientMeFailureRequiresInteractiveRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		status     int
+	}{
+		{"rate limited", "rate_limited", http.StatusTooManyRequests},
+		{"temporarily unavailable", "not_ready", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := sha256.Sum256([]byte("Motchi contract test registered key"))
+			private := ed25519.NewKeyFromSeed(seed[:])
+			store := &memoryRefresh{token: []byte(strings.Repeat("j", 32))}
+			s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/device/challenges":
+					responseHeaders(w, "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"challengeId":"ISEhISEhISEhISEhISEhIQ","challenge":"IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI","state":"IyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyM","expiresAt":"2026-11-30T12:02:00Z"}`)
+				case "/v2/sessions/refresh":
+					responseHeaders(w, "application/json")
+					_, _ = io.WriteString(w, `{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":["stable"],"expiresAt":"2026-11-30T12:02:00Z","refreshToken":"KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"}`)
+				case "/v2/me":
+					responseHeaders(w, "application/json")
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, `{"error":"`+tc.code+`","requestId":"`+requestID+`"}`)
+				case "/v2/sessions/current":
+					responseHeaders(w, "")
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected V2 route %s", r.URL.Path)
+				}
+			}))
+			defer s.Close()
+			auth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{
+				HTTP: tlsClient(t, s, true), Issuer: "qa.issuer", Audience: "qa.audience",
+				KeyStore: memoryV2Keys{memoryV2Key{private}}, Remembered: store,
+				Now: func() time.Time { return fixtureNow },
+			})
+			must(t, err)
+			_, _, err = auth.Authenticate(bounded(t), provisioner.DeviceCredential{2, 0})
+			code(t, err, provisioner.CodeAuthentication)
+			store.mu.Lock()
+			cleared := len(store.token) == 0
+			store.mu.Unlock()
+			if !cleared {
+				t.Fatal("retired successor left remembered mode available")
+			}
+		})
+	}
+}
+
 func TestHTTPV2RefreshClearFailurePreserves302(t *testing.T) {
 	seed := sha256.Sum256([]byte("Motchi contract test registered key"))
 	private := ed25519.NewKeyFromSeed(seed[:])

@@ -28,6 +28,20 @@ type blockedConsumeAckConn struct {
 	deadline time.Time
 }
 
+type blockingReadiness struct{ started, cancelled, release chan struct{} }
+
+func (r blockingReadiness) CorrelatedReady(ctx context.Context, _ uint32, _ [16]byte) bool {
+	close(r.started)
+	select {
+	case <-ctx.Done():
+		close(r.cancelled)
+		<-r.release
+		return false
+	case <-r.release:
+		return true
+	}
+}
+
 func (c *blockedConsumeAckConn) SetWriteDeadline(t time.Time) error {
 	c.deadline = t
 	return c.Conn.SetWriteDeadline(t)
@@ -57,9 +71,15 @@ func (c *pipeTestCustody) Confirm(context.Context, *StagedArtifact, Ready) error
 	return nil
 }
 
-type advancePipeClockCustody struct{ clock *pipeTestClock }
+type advancePipeClockCustody struct {
+	clock   *pipeTestClock
+	started chan struct{}
+}
 
 func (c advancePipeClockCustody) Confirm(_ context.Context, _ *StagedArtifact, r Ready) error {
+	if c.started != nil {
+		close(c.started)
+	}
 	c.clock.mono = r.PublicationAnchorMS + uint64(r.ValidFor/time.Millisecond)
 	c.clock.utc = time.UnixMilli(int64(r.SignedExpiryUnixMS)).Add(-time.Second)
 	return nil
@@ -522,10 +542,11 @@ func TestPipeV2ActorRejectsReadyConsumedAtCutoffEquality(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
+	custody := advancePipeClockCustody{clock: clock, started: make(chan struct{})}
 	go func() {
 		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
 			return Session("fixture-session"), []Channel{Stable}, nil
-		}, clock, advancePipeClockCustody{clock}, nil)
+		}, clock, custody, nil)
 	}()
 	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
 		t.Fatal(err)
@@ -555,6 +576,11 @@ func TestPipeV2ActorRejectsReadyConsumedAtCutoffEquality(t *testing.T) {
 	if err := writeController(client, p2ConsumeReady, 2, 4, ready[24+48:24+64]); err != nil {
 		t.Fatal(err)
 	}
+	select {
+	case <-custody.started:
+	case <-ctx.Done():
+		t.Fatal("cutoff custody callback was not entered")
+	}
 	// Consume runs in the live actor. Custody moves the qualified monotonic
 	// clock to the offer cutoff exactly; equality must prevent the ACK frame.
 	frames := make(chan pipeV2Frame, 8)
@@ -574,17 +600,229 @@ func TestPipeV2ActorRejectsReadyConsumedAtCutoffEquality(t *testing.T) {
 		if frame.kind == p2ReadyConsumed {
 			t.Fatal("actor acknowledged READY_CONSUMED at cutoff equality")
 		}
-	case <-readErr:
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("provider stream closed without a cutoff fault")
+		}
 	case <-ctx.Done():
 		t.Fatal("actor neither rejected the cutoff nor closed the stream")
 	}
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("actor returned success after cutoff equality")
+		var f *Failure
+		if !errors.As(err, &f) || f.Code != CodeMetadataExpired {
+			t.Fatalf("actor did not report CodeMetadataExpired after cutoff equality: %v", err)
 		}
 	case <-ctx.Done():
 		t.Fatal("actor did not retire after rejecting cutoff equality")
+	}
+}
+
+func TestPipeV2ReadinessCallbackIsAsyncAndRetainsCustodyThroughCancel(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	target := hex.EncodeToString(sum[:]) + ".exe"
+	root := t.TempDir()
+	var stagePath string
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		stagePath = filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(stagePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return &stagedFile{dir: dir, path: stagePath, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload},
+		verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
+		host:     policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1},
+		root:     root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	ready := blockingReadiness{started: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseWorker := func() { releaseOnce.Do(func() { close(ready.release) }) }
+	t.Cleanup(releaseWorker)
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, &pipeTestCustody{}, ready)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var offer []byte
+	for offer == nil {
+		f, err := readProvider(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint16(f[6:8]) == p2ArtifactReady {
+			offer = f
+		}
+	}
+	if err := writeController(client, p2ConsumeReady, 2, 4, offer[24+48:24+64]); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(f[6:8]) != p2ReadyConsumed {
+		t.Fatalf("consume ACK: %v", err)
+	}
+	if err := writeController(client, p2Outcome, 2, 5, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready.started:
+	case <-ctx.Done():
+		t.Fatal("readiness callback did not start")
+	}
+	if err := writeController(client, p2Cancel, 2, 6, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ready.cancelled:
+	case <-ctx.Done():
+		t.Fatal("CANCEL did not cancel readiness context")
+	}
+	if _, err := os.Stat(stagePath); err != nil {
+		t.Fatalf("staging custody released while readiness callback remained active: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("actor retired before readiness callback settled: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseWorker()
+	f, err := readProvider(client)
+	if err != nil || binary.LittleEndian.Uint16(f[6:8]) != p2Cancelled {
+		t.Fatalf("expected CANCELLED after readiness settlement: %v", err)
+	}
+	if _, err := os.Stat(stagePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stage cleanup did not follow readiness settlement: %v", err)
+	}
+	if err := writeController(client, p2Shutdown, 0, 7, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPipeV2TimelyLaunchMaySettleReadinessAfterOfferExpiry(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	target := hex.EncodeToString(sum[:]) + ".exe"
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	clock := &pipeTestClock{utc: now, mono: 100, host: 120000}
+	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload},
+		verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(500 * time.Millisecond)},
+		host:     policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1},
+		root:     t.TempDir(), now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	readiness := blockingReadiness{started: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(readiness.release) }) }
+	t.Cleanup(release)
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, clock, &pipeTestCustody{}, readiness)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var offer []byte
+	for offer == nil {
+		f, err := readProvider(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint16(f[6:8]) == p2ArtifactReady {
+			offer = f
+		}
+	}
+	if err := writeController(client, p2ConsumeReady, 2, 4, offer[24+48:24+64]); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(f[6:8]) != p2ReadyConsumed {
+		t.Fatalf("consume ACK: %v", err)
+	}
+	if err := writeController(client, p2Outcome, 2, 5, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-readiness.started:
+	case <-ctx.Done():
+		t.Fatal("readiness callback did not start")
+	}
+	clock.mono = 1000
+	clock.utc = now.Add(time.Second)
+	release()
+	select {
+	case err := <-done:
+		t.Fatalf("provider rejected a timely launch when readiness settled after offer expiry: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := writeController(client, p2Shutdown, 0, 6, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("timely launch rejected after readiness settled inside host deadline: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("provider did not settle readiness before host deadline")
 	}
 }
 

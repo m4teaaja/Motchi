@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -36,5 +37,23 @@ func TestPipeErrorFrameRedactsInternalCause(t *testing.T) {
 		binary.LittleEndian.Uint16(raw[24:26]) != uint16(CodeAuthentication) || raw[26] != 1 || raw[27] != 2 ||
 		!bytes.Equal(raw[28:], make([]byte, 20)) {
 		t.Fatal("error frame must carry only the frozen typed fields")
+	}
+}
+
+func TestPipeV1RejectsV2HTTPBeforeReadingPasswordFrame(t *testing.T) {
+	provider, controller := net.Pipe()
+	defer provider.Close()
+	defer controller.Close()
+	c := &Coordinator{service: &HTTPClient{useV2: true}}
+	err := ServePipeV1Fixture(context.Background(), provider, c)
+	if err == nil {
+		t.Fatal("V1 fixture accepted a V2-configured transport")
+	}
+	if err := controller.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var b [1]byte
+	if _, err := controller.Read(b[:]); err == nil {
+		t.Fatal("rejected V1 fixture consumed or responded on the stream")
 	}
 }

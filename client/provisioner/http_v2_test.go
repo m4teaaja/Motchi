@@ -308,6 +308,80 @@ func TestValidV2SessionHonorsRememberFlag(t *testing.T) {
 	}
 }
 
+func TestV2SuccessWireShapeRequiresEntitlementArrayAndExactRefreshPresence(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		remember bool
+		want     bool
+	}{
+		{"missing entitlements", `{"refreshToken":"x"}`, true, false},
+		{"null entitlements", `{"entitlements":null,"refreshToken":"x"}`, true, false},
+		{"object entitlements", `{"entitlements":{},"refreshToken":"x"}`, true, false},
+		{"refresh absent when remembered", `{"entitlements":[]}`, true, false},
+		{"refresh null when remembered", `{"entitlements":[],"refreshToken":null}`, true, false},
+		{"refresh empty when remembered", `{"entitlements":[],"refreshToken":""}`, true, false},
+		{"refresh explicit null on opt out", `{"entitlements":[],"refreshToken":null}`, false, false},
+		{"refresh explicit empty on opt out", `{"entitlements":[],"refreshToken":""}`, false, false},
+		{"valid remembered shape", `{"entitlements":[],"refreshToken":"opaque"}`, true, true},
+		{"valid opt out shape", `{"entitlements":[]}`, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validSessionWireShape([]byte(tc.raw), tc.remember); got != tc.want {
+				t.Fatalf("validSessionWireShape()=%v, want %v", got, tc.want)
+			}
+		})
+	}
+	for _, raw := range []string{`{}`, `{"entitlements":null}`, `{"entitlements":{}}`} {
+		if validMeWireShape([]byte(raw)) {
+			t.Fatalf("/v2/me accepted malformed entitlements: %s", raw)
+		}
+	}
+}
+
+func TestV2SuccessDecodersRejectMalformedWireFieldsAtCallSites(t *testing.T) {
+	now := time.Now().UTC()
+	responseBody := ""
+	responseStatus := 200
+	u, _ := url.Parse("https://qa.example")
+	httpClient := &HTTPClient{origin: u, client: &http.Client{Timeout: time.Second, Transport: v2TestRoundTrip(func(*http.Request) (*http.Response, error) {
+		h := http.Header{"X-Request-Id": {"0123456789abcdef0123456789abcdef"}, "Cache-Control": {"no-store"}, "X-Content-Type-Options": {"nosniff"}, "Content-Type": {"application/json"}}
+		return &http.Response{StatusCode: responseStatus, Header: h, Body: io.NopCloser(bytes.NewBufferString(responseBody)), ContentLength: int64(len(responseBody))}, nil
+	})}}
+	auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: httpClient, Now: func() time.Time { return now }}}
+	for _, raw := range []string{`{}`, `{"entitlements":null}`, `{"entitlements":{}}`} {
+		responseBody = raw
+		var me v2Me
+		err := auth.v2Request(context.Background(), http.MethodGet, "/v2/me", Session("JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc"), nil, 200, &me, false)
+		var f *Failure
+		if !errors.As(err, &f) || f.Code != CodeProtocolViolation {
+			t.Fatalf("/v2/me malformed entitlements %s returned code %v: %v", raw, f, err)
+		}
+	}
+	for _, raw := range []string{
+		`{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":[],"expiresAt":"2030-01-01T00:00:00Z","refreshToken":null}`,
+		`{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":[],"expiresAt":"2030-01-01T00:00:00Z","refreshToken":""}`,
+	} {
+		responseBody = raw
+		var session v2Session
+		if err := auth.v2Request(context.Background(), http.MethodPost, "/v2/sessions/refresh", nil, nil, 200, &session, true); err == nil {
+			t.Fatalf("refresh decoder accepted malformed refreshToken: %s", raw)
+		}
+	}
+	responseStatus = 201
+	for _, raw := range []string{
+		`{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":[],"expiresAt":"2030-01-01T00:00:00Z","refreshToken":null}`,
+		`{"accessToken":"JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc","account":"123456789012345678","device":"acacacacacacacacacacacacacacacac","entitlements":[],"expiresAt":"2030-01-01T00:00:00Z","refreshToken":""}`,
+	} {
+		responseBody = raw
+		var session v2Session
+		if _, _, err := auth.v2DiscordPoll(context.Background(), map[string]any{"pkceVerifier": "fixture"}, false, &session); err == nil {
+			t.Fatalf("opt-out exchange accepted explicit refreshToken: %s", raw)
+		}
+	}
+}
+
 type httpV2TestClock struct{ now time.Time }
 
 func (c *httpV2TestClock) Now() time.Time { return c.now }
