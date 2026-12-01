@@ -10,9 +10,11 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../../unit/gfx/alloc_counter.h"
@@ -51,17 +53,30 @@ std::string countersText(const OverlayCounters& k);
 // top-level window and pumps messages until stopped, so bringing it to the foreground is a pure foreground
 // change with no show/location side effects.
 
+constexpr wchar_t kProbeClass[] = L"MotchiS02ForegroundProbeProcess";
+constexpr UINT kSwitchProbe = WM_APP + 1;
+
+LRESULT CALLBACK foregroundProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message != kSwitchProbe) return DefWindowProcW(window, message, wParam, lParam);
+    const HWND next = reinterpret_cast<HWND>(lParam);
+    DWORD pid = 0;
+    wchar_t className[std::size(kProbeClass)]{};
+    if (GetForegroundWindow() != window || !GetWindowThreadProcessId(next, &pid) || pid != wParam ||
+        pid == GetCurrentProcessId() || !GetClassNameW(next, className, static_cast<int>(std::size(className))) ||
+        std::wstring_view(className) != kProbeClass) return FALSE;
+    return SetForegroundWindow(next);
+}
+
 // The child process's one job: a visible top-level window in a separate PID, kept alive by its message loop.
 int foregroundProbeMain() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    static const wchar_t kCls[] = L"MotchiS02ForegroundProbeProcess";
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof wc;
-    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpfnWndProc = foregroundProbeProcedure;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = kCls;
+    wc.lpszClassName = kProbeClass;
     RegisterClassExW(&wc);
-    HWND h = CreateWindowExW(0, kCls, L"Motchi foreground probe (separate process)", WS_OVERLAPPEDWINDOW, 40, 40,
+    HWND h = CreateWindowExW(0, kProbeClass, L"Motchi foreground probe (separate process)", WS_OVERLAPPEDWINDOW, 40, 40,
                              220, 160, nullptr, nullptr, wc.hInstance, nullptr);
     if (!h) return 2;
     ShowWindow(h, SW_SHOWNOACTIVATE);
@@ -560,7 +575,13 @@ ForegroundSample sampleUnrelatedForeground() {
     sleepMs(300);  // let A's own foreground transition settle before the baseline
     const OverlayCounters s0 = f.c();
     if (GetForegroundWindow() != a.h) skipBlocked("probe A lost foreground before the transition");
-    if (!observeForeground(b.h)) skipBlocked("foreground activation unavailable between unrelated windows");
+    // Windows may refuse a request from the parent after A owns foreground. Have A request the transition.
+    DWORD_PTR accepted = 0;
+    if (!SendMessageTimeoutW(a.h, kSwitchProbe, b.pi.dwProcessId, reinterpret_cast<LPARAM>(b.h),
+                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &accepted) ||
+        !accepted || !waitUntil([&] { return GetForegroundWindow() == b.h; }, 2000)) {
+        skipBlocked("foreground activation unavailable between unrelated windows");
+    }
 
     // Take the final sample after the full window, regardless of earlier queue activity. Windows may
     // dispatch several messages or WinEvents in one pump. The counts describe the interval as a whole.
