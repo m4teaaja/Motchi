@@ -1,6 +1,7 @@
 # Standalone development and QA startup surface. No network or launch implementation lives here.
 motchi_add_shipping_library(motchi_startup_shell STATIC
     SOURCES
+        src/pipe_v2_reader.cpp
         src/startup_controller.cpp
         src/startup_window.cpp
 )

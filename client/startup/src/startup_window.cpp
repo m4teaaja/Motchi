@@ -31,6 +31,7 @@ struct WindowState final {
     StartupController* controller = nullptr;
     std::shared_ptr<StartupEventQueue> events;
     View lastView = View::Dormant;
+    uint32_t selectionGeneration = 0;
     std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels{};
     HFONT font = nullptr;
 };
@@ -125,7 +126,8 @@ void update(HWND window) {
         HWND combo = GetDlgItem(window, kChannel);
         std::array<uint8_t, MOTCHI_STARTUP_MAX_CHANNELS> channels{};
         std::copy(controller.channels().begin(), controller.channels().end(), channels.begin());
-        if (channels != state->channels) {
+        const bool changed = channels != state->channels;
+        if (changed) {
             state->channels = channels;
             SendMessageW(combo, CB_RESETCONTENT, 0, 0);
             for (const uint8_t channel : controller.channels()) {
@@ -134,7 +136,10 @@ void update(HWND window) {
                 const LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
                 if (index >= 0) SendMessageW(combo, CB_SETITEMDATA, static_cast<WPARAM>(index), channel);
             }
+        }
+        if (changed || state->selectionGeneration != controller.generation()) {
             SendMessageW(combo, CB_SETCURSEL, 0, 0);
+            state->selectionGeneration = controller.generation();
         }
     } else if (view == View::Progress) {
         const Progress p = controller.currentProgress();

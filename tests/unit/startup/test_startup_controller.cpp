@@ -6,9 +6,11 @@
 #include <mutex>
 #include <chrono>
 #include <future>
+#include <fstream>
 #include <type_traits>
 
 #include "motchi/startup/controller.h"
+#include "motchi/startup/pipe_v2_reader.h"
 #include "../model/motchi_test.h"
 
 using namespace motchi::startup;
@@ -17,7 +19,7 @@ static_assert(std::is_trivially_copyable_v<Error>);
 static_assert(std::is_trivially_copyable_v<ProviderEvent>);
 
 namespace {
-uint64_t now = 0;
+std::atomic<uint64_t> now{0};
 std::mutex clockMutex;
 std::condition_variable clockCv;
 bool pauseClockSample = false;
@@ -25,9 +27,11 @@ bool clockSampled = false;
 bool releaseClockSample = false;
 int pauseClockCallNumber = 0;
 int clockCallsSinceReset = 0;
+thread_local unsigned* observedClockSamples = nullptr;
 uint64_t fakeClock() noexcept {
     std::unique_lock lock(clockMutex);
-    const auto sample = now;
+    const auto sample = now.load();
+    if (observedClockSamples) ++*observedClockSamples;
     if (pauseClockSample && (pauseClockCallNumber == 0 || ++clockCallsSinceReset >= pauseClockCallNumber)) {
         pauseClockSample = false;
         clockSampled = true;
@@ -36,6 +40,33 @@ uint64_t fakeClock() noexcept {
     }
     return sample;
 }
+
+bool waitUntil(auto predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        if (predicate()) return true;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+struct CountingPipe {
+    explicit CountingPipe(const char* file) : input(std::string(MOTCHI_STARTUP_FIXTURES "/") + file, std::ios::binary) {}
+    std::ifstream input;
+    size_t payloadReads = 0;
+    bool headerRead = false;
+
+    PipeV2Reader::Result read(PipeV2Reader& reader) {
+        headerRead = false;
+        return reader.read([](void* context, std::span<uint8_t> bytes) noexcept {
+            auto& pipe = *static_cast<CountingPipe*>(context);
+            if (pipe.headerRead) ++pipe.payloadReads;
+            pipe.headerRead = true;
+            return static_cast<bool>(pipe.input.read(reinterpret_cast<char*>(bytes.data()),
+                                                     static_cast<std::streamsize>(bytes.size())));
+        }, this);
+    }
+};
 
 struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     size_t launches = 0;
@@ -55,6 +86,10 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         launchDeadline = expiration;
         return accept;
     }
+    bool executeVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff, uint64_t expiration,
+                               const Cancellation&) noexcept override {
+        return enqueueVerifiedLaunch(generation, handoff, expiration);
+    }
     unsigned launchOutcomes = 0;
     unsigned retiredOutcomeTransports = 0;
     uint8_t lastOutcome = 0;
@@ -62,20 +97,27 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     std::mutex outcomeMutex;
     std::condition_variable outcomeCv;
     bool blockOutcomeDelivery = false;
+    bool blockOutcomeRejection = false;
     bool outcomeDeliveryEntered = false;
     bool releaseOutcomeDelivery = false;
-    bool enqueueLaunchOutcome(uint32_t, uint8_t outcome) noexcept override {
-        ++launchOutcomes;
-        lastOutcome = outcome;
+    void pauseOutcomeCallback(bool shouldBlock) noexcept {
         std::unique_lock lock(outcomeMutex);
-        if (blockOutcomeDelivery) {
+        if (shouldBlock) {
             outcomeDeliveryEntered = true;
             outcomeCv.notify_all();
             (void)outcomeCv.wait_for(lock, std::chrono::seconds(2), [this] { return releaseOutcomeDelivery; });
         }
+    }
+    bool enqueueLaunchOutcome(uint32_t, uint8_t outcome) noexcept override {
+        ++launchOutcomes;
+        lastOutcome = outcome;
+        pauseOutcomeCallback(blockOutcomeDelivery);
         return acceptOutcome;
     }
-    void retireTransportAfterOutcomeRejection(uint32_t) noexcept override { ++retiredOutcomeTransports; }
+    void retireTransportAfterOutcomeRejection(uint32_t) noexcept override {
+        ++retiredOutcomeTransports;
+        pauseOutcomeCallback(blockOutcomeRejection);
+    }
     std::array<uint32_t, 8> authGenerations{};
     std::array<uint32_t, 8> selectionGenerations{};
     std::array<uint8_t, 8> selections{};
@@ -100,7 +142,17 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         }
         return accept;
     }
-    bool authenticateDevice(uint32_t generation, AuthenticationRequestMode mode, bool rememberMe) noexcept override {
+    std::optional<AuthenticatedPipePair> suppliedPair;
+    AuthenticatedPipePair submittedPair;
+    const StartupController* inspectPairOnSubmit = nullptr;
+    uint64_t boundPairOnSubmit = 0;
+    AuthenticatedPipePair authenticatedPair(uint64_t previous) noexcept override {
+        return suppliedPair.value_or(AuthenticatedPipePair{previous + 1, MOTCHI_SP_V2_MAJOR, 1, 1});
+    }
+    bool authenticateDevice(uint32_t generation, AuthenticatedPipePair pair, AuthenticationRequestMode mode,
+                            bool rememberMe) noexcept override {
+        submittedPair = pair;
+        if (inspectPairOnSubmit) boundPairOnSubmit = inspectPairOnSubmit->pipePairId();
         authMode = mode;
         remember = rememberMe;
         return beginAuthentication(generation);
@@ -126,7 +178,8 @@ VerifiedHandoff validHandoff(uint8_t channel, uint8_t nonce = 1) {
     return handoff;
 }
 
-VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonce = 1) {
+VerifiedHandoff validV2Handoff(const StartupController& controller, uint8_t channel, uint64_t published,
+                               uint8_t nonce = 1) {
     auto handoff = validHandoff(channel, nonce);
     handoff.size = 200;
     handoff.digest.fill(0x23);
@@ -136,7 +189,7 @@ VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonc
     handoff.validForMs = 5'000;
     handoff.signedExpiryUnixMs = 1'796'070'000'000ULL;
     handoff.publishedMs = published;
-    handoff.pipePairId = published + nonce + 29;
+    handoff.pipePairId = controller.pipePairId();
     handoff.signedDeadlineMs = published + 5'000;
     return handoff;
 }
@@ -152,6 +205,24 @@ EventResult authenticate(StartupController& controller, std::span<const uint8_t>
     return controller.authenticated(event.generation, channels, event.deviceSession);
 }
 
+VerifiedHandoff admitV2Launch(StartupController& controller) {
+    constexpr uint8_t stable = MOTCHI_STARTUP_CHANNEL_STABLE;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    CHECK(controller.deviceAuthenticated(controller.generation(), std::span(&stable, 1),
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable));
+    const uint32_t generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(controller, stable, now);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId, 17}) == EventResult::Applied);
+    return handoff;
+}
+
 // Implements only the V1 entry points; authenticateDevice keeps its failing default.
 struct V1OnlyProvider final : Provider {
     bool beginAuthentication(uint32_t) noexcept override { return true; }
@@ -164,7 +235,10 @@ struct DowngradeProbe final : Provider, VerifiedLaunchAdapter {
     bool enqueueVerifiedLaunch(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
     void retireTransportAfterOutcomeRejection(uint32_t) noexcept override {}
     bool beginAuthentication(uint32_t) noexcept override { beginCalled = true; return true; }
-    bool authenticateDevice(uint32_t, AuthenticationRequestMode, bool) noexcept override { return false; }
+    AuthenticatedPipePair authenticatedPair(uint64_t) noexcept override { return {1, MOTCHI_SP_V2_MAJOR, 1, 1}; }
+    bool authenticateDevice(uint32_t, AuthenticatedPipePair, AuthenticationRequestMode, bool) noexcept override {
+        return false;
+    }
     bool selectBuild(uint32_t, uint8_t) noexcept override { return true; }
 };
 }  // namespace
@@ -212,7 +286,7 @@ TEST_CASE("startup V2: provider failure revokes provisional Ready before cleanup
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 83);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 83);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.readyConsumed(generation, handoff.nonce,
         {generation, handoff.nonce, handoff.pipePairId, 17}) == EventResult::Applied);
@@ -226,6 +300,56 @@ TEST_CASE("startup V2: provider failure revokes provisional Ready before cleanup
     CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
     CHECK(controller.cancellation()->requestedGeneration() == generation);
     CHECK(provider.launchOutcomes == 0);
+}
+
+TEST_CASE("startup V2: only the first matching runtime result can change startup") {
+    for (const bool firstReady : {false, true}) {
+        FakeProvider provider;
+        StartupController controller(provider, fakeClock, &provider);
+        now = 100;
+        const auto handoff = admitV2Launch(controller);
+        const auto generation = controller.generation();
+        CHECK(provider.dispatchVerifiedLaunch());
+        CHECK(controller.runtimeResult(generation, {}, !firstReady) == EventResult::Invalid);
+        CHECK(controller.runtimeResult(generation, handoff.nonce, firstReady) == EventResult::Applied);
+        CHECK(controller.outcome() == HostOutcome::Pending);
+        if (firstReady) CHECK(!provider.dispatchLaunchOutcome());
+        CHECK(controller.runtimeResult(generation, handoff.nonce, !firstReady) == EventResult::Late);
+        CHECK(controller.cancellation()->requestedGeneration() == (firstReady ? 0u : generation));
+        CHECK(controller.hostOutcome() == (firstReady ? HostOutcome::MotchiReady : HostOutcome::Pending));
+        CHECK(provider.dispatchLaunchOutcome());
+        CHECK(provider.lastOutcome == (firstReady ? kLaunchOutcomeStarted : kLaunchOutcomeFailed));
+        CHECK(!provider.dispatchLaunchOutcome());
+    }
+}
+
+TEST_CASE("startup V2: runtime failure fences cleanup before stalled adapter delivery") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    const auto handoff = admitV2Launch(controller);
+    const auto generation = controller.generation();
+    CHECK(provider.dispatchVerifiedLaunch());
+    provider.blockOutcomeDelivery = true;
+    auto failure = std::async(std::launch::async, [&] {
+        return controller.runtimeResult(generation, handoff.nonce, false);
+    });
+    const bool dispatched = failure.wait_for(std::chrono::milliseconds(400)) == std::future_status::ready;
+    CHECK(dispatched);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    std::thread delivery([&] { (void)provider.dispatchLaunchOutcome(); });
+    {
+        std::unique_lock lock(provider.outcomeMutex);
+        CHECK(provider.outcomeCv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return provider.outcomeDeliveryEntered;
+        }));
+        provider.releaseOutcomeDelivery = true;
+    }
+    provider.outcomeCv.notify_all();
+    delivery.join();
+    CHECK(failure.get() == EventResult::Applied);
+    CHECK(provider.lastOutcome == kLaunchOutcomeFailed);
+    CHECK(controller.awaitingCleanup());
 }
 
 TEST_CASE("startup V2: late wire cancellation cannot restart settled cleanup") {
@@ -251,49 +375,162 @@ TEST_CASE("startup V2: late wire cancellation cannot restart settled cleanup") {
     CHECK(controller.retry());
 }
 
-TEST_CASE("startup V2: stalled outcome delivery follows published host fallback and retirement fence") {
+TEST_CASE("startup V2: the adapter reader rejects the mixed-major golden before any payload read") {
+    CountingPipe mixed("consumer-mixed-major.bin");
+    PipeV2Reader reader(17);
+    CHECK(mixed.read(reader) == PipeV2Reader::Result::VersionUnsupported);
+    CHECK(mixed.payloadReads == 0);
+    CHECK(mixed.input.tellg() == std::streampos(MOTCHI_SP_V2_HEADER_SIZE));
+    CHECK(reader.receipt().id == 0);
+    CHECK(reader.beginOperation(1) == 0);
+    CHECK(mixed.read(reader) == PipeV2Reader::Result::Invalid);
+    CHECK(mixed.payloadReads == 0);
+}
+
+TEST_CASE("startup V2: Retry binds a fresh authenticated pipe before submitting and fences the old reader") {
+    HWND window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1,
+                                 nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(window != nullptr);
+    StartupEventQueue events;
+    CHECK(events.attach(window));
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
-    now = 300;
+    provider.inspectPairOnSubmit = &controller;
+    controller.bindEventQueue(&events);
+    now = 100;
     CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+
+    CountingPipe originalStream("consumer-session.bin");
+    PipeV2Reader original(17);
+    CHECK(originalStream.read(original) == PipeV2Reader::Result::Frame);
+    CHECK(originalStream.payloadReads == 1);
+    const auto oldReceipt = original.receipt();
+    provider.suppliedPair = oldReceipt;
     CHECK(controller.begin());
-    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
-    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
-        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
-    CHECK(controller.selectBuild(stable[0]));
-    const uint32_t generation = controller.generation();
-    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
-    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
-    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 84);
-    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
-    CHECK(controller.readyConsumed(generation, handoff.nonce,
-        {generation, handoff.nonce, handoff.pipePairId, 17}) == EventResult::Applied);
-    {
-        std::lock_guard lock(provider.outcomeMutex);
-        provider.blockOutcomeDelivery = true;
+    const auto oldGeneration = controller.generation();
+    CHECK(original.beginOperation(oldGeneration) == 1);
+    CHECK(originalStream.read(original) == PipeV2Reader::Result::Frame);
+    ProviderEvent entitlements;
+    entitlements.kind = EventKind::DeviceAuthenticated;
+    entitlements.authenticationMode = AuthenticationResultMode::BrowserFlowCompleted;
+    entitlements.channels[0] = MOTCHI_STARTUP_CHANNEL_STABLE;
+    entitlements.channelCount = 1;
+    CHECK(controller.failed(oldGeneration, {MOTCHI_STARTUP_ERR_NETWORK_TIMEOUT, true, Stage::None}) ==
+        EventResult::Applied);
+    controller.cancellation()->recordHelperRetirement(oldGeneration);
+    controller.cancellation()->recordHostRetirement(oldGeneration);
+    CHECK(controller.poll() == EventResult::Applied);
+    CHECK(controller.retryAvailable());
+
+    for (const auto invalid : {AuthenticatedPipePair{}, oldReceipt, AuthenticatedPipePair{23, 1, 1, 1},
+                              AuthenticatedPipePair{23, 2, 2, 1}, AuthenticatedPipePair{23, 2, 1, 2}}) {
+        provider.suppliedPair = invalid;
+        CHECK(!controller.retry());
+        CHECK(controller.generation() == oldGeneration);
+        CHECK(provider.authCalls == 1);
     }
-    now = 300 + kOverallStartupDeadlineMs;
-    HostOutcome hostResult = HostOutcome::Pending;
-    std::thread host([&] { hostResult = controller.hostOutcome(); });
-    bool deliveryEntered = false;
-    {
-        std::unique_lock lock(provider.outcomeMutex);
-        deliveryEntered = provider.outcomeCv.wait_for(lock, std::chrono::seconds(2), [&] {
-            return provider.outcomeDeliveryEntered;
-        });
+
+    CountingPipe replacementStream("consumer-session.bin");
+    PipeV2Reader replacement(23);
+    CHECK(replacement.receipt().id == 0);
+    CHECK(replacementStream.read(replacement) == PipeV2Reader::Result::Frame);
+    provider.suppliedPair = replacement.receipt();
+    CHECK(controller.retry());
+    const auto newGeneration = controller.generation();
+    CHECK(newGeneration == oldGeneration + 1);
+    CHECK(provider.authCalls == 2);
+    CHECK(provider.submittedPair.id == 23);
+    CHECK(provider.boundPairOnSubmit == 23);
+    CHECK(provider.submittedPair.helloSequence == 1);
+    CHECK(replacement.beginOperation(newGeneration) == 1);
+
+    CHECK(original.post(events, entitlements));
+    for (const auto kind : {EventKind::DeviceAuthenticated, EventKind::Failed, EventKind::Cancelled}) {
+        ProviderEvent stale = entitlements;
+        stale.generation = newGeneration;  // A generation match alone confers no authority.
+        stale.pipePairId = oldReceipt.id;
+        stale.kind = kind;
+        for (size_t i = 0; i <= StartupEventQueue::kCapacity; ++i) CHECK(events.post(stale));
     }
-    CHECK(deliveryEntered);
-    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
-    CHECK(controller.cancellation()->requestedGeneration() == generation);
-    {
-        std::lock_guard lock(provider.outcomeMutex);
-        provider.releaseOutcomeDelivery = true;
+    CHECK(events.drain(controller) == 0);
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(!controller.cancellation()->acknowledged(newGeneration));
+    CHECK(replacementStream.read(replacement) == PipeV2Reader::Result::Frame);
+    CHECK(replacement.type() == MOTCHI_SP_V2_DEVICE_ENTITLEMENTS);
+    CHECK(replacement.payload().size() == 5);
+    CHECK(replacement.post(events, entitlements));
+    CHECK(events.drain(controller) == 1);
+    CHECK(controller.view() == View::SelectBuild);
+    CHECK(controller.selectBuild(entitlements.channels[0]));
+    CHECK(replacement.beginOperation(controller.generation()) == 2);
+    CHECK(replacementStream.read(replacement) == PipeV2Reader::Result::Frame);
+    CHECK(replacement.type() == MOTCHI_SP_V2_STATE);
+    controller.bindEventQueue(nullptr);
+    events.detach();
+    DestroyWindow(window);
+}
+
+TEST_CASE("startup V2: stalled delivery or rejection cannot hold the host worker during teardown") {
+    for (const bool reject : {false, true}) {
+        FakeProvider provider;
+        provider.acceptOutcome = !reject;
+        provider.blockOutcomeDelivery = !reject;
+        provider.blockOutcomeRejection = reject;
+        auto controller = std::make_unique<StartupController>(provider, fakeClock, &provider, true);
+        now = 300;
+        CHECK(controller->setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+        CHECK(controller->begin());
+        constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+        CHECK(controller->deviceAuthenticated(controller->generation(), stable,
+            AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+        CHECK(controller->selectBuild(stable[0]));
+        const uint32_t generation = controller->generation();
+        const auto cancellation = controller->cancellation();
+        CHECK(controller->progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+        CHECK(controller->progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+        CHECK(controller->progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+        const auto handoff = validV2Handoff(*controller, stable[0], now, 84);
+        CHECK(controller->artifactOffered(generation, handoff) == EventResult::Applied);
+        CHECK(controller->readyConsumed(generation, handoff.nonce,
+            {generation, handoff.nonce, handoff.pipePairId, 17}) == EventResult::Applied);
+        now = 300 + kOverallStartupDeadlineMs;
+        CHECK(waitUntil([&] { return controller->outcome() == HostOutcome::ContinueWithoutMotchi; }));
+        CHECK(cancellation->requestedGeneration() == generation);
+        std::thread delivery([&] { (void)provider.dispatchLaunchOutcome(); });
+        {
+            std::unique_lock lock(provider.outcomeMutex);
+            CHECK(provider.outcomeCv.wait_for(lock, std::chrono::seconds(2), [&] {
+                return provider.outcomeDeliveryEntered;
+            }));
+        }
+        auto teardown = std::async(std::launch::async, [&] { controller.reset(); });
+        CHECK(teardown.wait_for(std::chrono::milliseconds(400)) == std::future_status::ready);
+        {
+            std::lock_guard lock(provider.outcomeMutex);
+            provider.releaseOutcomeDelivery = true;
+        }
+        provider.outcomeCv.notify_all();
+        delivery.join();
+        teardown.get();
+        CHECK(provider.lastOutcome == kLaunchOutcomeAbandoned);
+        CHECK(provider.retiredOutcomeTransports == (reject ? 1u : 0u));
     }
-    provider.outcomeCv.notify_all();
-    host.join();
-    CHECK(hostResult == HostOutcome::ContinueWithoutMotchi);
-    CHECK(provider.lastOutcome == kLaunchOutcomeAbandoned);
+}
+
+TEST_CASE("startup: shutdown commits the pending Exit on the host worker") {
+    FakeProvider provider;
+    auto controller = std::make_unique<StartupController>(provider, fakeClock, &provider, true);
+    now = 300;
+    CHECK(controller->begin());
+    const auto generation = controller->generation();
+    const auto cancellation = controller->cancellation();
+    unsigned callerSamples = 0;
+    observedClockSamples = &callerSamples;
+    controller.reset();
+    observedClockSamples = nullptr;
+    CHECK(callerSamples == 1);  // Exit stamps intent here. Only the worker samples for commitment.
+    CHECK(cancellation->requestedGeneration() == generation);
+    CHECK(cancellation->retirementDeadline(generation) == 300 + kCleanupDeadlineMs);
 }
 
 TEST_CASE("startup: a stalled provider submission does not hold deadline arbitration") {
@@ -344,7 +581,7 @@ TEST_CASE("startup V2: artifact offer waits asynchronously for host-arbitrated c
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 100, 100}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 100, 100}) == EventResult::Applied);
-    auto handoff = validV2Handoff(stable[0], now, 21);
+    auto handoff = validV2Handoff(controller, stable[0], now, 21);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.view() == View::ConsumePending);
     CHECK(provider.consumes == 1);
@@ -354,6 +591,7 @@ TEST_CASE("startup V2: artifact offer waits asynchronously for host-arbitrated c
         {generation, handoff.nonce, handoff.pipePairId + 1, 1}) == EventResult::Invalid);
     CHECK(controller.readyConsumed(generation, handoff.nonce,
         {generation, handoff.nonce, handoff.pipePairId, 1}) == EventResult::Applied);
+    CHECK(provider.dispatchVerifiedLaunch());
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Invalid);
     CHECK(controller.view() == View::Starting);
     CHECK(provider.launches == 1);
@@ -375,7 +613,7 @@ TEST_CASE("startup V2: consume paused at the host deadline cannot start or publi
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    auto handoff = validV2Handoff(stable[0], now, 22);
+    auto handoff = validV2Handoff(controller, stable[0], now, 22);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     now = 100 + kOverallStartupDeadlineMs;
     CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
@@ -400,12 +638,12 @@ TEST_CASE("startup V2: host fallback closes launch admission against a consume A
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 85);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 85);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     {
         std::lock_guard lock(clockMutex);
         pauseClockSample = true;
-        pauseClockCallNumber = 3;  // After ACK preflight, immediately before atomic launch admission.
+        pauseClockCallNumber = 3;  // After ACK preflight, while sampling its lease before admission.
         clockCallsSinceReset = 0;
         clockSampled = false;
         releaseClockSample = false;
@@ -431,7 +669,80 @@ TEST_CASE("startup V2: host fallback closes launch admission against a consume A
     clockCv.notify_all();
     ack.join();
     CHECK(ackResult == EventResult::Late);
+    CHECK(!provider.dispatchVerifiedLaunch());
     CHECK(provider.launches == 0);
+}
+
+TEST_CASE("startup V2: fallback sees an admitted consume while a dequeued launch is paused") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    (void)admitV2Launch(controller);
+    const auto generation = controller.generation();
+    {
+        std::lock_guard lock(clockMutex);
+        pauseClockSample = true;
+        clockSampled = false;
+        releaseClockSample = false;
+    }
+    bool dequeued = false;
+    std::thread executor([&] { dequeued = provider.dispatchVerifiedLaunch(); });
+    {
+        std::unique_lock lock(clockMutex);
+        CHECK(clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; }));
+    }
+    now = 100 + kOverallStartupDeadlineMs;
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    CHECK(provider.dispatchLaunchOutcome());
+    CHECK(provider.lastOutcome == kLaunchOutcomeAbandoned);
+    {
+        std::lock_guard lock(clockMutex);
+        releaseClockSample = true;
+    }
+    clockCv.notify_all();
+    executor.join();
+    CHECK(dequeued);
+    CHECK(provider.launches == 0);
+    CHECK(!provider.dispatchVerifiedLaunch());
+}
+
+TEST_CASE("startup V2: the launch worker rejects an expired dequeued offer") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    (void)admitV2Launch(controller);
+    now += 5'000;
+    CHECK(provider.dispatchVerifiedLaunch());
+    CHECK(provider.launches == 0);
+}
+
+TEST_CASE("startup V2: delayed dispatch cannot extend Exit or Continue cleanup") {
+    for (const bool abort : {false, true}) {
+        FakeProvider provider;
+        StartupController controller(provider, fakeClock, &provider);
+        now = 100;
+        CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+        CHECK(controller.begin());
+        const auto generation = controller.generation();
+        if (!abort) {
+            // A non-entitled result leaves a live authenticated pair but has no prior retirement.
+            CHECK(controller.deviceAuthenticated(generation, {}, AuthenticationResultMode::BrowserFlowCompleted) ==
+                EventResult::Applied);
+            CHECK(controller.view() == View::Error);
+        }
+        CHECK(abort ? controller.exit() : controller.continueWithoutMotchi());
+        now = 130;  // Host publishes after intent, and UI dispatch is still paused.
+        CHECK(controller.hostOutcome() == (abort ? HostOutcome::AbortMinecraftStartup :
+                                                    HostOutcome::ContinueWithoutMotchi));
+        CHECK(controller.cancellation()->requestedGeneration() == generation);
+        CHECK(controller.cancellation()->retirementDeadline(generation) == 100 + kCleanupDeadlineMs);
+        now = 101 + kCleanupDeadlineMs;
+        CHECK(controller.cancelled(generation, now.load()) == EventResult::Late);
+        CHECK(!controller.cancellation()->acknowledged(generation));
+        CHECK(!controller.awaitingCleanup());
+        CHECK(controller.cleanupError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    }
 }
 
 TEST_CASE("startup V2: matching cancellation ACK is single-use and stale/future ACKs are fenced") {
@@ -489,12 +800,13 @@ TEST_CASE("startup V2: future consume ACK faults the active connection") {
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 24);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 24);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     ProviderEvent future;
     future.kind = EventKind::ReadyConsumed;
     future.generation = generation + 1;
     future.nonce = handoff.nonce;
+    future.pipePairId = controller.pipePairId();
     CHECK(events.post(future));
     CHECK(events.drain(controller) == 1);
     CHECK(controller.view() == View::Cancelling);
@@ -525,7 +837,7 @@ TEST_CASE("startup V2: cancel racing an outstanding consume fences the late cons
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 23);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 23);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.exit());
     (void)controller.poll();
@@ -973,7 +1285,11 @@ TEST_CASE("startup: host arbiter re-samples the clock and applies the V2 fallbac
         pauseClockSample = true;
     }
     HostOutcome arbitrated = HostOutcome::Pending;
-    std::thread host([&] { arbitrated = controller.hostOutcome(); });
+    unsigned samples = 0;
+    std::thread host([&] {
+        observedClockSamples = &samples;
+        arbitrated = controller.hostOutcome();
+    });
     bool sampled = false;
     {
         std::unique_lock lock(clockMutex);
@@ -990,6 +1306,7 @@ TEST_CASE("startup: host arbiter re-samples the clock and applies the V2 fallbac
     clockCv.notify_all();
     host.join();
     CHECK(arbitrated == HostOutcome::ContinueWithoutMotchi);
+    CHECK(samples == 2);
     CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     (void)controller.poll();
     CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
@@ -1193,6 +1510,7 @@ TEST_CASE("startup: progress bursts preserve stage order and handoff, with one b
     CHECK(events.drain(controller) == 1);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
     (void)controller.poll();
+    CHECK(provider.dispatchLaunchOutcome());
     CHECK(controller.outcome() == HostOutcome::MotchiReady);
     events.detach();
     DestroyWindow(window);
@@ -1326,6 +1644,7 @@ TEST_CASE("startup: only a fresh single-use handoff and matching runtime acknowl
     CHECK(provider.launches == 1);
     CHECK(controller.cancellation()->acknowledge(first));
     (void)controller.poll();
+    CHECK(provider.dispatchLaunchOutcome());
     CHECK(controller.retry());
     CHECK(!controller.retry());
     CHECK(authenticate(controller, allowed) == EventResult::Applied);
@@ -1338,6 +1657,7 @@ TEST_CASE("startup: only a fresh single-use handoff and matching runtime acknowl
     CHECK(controller.runtimeResult(second, handoff.nonce, true) == EventResult::Applied);
     CHECK(provider.launches == 2);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+    CHECK(provider.dispatchLaunchOutcome());
     (void)controller.poll();
     CHECK(controller.outcome() == HostOutcome::MotchiReady);
 }
@@ -1494,7 +1814,7 @@ TEST_CASE("startup V2: an expired offer is retired by a late ACK instead of leav
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 33);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 33);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.view() == View::ConsumePending);
     now += 60'000;
@@ -1518,7 +1838,7 @@ TEST_CASE("startup V2: READY_CONSUMED without host custody bars launch and fault
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 34);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 34);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Invalid);
     CHECK(provider.launches == 0);
@@ -1539,16 +1859,18 @@ TEST_CASE("startup: the started launch outcome is emitted exactly once after hos
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(allowed[0], now);
+    const auto handoff = validV2Handoff(controller, allowed[0], now);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.readyConsumed(generation, handoff.nonce,
         {generation, handoff.nonce, handoff.pipePairId, 77}) == EventResult::Applied);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
     (void)controller.poll();
+    CHECK(provider.dispatchLaunchOutcome());
     CHECK(provider.launchOutcomes == 1);
     CHECK(provider.lastOutcome == kLaunchOutcomeStarted);
     (void)controller.poll();
+    CHECK(!provider.dispatchLaunchOutcome());
     CHECK(provider.launchOutcomes == 1);
 }
 
@@ -1567,12 +1889,13 @@ TEST_CASE("startup V2: rejected started outcome explicitly retires the transport
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now);
+    const auto handoff = validV2Handoff(controller, stable[0], now);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.readyConsumed(generation, handoff.nonce,
         {generation, handoff.nonce, handoff.pipePairId, 78}) == EventResult::Applied);
     CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
     CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+    CHECK(provider.dispatchLaunchOutcome());
     CHECK(provider.launchOutcomes == 1);
     CHECK(provider.retiredOutcomeTransports == 1);
 }
@@ -1592,15 +1915,17 @@ TEST_CASE("startup V2: launch outcomes are distinct and single use") {
     CHECK(abandoned.progress(abandonedGeneration, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(abandoned.progress(abandonedGeneration, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(abandoned.progress(abandonedGeneration, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto abandonedHandoff = validV2Handoff(stable[0], now);
+    const auto abandonedHandoff = validV2Handoff(abandoned, stable[0], now);
     CHECK(abandoned.artifactOffered(abandonedGeneration, abandonedHandoff) == EventResult::Applied);
     CHECK(abandoned.readyConsumed(abandonedGeneration, abandonedHandoff.nonce,
         {abandonedGeneration, abandonedHandoff.nonce, abandonedHandoff.pipePairId, 91}) == EventResult::Applied);
     now = 500 + kOverallStartupDeadlineMs;
     CHECK(abandoned.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(abandonedProvider.dispatchLaunchOutcome());
     CHECK(abandonedProvider.launchOutcomes == 1);
     CHECK(abandonedProvider.lastOutcome == kLaunchOutcomeAbandoned);
     CHECK(abandoned.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(!abandonedProvider.dispatchLaunchOutcome());
     CHECK(abandonedProvider.launchOutcomes == 1);
 
     FakeProvider failedProvider;
@@ -1615,14 +1940,16 @@ TEST_CASE("startup V2: launch outcomes are distinct and single use") {
     CHECK(failed.progress(failedGeneration, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(failed.progress(failedGeneration, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(failed.progress(failedGeneration, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto failedHandoff = validV2Handoff(stable[0], now, 2);
+    const auto failedHandoff = validV2Handoff(failed, stable[0], now, 2);
     CHECK(failed.artifactOffered(failedGeneration, failedHandoff) == EventResult::Applied);
     CHECK(failed.readyConsumed(failedGeneration, failedHandoff.nonce,
         {failedGeneration, failedHandoff.nonce, failedHandoff.pipePairId, 92}) == EventResult::Applied);
     CHECK(failed.runtimeResult(failedGeneration, failedHandoff.nonce, false) == EventResult::Applied);
+    CHECK(failedProvider.dispatchLaunchOutcome());
     CHECK(failedProvider.launchOutcomes == 1);
     CHECK(failedProvider.lastOutcome == kLaunchOutcomeFailed);
     CHECK(failed.runtimeResult(failedGeneration, failedHandoff.nonce, false) == EventResult::Late);
+    CHECK(!failedProvider.dispatchLaunchOutcome());
     CHECK(failedProvider.launchOutcomes == 1);
 }
 
@@ -1694,7 +2021,7 @@ TEST_CASE("startup: Exit supersedes provisional Ready before the host fence") {
     std::thread arbiter([&] { arbitrated = controller.hostOutcome(); });
     {
         std::unique_lock lock(clockMutex);
-        clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; });
+        CHECK(clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; }));
     }
     CHECK(controller.exit());
     CHECK(controller.outcome() == HostOutcome::Pending);
@@ -1730,12 +2057,13 @@ TEST_CASE("startup V2: a duplicate consume ACK in the readiness batch fences Rea
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 81);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 81);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     ProviderEvent ack;
     ack.kind = EventKind::ReadyConsumed;
     ack.generation = generation;
     ack.nonce = handoff.nonce;
+    ack.pipePairId = controller.pipePairId();
     ack.custody = {generation, handoff.nonce, handoff.pipePairId, 17};
     CHECK(events.post(ack));
     CHECK(events.postRuntimeResult(generation, handoff.nonce, true));
@@ -1771,13 +2099,14 @@ TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim")
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 82);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 82);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     events.setGenerationFloor(generation);
     ProviderEvent ack;
     ack.kind = EventKind::ReadyConsumed;
     ack.generation = generation;
     ack.nonce = handoff.nonce;
+    ack.pipePairId = controller.pipePairId();
     ack.custody = {generation, handoff.nonce, handoff.pipePairId, 17};
     CHECK(events.post(ack));
     CHECK(events.drain(controller) == 1);
@@ -1788,6 +2117,7 @@ TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim")
     future.kind = EventKind::Progress;
     future.generation = generation + 1;
     future.progress = {Stage::Download, 1, 2};
+    future.pipePairId = controller.pipePairId();
     CHECK(events.post(future));
     {
         std::lock_guard lock(clockMutex);
@@ -1801,32 +2131,16 @@ TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim")
         std::unique_lock lock(clockMutex);
         CHECK(clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; }));
     }
-    std::mutex dispatchMutex;
-    std::condition_variable dispatchCv;
-    bool dispatchStarted = false;
-    size_t dispatchCount = 0;
-    std::thread faultDispatch([&] {
-        {
-            std::lock_guard lock(dispatchMutex);
-            dispatchStarted = true;
-        }
-        dispatchCv.notify_one();
-        dispatchCount = events.drain(controller);
-    });
-    bool dispatchAcknowledged = false;
-    {
-        std::unique_lock lock(dispatchMutex);
-        dispatchAcknowledged = dispatchCv.wait_for(lock, std::chrono::seconds(2), [&] { return dispatchStarted; });
-    }
-    CHECK(dispatchAcknowledged);
+    auto faultDispatch = std::async(std::launch::async, [&] { return events.drain(controller); });
+    CHECK(faultDispatch.wait_for(std::chrono::milliseconds(400)) == std::future_status::ready);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
     {
         std::lock_guard lock(clockMutex);
         releaseClockSample = true;
     }
     clockCv.notify_all();
     arbiter.join();
-    faultDispatch.join();
-    CHECK(dispatchCount == 1);
+    CHECK(faultDispatch.get() == 1);
     CHECK(arbiterOutcome == HostOutcome::Pending);
     CHECK(controller.hostOutcome() == HostOutcome::Pending);
     CHECK(controller.outcome() == HostOutcome::Pending);
@@ -1839,21 +2153,30 @@ TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim")
 }
 
 TEST_CASE("startup V2: retirement proofs keep an immutable exact generation and receipt time") {
-    auto cancellation = std::make_shared<Cancellation>();
-    cancellation->requestRetirement(7);
-    cancellation->recordHostRetirement(7, 9);
-    cancellation->recordHostRetirement(6, 1); // stale proof must not replace generation 7
-    CHECK(cancellation->hostRetiredBefore(7, 10));
-    CHECK(!cancellation->hostRetiredBefore(7, 9));
-    cancellation->recordHelperRetirement(7, 11);
-    cancellation->recordHelperRetirement(7, 2); // duplicate must not rewrite its timestamp
-    CHECK(!cancellation->helperRetiredBefore(7, 11));
-    cancellation->requestRetirement(8);
-    cancellation->recordHostRetirement(8, 20);
-    cancellation->recordHelperRetirement(7, 1); // prior generation is not proof for 8
-    CHECK(!cancellation->retiredByHost(7));
-    CHECK(!cancellation->hostRetiredBefore(8, 20));
-    CHECK(!cancellation->helperRetiredBefore(8, 30));
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 1;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    const Error error{MOTCHI_STARTUP_ERR_NETWORK_TIMEOUT, true, Stage::None};
+    CHECK(controller.failed(1, error) == EventResult::Applied);
+    auto cancellation = controller.cancellation();
+    cancellation->recordHostRetirement(1, 9);
+    cancellation->recordHostRetirement(1, 1);
+    CHECK(cancellation->hostRetiredBefore(1, 10));
+    CHECK(!cancellation->hostRetiredBefore(1, 9));
+    cancellation->recordHelperRetirement(1, 11);
+    cancellation->recordHelperRetirement(1, 2);
+    CHECK(!cancellation->helperRetiredBefore(1, 11));
+    now = 11;
+    CHECK(controller.retry());
+    CHECK(controller.generation() == 2);
+    CHECK(controller.failed(2, error) == EventResult::Applied);
+    cancellation->recordHostRetirement(2, 20);
+    cancellation->recordHelperRetirement(1, 1);
+    CHECK(!cancellation->retiredByHost(1));
+    CHECK(!cancellation->hostRetiredBefore(2, 20));
+    CHECK(!cancellation->helperRetiredBefore(2, 30));
 }
 
 TEST_CASE("startup V2: a late host retirement preserves the original 302 cause and unlocks Retry") {
@@ -1980,7 +2303,7 @@ TEST_CASE("startup V2: an ordinary consume failure fences work before Retry") {
     CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
-    const auto handoff = validV2Handoff(stable[0], now, 82);
+    const auto handoff = validV2Handoff(controller, stable[0], now, 82);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
     CHECK(controller.view() == View::ConsumePending);
     // An ordinary service failure during consume must fence and require retirement before Retry.
@@ -2017,6 +2340,7 @@ TEST_CASE("startup: a wrong-mode auth result does not advance the floor past the
     wrong.channels[0] = MOTCHI_STARTUP_CHANNEL_STABLE;
     wrong.channelCount = 1;
     wrong.authenticationMode = AuthenticationResultMode::BrowserFlowCompleted;  // wrong for Remembered
+    wrong.pipePairId = controller.pipePairId();
     CHECK(events.post(wrong));
     CHECK(events.drain(controller) == 1);
     CHECK(controller.view() == View::Cancelling);
@@ -2024,6 +2348,7 @@ TEST_CASE("startup: a wrong-mode auth result does not advance the floor past the
     ProviderEvent ack;
     ack.kind = EventKind::Cancelled;
     ack.generation = generation;
+    ack.pipePairId = controller.pipePairId();
     CHECK(events.post(ack));
     CHECK(events.drain(controller) == 1);
     CHECK(controller.cancellation()->helperRetired(generation));

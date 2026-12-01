@@ -3,6 +3,7 @@
 #include <cwchar>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -11,12 +12,14 @@
 #include <objbase.h>
 
 #include "motchi/startup/window.h"
+#include "motchi/startup_pipe_v2.h"
 #include <commctrl.h>
 #include "../../unit/model/motchi_test.h"
 
 using namespace motchi::startup;
 
 namespace {
+constexpr char kForegroundComboCase[] = "startup UI: opening the combo preserves selection across refresh and Enter submits it";
 uint64_t now = 0;
 uint64_t fakeClock() noexcept { return now; }
 
@@ -30,12 +33,20 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
         return true;
     }
     bool beginAuthentication(uint32_t) noexcept override { return true; }
-    bool authenticateDevice(uint32_t, AuthenticationRequestMode mode, bool rememberMe) noexcept override {
+    AuthenticatedPipePair authenticatedPair(uint64_t previous) noexcept override {
+        return {previous + 1, MOTCHI_SP_V2_MAJOR, 1, 1};
+    }
+    bool authenticateDevice(uint32_t, AuthenticatedPipePair, AuthenticationRequestMode mode,
+                            bool rememberMe) noexcept override {
         authMode = mode;
         remember = rememberMe;
         return true;
     }
     bool enqueueConsumeReady(uint32_t, const VerifiedHandoff&, uint64_t) noexcept override { return true; }
+    bool executeVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff, uint64_t expires,
+                               const Cancellation&) noexcept override {
+        return enqueueVerifiedLaunch(generation, handoff, expires);
+    }
     void retireTransportAfterOutcomeRejection(uint32_t) noexcept override {}
     bool selectBuild(uint32_t, uint8_t channel) noexcept override { selected = channel; return true; }
 };
@@ -117,7 +128,8 @@ void startInteractive(HWND window, bool remember = false) {
     click(window, L"Continue securely");
 }
 
-VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonce = 1) {
+VerifiedHandoff validV2Handoff(const StartupController& controller, uint8_t channel, uint64_t published,
+                               uint8_t nonce = 1) {
     VerifiedHandoff handoff{1, channel, 200};
     handoff.digest.fill(0x23);
     handoff.nonce.fill(0x45);
@@ -126,7 +138,7 @@ VerifiedHandoff validV2Handoff(uint8_t channel, uint64_t published, uint8_t nonc
     handoff.validForMs = 60'000;
     handoff.signedExpiryUnixMs = 1'796'070'000'000ULL;
     handoff.publishedMs = published;
-    handoff.pipePairId = published + nonce + 31;
+    handoff.pipePairId = controller.pipePairId();
     handoff.signedDeadlineMs = published + handoff.validForMs;
     return handoff;
 }
@@ -186,6 +198,7 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     ProviderEvent authenticated;
     authenticated.kind = EventKind::DeviceAuthenticated;
     authenticated.generation = controller.generation();
+    authenticated.pipePairId = controller.pipePairId();
     authenticated.channels[0] = MOTCHI_STARTUP_CHANNEL_STABLE;
     authenticated.channels[1] = MOTCHI_STARTUP_CHANNEL_DEV;
     authenticated.channelCount = 2;
@@ -209,6 +222,47 @@ TEST_CASE("startup UI: device session displays only provider-authorized channels
     refreshStartupWindow(window);
     pumpMessages(window);
     CHECK(!IsWindow(window));
+}
+
+TEST_CASE("startup UI: Retry resets a previously selected Beta with identical fresh grants") {
+    FakeProvider provider;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    startInteractive(window);
+    constexpr std::array<uint8_t, 2> grants{MOTCHI_STARTUP_CHANNEL_STABLE, MOTCHI_STARTUP_CHANNEL_BETA};
+    CHECK(controller.deviceAuthenticated(controller.generation(), grants,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    ChildLookup lookup{L"ComboBox"};
+    EnumChildWindows(window, findChild, reinterpret_cast<LPARAM>(&lookup));
+    CHECK(lookup.found != nullptr);
+    CHECK(SendMessageW(lookup.found, CB_SETCURSEL, 1, 0) == 1);
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    CHECK(SendMessageW(lookup.found, CB_GETCURSEL, 0, 0) == 1);
+    click(window, L"Start fresh build");
+    CHECK(provider.selected == MOTCHI_STARTUP_CHANNEL_BETA);
+    const auto generation = controller.generation();
+    CHECK(controller.failed(generation, {MOTCHI_STARTUP_ERR_NETWORK_TIMEOUT, true, Stage::None}) ==
+        EventResult::Applied);
+    controller.cancellation()->recordHelperRetirement(generation);
+    controller.cancellation()->recordHostRetirement(generation);
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    CHECK(IsWindowEnabled(button(window, L"Retry")));
+    click(window, L"Retry");
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.deviceAuthenticated(controller.generation(), grants,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    CHECK(SendMessageW(lookup.found, CB_GETCURSEL, 0, 0) == 0);
+    click(window, L"Start fresh build");
+    CHECK(provider.selected == MOTCHI_STARTUP_CHANNEL_STABLE);
+    DestroyWindow(window);
 }
 
 TEST_CASE("startup UI: Remember Me defaults off and an explicit choice is sent as typed auth data") {
@@ -313,7 +367,7 @@ TEST_CASE("startup UI: every V2 error class exposes only the three actions and s
     }
 }
 
-TEST_CASE("startup UI: opening the combo preserves selection across refresh and Enter submits it") {
+TEST_CASE(kForegroundComboCase) {
     now = 0;
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
@@ -446,14 +500,19 @@ TEST_CASE("startup UI: queued runtime readiness obeys the deadline and closes on
         CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
         CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
         now = 60'001;
-        VerifiedHandoff handoff = validV2Handoff(channels[0], now, 41);
+        VerifiedHandoff handoff = validV2Handoff(controller, channels[0], now, 41);
         CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
         ProviderEvent consumed;
         consumed.kind = EventKind::ReadyConsumed;
         consumed.generation = generation;
+        consumed.pipePairId = controller.pipePairId();
         consumed.nonce = handoff.nonce;
         consumed.custody = {generation, handoff.nonce, handoff.pipePairId, 43};
         CHECK(events->post(consumed));
+        if (!expired) {
+            pumpMessages(window);
+            CHECK(provider.dispatchVerifiedLaunch());
+        }
         CHECK(events->postRuntimeResult(generation, handoff.nonce, true));
         now = 1 + kOverallStartupDeadlineMs - (expired ? 0u : 1u);
         pumpMessages(window);
@@ -557,7 +616,7 @@ TEST_CASE("startup UI: injected handoff secrets never appear in window text") {
     CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
     CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
     now = 1;
-    auto handoff = validV2Handoff(channels[0], now, 99);
+    auto handoff = validV2Handoff(controller, channels[0], now, 99);
     handoff.digest.fill(0x5A);
     handoff.nonce.fill(0x3C);
     CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
@@ -668,4 +727,13 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
-MOTCHI_TEST_MAIN()
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--headless") {
+        std::erase_if(motchi::test::cases(), [](const motchi::test::Case& test) {
+            return std::string_view(test.name) == kForegroundComboCase;
+        });
+    } else if (argc != 1) {
+        return 2;
+    }
+    return motchi::test::runAll();
+}
