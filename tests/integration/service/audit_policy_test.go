@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -454,6 +455,55 @@ func TestRestoreBarrierWaitsForInflightDenial(t *testing.T) {
 	releaseMust(t, <-restored)
 	if image := audit.Image(); len(image.Records) != 1 || image.Records[0].DiscordAudit != deny {
 		t.Fatal("restored ledger lost the in-flight denial")
+	}
+}
+
+type postFlushEntriesGate struct {
+	svc.DenialJournal
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (j *postFlushEntriesGate) Entries() ([]svc.AuditEvent, error) {
+	if j.armed.CompareAndSwap(true, false) {
+		close(j.entered)
+		<-j.release
+	}
+	return j.DenialJournal.Entries()
+}
+
+func TestRestoreIncludesDenialReservedAfterFlushBeforeJournalRead(t *testing.T) {
+	journal := &postFlushEntriesGate{DenialJournal: svc.NewMemoryDenialJournal(8), entered: make(chan struct{}), release: make(chan struct{})}
+	audit := svc.NewMemoryAudit(16, journal)
+	initial := audit.Image()
+	journal.armed.Store(true)
+	restored := make(chan error, 1)
+	go func() { restored <- audit.RestoreContext(t.Context(), initial, initial.Checkpoint()) }()
+	select {
+	case <-journal.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("restore did not reach journal read after writer flush")
+	}
+	denial := auditFixture(qaUTC, "deny")
+	preserved := make(chan error, 1)
+	go func() { preserved <- audit.PreserveDenialsContext(t.Context(), []svc.DiscordAudit{denial}) }()
+	select {
+	case err := <-preserved:
+		releaseMust(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("post-flush denial was not acknowledged")
+	}
+	close(journal.release)
+	select {
+	case err := <-restored:
+		releaseMust(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("restore did not reconcile post-flush denial")
+	}
+	image := audit.Image()
+	if len(image.Records) != 1 || image.Records[0].DiscordAudit != denial {
+		t.Fatal("restore reopened with a post-flush denial missing")
 	}
 }
 

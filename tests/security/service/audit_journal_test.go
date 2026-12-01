@@ -130,6 +130,7 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			dir := t.TempDir()
 			file := newJournalFiles(t)
+			checkpoint := journalCheckpoint(t, file)
 			j, err := openJournal(t, file, 1)
 			if err != nil {
 				t.Fatal(err)
@@ -168,9 +169,17 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if j, err = openJournal(t, file, 1); !errors.Is(err, svc.ErrUnavailable) {
-				if j != nil {
-					_ = j.Close()
+			var candidate *svc.FileDenialJournal
+			if change == "nonregular" {
+				// Exercise OpenDenialJournal itself. The directory is deliberately
+				// not registered in the fixture lookup table used by openJournal.
+				candidate, err = svc.OpenDenialJournal(dir, 1, checkpoint)
+			} else {
+				candidate, err = openJournal(t, file, 1)
+			}
+			if !errors.Is(err, svc.ErrUnavailable) {
+				if candidate != nil {
+					_ = candidate.Close()
 				}
 				t.Fatalf("damaged or nonregular journal opened: %v", err)
 			}
@@ -224,6 +233,20 @@ func TestDenialJournalRejectsTruncatedTailAndEmptyFile(t *testing.T) {
 				t.Fatalf("%s journal reopened without its independently retained head: %v", change, err)
 			}
 		})
+	}
+}
+
+func TestDenialJournalRejectsEmptyPairThroughJournalOpen(t *testing.T) {
+	file := newJournalFiles(t)
+	if err := os.WriteFile(file+".head", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cp := journalCheckpoint(t, file)
+	if journal, err := svc.OpenDenialJournal(file, 4, cp); !errors.Is(err, svc.ErrUnavailable) {
+		if journal != nil {
+			_ = journal.Close()
+		}
+		t.Fatalf("empty journal/head pair opened: %v", err)
 	}
 }
 
@@ -327,6 +350,104 @@ func TestDenialJournalRecoversRetirementCrashBoundary(t *testing.T) {
 	}
 	if err = j.Append(svc.AuditEvent{ID: 3, DiscordAudit: journalDenial(22)}); err != nil {
 		t.Fatalf("append after recovered retirement failed: %v", err)
+	}
+}
+
+func TestRetirementRecoveryVerifiesMixedLegacyAndCurrentFrames(t *testing.T) {
+	for _, boundary := range []string{"old-sidecar", "new-sidecar"} {
+		t.Run(boundary, func(t *testing.T) {
+			file := newJournalFiles(t)
+			first := svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}
+			type legacyEvent struct {
+				ID                        uint64
+				At                        time.Time
+				RequestID, Actor, Subject string
+				Action, Outcome, Reason   string
+				Release                   [3]svc.AuditRelease
+				Decision                  string
+			}
+			type legacyRecord struct {
+				legacyEvent
+				Previous, Hash [32]byte
+			}
+			body, err := json.Marshal(legacyEvent{ID: first.ID, At: first.At, RequestID: first.RequestID,
+				Actor: first.Actor, Subject: first.Subject, Action: first.Action, Outcome: first.Outcome,
+				Reason: first.Reason, Release: first.Release, Decision: first.Decision})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := sha256.New()
+			_, _ = h.Write([]byte("motchi.audit.v2\x00"))
+			_, _ = h.Write(make([]byte, 32))
+			_, _ = h.Write(body)
+			var digest [32]byte
+			copy(digest[:], h.Sum(nil))
+			flat, err := json.Marshal(legacyRecord{legacyEvent: legacyEvent{ID: first.ID, At: first.At,
+				RequestID: first.RequestID, Actor: first.Actor, Subject: first.Subject, Action: first.Action,
+				Outcome: first.Outcome, Reason: first.Reason, Release: first.Release, Decision: first.Decision}, Hash: digest})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(file, append(flat, '\n'), 0600); err != nil {
+				t.Fatal(err)
+			}
+			anchor := svc.AuditAnchor{Sequence: 1, EventID: first.ID, Digest: digest}
+			cp := journalCheckpoint(t, file)
+			cp.mu.Lock()
+			cp.value = svc.JournalCheckpoint{Generation: 0, Head: anchor}
+			cp.mu.Unlock()
+			head, err := json.Marshal(struct {
+				Generation uint64 `json:"g"`
+				Sequence   uint64 `json:"s"`
+				EventID    uint64 `json:"e"`
+				Digest     string `json:"d"`
+			}{0, anchor.Sequence, anchor.EventID, hex.EncodeToString(anchor.Digest[:])})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(file+".head", head, 0600); err != nil {
+				t.Fatal(err)
+			}
+			j, err := openJournal(t, file, 4)
+			if err != nil {
+				t.Fatalf("legacy frame did not reopen: %v", err)
+			}
+			second := svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}
+			if err = j.Append(second); err != nil {
+				t.Fatal(err)
+			}
+			frames, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldHead, err := os.ReadFile(file + ".head")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Retire([]svc.AuditEvent{first, second}); err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if boundary == "old-sidecar" {
+				if err = os.WriteFile(file+".head", oldHead, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err = os.WriteFile(file, frames, 0600); err != nil {
+				t.Fatal(err)
+			}
+			j, err = openJournal(t, file, 4)
+			if err != nil {
+				t.Fatalf("mixed-frame retirement recovery failed at %s: %v", boundary, err)
+			}
+			entries, err := j.Entries()
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("retired mixed frames remained at %s: %v, %d", boundary, err, len(entries))
+			}
+			_ = j.Close()
+		})
 	}
 }
 
@@ -545,16 +666,21 @@ func TestDenialJournalRejectsForgedCheckpointPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Forge the checkpoint: keep sequence and event ID, corrupt the digest.
-	var rec map[string]any
+	var rec struct {
+		Generation uint64 `json:"g"`
+		Sequence   uint64 `json:"s"`
+		EventID    uint64 `json:"e"`
+		Digest     string `json:"d"`
+	}
 	if err = json.Unmarshal(headAfterFirst, &rec); err != nil {
 		t.Fatal(err)
 	}
-	digest, err := hex.DecodeString(rec["d"].(string))
+	digest, err := hex.DecodeString(rec.Digest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	digest[0] ^= 0xff
-	rec["d"] = hex.EncodeToString(digest)
+	rec.Digest = hex.EncodeToString(digest)
 	forged, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)
@@ -801,7 +927,8 @@ func TestDenialJournalRejectsEmptyProvisioningPair(t *testing.T) {
 	if err := os.WriteFile(file+".head", nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if j, err := openJournal(t, file, 4); !errors.Is(err, svc.ErrUnavailable) {
+	checkpoint := &testJournalCheckpoint{value: svc.JournalCheckpoint{Generation: 0}}
+	if j, err := svc.OpenDenialJournal(file, 4, checkpoint); !errors.Is(err, svc.ErrUnavailable) {
 		if j != nil {
 			_ = j.Close()
 		}
@@ -851,16 +978,19 @@ func TestDenialJournalReplacesHeadAtomically(t *testing.T) {
 		t.Fatal(err)
 	}
 	priorPath := file + ".head-prior"
-	if err := os.Link(file+".head", priorPath); err != nil {
-		t.Fatalf("create prior-head hard link: %v", err)
+	if err := os.Rename(file+".head", priorPath); err != nil {
+		t.Fatalf("retain prior head: %v", err)
 	}
 	defer os.Remove(priorPath)
+	if err := os.Mkdir(file+".head", 0700); err != nil {
+		t.Fatalf("inject head replacement failure: %v", err)
+	}
 	before, err := os.ReadFile(priorPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
-		t.Fatal(err)
+	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); !errors.Is(err, svc.ErrUnavailable) {
+		t.Fatalf("append unexpectedly replaced obstructed head: %v", err)
 	}
 	stillPrior, err := os.ReadFile(priorPath)
 	if err != nil {
@@ -869,14 +999,21 @@ func TestDenialJournalReplacesHeadAtomically(t *testing.T) {
 	if !bytes.Equal(stillPrior, before) {
 		t.Fatal("head update changed the prior checkpoint's hard-linked contents")
 	}
-	after, err := os.ReadFile(file + ".head")
-	if err != nil {
+	if err = os.Remove(file + ".head"); err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(after, before) {
-		t.Fatal("head update did not publish the new checkpoint")
+	if err = os.Rename(priorPath, file+".head"); err != nil {
+		t.Fatal(err)
 	}
 	if err = j.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if j, err = openJournal(t, file, 4); err != nil {
+		t.Fatalf("retained checkpoint could not recover the append: %v", err)
+	}
+	entries, err := j.Entries()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("recovery lost append after replacement failure: %v, %d", err, len(entries))
+	}
+	_ = j.Close()
 }

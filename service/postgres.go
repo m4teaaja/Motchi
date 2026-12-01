@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	_ "embed"
 	"encoding/hex"
+	"sort"
 	"strings"
 	"time"
 )
@@ -312,34 +313,47 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 		return e
 	}
 	defer tx.Rollback()
-	// Revalidate the exact admin credential at the mutation serialization point.
-	// Revocation racing the earlier request-level check is observed here.
+	// Lock actor and subject accounts in canonical order before locking either
+	// credential. Reciprocal resets therefore share one lock order.
+	ids := []string{actor, account}
+	sort.Strings(ids)
+	for i, id := range ids {
+		if id == "" || i > 0 && id == ids[i-1] {
+			continue
+		}
+		var locked string
+		if e = tx.QueryRowContext(ctx, `SELECT discord_id FROM accounts WHERE discord_id=$1 FOR UPDATE`, id).Scan(&locked); e != nil {
+			return e
+		}
+	}
+	// Revalidate the exact admin credential after account-lock acquisition.
+	// Revocation and expiry racing the request-level check are observed here.
 	var actorAccount string
 	var actorDevice string
 	var actorSessionEpoch, actorAccountEpoch int64
 	var actorExpiry time.Time
 	var actorRevoked, actorDisabled, actorDeviceRevoked, actorResetPending bool
 	var actorHWID string
-	e = tx.QueryRowContext(ctx, `SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled,d.revoked,d.hwid_reset_pending,COALESCE(d.hwid_signal,'') FROM access_sessions s JOIN accounts a ON a.discord_id=s.account_id JOIN devices d ON d.device_id=s.device_id AND d.account_id=s.account_id WHERE s.token_digest=$1 AND a.discord_id=$2 FOR UPDATE OF s,a,d`, actorDigest, actor).Scan(&actorAccount, &actorDevice, &actorSessionEpoch, &actorAccountEpoch, &actorExpiry, &actorRevoked, &actorDisabled, &actorDeviceRevoked, &actorResetPending, &actorHWID)
-	if e != nil || actorAccount != actor || actorRevoked || actorDisabled || actorDeviceRevoked || actorResetPending || actorHWID == "" || actorSessionEpoch < 0 || actorSessionEpoch != actorAccountEpoch || actorDevice == "" || !actorExpiry.After(p.now()) {
+	e = tx.QueryRowContext(ctx, `SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled,d.revoked,d.hwid_reset_pending,COALESCE(d.hwid_signal,'') FROM access_sessions s JOIN accounts a ON a.discord_id=s.account_id JOIN devices d ON d.device_id=s.device_id AND d.account_id=s.account_id WHERE s.token_digest=$1 AND a.discord_id=$2 FOR UPDATE OF s,d`, actorDigest, actor).Scan(&actorAccount, &actorDevice, &actorSessionEpoch, &actorAccountEpoch, &actorExpiry, &actorRevoked, &actorDisabled, &actorDeviceRevoked, &actorResetPending, &actorHWID)
+	now := p.now()
+	if e != nil || actorAccount != actor || actorRevoked || actorDisabled || actorDeviceRevoked || actorResetPending || actorHWID == "" || actorSessionEpoch < 0 || actorSessionEpoch != actorAccountEpoch || actorDevice == "" || !actorExpiry.After(now) {
 		return ErrUnauth
 	}
-	// Account, device, then tokens is the same lock order as issuance. The
-	// verifier ran before this transaction; generation revalidation, single-use
-	// consumption, reset, revocation and audit commit together here.
 	var epoch int64
 	var disabled bool
-	if e = tx.QueryRowContext(ctx, `SELECT epoch,disabled FROM accounts WHERE discord_id=$1 FOR UPDATE`, account).Scan(&epoch, &disabled); e != nil {
+	if e = tx.QueryRowContext(ctx, `SELECT epoch,disabled FROM accounts WHERE discord_id=$1`, account).Scan(&epoch, &disabled); e != nil {
 		return e
 	}
-	if disabled || uint64(epoch) != expectedEpoch || decision.Generation != expectedEpoch || !decision.ExpiresAt.After(p.now()) {
+	if disabled || uint64(epoch) != expectedEpoch || decision.Generation != expectedEpoch || decision.ExpiresAt.IsZero() || !decision.ExpiresAt.After(now) {
 		return ErrConflict
 	}
 	ref, decodeErr := hex.DecodeString(decision.Reference)
 	if decodeErr != nil || len(ref) != 16 || hex.EncodeToString(ref) != decision.Reference {
 		return ErrForbidden
 	}
-	if _, e = tx.ExecContext(ctx, `INSERT INTO support_decisions(reference,account_id,generation,expires_at) VALUES($1,$2,$3,$4)`, decision.Reference, account, expectedEpoch, decision.ExpiresAt); e != nil {
+	var consumed string
+	e = tx.QueryRowContext(ctx, `DELETE FROM support_decisions WHERE reference=$1 AND account_id=$2 AND generation=$3 AND expires_at=$4 AND expires_at>$5 RETURNING reference`, decision.Reference, account, expectedEpoch, decision.ExpiresAt, now).Scan(&consumed)
+	if e != nil {
 		return ErrForbidden
 	}
 	if _, e = tx.ExecContext(ctx, `UPDATE accounts SET epoch=epoch+1 WHERE discord_id=$1 AND epoch=$2 AND NOT disabled`, account, expectedEpoch); e != nil {
@@ -362,6 +376,21 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 		return e
 	}
 	return tx.Commit()
+}
+
+// preauthorizeSupportDecision persists a decision returned by the configured
+// verifier. ResetHWID only consumes this row; it never trusts caller-supplied
+// decision fields as authorization.
+func (p *PostgresStore) preauthorizeSupportDecision(ctx context.Context, account string, decision SupportDecision) error {
+	ref, err := hex.DecodeString(decision.Reference)
+	if err != nil || len(ref) != 16 || hex.EncodeToString(ref) != decision.Reference || decision.Generation == 0 || !decision.ExpiresAt.After(p.now()) {
+		return ErrForbidden
+	}
+	_, err = p.DB.ExecContext(ctx, `INSERT INTO support_decisions(reference,account_id,generation,expires_at) VALUES($1,$2,$3,$4)`, decision.Reference, account, decision.Generation, decision.ExpiresAt)
+	if err != nil {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func (p *PostgresStore) BindHWID(ctx context.Context, d Device, epoch int64) error {

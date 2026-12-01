@@ -32,6 +32,34 @@ type DenialJournal interface {
 	Retire([]AuditEvent) error
 }
 
+// ContextDenialJournal gives restore and retirement cancellable admission to
+// potentially contended journal operations. Legacy in-memory adapters may
+// implement only DenialJournal because their operations are bounded by design.
+type ContextDenialJournal interface {
+	EntriesContext(context.Context) ([]AuditEvent, error)
+	RetireContext(context.Context, []AuditEvent) error
+}
+
+func journalEntries(ctx context.Context, journal DenialJournal) ([]AuditEvent, error) {
+	if contextual, ok := journal.(ContextDenialJournal); ok {
+		return contextual.EntriesContext(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return journal.Entries()
+}
+
+func journalRetire(ctx context.Context, journal DenialJournal, entries []AuditEvent) error {
+	if contextual, ok := journal.(ContextDenialJournal); ok {
+		return contextual.RetireContext(ctx, entries)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return journal.Retire(entries)
+}
+
 type AuditRelease struct {
 	Channel                                                                  Channel
 	Ordinal, RoleVersion                                                     int64
@@ -45,6 +73,7 @@ type AuditEvent struct {
 type denialAppend struct {
 	event AuditEvent
 	ack   chan error
+	seq   uint64
 }
 type AuditAnchor struct {
 	Sequence, EventID uint64
@@ -74,14 +103,17 @@ func (image AuditImage) Checkpoint() AuditCheckpoint {
 // MemoryAudit is a deterministic single-replica adapter for owned QA. An
 // external checkpoint must authenticate both ends of a restored image.
 type MemoryAudit struct {
-	mu              sync.Mutex
-	restoreGate     chan struct{}
-	journal         DenialJournal
-	limit           int
-	down, pending   bool
-	closed          atomic.Bool
-	journalFailures atomic.Uint64
-	image           AuditImage
+	mu                sync.Mutex
+	restoreGate       chan struct{}
+	journal           DenialJournal
+	limit             int
+	down, pending     bool
+	closed            atomic.Bool
+	journalFailures   atomic.Uint64
+	journalReserved   uint64
+	journalAcked      atomic.Uint64
+	afterRestoreFlush func() // nil outside deterministic in-package race tests
+	image             AuditImage
 
 	// denials is the bounded, FIFO queue into the single journal writer. The
 	// writer owns every journal append so reserved denial IDs reach disk in ID
@@ -130,6 +162,8 @@ func (a *MemoryAudit) runWriter() {
 			if err != nil {
 				a.closed.Store(true)
 				a.journalFailures.Add(1)
+			} else {
+				a.journalAcked.Store(request.seq)
 			}
 			request.ack <- err
 		case ack := <-a.flush:
@@ -149,6 +183,8 @@ func (a *MemoryAudit) drain() {
 			if err != nil {
 				a.closed.Store(true)
 				a.journalFailures.Add(1)
+			} else {
+				a.journalAcked.Store(request.seq)
 			}
 			request.ack <- err
 		default:
@@ -438,8 +474,10 @@ func (a *MemoryAudit) enqueueLocked(e AuditEvent) (chan error, bool) {
 		return nil, false
 	}
 	ack := make(chan error, 1)
+	a.journalReserved++
+	seq := a.journalReserved
 	select {
-	case a.denials <- denialAppend{event: e, ack: ack}:
+	case a.denials <- denialAppend{event: e, ack: ack, seq: seq}:
 		return ack, true
 	default:
 		a.closed.Store(true)
@@ -493,14 +531,30 @@ func verifyAuditImage(image AuditImage, trusted AuditCheckpoint) bool {
 // Prune removes a contiguous old prefix covered by an independently persisted
 // checkpoint. Equality at 90 days is eligible; shorter retention fails closed.
 func (a *MemoryAudit) Prune(now time.Time, retention time.Duration, checkpoint AuditAnchor) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return a.PruneContext(ctx, now, retention, checkpoint)
+}
+
+func (a *MemoryAudit) PruneContext(ctx context.Context, now time.Time, retention time.Duration, checkpoint AuditAnchor) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	n := checkpoint.Sequence - a.image.Prefix.Sequence
-	if retention < AuditRetention || checkpoint.Sequence < a.image.Prefix.Sequence ||
+	if a.journal == nil || retention < AuditRetention || checkpoint.Sequence < a.image.Prefix.Sequence ||
 		n > uint64(len(a.image.Records)) || a.closed.Load() || a.pending || !verifyAuditImage(a.image, a.image.Checkpoint()) {
+		a.mu.Unlock()
 		return ErrUnavailable
 	}
-	if entries, err := a.journal.Entries(); err != nil || len(entries) != 0 {
+	observed := a.image.Checkpoint()
+	lastEventID := a.image.LastEventID
+	a.mu.Unlock()
+	if entries, err := journalEntries(ctx, a.journal); err != nil || len(entries) != 0 {
+		return ErrUnavailable
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.journal == nil || a.closed.Load() || a.pending || a.image.Checkpoint() != observed || a.image.LastEventID != lastEventID ||
+		checkpoint.Sequence < a.image.Prefix.Sequence || checkpoint.Sequence-a.image.Prefix.Sequence > uint64(len(a.image.Records)) ||
+		!verifyAuditImage(a.image, a.image.Checkpoint()) {
 		return ErrUnavailable
 	}
 	cursor := a.image.Prefix
@@ -550,18 +604,21 @@ func (a *MemoryAudit) RestoreContext(ctx context.Context, image AuditImage, trus
 		if err := a.FlushContext(ctx); err != nil {
 			return ErrUnavailable
 		}
+		if a.afterRestoreFlush != nil {
+			a.afterRestoreFlush()
+		}
 		a.mu.Lock()
 		if a.down || a.journalFailures.Load() != 0 {
 			a.mu.Unlock()
 			return ErrUnavailable
 		}
-		if len(a.denials) != 0 {
+		if len(a.denials) != 0 || a.journalAcked.Load() != a.journalReserved {
 			a.mu.Unlock()
 			continue
 		}
 		lastReserved := a.image.LastEventID
 		a.mu.Unlock()
-		entries, err := a.journal.Entries()
+		entries, err := journalEntries(ctx, a.journal)
 		if err != nil {
 			return ErrUnavailable
 		}
@@ -653,7 +710,7 @@ func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
 	}
 	image := a.image
 	a.mu.Unlock()
-	entries, err := a.journal.Entries()
+	entries, err := journalEntries(ctx, a.journal)
 	if err != nil {
 		return err
 	}
@@ -666,7 +723,7 @@ func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
 			return ErrUnavailable
 		}
 	}
-	if err := a.journal.Retire(entries); err != nil {
+	if err := journalRetire(ctx, a.journal, entries); err != nil {
 		a.closed.Store(true)
 		a.journalFailures.Add(1)
 		return err

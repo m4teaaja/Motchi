@@ -22,6 +22,10 @@ type AdminService struct {
 	SupportVerifier SupportDecisionVerifier
 }
 
+type supportDecisionPreauthorizer interface {
+	preauthorizeSupportDecision(context.Context, string, SupportDecision) error
+}
+
 func (a *AdminService) authorize(ctx context.Context, token string) (Account, error) {
 	if a == nil || a.Identity == nil || a.Repo == nil {
 		return Account{}, ErrUnavailable
@@ -81,6 +85,13 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	}
 	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
+	}
+	// Durable SQL resets accept only a decision row issued by the configured
+	// verifier. The mutation transaction consumes that row exactly once.
+	if preauth, ok := a.Repo.(supportDecisionPreauthorizer); ok {
+		if err = preauth.preauthorizeSupportDecision(ctx, account.ID, decision); err != nil {
+			return err
+		}
 	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || len(raw) != 32 {

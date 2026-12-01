@@ -42,6 +42,7 @@ type DiscordV2 struct {
 	observation   atomic.Uint64
 	epoch         string
 	closed        atomic.Bool
+	production    bool
 	fenceMu       sync.Mutex
 	fences        map[string]struct{}
 }
@@ -52,16 +53,20 @@ type DiscordV2 struct {
 // the live enrolled TLS transport and REST adapter, which only the durable
 // production composition may reach.
 func NewDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock DiscordClock) (*DiscordV2, error) {
-	if _, ok := store.(DurableV2Repository); !ok {
+	if !packageDurableV2(store) {
 		return nil, ErrUnavailable
 	}
 	if clock == nil {
 		return nil, ErrInvalid
 	}
-	return NewDiscordV2WithTime(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
+	f, err := NewDiscordV2WithTime(cfg, store, rest, transport, func() (time.Time, time.Time, time.Duration, bool) {
 		utc, mono := clock()
 		return utc, utc, mono, true
 	})
+	if err == nil {
+		f.production = true
+	}
+	return f, err
 }
 
 // V2Clock supplies qualified lower and upper UTC bounds and local elapsed time.
@@ -71,10 +76,14 @@ func NewDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 type V2Clock func() (lower, upper time.Time, elapsed time.Duration, ok bool)
 
 func NewDiscordV2WithTime(cfg Config, store V2Repository, rest DiscordREST, transport http.RoundTripper, clock V2Clock) (*DiscordV2, error) {
-	if _, ok := store.(DurableV2Repository); !ok {
+	if !packageDurableV2(store) {
 		return nil, ErrUnavailable
 	}
-	return newDiscordV2(cfg, store, rest, transport, clock, true, true)
+	f, err := newDiscordV2(cfg, store, rest, transport, clock, true, true)
+	if err == nil {
+		f.production = true
+	}
+	return f, err
 }
 
 // NewDiscordV2QA wires a non-durable in-memory V2 repository for owned QA
@@ -145,7 +154,13 @@ func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 // serve V2 routes and admission. See V2RepositoryAuthorized. The qa argument is
 // true only for the explicit QA fixture wiring.
 func (f *DiscordV2) RepositoryAuthorized(qa bool) bool {
-	return V2RepositoryAuthorized(f.provider.config, f.store, qa)
+	if f == nil {
+		return false
+	}
+	if qa {
+		return !f.production && V2RepositoryAuthorized(f.provider.config, f.store, true)
+	}
+	return f.production && V2RepositoryAuthorized(f.provider.config, f.store, false)
 }
 
 // Close fences the clock epoch and erases all its browser claims. The caller

@@ -118,15 +118,31 @@ func TestPostgresIssueRetiresOccupiedRefreshSlotBeforeInsert(t *testing.T) {
 func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransaction(t *testing.T) {
 	c := &clock{now: time.Unix(1000, 0)}
 	actorQuery := "SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled"
+	accountLocks := []sqlStep{
+		{query: "SELECT discord_id FROM accounts WHERE discord_id=$1 FOR UPDATE", args: 1, row: []driver.Value{"admin"}, check: func(a []driver.NamedValue) error {
+			if a[0].Value != "admin" {
+				return errors.New("account locks were not ordered by ID")
+			}
+			return nil
+		}},
+		{query: "SELECT discord_id FROM accounts WHERE discord_id=$1 FOR UPDATE", args: 1, row: []driver.Value{"subject"}, check: func(a []driver.NamedValue) error {
+			if a[0].Value != "subject" {
+				return errors.New("account locks were not ordered by ID")
+			}
+			return nil
+		}},
+	}
 	t.Run("actor-revoked", func(t *testing.T) {
-		script := &sqlScript{steps: []sqlStep{{query: actorQuery + " FOR UPDATE OF s,a,d", args: 2,
+		steps := append([]sqlStep(nil), accountLocks...)
+		steps = append(steps, sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
 			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Minute), true, false, false, false, "signal"},
 			check: func(args []driver.NamedValue) error {
 				if string(args[0].Value.([]byte)) != strings.Repeat("d", 32) || args[1].Value != "admin" {
 					return errors.New("actor credential was not bound into the locking query")
 				}
 				return nil
-			}}}}
+			}})
+		script := &sqlScript{steps: steps}
 		db := sql.OpenDB(script)
 		defer db.Close()
 		store := svc.PostgresStore{DB: db, Clock: c}
@@ -137,12 +153,13 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 		}
 	})
 	t.Run("subject-generation-changed", func(t *testing.T) {
-		script := &sqlScript{steps: []sqlStep{
-			{query: actorQuery + " FOR UPDATE OF s,a,d", args: 2,
-				row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Minute), false, false, false, false, "signal"}},
-			{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1 FOR UPDATE", args: 1,
-				row: []driver.Value{int64(3), false}},
-		}}
+		steps := append([]sqlStep(nil), accountLocks...)
+		steps = append(steps, sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Minute), false, false, false, false, "signal"}},
+		)
+		steps = append(steps, sqlStep{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1", args: 1,
+			row: []driver.Value{int64(3), false}})
+		script := &sqlScript{steps: steps}
 		db := sql.OpenDB(script)
 		defer db.Close()
 		store := svc.PostgresStore{DB: db, Clock: c}
@@ -150,6 +167,58 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 			svc.SupportDecision{Reference: strings.Repeat("a", 32), Generation: 2, ExpiresAt: c.Now().Add(time.Minute)}, []byte(strings.Repeat("d", 32)))
 		if !errors.Is(err, svc.ErrConflict) || len(script.steps) != 0 || script.commits != 0 {
 			t.Fatalf("stale subject generation transaction error=%v remaining=%d commits=%d", err, len(script.steps), script.commits)
+		}
+	})
+	t.Run("actor-expiry-rechecked-after-account-locks", func(t *testing.T) {
+		steps := append([]sqlStep(nil), accountLocks...)
+		steps[1].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
+		steps = append(steps, sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), time.Unix(1060, 0), false, false, false, false, "signal"}})
+		script := &sqlScript{steps: steps}
+		db := sql.OpenDB(script)
+		defer db.Close()
+		store := svc.PostgresStore{DB: db, Clock: c}
+		err := store.ResetHWID(t.Context(), "subject", "admin", "approved support request", 2,
+			svc.SupportDecision{Reference: strings.Repeat("a", 32), Generation: 2, ExpiresAt: time.Unix(2000, 0)}, []byte(strings.Repeat("d", 32)))
+		if !errors.Is(err, svc.ErrUnauth) || len(script.steps) != 0 || script.commits != 0 {
+			t.Fatalf("expired actor accepted after lock wait: err=%v remaining=%d commits=%d", err, len(script.steps), script.commits)
+		}
+	})
+	t.Run("support-decision-expiry-rechecked-after-account-locks", func(t *testing.T) {
+		c.now = time.Unix(1000, 0)
+		steps := append([]sqlStep(nil), accountLocks...)
+		steps[1].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
+		steps = append(steps,
+			sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+				row: []driver.Value{"admin", "admin-device", int64(1), int64(1), time.Unix(5000, 0), false, false, false, false, "signal"}},
+			sqlStep{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1", args: 1, row: []driver.Value{int64(2), false}},
+		)
+		script := &sqlScript{steps: steps}
+		db := sql.OpenDB(script)
+		defer db.Close()
+		store := svc.PostgresStore{DB: db, Clock: c}
+		err := store.ResetHWID(t.Context(), "subject", "admin", "approved support request", 2,
+			svc.SupportDecision{Reference: strings.Repeat("a", 32), Generation: 2, ExpiresAt: time.Unix(1060, 0)}, []byte(strings.Repeat("d", 32)))
+		if !errors.Is(err, svc.ErrConflict) || len(script.steps) != 0 || script.commits != 0 {
+			t.Fatalf("expired support decision accepted after lock wait: err=%v remaining=%d commits=%d", err, len(script.steps), script.commits)
+		}
+	})
+	t.Run("caller-built-decision-is-not-authorized", func(t *testing.T) {
+		steps := append([]sqlStep(nil), accountLocks...)
+		steps = append(steps,
+			sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+				row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Hour), false, false, false, false, "signal"}},
+			sqlStep{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1", args: 1, row: []driver.Value{int64(2), false}},
+			sqlStep{query: "DELETE FROM support_decisions", args: 5},
+		)
+		script := &sqlScript{steps: steps}
+		db := sql.OpenDB(script)
+		defer db.Close()
+		store := svc.PostgresStore{DB: db, Clock: c}
+		err := store.ResetHWID(t.Context(), "subject", "admin", "approved support request", 2,
+			svc.SupportDecision{Reference: strings.Repeat("a", 32), Generation: 2, ExpiresAt: c.Now().Add(time.Hour)}, []byte(strings.Repeat("d", 32)))
+		if !errors.Is(err, svc.ErrForbidden) || len(script.steps) != 0 || script.commits != 0 {
+			t.Fatalf("caller-built decision authorized reset: err=%v remaining=%d commits=%d", err, len(script.steps), script.commits)
 		}
 	})
 }

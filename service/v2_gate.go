@@ -12,6 +12,33 @@ type DurableV2Repository interface {
 	durableV2Marker()
 }
 
+// durableV2Composition is the only production durability proof recognized by
+// this package. The exported interface above is documentation for adapter
+// authors; asserting it alone is not evidence because Go interfaces can be
+// satisfied by embedding the interface value itself.
+type durableV2Composition struct {
+	V2Repository
+	seal *durableV2Seal
+}
+
+type durableV2Seal struct{}
+
+var packageDurableV2Seal = &durableV2Seal{}
+
+// newDurableV2Composition is intentionally package-private. Only a persistence
+// adapter in this package may certify its transaction and restore semantics.
+func newDurableV2Composition(repo V2Repository) V2Repository {
+	if repo == nil {
+		return nil
+	}
+	return &durableV2Composition{V2Repository: repo, seal: packageDurableV2Seal}
+}
+
+func packageDurableV2(repo V2Repository) bool {
+	composition, ok := repo.(*durableV2Composition)
+	return ok && composition != nil && composition.seal == packageDurableV2Seal && composition.V2Repository != nil
+}
+
 // V2RepositoryAuthorized reports whether V2 routes and admission may start for
 // the given repository composition. A durable repository is authorized in any
 // environment. A non-durable (in-memory QA) repository is authorized only when
@@ -25,7 +52,7 @@ func V2RepositoryAuthorized(cfg Config, repo V2Repository, qa bool) bool {
 	if repo == nil {
 		return false
 	}
-	if _, ok := repo.(DurableV2Repository); ok {
+	if packageDurableV2(repo) {
 		return true
 	}
 	return qa && cfg.Environment == "development" && cfg.V2QARepository

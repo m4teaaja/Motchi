@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -22,11 +23,13 @@ import (
 // never authorizes or replaces it.
 type FileDenialJournal struct {
 	mu         sync.Mutex
+	operations chan struct{}
 	file       denialJournalFile
 	headPath   string
 	memory     *MemoryDenialJournal
 	generation uint64      // monotonic, advances only on retirement
 	head       AuditAnchor // latest anchor within the current generation
+	retired    AuditAnchor // last old-generation anchor from protected storage
 	broken     bool
 	checkpoint JournalCheckpointStore
 }
@@ -50,6 +53,10 @@ type denialJournalFile interface {
 type JournalCheckpoint struct {
 	Generation uint64
 	Head       AuditAnchor
+	// Retired is the protected terminal anchor of the generation removed by
+	// the latest retirement. Recovery compares every old frame to this value;
+	// neither a replaceable sidecar nor a truncated file authorizes deletion.
+	Retired AuditAnchor
 }
 
 type JournalCheckpointStore interface {
@@ -100,7 +107,8 @@ func OpenDenialJournal(path string, limit int, checkpoint JournalCheckpointStore
 		_ = f.Close()
 		return nil, ErrUnavailable
 	}
-	j := &FileDenialJournal{file: f, headPath: headPath, memory: NewMemoryDenialJournal(limit), checkpoint: checkpoint}
+	j := &FileDenialJournal{file: f, headPath: headPath, memory: NewMemoryDenialJournal(limit), checkpoint: checkpoint, operations: make(chan struct{}, 1)}
+	j.operations <- struct{}{}
 	opened, statErr := f.Stat()
 	if statErr != nil || !os.SameFile(info, opened) || !j.load() {
 		_ = f.Close()
@@ -163,12 +171,13 @@ func (j *FileDenialJournal) load() bool {
 	if generation > protected.Generation {
 		return false
 	}
+	j.retired = protected.Retired
 	if generation < protected.Generation {
 		// The independent checkpoint proves retirement advanced, but it does not
 		// authorize discarding arbitrary bytes. Validate the complete old-generation
 		// candidate before finishing a possibly interrupted truncation.
 		candidate, valid := j.retirementCandidate(generation)
-		if protected.Generation != generation+1 || protected.Head != (AuditAnchor{}) || !valid || candidate != localHead {
+		if protected.Generation != generation+1 || protected.Head != (AuditAnchor{}) || !valid || candidate != protected.Retired || candidate != localHead {
 			return false
 		}
 		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
@@ -251,7 +260,8 @@ func (j *FileDenialJournal) load() bool {
 		if generation == 0 {
 			return false
 		}
-		if _, valid := j.retirementCandidate(generation - 1); !valid {
+		candidate, valid := j.retirementCandidate(generation - 1)
+		if !valid || candidate != protected.Retired {
 			return false
 		}
 		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
@@ -300,9 +310,27 @@ func (j *FileDenialJournal) retirementCandidate(generation uint64) (AuditAnchor,
 			return AuditAnchor{}, false
 		}
 		frameGeneration, sequence, record, legacy, ok := parseFrame(frame[:len(frame)-1])
-		if !ok || legacy != currentFrame || frameGeneration != generation || sequence != head.Sequence+1 ||
+		if !ok || frameGeneration != generation || legacy == currentFrame && sequence != head.Sequence+1 ||
 			record.ID <= head.EventID || !validAuditEvent(record.DiscordAudit) || record.Outcome != "deny" ||
-			count >= j.memory.limit || record != auditRecord(head, record.AuditEvent) {
+			count >= j.memory.limit {
+			return AuditAnchor{}, false
+		}
+		if legacy != currentFrame {
+			sequence = head.Sequence + 1
+		}
+		if sequence != head.Sequence+1 {
+			return AuditAnchor{}, false
+		}
+		var recomputed AuditRecord
+		switch legacy {
+		case parentFrameWithDecision:
+			recomputed = legacyAuditRecord(head, record.AuditEvent)
+		case parentFrameBeforeDecision:
+			recomputed = preDecisionAuditRecord(head, record.AuditEvent)
+		default:
+			recomputed = auditRecord(head, record.AuditEvent)
+		}
+		if record != recomputed {
 			return AuditAnchor{}, false
 		}
 		head = AuditAnchor{Sequence: head.Sequence + 1, EventID: record.ID, Digest: record.Hash}
@@ -404,6 +432,8 @@ func (j *FileDenialJournal) writeHead(generation uint64, head AuditAnchor) error
 }
 
 func (j *FileDenialJournal) Append(e AuditEvent) error {
+	<-j.operations
+	defer func() { j.operations <- struct{}{} }()
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.broken || e.ID == 0 || !validAuditEvent(e.DiscordAudit) || e.Outcome != "deny" {
@@ -433,8 +463,8 @@ func (j *FileDenialJournal) Append(e AuditEvent) error {
 		return ErrUnavailable
 	}
 	next := AuditAnchor{j.head.Sequence + 1, record.ID, record.Hash}
-	currentCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head}
-	if j.checkpoint.Advance(currentCheckpoint, JournalCheckpoint{Generation: j.generation, Head: next}) != nil {
+	currentCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head, Retired: j.retired}
+	if j.checkpoint.Advance(currentCheckpoint, JournalCheckpoint{Generation: j.generation, Head: next, Retired: j.retired}) != nil {
 		j.broken = true
 		return ErrUnavailable
 	}
@@ -448,6 +478,16 @@ func (j *FileDenialJournal) Append(e AuditEvent) error {
 }
 
 func (j *FileDenialJournal) Entries() ([]AuditEvent, error) {
+	return j.EntriesContext(context.Background())
+}
+
+func (j *FileDenialJournal) EntriesContext(ctx context.Context) ([]AuditEvent, error) {
+	select {
+	case <-j.operations:
+		defer func() { j.operations <- struct{}{} }()
+	case <-ctx.Done():
+		return nil, ErrUnavailable
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.broken {
@@ -457,6 +497,8 @@ func (j *FileDenialJournal) Entries() ([]AuditEvent, error) {
 }
 
 func (j *FileDenialJournal) Close() error {
+	<-j.operations
+	defer func() { j.operations <- struct{}{} }()
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.broken = true
@@ -464,6 +506,19 @@ func (j *FileDenialJournal) Close() error {
 }
 
 func (j *FileDenialJournal) Retire(expected []AuditEvent) error {
+	return j.RetireContext(context.Background(), expected)
+}
+
+func (j *FileDenialJournal) RetireContext(ctx context.Context, expected []AuditEvent) error {
+	select {
+	case <-j.operations:
+		defer func() { j.operations <- struct{}{} }()
+	case <-ctx.Done():
+		return ErrUnavailable
+	}
+	if ctx.Err() != nil {
+		return ErrUnavailable
+	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.broken || !slices.Equal(j.memory.entries, expected) {
@@ -472,8 +527,8 @@ func (j *FileDenialJournal) Retire(expected []AuditEvent) error {
 	// Advance the monotonic generation before truncating so an interrupted
 	// retirement is recoverable on reopen: the stale frames carry the old
 	// generation and are discarded.
-	oldCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head}
-	newCheckpoint := JournalCheckpoint{Generation: j.generation + 1, Head: AuditAnchor{}}
+	oldCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head, Retired: j.retired}
+	newCheckpoint := JournalCheckpoint{Generation: j.generation + 1, Head: AuditAnchor{}, Retired: j.head}
 	if j.checkpoint.Advance(oldCheckpoint, newCheckpoint) != nil || j.writeHead(newCheckpoint.Generation, newCheckpoint.Head) != nil {
 		j.broken = true
 		return ErrUnavailable
@@ -488,6 +543,7 @@ func (j *FileDenialJournal) Retire(expected []AuditEvent) error {
 	}
 	j.generation++
 	j.head = AuditAnchor{}
+	j.retired = newCheckpoint.Retired
 	j.memory.entries = nil
 	return nil
 }

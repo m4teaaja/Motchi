@@ -107,7 +107,7 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 		"DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4", "DISCORD_REDIRECT_URI": qaOrigin + qaCallback,
 		"MOTCHI_ENV": "development", "MOTCHI_PUBLIC_URL": qaOrigin, "MOTCHI_PROOF_ISSUER": "motchi.qa", "MOTCHI_PROOF_AUDIENCE": "motchi.startup.qa",
 		"MOTCHI_V2_QA_REPOSITORY": "1",
-		"POSTGRES_HOST": "localhost", "POSTGRES_PORT": "5432", "POSTGRES_DB": "qa", "POSTGRES_USER": "qa", "POSTGRES_PASSWORD": "qa-db",
+		"POSTGRES_HOST":           "localhost", "POSTGRES_PORT": "5432", "POSTGRES_DB": "qa", "POSTGRES_USER": "qa", "POSTGRES_PASSWORD": "qa-db",
 	}
 	cfg, err := svc.LoadConfigFrom(func(name string) (string, bool) { v, ok := values[name]; return v, ok })
 	if err != nil {
