@@ -111,6 +111,7 @@ type repositoryOptions struct {
 	environment            policy.Environment
 	profile                string
 	includeApplicability   bool
+	omitRuntime            bool
 	applicabilityExpires   time.Time
 	mutateAssignmentCustom func(*policy.AssignmentTargetCustom)
 }
@@ -161,7 +162,9 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 		channel.Signed.Version = opts.channelVersion
 		signers := keys[role]
 		if role == "dev" {
-			channel.Signed.Targets["dev/"+name] = entry
+			if !opts.omitRuntime {
+				channel.Signed.Targets["dev/"+name] = entry
+			}
 			if opts.includeApplicability {
 				assignmentBody := []byte("disposable signed assignment fixture")
 				assignmentPath := "dev/" + name + ".assignment.json"

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -252,5 +253,60 @@ func TestApplicableStateExpiryOutsideUnixNanoRange(t *testing.T) {
 	must(t, err)
 	if state.Applicable[policy.Dev].ExpiresAt != "9999-12-31T23:59:59Z" {
 		t.Fatalf("expiry serialization lost contract precision: %s", state.Applicable[policy.Dev].ExpiresAt)
+	}
+}
+
+func TestAssignmentCustomApprovedGoldenCorpus(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "contracts", "artifact", "fixtures", "assignment-target-custom")
+	assignmentBody, err := os.ReadFile(filepath.Join(root, "companion.json"))
+	must(t, err)
+	target := policy.TargetIdentity{Name: "5c0ffee05c0ffee05c0ffee05c0ffee05c0ffee05c0ffee05c0ffee05c0ffee0.motchi-standalone-windows-x64.exe",
+		SHA256: "5c0ffee05c0ffee05c0ffee05c0ffee05c0ffee05c0ffee05c0ffee05c0ffee0", Length: 5_242_880}
+	custom := policy.TargetCustom{Schema: 1, Environment: policy.Test, Product: "motchi", ArtifactKind: "standalone-runtime-exe",
+		DisplayVersion: "0.1.0-dev.1", Platform: "windows-x64", RuntimeABI: policy.RuntimeABI{Major: 1},
+		Profiles: []string{"standalone-dev-windows-x64"}, Compatibility: policy.Compatibility{MinOSBuild: 22000},
+		Channel: policy.Dev, Promotion: 7, SourceCommit: "f64da2c610f0cf197d626604ffb9cfb9ef2d14c8"}
+	role := policy.MetadataIdentity{Version: 4, Length: 1, SHA256: strings.Repeat("a", 64)}
+	assignment := policy.AssignmentTargetIdentity{Name: "dev/" + target.Name + ".assignment.json",
+		SHA256: policy.Digest(assignmentBody), Length: int64(len(assignmentBody))}
+	host := policy.Host{Environment: policy.Test, Channel: policy.Dev, Profile: "standalone-dev-windows-x64",
+		OSBuild: 22631, ABIMajor: 1, ABIMinor: 0}
+	trustedNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	entries, err := filepath.Glob(filepath.Join(root, "valid", "*.json"))
+	must(t, err)
+	for _, path := range entries {
+		t.Run("valid/"+filepath.Base(path), func(t *testing.T) {
+			raw, err := os.ReadFile(path)
+			must(t, err)
+			app, err := policy.ValidateAssignmentCustom(raw, assignment, target, custom, role, host)
+			must(t, err)
+			if err := policy.CheckExpiry(trustedNow, app.Expires); err != nil {
+				t.Fatalf("approved valid expiry: %v", err)
+			}
+		})
+	}
+	entries, err = filepath.Glob(filepath.Join(root, "invalid", "*.json"))
+	must(t, err)
+	for _, path := range entries {
+		name := filepath.Base(path)
+		t.Run("invalid/"+name, func(t *testing.T) {
+			raw, err := os.ReadFile(path)
+			must(t, err)
+			app, err := policy.ValidateAssignmentCustom(raw, assignment, target, custom, role, host)
+			// The consumer deliberately has no assignment/evidence body input. The
+			// provider-only evidence cross-binding case is checked by S07 activation.
+			if strings.Contains(name, "evidence-digest-binding") {
+				must(t, err)
+				if expiryErr := policy.CheckExpiry(trustedNow, app.Expires); expiryErr != nil {
+					t.Fatalf("provider-only valid expiry: %v", expiryErr)
+				}
+				return
+			}
+			if err == nil {
+				if expiryErr := policy.CheckExpiry(trustedNow, app.Expires); expiryErr == nil {
+					t.Fatal("S05 accepted an invalid signed descriptor vector")
+				}
+			}
+		})
 	}
 }

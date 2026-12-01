@@ -111,7 +111,8 @@ func TestSignedApplicabilityRejectsBeforeTargetRequest(t *testing.T) {
 		phase string
 		want  error
 	}{
-		{name: "missing descriptor", opts: repositoryOptions{version: 1, ordinal: 1}, phase: "assignment", want: tuf.ErrTarget},
+		{name: "missing descriptor", opts: repositoryOptions{version: 1, ordinal: 1}, phase: "assignment", want: policy.ErrInvalid},
+		{name: "missing runtime target", opts: repositoryOptions{version: 1, ordinal: 1, includeApplicability: true, omitRuntime: true, applicabilityExpires: now.Add(30 * time.Minute)}, phase: "target", want: tuf.ErrTarget},
 		{name: "noncanonical offset", opts: repositoryOptions{version: 1, ordinal: 1, includeApplicability: true,
 			applicabilityExpires: now.Add(30 * time.Minute), mutateAssignmentCustom: func(d *policy.AssignmentTargetCustom) {
 				d.ApplicabilityExpiresAt = "2026-11-29T13:30:00+01:00"

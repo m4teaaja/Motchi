@@ -156,7 +156,7 @@ func ValidateAssignmentCustom(raw []byte, assignment AssignmentTargetIdentity, t
 	var wrapped struct {
 		Motchi AssignmentTargetCustom `json:"motchi"`
 	}
-	if len(raw) > MaxAssignmentCustomBytes || !decodeStrict(raw, &wrapped, 7) {
+	if len(raw) > MaxAssignmentCustomBytes || !decodeStrict(raw, &wrapped, 6) {
 		return Applicability{}, ErrInvalid
 	}
 	d := wrapped.Motchi

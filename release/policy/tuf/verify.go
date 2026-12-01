@@ -183,7 +183,7 @@ func verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, n
 		assignmentEntry := delegated.Signed.Targets[assignmentPath]
 		if assignmentEntry == nil || assignmentEntry.Custom == nil || assignmentEntry.Length < 1 ||
 			assignmentEntry.Length > policy.MaxAssignmentBytes || len(assignmentEntry.Hashes["sha256"]) != 32 {
-			return VerifiedTarget{}, stage("assignment", ErrTarget)
+			return VerifiedTarget{}, stage("assignment", policy.ErrInvalid)
 		}
 		assignment := policy.AssignmentTargetIdentity{Name: assignmentPath,
 			SHA256: hex.EncodeToString(assignmentEntry.Hashes["sha256"]), Length: assignmentEntry.Length}
@@ -206,7 +206,7 @@ func validateAssignmentPairs(entries map[string]*metadata.TargetFiles, channel s
 	for path, entry := range entries {
 		name, ok := strings.CutPrefix(path, prefix)
 		if !ok || strings.ContainsAny(name, `/\\`) || entry == nil {
-			return ErrTarget
+			return policy.ErrInvalid
 		}
 		base, companion := strings.CutSuffix(name, ".assignment.json")
 		if !companion {
@@ -215,7 +215,7 @@ func validateAssignmentPairs(entries map[string]*metadata.TargetFiles, channel s
 		runtime := entries[prefix+base]
 		if runtime == nil || !bound(&metadata.MetaFiles{Length: runtime.Length, Hashes: runtime.Hashes}) ||
 			!strings.HasPrefix(base, hex.EncodeToString(runtime.Hashes["sha256"])+".") {
-			return ErrTarget
+			return policy.ErrInvalid
 		}
 	}
 	return nil
