@@ -611,8 +611,16 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
             } while (item && item != first && order.size() <= 16);
             return order;
         };
-        auto order = tabCycle();
-        CHECK(order == expectedOrder);
+        for (const UINT dpi : {96u, 144u}) {
+            RECT suggested{0, 0, MulDiv(600, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI),
+                           MulDiv(630, static_cast<int>(dpi), USER_DEFAULT_SCREEN_DPI)};
+            SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+            pumpMessages(window);
+            const auto order = tabCycle();
+            CHECK(order == expectedOrder);
+            CHECK(std::find(order.begin(), order.end(), GetDlgCtrlID(retry)) == order.end());
+            CHECK(!IsWindowEnabled(retry));
+        }
         DestroyWindow(window);
     }
     // Retryable error: Retry is the default action, and a DPI change keeps names and styling.

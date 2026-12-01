@@ -709,6 +709,19 @@ TEST_CASE("startup: an unattended hung provider falls back to Continue without M
     CHECK(!controller.continueWithoutMotchi());
 }
 
+TEST_CASE("startup: Exit at deadline equality resolves to the host fallback") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 40;
+    CHECK(controller.begin());
+    now = 40 + kOverallStartupDeadlineMs;
+    CHECK(controller.exit());  // publishes an intent; deadline equality is arbitrated by the host
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    (void)controller.poll();
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.cancellation()->requestedGeneration() == controller.generation());
+}
+
 TEST_CASE("startup: visible error deadline remains bounded across Retry") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
@@ -879,6 +892,27 @@ TEST_CASE("startup: the host deadline starts at suspension and expires without U
     CHECK(controller.authenticated(controller.generation(), {}, true) == EventResult::Late);
     CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.cancellation()->requestedGeneration() == controller.generation());
+}
+
+TEST_CASE("startup: independent arbiter applies the deadline while UI dispatch is stopped") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider, true);
+    {
+        std::lock_guard lock(clockMutex);
+        now = 15'000;
+    }
+    CHECK(controller.begin());
+    const uint64_t deadline = 15'000 + kOverallStartupDeadlineMs;
+    {
+        std::lock_guard lock(clockMutex);
+        now = deadline;
+    }
+    const auto realDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (controller.outcome() == HostOutcome::Pending && std::chrono::steady_clock::now() < realDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.cancellation()->requestedGeneration() == controller.generation());
+    CHECK(!controller.jvmWaiting());
 }
 
 TEST_CASE("startup: cancellation retires auth, selection, every progress stage, and runtime start") {
@@ -1123,7 +1157,7 @@ TEST_CASE("startup: cancellation after runtime readiness supersedes Ready in hos
     CHECK(controller.view() == View::Terminal);
 }
 
-TEST_CASE("startup V2: a protected-302 cleanup timeout records 803 and quarantines the attempt") {
+TEST_CASE("startup V2: protected-302 timeout preserves its cause and quarantines until retirement") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     now = 0;
@@ -1143,7 +1177,7 @@ TEST_CASE("startup V2: a protected-302 cleanup timeout records 803 and quarantin
     controller.cancellation()->recordHelperRetirement(failed);
     controller.cancellation()->recordHostRetirement(failed);
     (void)controller.poll();
-    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
     CHECK(controller.view() == View::Error);
     CHECK(controller.retryAvailable());
     // Continue remains a separate terminal action even after the owners have retired.
@@ -1151,7 +1185,7 @@ TEST_CASE("startup V2: a protected-302 cleanup timeout records 803 and quarantin
     CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
 }
 
-TEST_CASE("startup V2: a cancellation-stage 803 is preserved as the cleanup cause") {
+TEST_CASE("startup V2: cancellation-stage 803 cannot replace the original 302 cause") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     now = 0;
@@ -1169,10 +1203,25 @@ TEST_CASE("startup V2: a cancellation-stage 803 is preserved as the cleanup caus
     CHECK(controller.failed(failed, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::None},
                             MOTCHI_STARTUP_V2_STATE_CANCELLING) ==
           EventResult::Applied);
-    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
     CHECK(controller.view() == View::Error);
     CHECK(!controller.retryAvailable());
     CHECK(!controller.retry());
+}
+
+TEST_CASE("startup V2: cleanup 803 cannot replace an original internal startup failure") {
+    FakeProvider provider;
+    provider.accept = false;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 0;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(!controller.begin());
+    const uint32_t generation = controller.generation();
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_ERR_INTERNAL);
+    CHECK(controller.failed(generation, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::None},
+                            MOTCHI_STARTUP_V2_STATE_CANCELLING) == EventResult::Applied);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_ERR_INTERNAL);
+    CHECK(!controller.retryAvailable());
 }
 
 TEST_CASE("startup V2: ordinary staging 803 cannot masquerade as cancellation cleanup") {
@@ -1190,8 +1239,10 @@ TEST_CASE("startup V2: ordinary staging 803 cannot masquerade as cancellation cl
           EventResult::Applied);
     CHECK(controller.failed(generation, {MOTCHI_STARTUP_V2_ERR_STAGING_FAILED, true, Stage::Download},
                             MOTCHI_STARTUP_V2_STATE_DOWNLOAD) == EventResult::Invalid);
+    controller.protocolViolation();
     CHECK(controller.view() == View::Cancelling);
     CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
+    CHECK(controller.awaitingCleanup());
 }
 
 TEST_CASE("startup V2: Retry admits after host retirement in either order") {
@@ -1312,6 +1363,78 @@ TEST_CASE("startup V2: rejected started outcome explicitly retires the transport
     CHECK(provider.retiredOutcomeTransports == 1);
 }
 
+TEST_CASE("startup V2: launch outcomes are distinct and single use") {
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+
+    FakeProvider abandonedProvider;
+    StartupController abandoned(abandonedProvider, fakeClock, &abandonedProvider);
+    now = 500;
+    CHECK(abandoned.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(abandoned.begin());
+    CHECK(abandoned.deviceAuthenticated(abandoned.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(abandoned.selectBuild(stable[0]));
+    const uint32_t abandonedGeneration = abandoned.generation();
+    CHECK(abandoned.progress(abandonedGeneration, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(abandoned.progress(abandonedGeneration, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(abandoned.progress(abandonedGeneration, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto abandonedHandoff = validV2Handoff(stable[0], now);
+    CHECK(abandoned.artifactOffered(abandonedGeneration, abandonedHandoff) == EventResult::Applied);
+    CHECK(abandoned.readyConsumed(abandonedGeneration, abandonedHandoff.nonce,
+        {abandonedGeneration, abandonedHandoff.nonce, abandonedHandoff.pipePairId, 91}) == EventResult::Applied);
+    now = 500 + kOverallStartupDeadlineMs;
+    CHECK(abandoned.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(abandonedProvider.launchOutcomes == 1);
+    CHECK(abandonedProvider.lastOutcome == kLaunchOutcomeAbandoned);
+    CHECK(abandoned.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(abandonedProvider.launchOutcomes == 1);
+
+    FakeProvider failedProvider;
+    StartupController failed(failedProvider, fakeClock, &failedProvider);
+    now = 600;
+    CHECK(failed.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(failed.begin());
+    CHECK(failed.deviceAuthenticated(failed.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(failed.selectBuild(stable[0]));
+    const uint32_t failedGeneration = failed.generation();
+    CHECK(failed.progress(failedGeneration, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(failed.progress(failedGeneration, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(failed.progress(failedGeneration, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto failedHandoff = validV2Handoff(stable[0], now, 2);
+    CHECK(failed.artifactOffered(failedGeneration, failedHandoff) == EventResult::Applied);
+    CHECK(failed.readyConsumed(failedGeneration, failedHandoff.nonce,
+        {failedGeneration, failedHandoff.nonce, failedHandoff.pipePairId, 92}) == EventResult::Applied);
+    CHECK(failed.runtimeResult(failedGeneration, failedHandoff.nonce, false) == EventResult::Applied);
+    CHECK(failedProvider.launchOutcomes == 1);
+    CHECK(failedProvider.lastOutcome == kLaunchOutcomeFailed);
+    CHECK(failed.runtimeResult(failedGeneration, failedHandoff.nonce, false) == EventResult::Late);
+    CHECK(failedProvider.launchOutcomes == 1);
+}
+
+TEST_CASE("startup: a pipe fault after committed Ready cannot retire the accepted runtime") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 900;
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, stable) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const uint32_t generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validHandoff(stable[0]);
+    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    CHECK(controller.hostOutcome() == HostOutcome::MotchiReady);
+    controller.protocolViolation();
+    (void)controller.poll();
+    CHECK(controller.outcome() == HostOutcome::MotchiReady);
+    CHECK(controller.view() == View::Terminal);
+    CHECK(controller.cancellation()->requestedGeneration() == 0);
+}
+
 TEST_CASE("startup: a V1-only provider starts through its beginAuthentication entry point") {
     V1OnlyProvider provider;
     StartupController controller(provider, fakeClock);
@@ -1329,7 +1452,7 @@ TEST_CASE("startup: V2 authentication never downgrades to the V1 entry point") {
     CHECK(!provider.beginCalled);
 }
 
-TEST_CASE("startup: the abort decision resolves before the cancellation fence is published") {
+TEST_CASE("startup: Exit supersedes provisional Ready before the host fence") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     now = 0;
@@ -1502,7 +1625,7 @@ TEST_CASE("startup V2: retirement proofs keep an immutable exact generation and 
     CHECK(!cancellation->helperRetiredBefore(8, 30));
 }
 
-TEST_CASE("startup V2: a late host retirement records 803 instead of silently unlocking Retry") {
+TEST_CASE("startup V2: a late host retirement preserves the original 302 cause and unlocks Retry") {
     FakeProvider provider;
     StartupController controller(provider, fakeClock, &provider);
     now = 0;
@@ -1521,7 +1644,7 @@ TEST_CASE("startup V2: a late host retirement records 803 instead of silently un
     // The host retires only after the bounded cleanup window has expired.
     now = kCleanupDeadlineMs;
     (void)controller.poll();
-    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
     CHECK(!controller.retryAvailable());
     // Late retirement lifts the quarantine (Retry is not permanently disabled) and a fresh
     // authenticated pair is admitted.

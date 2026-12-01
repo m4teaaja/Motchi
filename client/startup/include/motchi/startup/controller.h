@@ -260,14 +260,14 @@ private:
 class StartupController final {
 public:
     explicit StartupController(Provider& provider, MonotonicClock clock = startupMonotonicMs,
-                               VerifiedLaunchAdapter* launch = nullptr)
-        : provider_(provider), clock_(clock), launch_(launch) { cancellation_->setClock(clock_); }
+                               VerifiedLaunchAdapter* launch = nullptr, bool fixtureDeadlineWorker = false)
+        : provider_(provider), clock_(clock), launch_(launch), fixtureDeadlineWorker_(fixtureDeadlineWorker) {
+        cancellation_->setClock(clock_);
+    }
     ~StartupController();
-    // Host arms this at suspension and checks hostOutcome on its own deadline scheduler.
-    // Both functions are thread-safe. hostOutcome() owns the single terminal transition: a
-    // provisional readiness claim is finalized, or at deadline expiry is fenced and downgraded to
-    // the V2 fallback (Continue without Motchi). All other state and transitions belong to the UI
-    // thread.
+    // The host reads hostOutcome() from its own startup state. Production commitment is owned by
+    // the controller's host-lifetime arbiter thread, which survives HWND teardown; UI polling is
+    // never required. Injected-clock fixtures drive the same arbiter synchronously.
     uint64_t armHostDeadline() noexcept;
     [[nodiscard]] HostOutcome hostOutcome() noexcept;
     [[nodiscard]] bool begin() noexcept;
@@ -330,9 +330,10 @@ private:
     // Single host-owned decision register. `ReadyClaimed` is a provisional readiness claim that a
     // retiring decision (Continue/Abort) or the deadline fallback supersedes in the same atomic
     // transition; `ReadyCommitted` is final and never downgraded.
-    enum class Decision : uint8_t { Pending, ReadyClaimed, ContinueRequested, AbortRequested,
+    enum class Decision : uint8_t { Pending, ReadyClaimed, FaultRequested, ContinueRequested, AbortRequested,
                                     ReadyCommitted, Continue, Abort };
     [[nodiscard]] static HostOutcome toHostOutcome(Decision decision) noexcept;
+    [[nodiscard]] HostOutcome arbitrateHostOutcome() noexcept;
     [[nodiscard]] bool nextGeneration(bool keepSelection = false) noexcept;
     [[nodiscard]] EventResult classify(uint32_t generation) noexcept;
     [[nodiscard]] bool startAuthentication(bool keepSelection = false) noexcept;
@@ -353,12 +354,13 @@ private:
     void publishRetirementFence() noexcept;
     void retireExpiredOffer() noexcept;
     void recordCleanupFailure(Error error) noexcept;
-    void emitLaunchOutcome() noexcept;
+    void emitLaunchOutcome(uint8_t outcome) noexcept;
 
     Provider& provider_;
     const MonotonicClock clock_;
     const std::shared_ptr<Cancellation> cancellation_ = std::make_shared<Cancellation>();
     VerifiedLaunchAdapter* const launch_;
+    const bool fixtureDeadlineWorker_;
     StartupEventQueue* events_ = nullptr;  // UI-thread-owned; unbound before window detach.
     std::atomic<uint64_t> deadlineMs_{0};
     std::atomic<Decision> decision_{Decision::Pending};
@@ -381,13 +383,14 @@ private:
     uint8_t channelCount_ = 0;
     Progress progress_{};
     Error error_{};
+    bool failureCauseRecorded_ = false;
     bool deviceSession_ = false;
     AuthenticationRequestMode authRequestMode_ = AuthenticationRequestMode::Interactive;
     bool rememberRequested_ = false;
     bool authRequestConfigured_ = false;
     AuthenticationResultMode authResultMode_ = AuthenticationResultMode::BrowserFlowCompleted;
     bool v2Flow_ = false;
-    bool consumedAckAccepted_ = false;
+    std::atomic<bool> consumedAckAccepted_{false};
     VerifiedHandoff pendingHandoff_{};
     uint64_t pendingHandoffExpiryMs_ = 0;
     bool generationTerminal_ = false;
