@@ -753,23 +753,42 @@ func TestOrderedDenialWriterPreservesIDOrder(t *testing.T) {
 	journal := &strictOrderJournal{journal: svc.NewMemoryDenialJournal(128)}
 	audit := svc.NewMemoryAudit(128, journal)
 	audit.SetUnavailable(true)
-	var wg sync.WaitGroup
-	start := make(chan struct{})
-	errs := make(chan error, 64)
-	for i := 0; i < 64; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			errs <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")})
-		}()
+	firstAppend := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	journal.firstAppend = firstAppend
+	journal.releaseFirst = releaseFirst
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")}) }()
+	select {
+	case <-firstAppend:
+	case <-time.After(time.Second):
+		t.Fatal("first denial did not reach the ordered writer")
 	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
+	// Reserve every later ID while ID 1 is stopped inside Append. Waiting for
+	// each reservation before starting the next makes the expected journal
+	// order independent of goroutine scheduling.
+	queued := make([]chan error, 63)
+	for i := range queued {
+		queued[i] = make(chan error, 1)
+		go func(done chan error) {
+			done <- audit.PreserveDenials([]svc.DiscordAudit{auditFixture(qaUTC, "deny")})
+		}(queued[i])
+		wantID := uint64(i + 2)
+		deadline := time.Now().Add(time.Second)
+		for audit.Image().LastEventID < wantID && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := audit.Image().LastEventID; got != wantID {
+			t.Fatalf("reservation %d was not observed in order: last ID=%d", wantID, got)
+		}
+	}
+	close(releaseFirst)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	for i, done := range queued {
+		if err := <-done; err != nil {
+			t.Fatalf("queued denial %d failed: %v", i+2, err)
 		}
 	}
 	audit.Flush()
@@ -786,9 +805,11 @@ func TestOrderedDenialWriterPreservesIDOrder(t *testing.T) {
 // strictOrderJournal rejects an append whose ID does not exceed the previous
 // one, so an out-of-order reservation reaching the journal is observable.
 type strictOrderJournal struct {
-	journal *svc.MemoryDenialJournal
-	mu      sync.Mutex
-	last    uint64
+	journal      *svc.MemoryDenialJournal
+	mu           sync.Mutex
+	last         uint64
+	firstAppend  chan struct{}
+	releaseFirst chan struct{}
 }
 
 type stalledRetireJournal struct {
@@ -884,6 +905,10 @@ func (j *strictOrderJournal) Append(e svc.AuditEvent) error {
 	defer j.mu.Unlock()
 	if e.ID <= j.last {
 		return svc.ErrUnavailable
+	}
+	if e.ID == 1 && j.firstAppend != nil {
+		close(j.firstAppend)
+		<-j.releaseFirst
 	}
 	j.last = e.ID
 	return j.journal.Append(e)

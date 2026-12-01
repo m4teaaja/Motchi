@@ -294,6 +294,26 @@ func TestV2ListenerModeFencesLegacyBearerWhenCompositionIsMissing(t *testing.T) 
 	}
 }
 
+func TestV2ListenerModeFencesLegacyBearerAfterNilQualifiedClockCompositionFailure(t *testing.T) {
+	f := setup(t)
+	session := f.login(t, false)
+	h := newAuthTest(t)
+	if _, err := svc.NewDiscordV2QAWithTime(h.cfg, h.repo, h.discord, h.transport, nil); !errors.Is(err, svc.ErrInvalid) {
+		t.Fatalf("V2 composition accepted a nil qualified clock: %v", err)
+	}
+	// The failed constructor leaves no flow to act as an origin fence. The
+	// explicit V2 listener mode must therefore reject the legacy bearer before
+	// dispatching any V1 route.
+	app := &svc.Server{Identity: f.identity, Repo: f.repository, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2}}
+	r := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
+	r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+	w := httptest.NewRecorder()
+	app.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed V2 composition reached legacy bearer route: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
 func TestV2ListenerModeFencesLegacyBearerWhenCompositionIsUnauthorized(t *testing.T) {
 	f := setup(t)
 	session := f.login(t, false)

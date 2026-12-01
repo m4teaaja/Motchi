@@ -22,13 +22,26 @@ import (
 // never authorizes or replaces it.
 type FileDenialJournal struct {
 	mu         sync.Mutex
-	file       *os.File
+	file       denialJournalFile
 	headPath   string
 	memory     *MemoryDenialJournal
 	generation uint64      // monotonic, advances only on retirement
 	head       AuditAnchor // latest anchor within the current generation
 	broken     bool
 	checkpoint JournalCheckpointStore
+}
+
+// denialJournalFile is the small owned file surface used by recovery and
+// append. Keeping it explicit lets the recovery test observe the durability
+// barrier without replacing filesystem behavior in production.
+type denialJournalFile interface {
+	Read([]byte) (int, error)
+	Write([]byte) (int, error)
+	Sync() error
+	Seek(int64, int) (int64, error)
+	Truncate(int64) error
+	Close() error
+	Stat() (os.FileInfo, error)
 }
 
 // JournalCheckpointStore must be backed by independently protected monotonic

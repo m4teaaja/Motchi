@@ -254,6 +254,33 @@ func TestV2ResetRequiresVerifiedSupportDecision(t *testing.T) {
 	}
 }
 
+func TestV2ResetRunsSupportVerificationOutsideRepositorySerialization(t *testing.T) {
+	h := newAuthTest(t)
+	h.issueSession(true, "new")
+	admin := h.issueSession(false, "admin").AccessToken
+	verifierEntered := false
+	h.server.SupportVerifier = decisionVerifier{
+		verify: func(_ context.Context, _ string, generation uint64) (svc.SupportDecision, error) {
+			// Provider/ticket verification may block. It must not own the
+			// repository serialization lock while doing so.
+			if !h.repo.mu.TryLock() {
+				return svc.SupportDecision{}, errors.New("support verification ran under repository lock")
+			}
+			h.repo.mu.Unlock()
+			verifierEntered = true
+			return svc.SupportDecision{
+				Reference: strings.Repeat("a1", 16), Generation: generation,
+				ExpiresAt: time.Now().Add(time.Minute),
+			}, nil
+		},
+		consume: func(context.Context, svc.SupportDecision, uint64) error { return nil },
+	}
+	checkV2Wire(t, h.protected("POST", qaAdmin+"devices/hwid-reset", qaReason, admin), 204, "", 0)
+	if !verifierEntered {
+		t.Fatal("support decision verifier was not called")
+	}
+}
+
 // decisionVerifier is a scripted SupportDecisionVerifier for the reset gate
 // tests, giving precise control over empty, expired and reused decisions.
 type decisionVerifier struct {

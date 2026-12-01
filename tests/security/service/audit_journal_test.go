@@ -129,13 +129,7 @@ func TestDenialJournalRejectsDamagedFrames(t *testing.T) {
 	for _, change := range []string{"torn", "hash", "nonregular"} {
 		t.Run(change, func(t *testing.T) {
 			dir := t.TempDir()
-			file := filepath.Join(dir, "journal")
-			if err := os.WriteFile(file, nil, 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(file+".head", nil, 0600); err != nil {
-				t.Fatal(err)
-			}
+			file := newJournalFiles(t)
 			j, err := openJournal(t, file, 1)
 			if err != nil {
 				t.Fatal(err)
@@ -852,22 +846,35 @@ func TestDenialJournalReplacesHeadAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = j.Close() }()
 	if err = j.Append(svc.AuditEvent{ID: 1, DiscordAudit: journalDenial(20)}); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.Stat(file + ".head")
+	priorPath := file + ".head-prior"
+	if err := os.Link(file+".head", priorPath); err != nil {
+		t.Fatalf("create prior-head hard link: %v", err)
+	}
+	defer os.Remove(priorPath)
+	before, err := os.ReadFile(priorPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = j.Append(svc.AuditEvent{ID: 2, DiscordAudit: journalDenial(21)}); err != nil {
 		t.Fatal(err)
 	}
-	after, err := os.Stat(file + ".head")
+	stillPrior, err := os.ReadFile(priorPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.SameFile(before, after) {
-		t.Fatal("head update modified the checkpoint file in place instead of replacing it atomically")
+	if !bytes.Equal(stillPrior, before) {
+		t.Fatal("head update changed the prior checkpoint's hard-linked contents")
+	}
+	after, err := os.ReadFile(file + ".head")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(after, before) {
+		t.Fatal("head update did not publish the new checkpoint")
 	}
 	if err = j.Close(); err != nil {
 		t.Fatal(err)
