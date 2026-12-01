@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <chrono>
+#include <future>
 #include <type_traits>
 
 #include "motchi/startup/controller.h"
@@ -22,10 +23,12 @@ std::condition_variable clockCv;
 bool pauseClockSample = false;
 bool clockSampled = false;
 bool releaseClockSample = false;
+int pauseClockCallNumber = 0;
+int clockCallsSinceReset = 0;
 uint64_t fakeClock() noexcept {
     std::unique_lock lock(clockMutex);
     const auto sample = now;
-    if (pauseClockSample) {
+    if (pauseClockSample && (pauseClockCallNumber == 0 || ++clockCallsSinceReset >= pauseClockCallNumber)) {
         pauseClockSample = false;
         clockSampled = true;
         clockCv.notify_all();
@@ -56,9 +59,20 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     unsigned retiredOutcomeTransports = 0;
     uint8_t lastOutcome = 0;
     bool acceptOutcome = true;
+    std::mutex outcomeMutex;
+    std::condition_variable outcomeCv;
+    bool blockOutcomeDelivery = false;
+    bool outcomeDeliveryEntered = false;
+    bool releaseOutcomeDelivery = false;
     bool enqueueLaunchOutcome(uint32_t, uint8_t outcome) noexcept override {
         ++launchOutcomes;
         lastOutcome = outcome;
+        std::unique_lock lock(outcomeMutex);
+        if (blockOutcomeDelivery) {
+            outcomeDeliveryEntered = true;
+            outcomeCv.notify_all();
+            (void)outcomeCv.wait_for(lock, std::chrono::seconds(2), [this] { return releaseOutcomeDelivery; });
+        }
         return acceptOutcome;
     }
     void retireTransportAfterOutcomeRejection(uint32_t) noexcept override { ++retiredOutcomeTransports; }
@@ -68,11 +82,22 @@ struct FakeProvider final : Provider, VerifiedLaunchAdapter {
     size_t authCalls = 0;
     size_t selectionCalls = 0;
     bool accept = true;
+    std::mutex submissionMutex;
+    std::condition_variable submissionCv;
+    bool blockAuthentication = false;
+    bool authenticationEntered = false;
+    bool releaseAuthentication = false;
     AuthenticationRequestMode authMode = AuthenticationRequestMode::Interactive;
     bool remember = false;
 
     bool beginAuthentication(uint32_t generation) noexcept override {
         if (authCalls < authGenerations.size()) authGenerations[authCalls++] = generation;
+        std::unique_lock lock(submissionMutex);
+        if (blockAuthentication) {
+            authenticationEntered = true;
+            submissionCv.notify_all();
+            (void)submissionCv.wait_for(lock, std::chrono::seconds(2), [this] { return releaseAuthentication; });
+        }
         return accept;
     }
     bool authenticateDevice(uint32_t generation, AuthenticationRequestMode mode, bool rememberMe) noexcept override {
@@ -145,12 +170,19 @@ struct DowngradeProbe final : Provider, VerifiedLaunchAdapter {
 }  // namespace
 
 TEST_CASE("startup V2: typed device modes keep Remember Me scoped to interactive auth") {
+    V1OnlyProvider v1Provider;
+    StartupController v1(v1Provider, fakeClock);
+    CHECK(v1.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(v1.deviceAuthenticated(v1.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Invalid);
+    CHECK(!v1.hasAuthenticationRequest());
+
     FakeProvider provider;
     StartupController invalid(provider, fakeClock, &provider);
     CHECK(!invalid.setAuthenticationRequest(AuthenticationRequestMode::Remembered, true));
     CHECK(invalid.setAuthenticationRequest(AuthenticationRequestMode::Remembered, false));
     CHECK(invalid.begin());
-    const std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
     CHECK(invalid.deviceAuthenticated(invalid.generation(), stable,
         AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Invalid);
 
@@ -164,6 +196,138 @@ TEST_CASE("startup V2: typed device modes keep Remember Me scoped to interactive
         AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
     CHECK(interactive.authenticationResultMode() == AuthenticationResultMode::BrowserFlowCompleted);
     CHECK(!interactive.usedDeviceSession());
+}
+
+TEST_CASE("startup V2: provider failure revokes provisional Ready before cleanup") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const uint32_t generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now, 83);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId, 17}) == EventResult::Applied);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+    CHECK(controller.outcome() == HostOutcome::Pending);  // Ready remains provisional.
+    CHECK(controller.failed(generation,
+        {MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED, true, Stage::None}) == EventResult::Applied);
+    CHECK(controller.hostOutcome() == HostOutcome::Pending);
+    CHECK(controller.outcome() == HostOutcome::Pending);
+    CHECK(controller.outcome() == HostOutcome::Pending);
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    CHECK(provider.launchOutcomes == 0);
+}
+
+TEST_CASE("startup V2: late wire cancellation cannot restart settled cleanup") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 200;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    const uint32_t generation = controller.generation();
+    CHECK(controller.failed(generation,
+        {MOTCHI_STARTUP_V2_ERR_NETWORK_TIMEOUT, true, Stage::None}) == EventResult::Applied);
+    CHECK(controller.awaitingCleanup());
+    now += kCleanupDeadlineMs;
+    (void)controller.poll();
+    CHECK(!controller.awaitingCleanup());
+    CHECK(controller.currentError().code == MOTCHI_STARTUP_V2_ERR_NETWORK_TIMEOUT);
+    CHECK(controller.cleanupError().code == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED);
+    CHECK(controller.cancelled(generation, now + 1) == EventResult::Late);
+    CHECK(!controller.awaitingCleanup());
+    CHECK(!controller.retry());
+    controller.cancellation()->recordHelperRetirement(generation, now + 2);
+    controller.cancellation()->recordHostRetirement(generation, now + 2);
+    CHECK(controller.retry());
+}
+
+TEST_CASE("startup V2: stalled outcome delivery follows published host fallback and retirement fence") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 300;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const uint32_t generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now, 84);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    CHECK(controller.readyConsumed(generation, handoff.nonce,
+        {generation, handoff.nonce, handoff.pipePairId, 17}) == EventResult::Applied);
+    {
+        std::lock_guard lock(provider.outcomeMutex);
+        provider.blockOutcomeDelivery = true;
+    }
+    now = 300 + kOverallStartupDeadlineMs;
+    HostOutcome hostResult = HostOutcome::Pending;
+    std::thread host([&] { hostResult = controller.hostOutcome(); });
+    bool deliveryEntered = false;
+    {
+        std::unique_lock lock(provider.outcomeMutex);
+        deliveryEntered = provider.outcomeCv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return provider.outcomeDeliveryEntered;
+        });
+    }
+    CHECK(deliveryEntered);
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.cancellation()->requestedGeneration() == generation);
+    {
+        std::lock_guard lock(provider.outcomeMutex);
+        provider.releaseOutcomeDelivery = true;
+    }
+    provider.outcomeCv.notify_all();
+    host.join();
+    CHECK(hostResult == HostOutcome::ContinueWithoutMotchi);
+    CHECK(provider.lastOutcome == kLaunchOutcomeAbandoned);
+}
+
+TEST_CASE("startup: a stalled provider submission does not hold deadline arbitration") {
+    FakeProvider provider;
+    {
+        std::lock_guard lock(provider.submissionMutex);
+        provider.blockAuthentication = true;
+    }
+    StartupController controller(provider, fakeClock, &provider);
+    now = 400;
+    bool beginResult = true;
+    std::thread submission([&] { beginResult = controller.begin(); });
+    bool submissionEntered = false;
+    {
+        std::unique_lock lock(provider.submissionMutex);
+        submissionEntered = provider.submissionCv.wait_for(lock, std::chrono::seconds(2), [&] {
+            return provider.authenticationEntered;
+        });
+    }
+    CHECK(submissionEntered);
+    now = 400 + kOverallStartupDeadlineMs;
+    auto arbitration = std::async(std::launch::async, [&] { return controller.hostOutcome(); });
+    const bool settledWhileSubmissionBlocked = arbitration.wait_for(std::chrono::milliseconds(200)) ==
+        std::future_status::ready;
+    CHECK(settledWhileSubmissionBlocked);
+    {
+        std::lock_guard lock(provider.submissionMutex);
+        provider.releaseAuthentication = true;
+    }
+    provider.submissionCv.notify_all();
+    submission.join();
+    CHECK(arbitration.get() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(!beginResult);
+    CHECK(controller.cancellation()->requestedGeneration() == controller.generation());
 }
 
 TEST_CASE("startup V2: artifact offer waits asynchronously for host-arbitrated consume ACK") {
@@ -216,8 +380,57 @@ TEST_CASE("startup V2: consume paused at the host deadline cannot start or publi
     now = 100 + kOverallStartupDeadlineMs;
     CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
     CHECK(controller.readyConsumed(generation, handoff.nonce) == EventResult::Late);
+    CHECK(provider.launches == 0);  // A post-fence consume ACK never enqueues verified launch.
     (void)controller.poll();
     CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
+    CHECK(provider.launches == 0);
+}
+
+TEST_CASE("startup V2: host fallback closes launch admission against a consume ACK in flight") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> stable{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(controller.deviceAuthenticated(controller.generation(), stable,
+        AuthenticationResultMode::BrowserFlowCompleted) == EventResult::Applied);
+    CHECK(controller.selectBuild(stable[0]));
+    const uint32_t generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validV2Handoff(stable[0], now, 85);
+    CHECK(controller.artifactOffered(generation, handoff) == EventResult::Applied);
+    {
+        std::lock_guard lock(clockMutex);
+        pauseClockSample = true;
+        pauseClockCallNumber = 3;  // After ACK preflight, immediately before atomic launch admission.
+        clockCallsSinceReset = 0;
+        clockSampled = false;
+        releaseClockSample = false;
+    }
+    EventResult ackResult = EventResult::Applied;
+    std::thread ack([&] {
+        ackResult = controller.readyConsumed(generation, handoff.nonce,
+            {generation, handoff.nonce, handoff.pipePairId, 17});
+    });
+    bool ackAtAdmission = false;
+    {
+        std::unique_lock lock(clockMutex);
+        ackAtAdmission = clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; });
+    }
+    CHECK(ackAtAdmission);
+    now = 100 + kOverallStartupDeadlineMs;
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    {
+        std::lock_guard lock(clockMutex);
+        releaseClockSample = true;
+        pauseClockCallNumber = 0;
+    }
+    clockCv.notify_all();
+    ack.join();
+    CHECK(ackResult == EventResult::Late);
     CHECK(provider.launches == 0);
 }
 
@@ -237,7 +450,7 @@ TEST_CASE("startup V2: matching cancellation ACK is single-use and stale/future 
     CHECK(controller.cancelled(cancelledGeneration + 1) == EventResult::Invalid);
     CHECK(controller.cancelled(cancelledGeneration) == EventResult::Applied);
     CHECK(controller.cancelled(cancelledGeneration) == EventResult::Late);
-    CHECK(controller.awaitingCleanup());
+    CHECK(!controller.awaitingCleanup());  // The timely V1 helper ACK settles this legacy cleanup.
 }
 
 TEST_CASE("startup V2: cancellation ACK at the cleanup boundary cannot complete cleanup") {
@@ -767,6 +980,7 @@ TEST_CASE("startup: host arbiter re-samples the clock and applies the V2 fallbac
         sampled = clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; });
     }
     CHECK(sampled);
+    CHECK(controller.remainingMs() == 1);  // Explicit Continue won while one millisecond remained.
     CHECK(controller.continueWithoutMotchi());
     {
         std::lock_guard lock(clockMutex);
@@ -1587,8 +1801,24 @@ TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim")
         std::unique_lock lock(clockMutex);
         CHECK(clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; }));
     }
-    std::thread faultDispatch([&] { CHECK(events.drain(controller) == 1); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::mutex dispatchMutex;
+    std::condition_variable dispatchCv;
+    bool dispatchStarted = false;
+    size_t dispatchCount = 0;
+    std::thread faultDispatch([&] {
+        {
+            std::lock_guard lock(dispatchMutex);
+            dispatchStarted = true;
+        }
+        dispatchCv.notify_one();
+        dispatchCount = events.drain(controller);
+    });
+    bool dispatchAcknowledged = false;
+    {
+        std::unique_lock lock(dispatchMutex);
+        dispatchAcknowledged = dispatchCv.wait_for(lock, std::chrono::seconds(2), [&] { return dispatchStarted; });
+    }
+    CHECK(dispatchAcknowledged);
     {
         std::lock_guard lock(clockMutex);
         releaseClockSample = true;
@@ -1596,6 +1826,7 @@ TEST_CASE("startup V2: a later dispatch fault invalidates a paused Ready claim")
     clockCv.notify_all();
     arbiter.join();
     faultDispatch.join();
+    CHECK(dispatchCount == 1);
     CHECK(arbiterOutcome == HostOutcome::Pending);
     CHECK(controller.hostOutcome() == HostOutcome::Pending);
     CHECK(controller.outcome() == HostOutcome::Pending);

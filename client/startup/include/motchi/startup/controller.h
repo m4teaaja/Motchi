@@ -305,6 +305,7 @@ public:
     [[nodiscard]] std::span<const uint8_t> channels() const noexcept { return {channels_.data(), channelCount_}; }
     [[nodiscard]] Progress currentProgress() const noexcept { return progress_; }
     [[nodiscard]] Error currentError() const noexcept { return error_; }
+    [[nodiscard]] Error cleanupError() const noexcept { return cleanupError_; }
     [[nodiscard]] Operation failedOperation() const noexcept { return failedOperation_; }
     [[nodiscard]] bool usedDeviceSession() const noexcept { return deviceSession_; }
     [[nodiscard]] AuthenticationRequestMode authenticationRequestMode() const noexcept { return authRequestMode_; }
@@ -355,6 +356,7 @@ private:
     void retireExpiredOffer() noexcept;
     void recordCleanupFailure(Error error) noexcept;
     void emitLaunchOutcome(uint8_t outcome) noexcept;
+    void closeLaunchAdmission() noexcept { launchAdmission_.store(2, std::memory_order_release); }
 
     Provider& provider_;
     const MonotonicClock clock_;
@@ -383,6 +385,7 @@ private:
     uint8_t channelCount_ = 0;
     Progress progress_{};
     Error error_{};
+    Error cleanupError_{};
     bool failureCauseRecorded_ = false;
     bool deviceSession_ = false;
     AuthenticationRequestMode authRequestMode_ = AuthenticationRequestMode::Interactive;
@@ -391,6 +394,9 @@ private:
     AuthenticationResultMode authResultMode_ = AuthenticationResultMode::BrowserFlowCompleted;
     bool v2Flow_ = false;
     std::atomic<bool> consumedAckAccepted_{false};
+    // Per-generation launch admission: 0=open, 1=ACK admitted, 2=retirement fenced.
+    // The host closes this before publishing Continue/Abort; a later consume ACK cannot enqueue.
+    std::atomic<uint8_t> launchAdmission_{0};
     VerifiedHandoff pendingHandoff_{};
     uint64_t pendingHandoffExpiryMs_ = 0;
     bool generationTerminal_ = false;
@@ -399,6 +405,9 @@ private:
     bool retrySelectionAfterAuthentication_ = false;
     uint8_t retryChannel_ = 0;
     uint32_t cleanupGeneration_ = 0;
+    // Cleanup is a one-shot transition per attempt. A timeout or timely settlement is
+    // remembered so late wire traffic cannot create a new cleanup window.
+    uint32_t cleanupSettledGeneration_ = 0;
     uint64_t cleanupStartedMs_ = 0;
     uint64_t cleanupDeadlineMs_ = 0;
     // Generation whose retirement must be proven before V2 Retry (0 = none outstanding).
