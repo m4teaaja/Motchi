@@ -66,13 +66,20 @@ func (c advancePipeClockCustody) Confirm(_ context.Context, _ *StagedArtifact, r
 }
 
 type blockingCustody struct {
-	started, release chan struct{}
-	once             sync.Once
+	started, cancelled, release chan struct{}
+	once                        sync.Once
 }
 
 func (c *blockingCustody) Confirm(ctx context.Context, _ *StagedArtifact, _ Ready) error {
 	c.once.Do(func() { close(c.started) })
-	<-c.release
+	select {
+	case <-ctx.Done():
+		if c.cancelled != nil {
+			close(c.cancelled)
+		}
+		<-c.release
+	case <-c.release:
+	}
 	return nil
 }
 
@@ -485,6 +492,102 @@ func TestPipeV2ConsumeAckWriteIsBoundedByOfferDeadline(t *testing.T) {
 	}
 }
 
+func TestPipeV2ActorRejectsReadyConsumedAtCutoffEquality(t *testing.T) {
+	old := createStageFunc
+	t.Cleanup(func() { createStageFunc = old })
+	payload := []byte("fixture runtime bytes")
+	sum := sha256.Sum256(payload)
+	target := hex.EncodeToString(sum[:]) + ".exe"
+	root := t.TempDir()
+	createStageFunc = func(_ context.Context, base, hash string) (*stagedFile, error) {
+		dir := filepath.Join(base, hash)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		path := filepath.Join(dir, "runtime.part")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0600)
+		if err != nil {
+			return nil, err
+		}
+		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
+	}
+	now := time.Now().UTC()
+	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload},
+		verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)},
+		host:     policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1},
+		root:     root, now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+	clock := &pipeTestClock{utc: now, mono: 100, host: 120000}
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, clock, advancePipeClockCustody{clock}, nil)
+	}()
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2Select, 2, 3, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var ready []byte
+	for ready == nil {
+		frame, err := readProvider(client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if binary.LittleEndian.Uint16(frame[6:8]) == p2ArtifactReady {
+			ready = frame
+		}
+	}
+	if err := writeController(client, p2ConsumeReady, 2, 4, ready[24+48:24+64]); err != nil {
+		t.Fatal(err)
+	}
+	// Consume runs in the live actor. Custody moves the qualified monotonic
+	// clock to the offer cutoff exactly; equality must prevent the ACK frame.
+	frames := make(chan pipeV2Frame, 8)
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			frame, err := readPipeV2Frame(client, false)
+			if err != nil {
+				readErr <- err
+				return
+			}
+			frames <- frame
+		}
+	}()
+	select {
+	case frame := <-frames:
+		if frame.kind == p2ReadyConsumed {
+			t.Fatal("actor acknowledged READY_CONSUMED at cutoff equality")
+		}
+	case <-readErr:
+	case <-ctx.Done():
+		t.Fatal("actor neither rejected the cutoff nor closed the stream")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("actor returned success after cutoff equality")
+		}
+	case <-ctx.Done():
+		t.Fatal("actor did not retire after rejecting cutoff equality")
+	}
+}
+
 func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 	old := createStageFunc
 	t.Cleanup(func() { createStageFunc = old })
@@ -518,7 +621,7 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseWorker)
-	custody := &blockingCustody{started: make(chan struct{}), release: release}
+	custody := &blockingCustody{started: make(chan struct{}), cancelled: make(chan struct{}), release: release}
 	done := make(chan error, 1)
 	go func() {
 		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
@@ -592,6 +695,11 @@ func TestPipeV2CancelWaitsForConsumeCustodySettlement(t *testing.T) {
 	}
 	if err := writeController(client, p2Cancel, 2, 6, nil); err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case <-custody.cancelled:
+	case <-ctx.Done():
+		t.Fatal("CANCEL did not cancel the generation-owned custody context")
 	}
 	select {
 	case err := <-done:

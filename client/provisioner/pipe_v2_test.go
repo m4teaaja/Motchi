@@ -386,6 +386,26 @@ func TestCommitReadyRejectsMissingApplicability(t *testing.T) {
 	}
 }
 
+func TestCommitReadyV1CompatibilityDoesNotRequireApplicability(t *testing.T) {
+	now := time.Now().UTC()
+	op := &operation{generation: 2}
+	c := &Coordinator{now: func() time.Time { return now }, active: op}
+	events := NewEvents()
+	artifact, err := c.commitReady(context.Background(), op, &stagedFile{}, 1, [32]byte{1}, Stable,
+		noApplicabilityTarget{expires: now.Add(time.Hour)}, now, false, events)
+	if err != nil || artifact == nil {
+		t.Fatalf("V1 publication without V2 applicability was rejected: artifact=%v err=%v", artifact, err)
+	}
+	select {
+	case event := <-events.Receive():
+		if event.Kind != EventReady || event.Ready == nil {
+			t.Fatalf("V1 compatibility path did not publish Ready: %+v", event)
+		}
+	default:
+		t.Fatal("V1 compatibility path did not publish Ready")
+	}
+}
+
 func TestPipeV2FrameBudgetFaultsOnOverflow(t *testing.T) {
 	var frames uint32 = pipeV2MaxFramesPerGeneration
 	// At the combined budget, a further ingress or egress frame faults.
