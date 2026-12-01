@@ -94,20 +94,25 @@ func fixtureRoot(t *testing.T, keys keyring, rootKeys []testKey, signers []testK
 }
 
 type repository struct {
-	bundle tuf.Bundle
-	root   policy.MetadataIdentity
-	target []byte
-	name   string
+	bundle     tuf.Bundle
+	root       policy.MetadataIdentity
+	target     []byte
+	name       string
+	assignment policy.AssignmentTargetIdentity
 }
 
 type repositoryOptions struct {
-	version, ordinal int64
-	timestampSigner  []testKey
-	targetsSigner    []testKey
-	channelSigner    []testKey
-	expires          time.Time
-	environment      policy.Environment
-	profile          string
+	version, ordinal       int64
+	channelVersion         int64
+	timestampSigner        []testKey
+	targetsSigner          []testKey
+	channelSigner          []testKey
+	expires                time.Time
+	environment            policy.Environment
+	profile                string
+	includeApplicability   bool
+	applicabilityExpires   time.Time
+	mutateAssignmentCustom func(*policy.AssignmentTargetCustom)
 }
 
 func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) repository {
@@ -122,16 +127,20 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 	if opts.profile == "" {
 		opts.profile = host().Profile
 	}
+	if opts.channelVersion == 0 {
+		opts.channelVersion = opts.version
+	}
 	payload := []byte("synthetic standalone payload for release verification")
 	name := policy.Digest(payload) + ".motchi-standalone-windows-x64.exe"
 	entry, err := metadata.TargetFile().FromBytes("dev/"+name, payload, "sha256")
 	must(t, err)
-	custom, err := json.Marshal(map[string]policy.TargetCustom{"motchi": {
+	targetCustom := policy.TargetCustom{
 		Schema: 1, Environment: opts.environment, Product: "motchi", ArtifactKind: "standalone-runtime-exe",
 		DisplayVersion: "1.0.0", Platform: "windows-x64", RuntimeABI: policy.RuntimeABI{Major: 1},
 		Profiles: []string{opts.profile}, Compatibility: policy.Compatibility{MinOSBuild: 22000},
 		Channel: policy.Dev, Promotion: opts.ordinal, SourceCommit: strings.Repeat("a", 40),
-	}})
+	}
+	custom, err := json.Marshal(map[string]policy.TargetCustom{"motchi": targetCustom})
 	must(t, err)
 	customRaw := json.RawMessage(custom)
 	entry.Custom = &customRaw
@@ -141,6 +150,7 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 	top.Signed.Delegations = &metadata.Delegations{Keys: map[string]*metadata.Key{}}
 	snapshot := metadata.Snapshot(now.Add(time.Hour))
 	snapshot.Signed.Version = opts.version
+	var rAssignment policy.AssignmentTargetIdentity
 	for _, role := range []string{"stable", "beta", "dev"} {
 		key := keys[role][0]
 		top.Signed.Delegations.Keys[key.id] = key.key
@@ -148,10 +158,38 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 			Name: role, KeyIDs: []string{key.id}, Threshold: 1, Terminating: true, Paths: []string{role + "/*"},
 		})
 		channel := metadata.Targets(now.Add(time.Hour))
-		channel.Signed.Version = opts.version
+		channel.Signed.Version = opts.channelVersion
 		signers := keys[role]
 		if role == "dev" {
 			channel.Signed.Targets["dev/"+name] = entry
+			if opts.includeApplicability {
+				assignmentBody := []byte("disposable signed assignment fixture")
+				assignmentPath := "dev/" + name + ".assignment.json"
+				assignmentEntry, err := metadata.TargetFile().FromBytes(assignmentPath, assignmentBody, "sha256")
+				must(t, err)
+				assignment := policy.AssignmentTargetIdentity{Name: assignmentPath,
+					SHA256: policy.Digest(assignmentBody), Length: int64(len(assignmentBody))}
+				appExpires := opts.applicabilityExpires
+				if appExpires.IsZero() {
+					appExpires = now.Add(30 * time.Minute)
+				}
+				descriptor := policy.AssignmentTargetCustom{Schema: 1, Kind: "channel-assignment-descriptor",
+					Environment: opts.environment, Channel: policy.Dev, AssignmentTarget: assignment,
+					Target:           policy.TargetIdentity{Name: name, SHA256: policy.Digest(payload), Length: int64(len(payload))},
+					PromotionOrdinal: opts.ordinal, SourceCommit: targetCustom.SourceCommit,
+					EvidenceSHA256:         policy.Digest([]byte("disposable evidence fixture")),
+					SignedRole:             policy.SignedRole{Role: policy.Dev, Version: opts.channelVersion},
+					ApplicabilityExpiresAt: appExpires.UTC().Format("2006-01-02T15:04:05Z")}
+				if opts.mutateAssignmentCustom != nil {
+					opts.mutateAssignmentCustom(&descriptor)
+				}
+				assignmentCustom, err := json.Marshal(map[string]policy.AssignmentTargetCustom{"motchi": descriptor})
+				must(t, err)
+				customRaw := json.RawMessage(assignmentCustom)
+				assignmentEntry.Custom = &customRaw
+				channel.Signed.Targets[assignmentPath] = assignmentEntry
+				rAssignment = assignment
+			}
 			if opts.channelSigner != nil {
 				signers = opts.channelSigner
 			}
@@ -160,7 +198,11 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 		if role == "dev" {
 			bundle.Channel = raw
 		}
-		snapshot.Signed.Meta[role+".json"] = link(opts.version, raw)
+		roleVersion := opts.version
+		if role == "dev" {
+			roleVersion = opts.channelVersion
+		}
+		snapshot.Signed.Meta[role+".json"] = link(roleVersion, raw)
 	}
 	if opts.targetsSigner == nil {
 		opts.targetsSigner = keys["targets"][:2]
@@ -175,7 +217,8 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 		opts.timestampSigner = keys["timestamp"]
 	}
 	bundle.Timestamp = encode(t, timestamp, opts.timestampSigner...)
-	return repository{bundle, rootIdentity(1, bundle.Root), payload, name}
+	return repository{bundle: bundle, root: rootIdentity(1, bundle.Root), target: payload, name: name,
+		assignment: rAssignment}
 }
 
 func rootIdentity(version int64, raw []byte) policy.MetadataIdentity {
@@ -195,8 +238,9 @@ func must(t *testing.T, err error) {
 }
 
 type launchDouble struct {
-	store    policy.Store
-	launches int
+	store          policy.Store
+	launches       int
+	targetRequests int
 }
 
 func newPipeline(t *testing.T, root policy.MetadataIdentity) *launchDouble {
@@ -234,6 +278,36 @@ func (p *launchDouble) try(r repository, requested, observed string, payload []b
 
 func (p *launchDouble) tryRepository(r repository) error {
 	return p.try(r, r.name, "dev/"+r.name, r.target)
+}
+
+func (p *launchDouble) tryApplicable(r repository) error {
+	ctx := context.Background()
+	st, err := p.store.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	effective, err := p.store.ClockPolicy.Check(p.store.Clock.Now(), st.LastTrustedNano)
+	if err != nil {
+		return err
+	}
+	verified, err := tuf.VerifyApplicable(st.Root, r.bundle, host(), r.name, effective)
+	if err != nil {
+		return err
+	}
+	if err := p.store.CheckApplicable(ctx, policy.Test, verified.Roles, verified.Identity,
+		verified.Custom, verified.Applicability, verified.Expires); err != nil {
+		return err
+	}
+	p.targetRequests++ // The target route is reachable only after metadata preflight.
+	if err := verified.VerifyBytes("dev/"+r.name, r.target); err != nil {
+		return err
+	}
+	if err := p.store.AcceptApplicable(ctx, policy.Test, verified.Roles, verified.Identity,
+		verified.Custom, verified.Applicability, verified.Expires); err != nil {
+		return err
+	}
+	p.launches++
+	return nil
 }
 
 func expectReject(t *testing.T, p *launchDouble, phase string, want error, attempt func() error) {

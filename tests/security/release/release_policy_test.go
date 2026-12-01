@@ -429,9 +429,9 @@ func TestStateRejectsInvalidPersistedInvariants(t *testing.T) {
 	must(t, accept(s, roles(1), identity(), custom(t)))
 	b := fixture(t, s.Path)
 	for _, tc := range []struct{ name, old, next string }{
-		{"schema alias", `"schema":2`, `"Schema":2`},
-		{"duplicate schema", `"schema":2`, `"schema":2,"schema":2`},
-		{"unknown state field", `"schema":2`, `"schema":2,"unexpected":true`},
+		{"schema alias", `"schema":3`, `"Schema":3`},
+		{"duplicate schema", `"schema":3`, `"schema":3,"schema":3`},
+		{"unknown state field", `"schema":3`, `"schema":3,"unexpected":true`},
 		{"root version too large", `"version":1`, `"version":9007199254740992`},
 		{"ordinal too large", `"promotionOrdinal":1`, `"promotionOrdinal":9007199254740992`},
 		{"artifact length too large", `"length":100`, `"length":134217729`},

@@ -33,12 +33,13 @@ type Bundle struct {
 }
 
 type VerifiedTarget struct {
-	Identity policy.TargetIdentity
-	Custom   policy.TargetCustom
-	Roles    policy.RoleFloors
-	Expires  time.Time
-	repoPath string
-	file     *metadata.TargetFiles
+	Identity      policy.TargetIdentity
+	Custom        policy.TargetCustom
+	Applicability policy.Applicability
+	Roles         policy.RoleFloors
+	Expires       time.Time
+	repoPath      string
+	file          *metadata.TargetFiles
 }
 
 // VerifyBytes checks the selected path and exact immutable payload. The caller
@@ -73,6 +74,20 @@ func VerifyRotation(enrolled policy.MetadataIdentity, root, next []byte) (policy
 }
 
 func Verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, name string, now time.Time) (VerifiedTarget, error) {
+	return verify(enrolled, bundle, host, name, now, false)
+}
+
+// VerifyApplicable authenticates the assignment companion's signed
+// applicability descriptor before the caller requests runtime target bytes.
+// Verify remains the frozen V1 path and does not infer applicability from TUF
+// role expiry.
+func VerifyApplicable(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host,
+	name string, now time.Time) (VerifiedTarget, error) {
+	return verify(enrolled, bundle, host, name, now, true)
+}
+
+func verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, name string,
+	now time.Time, requireApplicability bool) (VerifiedTarget, error) {
 	client, err := openRoot(enrolled, bundle.Root)
 	if err != nil {
 		return VerifiedTarget{}, err
@@ -159,8 +174,51 @@ func Verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, n
 	if !floors.Valid() {
 		return VerifiedTarget{}, stage("chain", ErrMetadata)
 	}
-	return VerifiedTarget{Identity: target, Custom: fields, Expires: expires,
+	var applicability policy.Applicability
+	if requireApplicability {
+		if err := validateAssignmentPairs(delegated.Signed.Targets, channel); err != nil {
+			return VerifiedTarget{}, stage("assignment", err)
+		}
+		assignmentPath := repoPath + ".assignment.json"
+		assignmentEntry := delegated.Signed.Targets[assignmentPath]
+		if assignmentEntry == nil || assignmentEntry.Custom == nil || assignmentEntry.Length < 1 ||
+			assignmentEntry.Length > policy.MaxAssignmentBytes || len(assignmentEntry.Hashes["sha256"]) != 32 {
+			return VerifiedTarget{}, stage("assignment", ErrTarget)
+		}
+		assignment := policy.AssignmentTargetIdentity{Name: assignmentPath,
+			SHA256: hex.EncodeToString(assignmentEntry.Hashes["sha256"]), Length: assignmentEntry.Length}
+		app, err := policy.ValidateAssignmentCustom(*assignmentEntry.Custom, assignment, target, fields, floors.Channel, host)
+		if err != nil {
+			return VerifiedTarget{}, stage("assignment-custom", err)
+		}
+		if err = policy.CheckExpiry(now, app.Expires); err != nil {
+			return VerifiedTarget{}, stage("applicability", err)
+		}
+		applicability = app
+		expires = earliest(expires, app.Expires)
+	}
+	return VerifiedTarget{Identity: target, Custom: fields, Applicability: applicability, Expires: expires,
 		Roles: floors, repoPath: repoPath, file: entry}, nil
+}
+
+func validateAssignmentPairs(entries map[string]*metadata.TargetFiles, channel string) error {
+	prefix := channel + "/"
+	for path, entry := range entries {
+		name, ok := strings.CutPrefix(path, prefix)
+		if !ok || strings.ContainsAny(name, `/\\`) || entry == nil {
+			return ErrTarget
+		}
+		base, companion := strings.CutSuffix(name, ".assignment.json")
+		if !companion {
+			continue
+		}
+		runtime := entries[prefix+base]
+		if runtime == nil || !bound(&metadata.MetaFiles{Length: runtime.Length, Hashes: runtime.Hashes}) ||
+			!strings.HasPrefix(base, hex.EncodeToString(runtime.Hashes["sha256"])+".") {
+			return ErrTarget
+		}
+	}
+	return nil
 }
 
 func openRoot(enrolled policy.MetadataIdentity, raw []byte) (*trustedmetadata.TrustedMetadata, error) {
@@ -183,17 +241,49 @@ func validDocument(raw []byte, maxBytes int) bool {
 		return false
 	}
 	d := jsontext.NewDecoder(bytes.NewReader(raw))
-	if d.PeekKind() != '{' {
+	if d.PeekKind() != '{' || !scanJSONValue(d, 1, 24) {
 		return false
 	}
-	for {
-		if _, err := d.ReadToken(); err != nil || d.StackDepth() > 24 {
-			return false
+	_, err := d.ReadToken()
+	return err == io.EOF
+}
+
+func scanJSONValue(d *jsontext.Decoder, depth, maxDepth int) bool {
+	if depth > maxDepth {
+		return false
+	}
+	token, err := d.ReadToken()
+	if err != nil {
+		return false
+	}
+	switch token.Kind() {
+	case '{':
+		seen := make(map[string]struct{})
+		for d.PeekKind() == '"' {
+			key, err := d.ReadToken()
+			if err != nil {
+				return false
+			}
+			if _, duplicate := seen[key.String()]; duplicate {
+				return false
+			}
+			seen[key.String()] = struct{}{}
+			if !scanJSONValue(d, depth+1, maxDepth) {
+				return false
+			}
 		}
-		if d.StackDepth() == 0 {
-			_, err := d.ReadToken()
-			return err == io.EOF
+		close, err := d.ReadToken()
+		return err == nil && close.Kind() == '}'
+	case '[':
+		for d.PeekKind() != ']' {
+			if !scanJSONValue(d, depth+1, maxDepth) {
+				return false
+			}
 		}
+		close, err := d.ReadToken()
+		return err == nil && close.Kind() == ']'
+	default:
+		return true
 	}
 }
 

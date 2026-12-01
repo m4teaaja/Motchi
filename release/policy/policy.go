@@ -9,13 +9,16 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
-	MaxTargetCustomBytes = 4096
-	MaxArtifactBytes     = 128 * 1024 * 1024
-	MaxOrdinal           = 1<<53 - 1
-	MaxRoleVersion       = 1<<53 - 1
+	MaxTargetCustomBytes     = 4096
+	MaxAssignmentCustomBytes = 4096
+	MaxAssignmentBytes       = 8192
+	MaxArtifactBytes         = 128 * 1024 * 1024
+	MaxOrdinal               = 1<<53 - 1
+	MaxRoleVersion           = 1<<53 - 1
 )
 
 var (
@@ -76,6 +79,50 @@ type TargetIdentity struct {
 	Length int64  `json:"length"`
 }
 
+// AssignmentTargetIdentity identifies the immutable assignment companion in
+// the authenticated channel role. Its name includes the channel path.
+type AssignmentTargetIdentity struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Length int64  `json:"length"`
+}
+
+type SignedRole struct {
+	Role    Channel `json:"role"`
+	Version int64   `json:"version"`
+}
+
+// AssignmentTargetCustom is the signed custom.motchi object for an
+// assignment-companion target. It is separate from the frozen runtime
+// TargetCustom V1 schema.
+type AssignmentTargetCustom struct {
+	Schema                 int                      `json:"schema"`
+	Kind                   string                   `json:"kind"`
+	Environment            Environment              `json:"environment"`
+	Channel                Channel                  `json:"channel"`
+	AssignmentTarget       AssignmentTargetIdentity `json:"assignmentTarget"`
+	Target                 TargetIdentity           `json:"target"`
+	PromotionOrdinal       int64                    `json:"promotionOrdinal"`
+	SourceCommit           string                   `json:"sourceCommit"`
+	EvidenceSHA256         string                   `json:"evidenceSha256"`
+	SignedRole             SignedRole               `json:"signedRole"`
+	ApplicabilityExpiresAt string                   `json:"applicabilityExpiresAt"`
+}
+
+// Applicability is an authenticated, typed proof derived only from a
+// terminating TUF channel role and its exact runtime/assignment target pair.
+type Applicability struct {
+	AssignmentTarget AssignmentTargetIdentity
+	Target           TargetIdentity
+	Environment      Environment
+	Channel          Channel
+	Promotion        int64
+	SourceCommit     string
+	EvidenceSHA256   string
+	ChannelRole      MetadataIdentity
+	Expires          time.Time
+}
+
 type Host struct {
 	Environment Environment
 	Channel     Channel
@@ -98,6 +145,57 @@ func ValidateTarget(raw []byte, identity TargetIdentity, host Host) (TargetCusto
 		return TargetCustom{}, ErrInvalid
 	}
 	return c, nil
+}
+
+// ValidateAssignmentCustom validates the signed custom for an assignment
+// companion after the TUF channel role and both target descriptors have been
+// authenticated. Assignment body and evidence bytes remain service-side
+// bindings; this verifier only receives their signed descriptor identities.
+func ValidateAssignmentCustom(raw []byte, assignment AssignmentTargetIdentity, target TargetIdentity,
+	custom TargetCustom, role MetadataIdentity, host Host) (Applicability, error) {
+	var wrapped struct {
+		Motchi AssignmentTargetCustom `json:"motchi"`
+	}
+	if len(raw) > MaxAssignmentCustomBytes || !decodeStrict(raw, &wrapped, 7) {
+		return Applicability{}, ErrInvalid
+	}
+	d := wrapped.Motchi
+	expires, err := parseApplicabilityTime(d.ApplicabilityExpiresAt)
+	if err != nil || d.Schema != 1 || d.Kind != "channel-assignment-descriptor" ||
+		!validEnvironment(d.Environment) || d.Environment != host.Environment ||
+		!validChannel(d.Channel) || d.Channel != host.Channel ||
+		!validAssignmentTarget(d.AssignmentTarget, d.Channel, target) || d.AssignmentTarget != assignment ||
+		!targetIdentityValid(d.Target) || d.Target != target ||
+		d.PromotionOrdinal != custom.Promotion || d.SourceCommit != custom.SourceCommit ||
+		d.Environment != custom.Environment || d.Channel != custom.Channel ||
+		!hexDigestPattern.MatchString(d.EvidenceSHA256) ||
+		d.SignedRole.Role != d.Channel || d.SignedRole.Version < 1 ||
+		d.SignedRole.Version != role.Version || !role.Valid(MaxTargetsBytes) {
+		return Applicability{}, ErrInvalid
+	}
+	return Applicability{AssignmentTarget: assignment, Target: target, Environment: d.Environment,
+		Channel: d.Channel, Promotion: d.PromotionOrdinal, SourceCommit: d.SourceCommit,
+		EvidenceSHA256: d.EvidenceSHA256, ChannelRole: role, Expires: expires}, nil
+}
+
+func validAssignmentTarget(assignment AssignmentTargetIdentity, channel Channel, target TargetIdentity) bool {
+	return assignment.Name == string(channel)+"/"+target.Name+".assignment.json" &&
+		hexDigestPattern.MatchString(assignment.SHA256) &&
+		assignment.Length >= 1 && assignment.Length <= MaxAssignmentBytes
+}
+
+func parseApplicabilityTime(value string) (time.Time, error) {
+	const layout = "2006-01-02T15:04:05Z"
+	t, err := time.Parse(layout, value)
+	if err != nil || t.Year() < 1 || t.UTC().Format(layout) != value {
+		return time.Time{}, ErrInvalid
+	}
+	return t.UTC(), nil
+}
+
+func validApplicabilityTime(value string) bool {
+	_, err := parseApplicabilityTime(value)
+	return err == nil
 }
 
 func (c TargetCustom) valid() bool {

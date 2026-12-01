@@ -93,7 +93,20 @@ func readState(ctx context.Context, dir *stateDirectory, name string, clock Cloc
 		return st, ErrStateCorrupt
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
-	if err != nil || int64(len(b)) != info.Size() || !decodeStrict(b, &st, 5) || !st.valid(clock) {
+	if err != nil || int64(len(b)) != info.Size() {
+		return State{}, ErrStateCorrupt
+	}
+	if !decodeStrict(b, &st, 7) {
+		var legacy legacyState
+		if !decodeStrict(b, &legacy, 5) {
+			return State{}, ErrStateCorrupt
+		}
+		var ok bool
+		st, ok = legacy.upgrade(clock)
+		if !ok {
+			return State{}, ErrStateCorrupt
+		}
+	} else if !st.valid(clock) {
 		return State{}, ErrStateCorrupt
 	}
 	if err := context.Cause(ctx); err != nil {

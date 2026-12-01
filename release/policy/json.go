@@ -32,11 +32,16 @@ func readShape(d *jsontext.Decoder, typ reflect.Type, maxDepth int) bool {
 			return false
 		}
 		fields := 0
+		seen := make(map[string]struct{})
 		for d.PeekKind() == '"' {
 			key, err := d.ReadToken()
 			if err != nil {
 				return false
 			}
+			if _, duplicate := seen[key.String()]; duplicate {
+				return false
+			}
+			seen[key.String()] = struct{}{}
 			var fieldType reflect.Type
 			if typ.Kind() == reflect.Map {
 				fieldType = typ.Elem()
