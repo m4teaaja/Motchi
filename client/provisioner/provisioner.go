@@ -83,9 +83,8 @@ type Failure struct {
 	// already committed, so it is a typed post-rotation outcome (e.g. a
 	// protected /v2/me 302), never an ambiguous rotation mapped to 301.
 	sessionEstablished bool
-	// refreshClearPending marks a session-expired outcome whose owned
-	// refresh-store clear failed and must be retried during cancellation
-	// settlement, where a still-failing clear suppresses CANCELLED.
+	// refreshClearPending marks a failed owned refresh-store clear. It fences
+	// admission and suppresses CANCELLED until retirement is proven.
 	refreshClearPending bool
 }
 

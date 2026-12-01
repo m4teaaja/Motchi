@@ -6,18 +6,22 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 type rotatingFixtureStore struct {
-	mu    sync.Mutex
-	value []byte
+	mu         sync.Mutex
+	value      []byte
+	failClear  atomic.Bool
+	clearCalls atomic.Int32
 }
 
 func (s *rotatingFixtureStore) Load(context.Context) ([]byte, error) {
@@ -51,9 +55,15 @@ func (s *rotatingFixtureStore) Rotate(ctx context.Context, predecessor, successo
 	return nil
 }
 
-func (s *rotatingFixtureStore) Clear(ctx context.Context) error { return s.Store(ctx, nil) }
+func (s *rotatingFixtureStore) Clear(ctx context.Context) error {
+	s.clearCalls.Add(1)
+	if s.failClear.Load() {
+		return errors.New("fixture clear denied")
+	}
+	return s.Store(ctx, nil)
+}
 
-func enrolledRotatingPipe(t *testing.T, now time.Time) (*Coordinator, *rotatingFixtureStore, []byte, *atomic.Int32) {
+func enrolledRotatingPipe(t *testing.T, now time.Time, meFailure func() (*http.Response, error)) (*Coordinator, *rotatingFixtureStore, []byte, *atomic.Int32) {
 	t.Helper()
 	predecessor, successor := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
 	store := &rotatingFixtureStore{value: predecessor}
@@ -84,6 +94,9 @@ func enrolledRotatingPipe(t *testing.T, now time.Time) (*Coordinator, *rotatingF
 				return nil, errors.New("unexpected fixture bearer")
 			}
 			if r.URL.Path == "/v2/me" {
+				if meFailure != nil {
+					return meFailure()
+				}
 				return v2TestResponse(http.StatusOK, grants)
 			}
 			revokeCalls.Add(1)
@@ -125,7 +138,7 @@ func expectV2Reply(t *testing.T, conn net.Conn, kind uint16, generation uint32) 
 
 func TestComposedPipeV2IgnoresForeignAuthenticator(t *testing.T) {
 	now := time.Now().UTC()
-	c, store, successor, revokeCalls := enrolledRotatingPipe(t, now)
+	c, store, successor, revokeCalls := enrolledRotatingPipe(t, now, nil)
 	var foreignCalled atomic.Bool
 	foreign := func(context.Context, byte, bool) (Session, []Channel, error) {
 		foreignCalled.Store(true)
@@ -159,7 +172,7 @@ func TestComposedPipeV2IgnoresForeignAuthenticator(t *testing.T) {
 
 func TestPipeV2CancelAfterInternalRefreshCommitClearsSuccessor(t *testing.T) {
 	now := time.Now().UTC()
-	c, store, successor, revokeCalls := enrolledRotatingPipe(t, now)
+	c, store, successor, revokeCalls := enrolledRotatingPipe(t, now, nil)
 	ctx, stop := context.WithTimeout(context.Background(), 4*time.Second)
 	defer stop()
 	pipe := &pipeRun{stop: stop, done: make(chan struct{})}
@@ -202,7 +215,7 @@ func (c failEntitlementsConn) Write(p []byte) (int, error) {
 
 func TestPipeV2FailedEntitlementsWriteClearsSuccessor(t *testing.T) {
 	now := time.Now().UTC()
-	c, store, _, revokeCalls := enrolledRotatingPipe(t, now)
+	c, store, _, revokeCalls := enrolledRotatingPipe(t, now, nil)
 	server, client := net.Pipe()
 	defer client.Close()
 	if err := client.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
@@ -225,5 +238,131 @@ func TestPipeV2FailedEntitlementsWriteClearsSuccessor(t *testing.T) {
 	}
 	if stored, err := store.Load(context.Background()); err != nil || len(stored) != 0 || revokeCalls.Load() != 1 {
 		t.Fatal("failed publication left an unpublished successor")
+	}
+}
+
+func TestPipeV2QueuedCancelRetiresPublishedAuthSession(t *testing.T) {
+	now := time.Now().UTC()
+	c, _, _, revokeCalls := enrolledRotatingPipe(t, now, nil)
+	server, client := net.Pipe()
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	gated := &gateWriteConn{Conn: server, kind: p2Entitlements, started: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(gated.release) })
+	defer release()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, gated, c, nil, &pipeTestClock{utc: now, mono: 1, host: 4001}, nil, nil)
+	}()
+	sendV2Command(t, client, p2Hello, 0, 1, []byte{0, 0, 0, 0})
+	expectV2Reply(t, client, p2HelloAck, 0)
+	sendV2Command(t, client, p2DeviceAuth, 1, 2, []byte{2, 0, 0, 0})
+	awaitPipeBarrier(t, gated.started)
+	sendV2Command(t, client, p2Cancel, 1, 3, nil)
+	release()
+	expectV2Reply(t, client, p2Entitlements, 1)
+	// A shorter deadline gives a dropped ACK a bounded assertion failure.
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	expectV2Reply(t, client, p2Cancelled, 1)
+	c.mu.Lock()
+	retired := c.session == nil && c.channels == nil && c.lease == nil
+	c.mu.Unlock()
+	if !retired || revokeCalls.Load() != 1 {
+		t.Fatal("CANCELLED preceded session and lease retirement")
+	}
+	sendV2Command(t, client, p2Cancel, 1, 4, nil)
+	sendV2Command(t, client, p2Shutdown, 0, 5, nil)
+	if _, err := readPipeV2Frame(client, false); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected stream closure after exactly one CANCELLED: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPV2PostRotationMeFailureKeepsRetryAndRetirementCoupled(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		status       int
+		failClear    bool
+		want         ErrorCode
+	}{
+		{"429 with failed clear", "rate_limited", http.StatusTooManyRequests, true, CodeAuthentication},
+		{"503 with failed clear", "not_ready", http.StatusServiceUnavailable, true, CodeAuthentication},
+		{"connection reset", "", 0, false, CodeAuthentication},
+		{"protected 401 with failed clear", "unauthenticated", http.StatusUnauthorized, true, CodeSessionExpired},
+		{"definitive 403", "forbidden", http.StatusForbidden, false, CodeNotEntitled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meFailure := func() (*http.Response, error) {
+				if tc.status == 0 {
+					return nil, syscall.ECONNRESET
+				}
+				resp, err := v2TestResponse(tc.status, map[string]string{
+					"error": tc.reason, "requestId": "0123456789abcdef0123456789abcdef",
+				})
+				if err != nil {
+					return nil, err
+				}
+				switch tc.status {
+				case http.StatusUnauthorized:
+					resp.Header.Set("WWW-Authenticate", "Bearer")
+				case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+					resp.Header.Set("Retry-After", "1")
+				}
+				return resp, nil
+			}
+			c, store, successor, revokeCalls := enrolledRotatingPipe(t, time.Now().UTC(), meFailure)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				store.failClear.Store(false)
+				if err := c.Close(context.Background()); err != nil {
+					t.Error(err)
+				}
+			})
+			store.failClear.Store(tc.failClear)
+			grants, err := c.Authenticate(ctx, 1, DeviceCredential{2, 0}, NewEvents())
+			var f *Failure
+			if len(grants) != 0 || !errors.As(err, &f) || f.Code != tc.want || f.Retryable != retryable(tc.want) {
+				t.Fatalf("want failure %d and no grants, got %+v and %v", tc.want, f, grants)
+			}
+			stored, err := store.Load(ctx)
+			if err != nil || revokeCalls.Load() != 1 || store.clearCalls.Load() != 1 {
+				t.Fatal("failed grants check did not revoke access and attempt successor retirement once")
+			}
+			if !tc.failClear {
+				if len(stored) != 0 {
+					t.Fatal("successor remained after successful clear")
+				}
+				return
+			}
+			if !bytes.Equal(stored, successor) {
+				t.Fatal("fixture did not retain the rotated successor after clear failed")
+			}
+			if _, err := c.Authenticate(ctx, 2, DeviceCredential{2, 0}, NewEvents()); !errors.As(err, &f) || f.Code != CodeStaging || store.clearCalls.Load() != 1 {
+				t.Fatalf("retry was admitted before successor retirement: %+v", f)
+			}
+			if err := c.settleCancellation(ctx, 1, nil); err == nil || store.clearCalls.Load() != 2 {
+				t.Fatal("cancellation settled without proving successor retirement")
+			}
+			store.failClear.Store(false)
+			if err := c.settleCancellation(ctx, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			stored, err = store.Load(ctx)
+			c.mu.Lock()
+			retired := c.refresh == nil && c.lease == nil
+			c.mu.Unlock()
+			if err != nil || len(stored) != 0 || !retired || store.clearCalls.Load() != 3 {
+				t.Fatal("successful settlement did not retire the successor and release the fence")
+			}
+		})
 	}
 }

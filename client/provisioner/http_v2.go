@@ -289,16 +289,8 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	if err != nil {
 		var f *Failure
 		if errors.As(err, &f) && f.sessionEstablished {
-			// acceptSession has already retired the successor on a failed /me
-			// check. A transient response therefore cannot retain remembered
-			// mode: Retry must start a fresh interactive flow. Keep definitive
-			// authorization and protected-session outcomes intact.
-			if f.Code == CodeRateLimited || f.Code == CodeUnavailable {
-				return nil, nil, failure(StageAuthenticate, CodeAuthentication, nil)
-			}
-			// The successor was already committed before this failure (e.g. a
-			// protected /v2/me 302), so preserve the typed outcome so the
-			// controller still sees its required cancellation transition.
+			// acceptSession owns the post-rotation outcome and any pending
+			// successor retirement. Pass both through to the coordinator.
 			return nil, nil, err
 		}
 		// The refresh POST already returned a 200, so the predecessor may have
@@ -468,20 +460,27 @@ func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, 
 	if err != nil {
 		a.revokeAccess(access)
 		wipe(access)
+		if rotated {
+			// A transient failure after rotation requires interactive Retry.
+			// Classify it before attaching the successor's retirement state.
+			var f *Failure
+			if errors.As(err, &f) {
+				switch f.Code {
+				case CodeRateLimited, CodeUnavailable, CodeNetwork, CodeTimeout, CodeTruncated:
+					err = failure(StageAuthenticate, CodeAuthentication, nil)
+				}
+			}
+		}
 		if clearErr := a.clearRemembered(ctx); clearErr != nil {
-			// Preserve the correlated 302 and carry the clear fault so
-			// cancellation settlement retries it and suppresses CANCELLED,
-			// instead of replacing the 302 with an ambiguous 803.
-			return nil, nil, withSessionEstablished(markRefreshClearPending(err))
+			err = markRefreshClearPending(err)
 		}
 		return nil, nil, withSessionEstablished(err)
 	}
 	return Session(access), grants, nil
 }
 
-// markRefreshClearPending flags a session-expired outcome whose owned
-// refresh-store clear failed, so cancellation settlement retries it and
-// suppresses CANCELLED until the clear succeeds.
+// markRefreshClearPending carries a failed refresh-store clear alongside the
+// typed authentication outcome so settlement can retry the clear.
 func markRefreshClearPending(err error) error {
 	var f *Failure
 	if errors.As(err, &f) {

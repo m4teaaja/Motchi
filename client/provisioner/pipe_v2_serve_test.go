@@ -64,6 +64,16 @@ func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 	return c.utc, c.mono, c.host, nil
 }
 
+type elapsedPipeTestClock struct {
+	start time.Time
+	host  uint64
+}
+
+func (c elapsedPipeTestClock) Sample() (time.Time, uint64, uint64, error) {
+	now := time.Now()
+	return now.UTC(), uint64(now.Sub(c.start) / time.Millisecond), c.host, nil
+}
+
 type pipeTestCustody struct{ calls int }
 
 func (c *pipeTestCustody) Confirm(context.Context, *StagedArtifact, Ready) error {
@@ -746,12 +756,14 @@ func TestPipeV2TimelyLaunchMaySettleReadinessAfterOfferExpiry(t *testing.T) {
 		}
 		return &stagedFile{dir: dir, path: path, file: f, unpinDir: func() {}, unpinRoot: func() {}}, nil
 	}
-	now := time.Now().UTC()
-	clock := &pipeTestClock{utc: now, mono: 100, host: 120000}
+	now := time.Now()
+	clock := elapsedPipeTestClock{start: now, host: 5_000}
+	leaseReleased := make(chan struct{})
 	c := &Coordinator{fixture: true, service: &pipeTestService{target: target, bytes: payload},
 		verifier: pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(500 * time.Millisecond)},
 		host:     policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1},
-		root:     t.TempDir(), now: func() time.Time { return now }, timeout: time.Minute, lease: func() error { return nil }}
+		root:     t.TempDir(), now: time.Now, timeout: time.Minute,
+		lease: func() error { close(leaseReleased); return nil }}
 	server, client := net.Pipe()
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -797,21 +809,44 @@ func TestPipeV2TimelyLaunchMaySettleReadinessAfterOfferExpiry(t *testing.T) {
 	if f, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(f[6:8]) != p2ReadyConsumed {
 		t.Fatalf("consume ACK: %v", err)
 	}
+	// Simulate image creation immediately after the timely ACK, and defer
+	// readiness until the offer's monotonic cutoff has passed.
+	validMS := uint64(binary.LittleEndian.Uint32(offer[24+64:]))
+	signedCutoff := binary.LittleEndian.Uint64(offer[24+80:])
+	publication := binary.LittleEndian.Uint64(offer[24+88:])
+	time.Sleep(time.Duration(validMS) * time.Millisecond)
+	_, current, host, _ := clock.Sample()
+	if current < min(signedCutoff, publication+validMS) || current >= host {
+		t.Fatal("fixture did not reach the interval between offer expiry and host deadline")
+	}
+	select {
+	case <-leaseReleased:
+		t.Fatal("helper retired custody before the host's outcome")
+	default:
+	}
 	if err := writeController(client, p2Outcome, 2, 5, []byte{1, 0, 0, 0}); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-readiness.started:
+	case err := <-done:
+		t.Fatalf("provider rejected started after offer expiry: %v", err)
 	case <-ctx.Done():
 		t.Fatal("readiness callback did not start")
 	}
-	clock.mono = 1000
-	clock.utc = now.Add(time.Second)
 	release()
+	settlement := time.NewTimer(2 * time.Second)
+	defer settlement.Stop()
 	select {
+	case <-leaseReleased:
+		stagePath := filepath.Join(c.root, hex.EncodeToString(sum[:]), "runtime.part")
+		if _, err := os.Stat(stagePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("outcome released the lease before removing the staged file: %v", err)
+		}
 	case err := <-done:
-		t.Fatalf("provider rejected a timely launch when readiness settled after offer expiry: %v", err)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("provider stopped before retiring custody: %v", err)
+	case <-settlement.C:
+		t.Fatal("outcome did not retire custody before SHUTDOWN")
 	}
 	if err := writeController(client, p2Shutdown, 0, 6, nil); err != nil {
 		t.Fatal(err)

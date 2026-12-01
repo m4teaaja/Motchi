@@ -39,7 +39,10 @@ type v2ConsumeResult struct {
 	deadline time.Time
 	err      error
 }
-type v2ReadinessResult struct{ ready bool }
+type v2ReadinessResult struct {
+	ready       bool
+	completedAt time.Time
+}
 type v2Writer struct {
 	conn net.Conn
 	seq  uint32
@@ -274,9 +277,12 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	var result <-chan v2Result
 	var offer *pendingOffer
 	var authMode byte
-	var consumed, cancelling, cancelled bool
+	var consumed, cancelling bool
 	var cancelCh <-chan time.Time
-	var sessionExpired bool
+	// The auth operation has published its grants, but this generation still
+	// owns the session until SELECT takes it, a fresh auth replaces it, or
+	// CANCEL retires it.
+	var awaitingSelection bool
 	seenNonces := map[[16]byte]bool{}
 	first := true
 	// cancelCleanup latches the actor's cancellation timer: it bounds the
@@ -306,7 +312,6 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		if err := w.sendBy(p2Cancelled, gen, nil, cancelDeadline); err != nil {
 			return err
 		}
-		cancelled = true
 		cancelDeadline = time.Time{}
 		if cancelGeneration != nil {
 			cancelGeneration()
@@ -318,7 +323,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		offer = nil
 		consumed = false
 		cancelling = false
-		sessionExpired = false
+		awaitingSelection = false
 		return nil
 	}
 	for {
@@ -347,7 +352,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			}
 			if in.err != nil {
 				wipe(in.frame.payload)
-				if in.err == io.EOF && activeGen == 0 {
+				if in.err == io.EOF && (activeGen == 0 || awaitingSelection) {
 					return nil
 				}
 				return in.err
@@ -384,52 +389,37 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				return err
 			}
 			switch f.kind {
-			case p2DeviceAuth:
-				if activeGen != 0 || offer != nil || f.generation <= lastGen {
+			case p2DeviceAuth, p2Select:
+				if (activeGen != 0 && !awaitingSelection) || offer != nil || f.generation <= lastGen {
 					return pipeFault("bad_generation")
 				}
-				credential := append(DeviceCredential(nil), f.payload[:2]...)
-				authMode = credential[0]
-				wipe(f.payload)
-				cancelled = false
-				sessionExpired = false
-				lastGen, activeGen = f.generation, f.generation
+				lastGen, activeGen, awaitingSelection = f.generation, f.generation, false
 				genFrames, w.generation = 1, f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
 				generationCtx, cancelGeneration = newPipeGenerationContext(ctx)
-				events = NewEvents()
-				ev := events
+				ev := NewEvents()
 				ch := make(chan v2Result, 1)
-				result = ch
-				go func(g uint32) {
-					chs, e := c.authenticate(opctx, g, credential, authenticate, cleaner, ev, pipe)
-					ch <- v2Result{channels: chs, err: e}
-				}(f.generation)
-			case p2Select:
-				if activeGen != 0 || offer != nil || f.generation <= lastGen {
-					return pipeFault("bad_generation")
+				events, result = ev, ch
+				if f.kind == p2DeviceAuth {
+					credential := append(DeviceCredential(nil), f.payload[:2]...)
+					authMode = credential[0]
+					wipe(f.payload)
+					go func(g uint32) {
+						chs, e := c.authenticate(opctx, g, credential, authenticate, cleaner, ev, pipe)
+						ch <- v2Result{channels: chs, err: e}
+					}(f.generation)
+				} else {
+					channel := []Channel{"", Stable, Beta, Dev}[f.payload[0]]
+					wipe(f.payload)
+					go func(g uint32) {
+						a, e := c.provision(opctx, g, channel, "", true, ev, pipe)
+						ch <- v2Result{artifact: a, err: e}
+					}(f.generation)
 				}
-				channel := []Channel{"", Stable, Beta, Dev}[f.payload[0]]
-				wipe(f.payload)
-				cancelled = false
-				sessionExpired = false
-				lastGen, activeGen = f.generation, f.generation
-				genFrames, w.generation = 1, f.generation
-				opctx, cancel := context.WithCancel(ctx)
-				cancelOp = cancel
-				generationCtx, cancelGeneration = newPipeGenerationContext(ctx)
-				events = NewEvents()
-				ev := events
-				ch := make(chan v2Result, 1)
-				result = ch
-				go func(g uint32) {
-					a, e := c.provision(opctx, g, channel, "", true, ev, pipe)
-					ch <- v2Result{artifact: a, err: e}
-				}(f.generation)
 			case p2Cancel:
 				wipe(f.payload)
-				if f.generation != activeGen || activeGen == 0 || cancelled {
+				if f.generation != activeGen || activeGen == 0 {
 					continue
 				}
 				if !cancelling {
@@ -458,9 +448,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 						}
 						offer = nil
 					}
-				case result == nil && sessionExpired:
-					// A protected 302 already reported and kept CANCEL admission
-					// open; settle the coordinator's custody and ACK once.
+				case result == nil:
+					// A published session or reported cleanup obligation remains
+					// owned by this generation even after its worker has returned.
 					if err := cancelCleanup(f.generation, nil); err != nil {
 						return err
 					}
@@ -491,11 +481,10 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				if offer == nil || !consumed || f.generation != activeGen || readinessCh != nil {
 					return pipeFault("unexpected_type")
 				}
-				// The host must report process creation before the signed offer
-				// cutoff. Correlated readiness may settle later, but only within
-				// the original host deadline and generation lifetime.
-				if outcome == 1 && (offer.deadline.IsZero() || !in.readAt.Before(offer.deadline)) {
-					return failure(StageVerifyArtifact, CodeMetadataExpired, nil)
+				// Consume and image creation are offer-bound. The host reports
+				// started after readiness, under the original host deadline.
+				if !in.readAt.Before(hostDeadline) {
+					return context.DeadlineExceeded
 				}
 				if outcome == 1 {
 					if readiness == nil || generationCtx == nil {
@@ -504,7 +493,11 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 					g, nonce := f.generation, offer.ready.Nonce
 					ch := make(chan v2ReadinessResult, 1)
 					readinessCh = ch
-					workers.Go(func() { ch <- v2ReadinessResult{ready: readiness.CorrelatedReady(generationCtx, g, nonce)} })
+					readyCtx := generationCtx
+					workers.Go(func() {
+						ready := readiness.CorrelatedReady(readyCtx, g, nonce)
+						ch <- v2ReadinessResult{ready: ready, completedAt: time.Now()}
+					})
 					continue
 				}
 				if e := c.closeStage(offer.artifact.state); e != nil {
@@ -536,6 +529,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 					return err
 				}
 				continue
+			}
+			if !rr.completedAt.Before(hostDeadline) {
+				return context.DeadlineExceeded
 			}
 			if !rr.ready || ctx.Err() != nil || offer == nil || !consumed {
 				return pipeFault("unexpected_type")
@@ -599,16 +595,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				}
 				events = nil
 				result = nil
-				if f != nil && f.Code == CodeSessionExpired {
-					// A protected 302 keeps CANCEL admission open so a matching
-					// CANCEL can still trigger cleanup and a single CANCELLED.
-					sessionExpired = true
-					continue
-				}
-				if f != nil && f.refreshClearPending {
-					// Failed ambiguous refresh retirement keeps admission fenced until
-					// CANCEL settlement proves the owning store was cleared.
-					sessionExpired = true
+				if f != nil && (f.Code == CodeSessionExpired || f.refreshClearPending) {
+					// Keep CANCEL admission open until the coordinator settles
+					// a protected session error or an unretired refresh credential.
 					continue
 				}
 				if cancelGeneration != nil {
@@ -655,7 +644,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				return e
 			}
 			c.publishedEntitlements(activeGen)
-			activeGen = 0
+			awaitingSelection = true
 			if cancelGeneration != nil {
 				cancelGeneration()
 				cancelGeneration = nil

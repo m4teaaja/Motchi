@@ -40,20 +40,44 @@ func TestPipeErrorFrameRedactsInternalCause(t *testing.T) {
 	}
 }
 
+type pipeV1IOProbe struct {
+	net.Conn
+	reads, writes int
+}
+
+func (c *pipeV1IOProbe) Read([]byte) (int, error) {
+	c.reads++
+	return 0, io.EOF
+}
+
+func (c *pipeV1IOProbe) Write([]byte) (int, error) {
+	c.writes++
+	return 0, io.ErrClosedPipe
+}
+
 func TestPipeV1RejectsV2HTTPBeforeReadingPasswordFrame(t *testing.T) {
-	provider, controller := net.Pipe()
-	defer provider.Close()
-	defer controller.Close()
-	c := &Coordinator{service: &HTTPClient{useV2: true}}
-	err := ServePipeV1Fixture(context.Background(), provider, c)
-	if err == nil {
-		t.Fatal("V1 fixture accepted a V2-configured transport")
-	}
-	if err := controller.SetReadDeadline(time.Now().Add(25 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	var b [1]byte
-	if _, err := controller.Read(b[:]); err == nil {
-		t.Fatal("rejected V1 fixture consumed or responded on the stream")
+	for _, tc := range []struct {
+		name string
+		c    *Coordinator
+	}{
+		{"transport", &Coordinator{service: &HTTPClient{useV2: true}}},
+		{"authenticator", &Coordinator{service: &HTTPClient{}, auth: &HTTPV2Authenticator{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, controller := net.Pipe()
+			defer provider.Close()
+			defer controller.Close()
+			probe := &pipeV1IOProbe{Conn: provider}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := ServePipeV1Fixture(ctx, probe, tc.c)
+			var fault pipeFault
+			if !errors.As(err, &fault) || fault != pipeFault("fixture_http_required") {
+				t.Errorf("want fixture_http_required, got %v", err)
+			}
+			if probe.reads != 0 || probe.writes != 0 {
+				t.Errorf("rejection touched the stream: %d reads, %d writes", probe.reads, probe.writes)
+			}
+		})
 	}
 }
