@@ -20,10 +20,10 @@ type qaRepo struct {
 	browserLog []svc.DiscordAudit
 	audit      *svc.MemoryAudit
 
-	v2            map[string]svc.V2Account
-	v2Access      map[[32]byte]v2History
-	v2Refresh     map[[32]byte]v2History
-	v2Floor       time.Time
+	v2             map[string]svc.V2Account
+	v2Access       map[[32]byte]v2History
+	v2Refresh      map[[32]byte]v2History
+	v2Floor        time.Time
 	v2Unreconciled bool
 }
 
@@ -35,10 +35,10 @@ type v2History struct {
 func newQARepo() *qaRepo {
 	journal := svc.NewMemoryDenialJournal(4096)
 	return &qaRepo{
-		audit:      svc.NewMemoryAudit(4096, journal),
-		v2:         make(map[string]svc.V2Account),
-		v2Access:   make(map[[32]byte]v2History),
-		v2Refresh:  make(map[[32]byte]v2History),
+		audit:     svc.NewMemoryAudit(4096, journal),
+		v2:        make(map[string]svc.V2Account),
+		v2Access:  make(map[[32]byte]v2History),
+		v2Refresh: make(map[[32]byte]v2History),
 	}
 }
 
@@ -257,4 +257,6 @@ func (r *qaRepo) rememberRetired(id string, history map[[32]byte]v2History, toke
 	}
 }
 
-func (*qaTx) ConsumeSupportDecision(string, string, uint64, time.Time, time.Time) error { return svc.ErrForbidden }
+func (*qaTx) ConsumeSupportDecision(string, string, uint64, time.Time, time.Time) error {
+	return svc.ErrForbidden
+}

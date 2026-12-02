@@ -45,9 +45,9 @@ type pipeFrame struct {
 }
 
 type pipeController struct {
-	conn     net.Conn
-	outSeq   uint32
-	readSeq  uint32
+	conn    net.Conn
+	outSeq  uint32
+	readSeq uint32
 }
 
 func newPipeController(conn net.Conn) *pipeController { return &pipeController{conn: conn} }
