@@ -30,6 +30,8 @@ Discord and primary database fields plus these durable QA fields:
 | `MOTCHI_RELEASE_INVENTORY_DIR`, `MOTCHI_RELEASE_INDEX_SHA256` | Exact signed export and its operator-pinned `inventory-v1.json` digest |
 | `MOTCHI_BIND_PUBLIC`, `MOTCHI_BIND_INTERNAL` | Distinct loopback `host:port` listeners |
 | `MOTCHI_TLS_CERT_FILE`, `MOTCHI_TLS_KEY_FILE` | Certificate matching `MOTCHI_PUBLIC_URL` and its private key |
+| `MOTCHI_INGRESS_CLIENT_CA_FILE` | Dedicated QA CA that issued the local ingress proxy client certificate |
+| `MOTCHI_INGRESS_CLIENT_CERT_SHA256` | Lowercase SHA-256 pin of that exact proxy leaf certificate |
 | `MOTCHI_V2_BINDING_KEY` | 32-byte service binding key as 64 lowercase hexadecimal characters |
 
 The existing config loader also requires the QA Discord client, bot, guild and
@@ -40,6 +42,36 @@ output. The configured origin must match the service certificate and the exact
 HTTP `Host`; the public listener requires TLS itself. Any upstream proxy must
 be qualified to preserve that host, TLS evidence and callback path without
 trusting client-supplied forwarding headers before a route is attached.
+
+## Authenticated loopback ingress
+
+`serve` requires the ingress client CA and exact leaf-certificate pin. Its TLS
+listener requires a verified client certificate, checks the leaf pin again at
+the request boundary, and accepts only loopback peers. Every request must carry
+one canonical IP in `X-Motchi-Client-IP`. Missing, duplicate, malformed, or
+noncanonical values fail before route work. Standard `Forwarded`, `X-Forwarded-*`,
+`X-Real-IP`, `True-Client-IP`, and `CF-Connecting-IP` headers are rejected.
+Admission uses only that authenticated proxy assertion; direct `RemoteAddr`
+fallback remains for local handler fixtures, not the durable `serve` command.
+
+The upstream must itself have an approved source identity. For the private
+Tailscale Serve seam, use its protected Unix socket, validate the Serve-set Host
+and Proto, derive one client IP only from Tailscale's overwritten
+`X-Forwarded-For`, remove incoming and upstream forwarding headers, then set
+exactly one `X-Motchi-Client-IP`. Re-encrypt to the service's loopback TLS
+listener with the dedicated pinned QA client certificate, exact `Host`, and
+matching SNI. Protect the client key outside the checkout with owner-only
+permissions. A loopback TCP hop alone is not a trusted source boundary.
+
+This service-side check does not qualify the actual proxy or public routing.
+The recorded private probe used a TLS echo process, not `svc serve`; Q08
+distinct-source isolation and Q09 composed limits remain blocked until the
+actual hop is reviewed and exercised. Keep the existing Funnel 443 `/` route
+unchanged. This configuration creates no Tailscale or Funnel route. A future
+route plan must enumerate the required Discord/device/session paths and the
+`/v1/releases/metadata/` and `/v1/releases/targets/` paths, keep health and
+admin routes separate, and include rollback. The browser-reachable Discord
+callback requires separate review.
 
 ## One-time local setup
 

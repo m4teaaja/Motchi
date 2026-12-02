@@ -42,6 +42,8 @@ type DurableConfig struct {
 	ReleaseIndexSHA256         string
 	PublicBind, InternalBind   string
 	TLSCertificate, TLSKey     string
+	IngressClientCAFile        string
+	IngressClientCertSHA256    [32]byte
 	V2BindingKey               []byte
 }
 
@@ -126,9 +128,26 @@ func LoadDurableConfigFrom(lookup func(string) (string, bool)) (DurableConfig, e
 			return DurableConfig{}, errors.New("MOTCHI_TLS_KEY_FILE permissions must be owner-only")
 		}
 	}
+	ingressCA := strings.TrimSpace(values["MOTCHI_INGRESS_CLIENT_CA_FILE"])
+	ingressCertHash := strings.TrimSpace(values["MOTCHI_INGRESS_CLIENT_CERT_SHA256"])
+	var ingressCertSHA256 [32]byte
+	if (ingressCA == "") != (ingressCertHash == "") {
+		return DurableConfig{}, errors.New("invalid authenticated ingress configuration")
+	}
+	if ingressCA != "" {
+		if err := validateExternalRegularFile(ingressCA, 1<<20, false); err != nil || len(ingressCertHash) != 64 || !lowerHex(ingressCertHash) {
+			return DurableConfig{}, errors.New("invalid authenticated ingress configuration")
+		}
+		decoded, err := hex.DecodeString(ingressCertHash)
+		if err != nil || len(decoded) != len(ingressCertSHA256) {
+			return DurableConfig{}, errors.New("invalid authenticated ingress configuration")
+		}
+		copy(ingressCertSHA256[:], decoded)
+	}
 	return DurableConfig{Config: base, Primary: primary, Checkpoint: checkpoint, AuditJournalPath: journal, SpoolDir: spool,
 		ReleaseInventoryDir: releaseDir, ReleaseIndexSHA256: indexHash, PublicBind: publicBind, InternalBind: internalBind,
-		TLSCertificate: certificate, TLSKey: keyPath, V2BindingKey: bindingKey}, nil
+		TLSCertificate: certificate, TLSKey: keyPath, IngressClientCAFile: ingressCA,
+		IngressClientCertSHA256: ingressCertSHA256, V2BindingKey: bindingKey}, nil
 }
 
 func samePostgresEngine(left, right PostgresEndpoint) bool {
@@ -170,6 +189,11 @@ func loadRawConfigValues(lookup func(string) (string, bool)) (map[string]string,
 		}
 		if strings.TrimSpace(values[key]) == "" {
 			return nil, fmt.Errorf("missing required configuration %s", key)
+		}
+	}
+	for _, key := range []string{"MOTCHI_INGRESS_CLIENT_CA_FILE", "MOTCHI_INGRESS_CLIENT_CERT_SHA256"} {
+		if value, ok := lookup(key); ok {
+			values[key] = value
 		}
 	}
 	return values, nil

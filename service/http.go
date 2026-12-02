@@ -46,6 +46,10 @@ func RequestIDFromContext(ctx context.Context) string {
 
 type ServerConfig struct {
 	ListenerMode PublicListenerMode
+	// RequireProxySource admits requests only from the pinned loopback mTLS
+	// ingress. It is mandatory for the durable CT600 QA composition.
+	RequireProxySource    bool
+	ProxyClientCertSHA256 [32]byte
 	// V2BindingKey is independently provisioned for the V2 environment.
 	// It is immutable for the lifetime of the environment's stored bindings.
 	V2BindingKey   []byte
@@ -164,7 +168,11 @@ func (s *Server) QAHandler() http.Handler { return s.handler(false, s.Config.V2Q
 
 func (s *Server) handler(fixture, qa bool) http.Handler {
 	s.init()
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, fixture, qa) })
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.serve(w, r, fixture, qa) })
+	if s.Config.RequireProxySource {
+		handler = requireAuthenticatedProxySource(s.Config.ProxyClientCertSHA256, handler)
+	}
+	return handler
 }
 func (s *Server) HTTPServer(address string) *http.Server {
 	handler := s.Handler()
@@ -847,6 +855,9 @@ func canonical(s string) bool {
 	return true
 }
 func clientSource(r *http.Request) string {
+	if source := authenticatedProxySourceFromContext(r.Context()); source != "" {
+		return source
+	}
 	host, _, e := net.SplitHostPort(r.RemoteAddr)
 	if e != nil {
 		host = r.RemoteAddr

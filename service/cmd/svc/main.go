@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -99,6 +101,13 @@ func serve() error {
 	if config.Environment != "development" && config.Environment != "test" {
 		return errors.New("this executable accepts only local QA environments")
 	}
+	if config.IngressClientCAFile == "" || config.IngressClientCertSHA256 == ([32]byte{}) {
+		return errors.New("authenticated loopback ingress is required")
+	}
+	proxyClientCAs, err := loadProxyClientCAs(config.IngressClientCAFile)
+	if err != nil {
+		return errors.New("authenticated ingress CA is invalid")
+	}
 	inputs, host, root, err := svc.LoadPinnedReleaseInventory(config.ReleaseInventoryDir, config.ReleaseIndexSHA256, config.Environment)
 	if err != nil {
 		return errors.New("pinned release inventory rejected")
@@ -173,11 +182,13 @@ func serve() error {
 		DiscordV2: discord,
 		Inventory: inventory,
 		Config: svc.ServerConfig{
-			ListenerMode:   svc.PublicListenerV2,
-			V2BindingKey:   config.V2BindingKey,
-			Readiness:      store,
-			SpoolDirectory: config.SpoolDir,
-			RequestTimeout: 15 * time.Second,
+			ListenerMode:          svc.PublicListenerV2,
+			V2BindingKey:          config.V2BindingKey,
+			Readiness:             store,
+			SpoolDirectory:        config.SpoolDir,
+			RequestTimeout:        15 * time.Second,
+			RequireProxySource:    true,
+			ProxyClientCertSHA256: config.IngressClientCertSHA256,
 		},
 	}).HTTPServer(config.PublicBind)
 	publicServer.ErrorLog = discardLogger()
@@ -209,6 +220,10 @@ func serve() error {
 	}
 	publicTLS := tls.NewListener(publicListener, &tls.Config{
 		MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}, NextProtos: []string{"http/1.1"},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: proxyClientCAs,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			return svc.VerifyIngressProxyClient(state, config.IngressClientCertSHA256)
+		},
 	})
 
 	serveErrors := make(chan error, 2)
@@ -252,6 +267,41 @@ func serve() error {
 		return errors.New("HTTP listener stopped unexpectedly")
 	}
 	return nil
+}
+
+func loadProxyClientCAs(path string) (*x509.CertPool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("client CA read failed")
+	}
+	defer file.Close()
+	encoded, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
+	if err != nil || len(encoded) > 1<<20 {
+		return nil, errors.New("client CA size rejected")
+	}
+	pool := x509.NewCertPool()
+	count := 0
+	for len(bytes.TrimSpace(encoded)) != 0 {
+		encoded = bytes.TrimSpace(encoded)
+		if !bytes.HasPrefix(encoded, []byte("-----BEGIN CERTIFICATE-----")) {
+			return nil, errors.New("client CA encoding rejected")
+		}
+		block, rest := pem.Decode(encoded)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			return nil, errors.New("client CA encoding rejected")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA || !cert.BasicConstraintsValid || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, errors.New("client CA certificate rejected")
+		}
+		pool.AddCert(cert)
+		count++
+		encoded = rest
+	}
+	if count == 0 {
+		return nil, errors.New("client CA unavailable")
+	}
+	return pool, nil
 }
 
 func closeInitialized(store *svc.PostgresV2Store, checkpointDB, primaryDB interface{ Close() error }) {
