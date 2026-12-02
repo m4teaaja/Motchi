@@ -2,6 +2,7 @@
 #include <cwchar>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <shlobj.h>
 
 #include "motchi/core/scope_exit.h"
@@ -13,24 +14,52 @@
 namespace {
 using motchi::host::Desktop;
 constexpr wchar_t kWindowClass[] = L"MotchiStandaloneDev";
+constexpr std::wstring_view kStartupChildSwitch = L"--motchi-startup-child-v1";
 
 
-std::optional<std::string> configRoot() {
+std::optional<std::string> configRoot(const std::optional<motchi::host::StartupLaunchContext>& startup) {
     PWSTR local = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local))) return {};
     motchi::ScopeExit release([local] { CoTaskMemFree(local); });
     std::wstring root(local);
-    root += L"\\MotchiStandaloneDev";
+    if (startup) {
+        root += L"\\MotchiStandaloneQA\\runtime\\";
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        for (size_t shift = 0; shift < 16; ++shift) {
+            const size_t nibble = 15 - shift;
+            root.push_back(hex[(startup->pairId >> (nibble * 4)) & 0x0f]);
+        }
+    } else {
+        root += L"\\MotchiStandaloneDev";
+    }
     return motchi::utf::fromWideStrict(root, root.size());
 }
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
+bool startupChildMode(PWSTR commandLine) noexcept {
+    if (!commandLine) return false;
+    std::wstring_view value(commandLine);
+    while (!value.empty() && (value.front() == L' ' || value.front() == L'\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == L' ' || value.back() == L'\t')) value.remove_suffix(1);
+    return value == kStartupChildSwitch;
+}
+
+int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR commandLine, int show) {
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    const auto root = configRoot();
+    std::optional<motchi::host::StartupLaunchContext> startup;
+    if (startupChildMode(commandLine)) {
+        motchi::host::StartupLaunchContext context{};
+        if (!motchi::host::readStartupLaunchContext(GetStdHandle(STD_INPUT_HANDLE), context)) return 2;
+        startup = context;
+    }
+    const auto root = configRoot(startup);
     const auto* api = motchi_runtime_v1_get_api(1);
-    if (!root || !api) return 1;
-    Desktop desktop(*api);
+    if (!root || !api) {
+        if (startup) (void)motchi::host::writeStartupReadyNotice(GetStdHandle(STD_OUTPUT_HANDLE), *startup,
+            GetCurrentProcessId(), 0, MOTCHI_RT_E_INTERNAL);
+        return 1;
+    }
+    Desktop desktop(*api, motchi::host::nativeDesktopPlatform(), startup, GetStdHandle(STD_OUTPUT_HANDLE));
     const HBRUSH background = CreateSolidBrush(RGB(26, 27, 33));
     if (!background) return 1;
     motchi::ScopeExit freeBrush([background] { DeleteObject(background); });
@@ -45,8 +74,9 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int show) {
     const HWND window = CreateWindowExW(0, kWindowClass, L"Motchi Standalone Dev — Starting",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, nullptr, nullptr, module, &desktop);
     if (!window) return 1;
-    (void)desktop.session.start(reinterpret_cast<uintptr_t>(window), *root, 5000);
+    const auto startStatus = desktop.session.start(reinterpret_cast<uintptr_t>(window), *root, 5000);
     desktop.started = true;
+    if (startup && startStatus != MOTCHI_RT_PENDING) desktop.reportStartupFailure(startStatus);
     if (desktop.window) {
         ShowWindow(window, show);
         desktop.surface();

@@ -3,7 +3,7 @@ motchi_add_shipping_library(motchi_standalone_runtime STATIC
 target_include_directories(motchi_standalone_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(motchi_standalone_runtime PUBLIC motchi_contract_runtime
     PRIVATE motchi_host_common motchi_runtime_overlay motchi_runtime_clickgui user32)
-motchi_add_shipping_library(motchi_standalone_desktop STATIC SOURCES src/desktop.cpp)
+motchi_add_shipping_library(motchi_standalone_desktop STATIC SOURCES src/desktop.cpp src/startup_handshake.cpp)
 target_include_directories(motchi_standalone_desktop PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(motchi_standalone_desktop PUBLIC motchi_host_common motchi_platform_windows
     PRIVATE motchi_runtime_core user32 gdi32)

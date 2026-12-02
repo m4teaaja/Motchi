@@ -1,7 +1,9 @@
 // Copyright (c) 2026 The Motchi authors. MIT License.
 #pragma once
+#include <optional>
 #include <utility>
 #include "motchi/host/session.h"
+#include "motchi/host/startup_handshake.h"
 #include "motchi/platform/clock.h"
 
 namespace motchi::host {
@@ -26,8 +28,9 @@ DesktopPlatform& nativeDesktopPlatform() noexcept;
 using core::Clock;
 
 struct Desktop final : motchi::host::WindowPort {
-    explicit Desktop(const motchi_rt_api_v1& api, DesktopPlatform& platformPort = nativeDesktopPlatform())
-        : platform(platformPort), session(api, *this) {}
+    explicit Desktop(const motchi_rt_api_v1& api, DesktopPlatform& platformPort = nativeDesktopPlatform(),
+                     std::optional<StartupLaunchContext> startup = {}, HANDLE readinessPipe = nullptr)
+        : platform(platformPort), session(api, *this), startup(std::move(startup)), readinessPipe(readinessPipe) {}
 
     bool acquireCapture() noexcept override {
         if (platform.foreground() != window || platform.captured()) return false;
@@ -47,6 +50,7 @@ struct Desktop final : motchi::host::WindowPort {
     }
 
     void closeWindow() noexcept override {
+        reportStartupFailure(MOTCHI_RT_E_STOPPING);
         if (window) {
             KillTimer(window, kHostTimer);
             DestroyWindow(window);
@@ -86,6 +90,15 @@ struct Desktop final : motchi::host::WindowPort {
     void tick() {
         if (std::exchange(surfacePending, false)) surface();
         session.pump();
+        if (startup && !startupNoticeSent) {
+            if (session.state() == MOTCHI_RT_STATE_READY || session.state() == MOTCHI_RT_STATE_ACTIVE) {
+                startupNoticeSent = writeStartupReadyNotice(readinessPipe, *startup, GetCurrentProcessId(),
+                    static_cast<uint32_t>(session.runtimeGeneration()), MOTCHI_RT_OK);
+                if (!startupNoticeSent) session.close();
+            } else if (session.state() == MOTCHI_RT_STATE_STOPPED) {
+                reportStartupFailure(session.result());
+            }
+        }
         if (!window) return;
         const auto state = session.state();
         const wchar_t* title = L"Motchi Standalone Dev";
@@ -116,16 +129,23 @@ struct Desktop final : motchi::host::WindowPort {
     void wakeDispatch() noexcept override { PostMessageW(window, kHostWake, 0, 0); }
 
     bool event(UINT message, WPARAM wparam, LPARAM lparam);
+    void reportStartupFailure(motchi_rt_status status) noexcept {
+        if (!startup || startupNoticeSent) return;
+        startupNoticeSent = writeStartupReadyNotice(readinessPipe, *startup, GetCurrentProcessId(), 0, status);
+    }
     static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
 
     DesktopPlatform& platform;
     HWND window = nullptr;
     HCURSOR previousCursor = nullptr;
     motchi::host::Session session;
+    std::optional<StartupLaunchContext> startup;
+    HANDLE readinessPipe = nullptr;
     uint32_t lastTitleState = 0;
     uint16_t surrogate = 0;
     bool cursorLease = false;
     bool started = false;
+    bool startupNoticeSent = false;
     bool needsFrame = true;
     bool surfacePending = false;
     UINT timerInterval = 0;
