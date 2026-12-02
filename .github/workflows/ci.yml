@@ -121,6 +121,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($IsWindows) {
+            # Keep external-configuration fixtures outside checkout on the runner workspace volume.
+            $env:TEMP = $env:RUNNER_TEMP
+            $env:TMP = $env:RUNNER_TEMP
+          }
           $allowlistPath = 'build/ci/foundation/go-modules.txt'
           if (-not (Test-Path -LiteralPath $allowlistPath -PathType Leaf)) { throw "Go module allowlist not found: $allowlistPath" }
 
