@@ -1,0 +1,1790 @@
+[
+  {
+    "name": "accepted",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {},
+        "applicability": {}
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 1,
+          "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 1,
+          "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+          "length": 848
+        },
+        "targets": {
+          "version": 1,
+          "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+          "length": 1615
+        },
+        "channel": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "accepted",
+      "error": "",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "sequential-root-rotation",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {},
+        "applicability": {}
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 2,
+          "sha256": "3feed5f5b73cdf46680356a206601963475347282619f89a060956c397cca13d",
+          "length": 3257
+        },
+        "timestamp": {
+          "version": 1,
+          "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 1,
+          "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+          "length": 848
+        },
+        "targets": {
+          "version": 1,
+          "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+          "length": 1615
+        },
+        "channel": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "accepted",
+      "error": "",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 2,
+          "sha256": "3feed5f5b73cdf46680356a206601963475347282619f89a060956c397cca13d",
+          "length": 3257
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 2,
+                "sha256": "3feed5f5b73cdf46680356a206601963475347282619f89a060956c397cca13d",
+                "length": 3257
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "replayed-graph",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 2,
+                "sha256": "7b67ff952e4e44a7c4a06e451f24cfc41307402a247af1fd18554f17af8eb39a",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 2,
+                "sha256": "2da04bae43a8fe581a3ee7ed1832bad227f76150983617faa133b61b4b7d26b0",
+                "length": 848
+              },
+              "targets": {
+                "version": 2,
+                "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+                "length": 1615
+              },
+              "channel": {
+                "version": 2,
+                "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channelRole": {
+              "version": 2,
+              "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 1,
+          "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 1,
+          "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+          "length": 848
+        },
+        "targets": {
+          "version": 1,
+          "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+          "length": 1615
+        },
+        "channel": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "preflight",
+      "error": "rollback",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 2,
+                "sha256": "7b67ff952e4e44a7c4a06e451f24cfc41307402a247af1fd18554f17af8eb39a",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 2,
+                "sha256": "2da04bae43a8fe581a3ee7ed1832bad227f76150983617faa133b61b4b7d26b0",
+                "length": 848
+              },
+              "targets": {
+                "version": 2,
+                "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+                "length": 1615
+              },
+              "channel": {
+                "version": 2,
+                "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channelRole": {
+              "version": 2,
+              "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "lower-ordinal-at-newer-version",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 2,
+                "sha256": "7b67ff952e4e44a7c4a06e451f24cfc41307402a247af1fd18554f17af8eb39a",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 2,
+                "sha256": "2da04bae43a8fe581a3ee7ed1832bad227f76150983617faa133b61b4b7d26b0",
+                "length": 848
+              },
+              "targets": {
+                "version": 2,
+                "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+                "length": 1615
+              },
+              "channel": {
+                "version": 2,
+                "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channelRole": {
+              "version": 2,
+              "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 3,
+          "sha256": "ebae006de41f6584caf00e52bfe99a4710a7b0b69c74a5b15783329219decf18",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 3,
+          "sha256": "9d5fab1b5ebddf6137b9ca6dc4e692c8716d5540ba612e56a9de0c32440be6a0",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 3,
+          "sha256": "3c9d4e5b0afd2a8b735f14ad6f03161f22f7d7b4efb28c5546a48148cd562575",
+          "length": 848
+        },
+        "targets": {
+          "version": 3,
+          "sha256": "4a3f2a0b8c98c2d41fe00e35b1a8a67f10dce5aad1a34a0e54a81294fb9d8606",
+          "length": 1615
+        },
+        "channel": {
+          "version": 3,
+          "sha256": "ebae006de41f6584caf00e52bfe99a4710a7b0b69c74a5b15783329219decf18",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "preflight",
+      "error": "rollback",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 2,
+                "sha256": "7b67ff952e4e44a7c4a06e451f24cfc41307402a247af1fd18554f17af8eb39a",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 2,
+                "sha256": "2da04bae43a8fe581a3ee7ed1832bad227f76150983617faa133b61b4b7d26b0",
+                "length": 848
+              },
+              "targets": {
+                "version": 2,
+                "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+                "length": 1615
+              },
+              "channel": {
+                "version": 2,
+                "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channelRole": {
+              "version": 2,
+              "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "changed-channel-at-same-ordinal",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 2,
+          "sha256": "d6c56028001c88bcc4dfcd479f5d54c9cb7111c9862a92ef655ee367e9070f8d",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 2,
+          "sha256": "c57ac6b5393362c72aa57df631563cfc9d22a057e3f99563b37980c62ed28a93",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 2,
+          "sha256": "72166cd630d406075456d3fd2757c42f9225c6c17866428393197f51563a1a53",
+          "length": 848
+        },
+        "targets": {
+          "version": 2,
+          "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+          "length": 1615
+        },
+        "channel": {
+          "version": 2,
+          "sha256": "d6c56028001c88bcc4dfcd479f5d54c9cb7111c9862a92ef655ee367e9070f8d",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "preflight",
+      "error": "rollback",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "same-ordinal-freshness-renewal",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 2,
+          "sha256": "fe1c68bbd037f438d3b1dd3cb5171cd1cd738b7b1ba6c27d92e3f9e9197b8051",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 2,
+          "sha256": "93c55979fa65842183fcc4404c70cbaf583252434a007222cafceb9bc79d5524",
+          "length": 848
+        },
+        "targets": {
+          "version": 2,
+          "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+          "length": 1615
+        },
+        "channel": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "accepted",
+      "error": "",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 2,
+                "sha256": "fe1c68bbd037f438d3b1dd3cb5171cd1cd738b7b1ba6c27d92e3f9e9197b8051",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 2,
+                "sha256": "93c55979fa65842183fcc4404c70cbaf583252434a007222cafceb9bc79d5524",
+                "length": 848
+              },
+              "targets": {
+                "version": 2,
+                "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "forward-promotion",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 2,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 2,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 2,
+          "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 2,
+          "sha256": "7b67ff952e4e44a7c4a06e451f24cfc41307402a247af1fd18554f17af8eb39a",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 2,
+          "sha256": "2da04bae43a8fe581a3ee7ed1832bad227f76150983617faa133b61b4b7d26b0",
+          "length": 848
+        },
+        "targets": {
+          "version": 2,
+          "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+          "length": 1615
+        },
+        "channel": {
+          "version": 2,
+          "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "accepted",
+      "error": "",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 2,
+                "sha256": "7b67ff952e4e44a7c4a06e451f24cfc41307402a247af1fd18554f17af8eb39a",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 2,
+                "sha256": "2da04bae43a8fe581a3ee7ed1832bad227f76150983617faa133b61b4b7d26b0",
+                "length": 848
+              },
+              "targets": {
+                "version": 2,
+                "sha256": "e83b5f43de1bc54239a864a7e55869f3748102611ddff1211c5bdfa836489d58",
+                "length": 1615
+              },
+              "channel": {
+                "version": 2,
+                "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 2,
+            "channelRole": {
+              "version": 2,
+              "sha256": "c528300a06ec2070091f5771e0c883bf37d04484484b5d8a6c8551c21004388f",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "repeat-exact-artifact",
+    "input": {
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      },
+      "now": "2026-11-29T12:00:00Z",
+      "clock": {
+        "Earliest": "2026-11-29T11:00:00Z",
+        "Latest": "2026-12-01T12:00:00Z",
+        "MaxRegression": 300000000000
+      },
+      "host": {
+        "Environment": "test"
+      }
+    },
+    "authenticated": {
+      "identity": {
+        "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+        "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+        "length": 53
+      },
+      "custom": {
+        "schema": 1,
+        "environment": "test",
+        "product": "motchi",
+        "artifactKind": "standalone-runtime-exe",
+        "displayVersion": "1.0.0",
+        "platform": "windows-x64",
+        "runtimeAbi": {
+          "major": 1,
+          "minMinor": 0,
+          "maxMinor": 0
+        },
+        "profiles": [
+          "standalone-dev-windows-x64"
+        ],
+        "compatibility": {
+          "minOsBuild": 22000
+        },
+        "channel": "dev",
+        "promotionOrdinal": 1,
+        "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "applicability": {
+        "AssignmentTarget": {
+          "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+          "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+          "length": 36
+        },
+        "Target": {
+          "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+          "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+          "length": 53
+        },
+        "Environment": "test",
+        "Channel": "dev",
+        "Promotion": 1,
+        "SourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "EvidenceSHA256": "aca472b0c2bdca3ad617afd8c372da2939b408e4d374561d1c6c0e6563fa6e14",
+        "ChannelRole": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        },
+        "Expires": "2026-11-29T12:30:00Z"
+      },
+      "roles": {
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "timestamp": {
+          "version": 1,
+          "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+          "length": 469
+        },
+        "snapshot": {
+          "version": 1,
+          "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+          "length": 848
+        },
+        "targets": {
+          "version": 1,
+          "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+          "length": 1615
+        },
+        "channel": {
+          "version": 1,
+          "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+          "length": 1960
+        }
+      },
+      "expires": "2026-11-29T12:30:00Z"
+    },
+    "expected": {
+      "stage": "accepted",
+      "error": "",
+      "state": {
+        "schema": 3,
+        "environment": "test",
+        "root": {
+          "version": 1,
+          "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+          "length": 2829
+        },
+        "lastTrustedUnixNano": 1795953600000000000,
+        "accepted": {
+          "dev": {
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channel": "dev",
+            "roles": {
+              "root": {
+                "version": 1,
+                "sha256": "6c218874a02409470c6e5979ac4405e2be7b82618537c9d7663a9f7f09c28f65",
+                "length": 2829
+              },
+              "timestamp": {
+                "version": 1,
+                "sha256": "9b823302be50495e778512fe00d8a7ba8779a4964c7bd413553b794e9a7dd561",
+                "length": 469
+              },
+              "snapshot": {
+                "version": 1,
+                "sha256": "6e4f8fbfc20bad478cb46b5b9e36193150307344578c5baabdef3e28d6a2b278",
+                "length": 848
+              },
+              "targets": {
+                "version": 1,
+                "sha256": "237f70d96d3f03b694675270c7df8e1edee7b065bd2999e7a0a4c6f2a9854355",
+                "length": 1615
+              },
+              "channel": {
+                "version": 1,
+                "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+                "length": 1960
+              }
+            },
+            "acceptedAtUnixNano": 1795953600000000000
+          }
+        },
+        "applicability": {
+          "dev": {
+            "assignmentTarget": {
+              "name": "dev/7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe.assignment.json",
+              "sha256": "7b323be7bb278aa376ff2cee47249c48fe2369c1abe9d397acc026cd7fbeb405",
+              "length": 36
+            },
+            "target": {
+              "name": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e.motchi-standalone-windows-x64.exe",
+              "sha256": "7431e0e34e7588262986cddf9c2c82798029b413130d3257507dd12ff17bf09e",
+              "length": 53
+            },
+            "promotionOrdinal": 1,
+            "channelRole": {
+              "version": 1,
+              "sha256": "e3e4b4375583b5adb0356480d80d80693c7e18336de39deb6139f1938aff3486",
+              "length": 1960
+            },
+            "applicabilityExpiresAt": "2026-11-29T12:30:00Z"
+          }
+        }
+      }
+    }
+  }
+]
