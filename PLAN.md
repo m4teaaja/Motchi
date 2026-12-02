@@ -38,7 +38,7 @@ flowchart LR
   V --> D
 ```
 
-Execution critical path runs from S00 through the longest foundation branch to S09, then through S10/S11, S12, S13 and S14. The supported bootstrap demonstration and independent review gate S13 acceptance. S05–S12 can proceed in their approved scopes. Contract stubs as test fixtures let native product foundations, startup UI and service work proceed concurrently. Benchmark baseline capture starts in S01/S02. Product staging work remains within the authorized isolated lane. CT 600 hosts backend and required services for development and test under OD-02, with portable configuration and secrets outside the repository. Public production distribution from CT 600 is prohibited. Preserve existing research services and Funnel outside the assigned development scope.
+Execution critical path runs from S00 through the longest foundation branch to S09, then through S10/S11, S12, S13 and S14. The supported bootstrap demonstration and independent review gate S13 acceptance. S05–S12 proceed within their approved scopes and documented dependencies. Contract stubs let work use frozen fixtures before composed integration. Run one active agent by default; temporary parallelism requires explicit owner authorization and bounded, non-overlapping ownership. Benchmark baseline capture starts in S01/S02. Product staging work remains within the authorized isolated lane. CT 600 hosts backend and required services for development and test under OD-02, with portable configuration and secrets outside the repository. Public production distribution from CT 600 is prohibited. Preserve existing research services and Funnel outside the assigned development scope.
 
 ## Repository and release policy
 
@@ -52,7 +52,7 @@ Stable, Beta and Dev are signed release assignments of one codebase. Eligible re
 | --- | --- | --- |
 | P0 | PARTIAL · 2026-11-30 | Startup/Pipe V2 + HTTP V2 accepted for owned standalone QA after six Sol passes and five independent reviews (final ACCEPT WITH EDITS; P2 edits applied); merged `ac563b2` and `77b6767`, CI #31/#33 green, 679 Go contract tests; V1 bytes frozen. Live browser/provider qualification NOT_RUN. Go CI now discovers/tests every module via `build/ci/foundation/go-modules.txt` (`8a50b09`, CI #30 green). Remaining: consumer alignment and sign-off; final merge follows campaign acceptance gates. |
 | P1 | IN_PROGRESS · 2026-11-29 | MOD-01/02 (S03, `75ee465`): typed settings, module registry, demo catalog, FPS Display from host samples only, scoped config/presets with atomic writes. Q06 PASS in unit/integration scope (CI run 46225831200); real-game FPS profile BLOCKED (OD-01). GFX-01/02 (S02, `19aa559`): D3D12/DirectComposition renderer and instance-owned overlay with bounded stop and quarantine; Q04 PASS on WARP and one RTX 4060 Ti (CI run 46271499904, hardware lane local), in-game and mixed-DPI lanes NOT_RUN or BLOCKED. UI-01/02 (S01, `164686e`): ClickGUI port from reference A with path+digest provenance, injected platform/clipboard interface, geometry equal to A and in-environment WARP pixel parity; CI #14 green; in-game lanes BLOCKED. HOST-01/02 (S04, `62a6ebf`): host-common facade and Motchi-owned standalone executable composing the runtime; stop fencing with quarantine on timeout, capture release that survives resize and overflow, CE-08..CE-10 pairing; CI #18 green; real-game, mixed-DPI, IME and fullscreen lanes BLOCKED/NOT_RUN. Order per lead decision LD-06. [S03 handoff](docs/handoffs/S03.md) · [S02 handoff](docs/handoffs/S02.md) · [S01 handoff](docs/handoffs/S01.md) |
-| P2 | NOT_RUN | Strict Ed25519 Go policy candidate has local 955-row Go/native primitive parity and 27 Go TUF-oracle cases; native TUF differential is NOT_RUN. Proposed [contract amendment](docs/development/proposals/STRICT_ED25519_RELEASE_POLICY_PROPOSAL.md) awaits S00 and consumer review. See the [S09 handoff](docs/handoffs/S09.md). Native provider qualification, exact-candidate Q01/Q12 and authorized signed-inventory preflight remain open. |
+| P2 | NOT_RUN | Strict Ed25519 candidate has 955-row primitive parity and 27 Go TUF-oracle cases. Scoped S00/S05/S11/S12 reviews exist at `0010f308`; they do not adopt the proposed policy. Independent native TUF review reproduced a 60-vector subset but confirmed one additional Go-valid timestamp rejected by native; full parity is therefore FAIL and provider qualification remains BLOCKED. Exact-candidate Q01/Q10/Q12, durable state, measured authorized-key work and signed-inventory/signer preflight remain open. See the [S09 handoff](docs/handoffs/S09.md) and [evidence reconciliation](docs/quality/runs/standalone/S09-EVIDENCE-RECONCILIATION.md). |
 | P3 | NOT_RUN | Local authorized service, concurrent identity and overload gates, F-01 closed |
 | P4 | NOT_RUN | One accessible cancellation-ready startup surface |
 | P5 | NOT_RUN | S06/S07/S08 composition and S09a acceptance remain incomplete. The strict Ed25519 candidate is under review; no native TUF provider or authorized pinned inventory is qualified. Full S09 matrix and exact-candidate Q01/Q12 remain NOT_RUN/BLOCKED as scoped in the handoff. |
@@ -73,7 +73,7 @@ Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session pr
 
 ## P1 · Native runtime and visual foundation
 
-**Prerequisite** · FND-01/02. **Parallel** · S01 UI, S02 renderer and S03 model on frozen public seams. S04 integrates named artifacts. **Rollback** · Independently revert leaf migrations or revert composition wiring to registered fixture state. Preserve config originals. **Exit** · Q01–Q06 on the native host and reviewed screenshot/geometry baselines. Unresolved GPU ownership, capture or persistent-data bugs block signed integration.
+**Prerequisite** · FND-01/02. S01 UI, S02 renderer and S03 model use frozen public seams; run one active agent by default, with any temporary parallel work explicitly authorized by the owner. S04 integrates named artifacts after their dependencies are accepted. **Rollback** · Independently revert leaf migrations or revert composition wiring to registered fixture state. Preserve config originals. **Exit** · Q01–Q06 on the native host and reviewed screenshot/geometry baselines. Unresolved GPU ownership, capture or persistent-data bugs block signed integration.
 
 | Work package | Deliverables, source and acceptance |
 | --- | --- |
@@ -99,7 +99,7 @@ Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session pr
 
 ## P3 · Product service
 
-**Prerequisite** · FND-01 HTTP/data contract. Isolated network, test root and DB. Work in parallel with P1/P2/P4. **Rollback** · Revert isolated inactive deployment and reconcile under migration policy. Avoid restoring grants or sessions older than revocations. Service availability failure blocks product staging. **Exit** · Q07–Q09 and controlled any-channel retrieval/denial with request IDs.
+**Prerequisite** · FND-01 HTTP/data contract. Isolated network, test root and DB. Use fixture interfaces while dependencies are incomplete; temporary parallel work requires explicit owner authorization. **Rollback** · Revert isolated inactive deployment and reconcile under migration policy. Avoid restoring grants or sessions older than revocations. Service availability failure blocks product staging. **Exit** · Q07–Q09 and controlled any-channel retrieval/denial with request IDs.
 
 | Work package | Deliverables, source and acceptance |
 | --- | --- |
@@ -136,7 +136,7 @@ Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session pr
 
 ## P7 · Release engineering, staging operations and independent review
 
-**Prerequisite** · P5 for parallel release/ops, P6 evidence for independent review. **Rollback** · Stop traffic, freeze signing, resume verified environment from transactional journal or authorized forward release. No signer or installer rollout to production. **Exit** · Q10–Q13 and staging-scope Q16 evidence available. Independently review findings and retain blockers.
+**Prerequisite** · P5 for release/operations work and P6 evidence for independent review. Schedule one active agent by default; the owner may explicitly authorize bounded temporary parallel work. **Rollback** · Stop traffic, freeze signing, resume verified environment from transactional journal or authorized forward release. No signer or installer rollout to production. **Exit** · Q10–Q13 and staging-scope Q16 evidence available. Independently review findings and retain blockers.
 
 | Work package | Deliverables, source and acceptance |
 | --- | --- |
