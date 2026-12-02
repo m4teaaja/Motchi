@@ -11,3 +11,51 @@ Enforce trusted role versions/digests and per-channel accepted promotion ordinal
 ## Amendment 2026-11-29
 
 OD-08 and OD-11 allow eligible Dev publication by agents after required checks in an approved environment. Only the owner can promote and publish Beta or Stable. Promote the same verified bytes via signed assignments. Maintain audit records, separate development and production trust, protect root keys outside routine build infrastructure and exclude research keys from production. Agents propose custody, quorum, rotation, expiration, recovery, freshness and revocation policy. Production key policy and independent initial trust placement remain open prerequisites. OD-12 prohibits persistent runtime bytes and requires fresh authorization and download every start. Keep rollback-floor and root state separate from runtime bytes and device authorization. Existing monotonicity, clock, expiry and fail-closed controls still apply. The earlier installation and pending OD-12 language is superseded. [Owner decisions](../../OWNER_DECISIONS.md)
+
+## Amendment 2026-12-02 · Isolated repository authoring
+
+The contract baseline review found that the frozen compatibility target custom,
+assignment/evidence records, signed assignment companion descriptor and
+terminating `stable`, `beta`, and `dev` TUF delegations already cover S09a and
+local QA authoring. Reuse those schemas and golden vectors unchanged. The
+authoring implementation is in `release/repository`; its deterministic
+`inventory-v1.json` only indexes existing metadata, exact target bytes,
+assignment companion and evidence files for the local service adapter. It adds
+no trust root, signer role, endpoint, compatibility value, runtime ABI or
+target-fetch request.
+
+The authoring call accepts an independently enrolled root and role-specific
+`signature.Signer` instances. It binds TUF target hash and length to the exact
+input bytes; signs the existing assignment and applicability descriptor in the
+terminating channel role; rejects expired metadata, invalid role keys, and
+non-advancing role versions or promotion ordinals; then verifies the complete
+repository through the qualified TUF client before writing. A prior export is
+reverified against the same root before its signed role and ordinal floors are
+used. The QA CLI only writes local/test Dev repositories. Beta and Stable in
+the API require an injected approval gate to return an owner approval over the
+exact candidate; the CLI has no Beta/Stable or production operation. TUF
+signing uses caller-supplied HSM/KMS-capable signers; no production key custody
+is implemented or authorized here.
+
+This authoring path does not change policy: only disposable roots may be used
+for QA, external channel promotion still requires the release workflow, and
+production release, key custody, initial trust distribution and owner
+approvals remain open under OD-08/OD-11. The CLI's QA Dev approval reference is
+not production eligibility evidence. Same-ordinal metadata freshness renewal
+is not implemented by this initial authoring operation; an authored promotion
+must advance the ordinal and role versions. Existing expiry, exact-byte,
+channel authorization and rollback rules remain in force.
+
+The first QA bootstrap is fenced by an owner-only intent marker in the
+disposable key directory. It binds the enrolled root, exact artifact/evidence
+hashes, role versions, ordinal and output destination before the export is
+written. An exact same-intent retry is allowed only to recover an interrupted
+first write; a different request or destination requires `-previous` or a new
+disposable root. A corrupt marker fails closed and is not reset in place.
+
+Offline evidence handling validates the existing evidence schema and binds its
+artifact digest and length, but does not independently authenticate GitHub run
+records or execute Q01/Q12. The caller must supply evidence already reviewed by
+the authorized CI and local-test process. The S09a positive fixture uses
+explicitly marked synthetic evidence only to exercise the signed inventory and
+startup chain; it is not release evidence.
