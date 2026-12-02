@@ -1,9 +1,11 @@
 // Provenance: reference A native/src/overlay/overlay_window.cpp (SHA-256 11f6eac78d2a5658132aeae2015326f75eada93ab820d292338e1bb59c3de60a),
 // adapted (S02): see overlay_window.h. Kept from A: class registration, the click-through and no-activate
-// extended styles, layered alpha 255 over DirectComposition, hit-test transparency, the tracking hooks
-// (location changes of the target's process, foreground/minimize system-wide), and the change flag.
+// extended styles, layered alpha 255 over DirectComposition, hit-test transparency, and target-process tracking
+// (location changes and destruction).
 // Changed: owner = target and no WS_EX_TOPMOST; WM_CLOSE ignored; WM_WINDOWPOSCHANGING keeps an intentionally
 // hidden window hidden when its owner is restored; per-thread hook routing instead of a process global.
+// The system-wide foreground/minimize WinEvent hook is deliberately absent: focus/minimize are host facts and
+// that hook caused unrelated applications to wake the idle render thread.
 // Copyright (c) 2026 The Motchi authors. MIT License; see NOTICE-A.md in this library.
 #include "motchi/overlay/overlay_window.h"
 
@@ -89,26 +91,35 @@ bool OverlayWindow::clientOrigin(POINT& out) const {
     return true;
 }
 
-void OverlayWindow::setTracking(bool on) {
-    if (on == tracking()) return;
+bool OverlayWindow::setTracking(bool on) {
     if (on) {
-        // Location changes only for the target's process (keeps volume low); focus/minimise
-        // changes system-wide because another application gaining focus must hide us.
-        hooks_[0] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-                                    &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
-        hooks_[1] = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
-                                    &OverlayWindow::winEvent, 0, 0, WINEVENT_OUTOFCONTEXT);
-        // Destruction of the target without a prior stop (a host contract breach) must be noticed at once.
-        hooks_[2] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
-                                    targetPid_, 0, WINEVENT_OUTOFCONTEXT);
-        t_tracked = this;
-        changed_ = true;
-    } else {
-        for (auto& h : hooks_) {
-            if (h) UnhookWinEvent(h);
-            h = nullptr;
+        if (hooks_[0] && hooks_[1]) {
+            t_tracked = this;
+            return true;
         }
+        // The host publishes focus/minimize in Runtime V1, and an owned overlay window follows its owner.
+        // Subscribe only to the target process for the two events not otherwise covered by host snapshots.
+        // A system-wide foreground hook wakes this render thread for unrelated application focus changes.
+        if (!hooks_[0])
+            hooks_[0] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                        &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
+        // Target destruction without a prior stop must be noticed promptly (host contract breach).
+        if (!hooks_[1])
+            hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
+                                        targetPid_, 0, WINEVENT_OUTOFCONTEXT);
+        if (tracking()) t_tracked = this;
+        changed_ = true;
+        return tracking();
+    } else {
+        // Clear the callback route before deregistration; retain any failed handle so a later stop can retry.
         if (t_tracked == this) t_tracked = nullptr;
+        bool removed = true;
+        for (HWINEVENTHOOK& hook : hooks_) {
+            if (!hook) continue;
+            if (UnhookWinEvent(hook)) hook = nullptr;
+            else removed = false;
+        }
+        return removed && !tracking();
     }
 }
 
@@ -129,8 +140,6 @@ void CALLBACK OverlayWindow::winEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LON
         }
         return;
     }
-    if (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND)
-        self->changed_ = true;
 }
 
 void OverlayWindow::place(const RECT& r) {

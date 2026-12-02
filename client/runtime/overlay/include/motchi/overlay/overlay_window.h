@@ -17,8 +17,8 @@ namespace motchi::overlay {
 
 // Click-through, non-activating popup owned by the target window, presenting DirectComposition content.
 // Every method runs on the thread that created it (the overlay render thread), which pumps its messages.
-// Tracking hooks are installed only while the overlay is visible, so an idle overlay receives no window
-// events at all. No display affinity is set: normal capture visibility.
+// Target-process location and destruction hooks are installed only while visible. Focus and minimize state are
+// published by the host; no system-wide WinEvent hook is used. No display affinity is set: normal capture visibility.
 class OverlayWindow {
 public:
     OverlayWindow() = default;
@@ -35,9 +35,10 @@ public:
     // Screen position (physical pixels) of the target's client-area origin.
     [[nodiscard]] bool clientOrigin(POINT& out) const;
 
-    void setTracking(bool on);
-    [[nodiscard]] bool tracking() const { return hooks_[0] != nullptr; }
-    // True once after the target moved, the display or DPI changed, or focus/minimize changed.
+    // Returns whether the requested transition completed, including successful OS deregistration.
+    bool setTracking(bool on);
+    [[nodiscard]] bool tracking() const { return hooks_[0] != nullptr || hooks_[1] != nullptr; }
+    // True once after the target moved, the display or DPI changed, or the target was destroyed.
     bool takeTargetChanged();
 
     // Shows the window at `rect` (screen px) without activating it.
@@ -60,7 +61,7 @@ private:
     HWND hwnd_ = nullptr;
     HWND target_ = nullptr;
     DWORD targetPid_ = 0;
-    HWINEVENTHOOK hooks_[3] = {};
+    HWINEVENTHOOK hooks_[2] = {};
     log::Log* log_ = nullptr;
     bool changed_ = true;
     bool shown_ = false;

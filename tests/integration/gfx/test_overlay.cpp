@@ -8,14 +8,18 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../../unit/gfx/alloc_counter.h"
 #include "gfx_harness.h"
+#include "motchi/overlay/detail/wait_accounting.h"
 
 using namespace motchi;
 using namespace motchi::gfxtest;
@@ -38,6 +42,92 @@ struct RejectQueueSignals {
 };
 
 std::string countersText(const OverlayCounters& k);
+
+// Foreground probes run outside the overlay target's PID so target-process WinEvent hooks cannot contaminate
+// the idle-wakeup assertion. They are visible before sampling, so the measured transition has no show/location
+// side effects.
+constexpr wchar_t kProbeClass[] = L"MotchiS02ForegroundProbe";
+constexpr UINT kSwitchProbe = WM_APP + 1;
+
+LRESULT CALLBACK foregroundProbeProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message != kSwitchProbe) return DefWindowProcW(window, message, wParam, lParam);
+    const HWND next = reinterpret_cast<HWND>(lParam);
+    DWORD pid = 0;
+    wchar_t className[std::size(kProbeClass)]{};
+    if (GetForegroundWindow() != window || !GetWindowThreadProcessId(next, &pid) || pid != wParam ||
+        pid == GetCurrentProcessId() || !GetClassNameW(next, className, static_cast<int>(std::size(className))) ||
+        std::wstring_view(className) != kProbeClass) return FALSE;
+    return SetForegroundWindow(next);
+}
+
+int foregroundProbeMain() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = foregroundProbeProcedure;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kProbeClass;
+    RegisterClassExW(&wc);
+    HWND h = CreateWindowExW(0, kProbeClass, L"Motchi foreground probe", WS_OVERLAPPEDWINDOW, 40, 40, 220, 160,
+                             nullptr, nullptr, wc.hInstance, nullptr);
+    if (!h) return 2;
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
+
+HWND childVisibleWindow(DWORD pid) {
+    struct Context { DWORD pid; HWND window; } context{pid, nullptr};
+    EnumWindows([](HWND window, LPARAM data) -> BOOL {
+        auto* ctx = reinterpret_cast<Context*>(data);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        if (owner == ctx->pid && IsWindowVisible(window)) {
+            ctx->window = window;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&context));
+    return context.window;
+}
+
+struct ProbeProcess {
+    PROCESS_INFORMATION process{};
+    HWND window = nullptr;
+
+    ProbeProcess() {
+        wchar_t executable[MAX_PATH]{};
+        if (!GetModuleFileNameW(nullptr, executable, MAX_PATH)) return;
+        std::wstring command = L"\"" + std::wstring(executable) + L"\" --foreground-probe";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
+            return;
+        (void)waitUntil([&] {
+            window = childVisibleWindow(process.dwProcessId);
+            return window != nullptr;
+        }, 5000);
+    }
+    ~ProbeProcess() {
+        if (!process.hProcess) return;
+        PostThreadMessageW(process.dwThreadId, WM_QUIT, 0, 0);
+        if (WaitForSingleObject(process.hProcess, 2000) != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 0);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    ProbeProcess(const ProbeProcess&) = delete;
+    ProbeProcess& operator=(const ProbeProcess&) = delete;
+    bool ok() const { return window != nullptr; }
+};
+
+bool observeForeground(HWND window) {
+    SetForegroundWindow(window);
+    return waitUntil([&] { return GetForegroundWindow() == window; }, 2000);
+}
 
 struct Fixture {
     explicit Fixture(int w = 960, int h = 540) : host(w, h) {}
@@ -147,7 +237,7 @@ std::vector<TraceKind> teardownKinds(const Overlay& o, std::vector<overlay::Trac
 std::string countersText(const OverlayCounters& k) {
     char b[2048];
     std::snprintf(b, sizeof b,
-                  "wakeups=%llu renders=%llu presents=%llu frameRequests=%llu coalescedRequests=%llu staleRequests=%llu\n"
+                  "wakeups=%llu selfWakeups=%llu messageWakeups=%llu schedulerWakeups=%llu renders=%llu presents=%llu frameRequests=%llu coalescedRequests=%llu staleRequests=%llu\n"
                   "surfaceGenerations=%llu busySkips=%llu gpuStallWarnings=%llu surfaceCreates=%llu surfaceResizes=%llu\n"
                   "surfaceReleases=%llu surfaceRecreations=%llu deviceCreates=%llu deviceLosses=%llu\n"
                   "deviceRecoveryAttempts=%llu deviceRecoveryFailures=%llu outOfMemory=%llu renderErrors=%llu\n"
@@ -155,7 +245,9 @@ std::string countersText(const OverlayCounters& k) {
                   "closeRequestsIgnored=%llu showsSuppressed=%llu gpuBlockingWaits=%llu gpuWaitTimeouts=%llu\n"
                   "quarantineWaits=%llu lastDrawCalls=%u lastInstances=%u state=%u disabled=%d adapterSoftware=%d\n"
                   "adapterDrivesTargetMonitor=%d surfaceCapacity=%ux%u removedDeviceRetirements=%llu\n",
-                  (unsigned long long)k.wakeups, (unsigned long long)k.renders, (unsigned long long)k.presents,
+                  (unsigned long long)k.wakeups, (unsigned long long)k.selfWakeups,
+                  (unsigned long long)k.messageWakeups, (unsigned long long)k.schedulerWakeups,
+                  (unsigned long long)k.renders, (unsigned long long)k.presents,
                   (unsigned long long)k.frameRequests, (unsigned long long)k.coalescedRequests,
                   (unsigned long long)k.staleRequests, (unsigned long long)k.surfaceGenerations,
                   (unsigned long long)k.busySkips, (unsigned long long)k.gpuStallWarnings,
@@ -298,6 +390,64 @@ TEST_CASE("coalescing-and-idle") {
                   (unsigned long long)(b.coalescedRequests - a.coalescedRequests));
     std::printf("%s", line);
     writeText("q15-idle-" + args().adapterName + ".txt", std::string(line) + countersText(s1));
+}
+
+TEST_CASE("wait-accounting") {
+    using namespace overlay::detail;
+    OverlayCounters counts{};
+    const auto check = [&](DWORD result, DWORD handles, uint64_t total, uint64_t self, uint64_t messages,
+                           uint64_t scheduled) {
+        accountWait(counts, result, handles);
+        CHECK(counts.wakeups == total);
+        CHECK(counts.selfWakeups == self);
+        CHECK(counts.messageWakeups == messages);
+        CHECK(counts.schedulerWakeups == scheduled);
+    };
+    check(WAIT_OBJECT_0 + FirstDevice, FirstDevice, 1, 0, 1, 0);  // message queue, no DXGI handles
+    check(WAIT_OBJECT_0 + FirstDevice, FirstDevice + 2, 2, 1, 1, 0);  // DXGI removal
+    check(WAIT_OBJECT_0 + FirstDevice + 1, FirstDevice + 2, 3, 2, 1, 0);  // DXGI budget
+    check(WAIT_OBJECT_0 + FirstDevice + 2, FirstDevice + 2, 4, 2, 2, 0);  // queue with both DXGI handles
+    check(WAIT_OBJECT_0 + Request, FirstDevice, 5, 3, 2, 1);
+    check(WAIT_OBJECT_0 + Timer, FirstDevice, 6, 4, 2, 2);
+    check(WAIT_OBJECT_0 + Stop, FirstDevice, 7, 5, 2, 2);
+    check(WAIT_FAILED, FirstDevice, 8, 5, 2, 2);
+}
+
+TEST_CASE("idle-ignores-unrelated-foreground") {
+    Fixture f;
+    f.options.frameRateLimit = 60;
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+    sleepMs(300);
+
+    ProbeProcess first;
+    ProbeProcess second;
+    REQUIRE(first.ok() && second.ok());
+    if (!observeForeground(first.window)) skipBlocked("foreground activation unavailable");
+    sleepMs(300);  // settle the first probe's activation before measuring
+    const OverlayCounters before = f.c();
+    REQUIRE(GetForegroundWindow() == first.window);
+
+    DWORD_PTR accepted = 0;
+    const LRESULT switched = SendMessageTimeoutW(first.window, kSwitchProbe, second.process.dwProcessId,
+                                                  reinterpret_cast<LPARAM>(second.window),
+                                                  SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &accepted);
+    if (!switched || !accepted || !waitUntil([&] { return GetForegroundWindow() == second.window; }, 2000))
+        skipBlocked("foreground activation between unrelated windows unavailable");
+    sleepMs(400);  // allow queued event delivery to settle before the final aggregate sample
+    const OverlayCounters after = f.c();
+    CHECK(GetForegroundWindow() == second.window);
+    CHECK(after.renders == before.renders);
+    CHECK(after.presents == before.presents);
+    CHECK(after.wakeups == before.wakeups);
+    CHECK(after.selfWakeups == before.selfWakeups);
+    CHECK(after.messageWakeups == before.messageWakeups);
+    CHECK(after.schedulerWakeups == before.schedulerWakeups);
+    std::printf("unrelated foreground A -> B over 400 ms: wakeups=%llu renders=%llu presents=%llu\n",
+                (unsigned long long)(after.wakeups - before.wakeups),
+                (unsigned long long)(after.renders - before.renders),
+                (unsigned long long)(after.presents - before.presents));
 }
 
 TEST_CASE("frame-rate-limit-and-animation") {
@@ -959,6 +1109,8 @@ TEST_CASE("input-queue-attachment-observation") {
 }
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--foreground-probe") == 0) return foregroundProbeMain();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     parseArgs(argc, argv);
     installCrashReporterForArgs();

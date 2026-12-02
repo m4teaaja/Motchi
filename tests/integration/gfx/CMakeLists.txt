@@ -29,8 +29,11 @@ function(motchi_add_gpu_test exe)
             set(_name "${exe}.${lane}.${c}")
             add_test(NAME ${_name} COMMAND ${exe} --adapter ${_adapter} --case ${c}
                      --out "${MOTCHI_GFX_EVIDENCE_DIR_NATIVE}" --expect "${MOTCHI_GFX_EXPECT_DIR_NATIVE}")
-            set_tests_properties(${_name} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE
-                                 LABELS "integration;gfx;desktop;gpu-${lane}")
+            set(_labels integration gfx desktop gpu-${lane})
+            if(c STREQUAL "idle-ignores-unrelated-foreground")
+                list(APPEND _labels foreground)
+            endif()
+            set_tests_properties(${_name} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS "${_labels}")
         endforeach()
     endforeach()
     foreach(c ${ARG_NO_GPU_CASES})
@@ -55,5 +58,5 @@ motchi_add_gpu_test(integration_overlay
           device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery failed-submit-signal
           target-destroyed-before-stop stop-sequence stop-quarantine stop-before-ready restart-cycles
           input-queue-attachment-observation
-    WARP_ONLY_CASES out-of-memory-backoff
+    WARP_ONLY_CASES out-of-memory-backoff idle-ignores-unrelated-foreground wait-accounting
     NO_GPU_CASES create-validation)

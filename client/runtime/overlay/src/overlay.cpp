@@ -10,6 +10,7 @@
 // leaking, a bounded device-loss budget, and no development commands or fault injection.
 // Copyright (c) 2026 The Motchi authors. MIT License; see NOTICE-A.md in this library.
 #include "motchi/overlay/overlay.h"
+#include "motchi/overlay/detail/wait_accounting.h"
 
 #include <algorithm>
 #include <array>
@@ -262,10 +263,10 @@ void Render::pumpMessages() {
 void Render::loop() {
     while (!core_.stopRequested.load(std::memory_order_acquire)) {
         HANDLE handles[5];
-        DWORD count = 0;
-        handles[count++] = core_.stopEvent.get();
-        handles[count++] = core_.wakeEvent.get();
-        handles[count++] = core_.timer.get();
+        handles[detail::Stop] = core_.stopEvent.get();
+        handles[detail::Request] = core_.wakeEvent.get();
+        handles[detail::Timer] = core_.timer.get();
+        DWORD count = detail::FirstDevice;
         DWORD removedIndex = MAXDWORD, budgetIndex = MAXDWORD;
         if (gpu_ && gpuReady_) {
             removedIndex = count;
@@ -276,8 +277,8 @@ void Render::loop() {
             }
         }
         const DWORD w = MsgWaitForMultipleObjectsEx(count, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        core_.bump([](OverlayCounters& c) { ++c.wakeups; });
-        if (w == WAIT_OBJECT_0) break;  // stop requested
+        core_.bump([w, count](OverlayCounters& c) { detail::accountWait(c, w, count); });
+        if (w == WAIT_OBJECT_0 + detail::Stop) break;  // stop requested
         if (w == WAIT_FAILED) {
             disable(Clock::seconds(), "render-thread wait failed", MOTCHI_RT_E_INTERNAL);
             Sleep(50);  // bounded: the stop event still ends the loop

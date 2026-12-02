@@ -92,7 +92,10 @@ struct TraceEvent {
 // Snapshot of the overlay's counters (monotonic unless noted). Q15 evidence: renders and presents per
 // settled interval, wake-ups, coalesced requests, bounded recovery attempts.
 struct OverlayCounters {
-    uint64_t wakeups = 0;            // render-thread wake-ups
+    uint64_t wakeups = 0;            // every MsgWaitForMultipleObjectsEx return
+    uint64_t selfWakeups = 0;        // wait handles (stop, request, timer and optional DXGI events)
+    uint64_t messageWakeups = 0;     // message-queue returns; each pump may dispatch multiple messages
+    uint64_t schedulerWakeups = 0;   // request and timer returns, a subset of selfWakeups
     uint64_t renders = 0;            // frames built (content build() rounds that reached the renderer)
     uint64_t presents = 0;           // frames presented
     uint64_t frameRequests = 0;      // request_frame/invalidate calls accepted
