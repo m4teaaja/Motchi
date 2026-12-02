@@ -20,14 +20,14 @@ import (
 )
 
 type nativeParityInput struct {
-	Bundle       tuf.Bundle             `json:"bundle"`
-	State        policy.State           `json:"state"`
-	Host         policy.Host            `json:"host"`
-	Now          time.Time              `json:"now"`
-	Clock        policy.ClockPolicy     `json:"clock"`
-	Requested    string                 `json:"requested"`
-	ObservedPath string                 `json:"observedPath"`
-	Payload      []byte                 `json:"payload"`
+	Bundle       tuf.Bundle         `json:"bundle"`
+	State        policy.State       `json:"state"`
+	Host         policy.Host        `json:"host"`
+	Now          time.Time          `json:"now"`
+	Clock        policy.ClockPolicy `json:"clock"`
+	Requested    string             `json:"requested"`
+	ObservedPath string             `json:"observedPath"`
+	Payload      []byte             `json:"payload"`
 }
 
 type nativeParityVerified struct {
