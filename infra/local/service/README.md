@@ -114,3 +114,6 @@ primary-only restore. V2 application transactions and restart reconciliation
 run with the separately created restricted `motchi_primary_runtime` role; the
 test rejects schema DDL and migration-metadata privileges for that role. The
 checkpoint runtime role is separately checked for denied table DML.
+CT600 package, isolated PostgreSQL 18.7, and restart/restore qualification
+evidence is recorded in `POSTGRES_PACKAGE_QUALIFICATION.md`; this does not
+authorize execution of the staged service binary or public callback routing.
