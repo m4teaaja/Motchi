@@ -25,7 +25,7 @@
   "forbiddenSystemIncludesAll": ["jni.h", "jvmti.h", "jni_md.h"],
   "forbiddenNetworkIncludes": ["winhttp.h", "wininet.h", "winsock.h", "winsock2.h", "ws2tcpip.h", "mswsock.h", "curl/curl.h"],
   "networkAllowedLayers": [],
-  "generatedIncludes": [],
+  "generatedIncludes": ["motchi_helper_identity.h"],
   "externalGoModules": [
     "github.com/theupdateframework/go-tuf/v2",
     "github.com/sigstore/sigstore",

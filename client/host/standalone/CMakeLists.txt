@@ -11,8 +11,3 @@ add_executable(motchi_standalone WIN32 src/main.cpp)
 target_link_libraries(motchi_standalone PRIVATE motchi_hardening motchi_standalone_runtime
     motchi_standalone_desktop motchi_runtime_core shell32 ole32)
 set_target_properties(motchi_standalone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin")
-
-add_executable(motchi_standalone_startup WIN32 src/startup_main.cpp)
-target_link_libraries(motchi_standalone_startup PRIVATE motchi_hardening motchi_startup_shell
-    shell32 ole32 bcrypt)
-set_target_properties(motchi_standalone_startup PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin")

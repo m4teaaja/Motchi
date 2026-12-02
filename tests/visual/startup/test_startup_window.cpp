@@ -792,9 +792,13 @@ TEST_CASE("startup UI: accessible names, tab order, and default styling agree th
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--headless") {
-        std::erase_if(motchi::test::cases(), [](const motchi::test::Case& test) {
-            return std::string_view(test.name) == kForegroundComboCase;
+    if (argc == 2) {
+        const std::string_view option(argv[1]);
+        if (option != "--headless" && option != "--foreground-only") return 2;
+        const bool foregroundOnly = option == "--foreground-only";
+        std::erase_if(motchi::test::cases(), [foregroundOnly](const motchi::test::Case& test) {
+            const bool foregroundCase = std::string_view(test.name) == kForegroundComboCase;
+            return foregroundCase != foregroundOnly;
         });
     } else if (argc != 1) {
         return 2;

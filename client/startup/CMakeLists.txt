@@ -5,7 +5,8 @@ if(NOT MOTCHI_GO_EXECUTABLE)
     if(EXISTS "${_motchi_go_candidate}")
         set(MOTCHI_GO_EXECUTABLE "${_motchi_go_candidate}" CACHE FILEPATH "Pinned Go executable" FORCE)
     else()
-        find_program(MOTCHI_GO_EXECUTABLE NAMES go.exe go)
+        find_program(_motchi_go_on_path NAMES go.exe go NO_CACHE)
+        set(MOTCHI_GO_EXECUTABLE "${_motchi_go_on_path}")
     endif()
 endif()
 if(NOT MOTCHI_GO_EXECUTABLE)
@@ -14,8 +15,11 @@ endif()
 
 set(MOTCHI_ENROLLMENT_MANIFEST_SHA256 "" CACHE STRING
     "Independently enrolled QA manifest SHA-256; empty disables network authentication")
-if(MOTCHI_ENROLLMENT_MANIFEST_SHA256 AND NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256 MATCHES "^[0-9a-f]{64}$")
-    message(FATAL_ERROR "MOTCHI_ENROLLMENT_MANIFEST_SHA256 must be lowercase SHA-256")
+if(MOTCHI_ENROLLMENT_MANIFEST_SHA256)
+    string(LENGTH "${MOTCHI_ENROLLMENT_MANIFEST_SHA256}" _motchi_manifest_digest_length)
+    if(NOT _motchi_manifest_digest_length EQUAL 64 OR NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256 MATCHES "^[0-9a-f]+$")
+        message(FATAL_ERROR "MOTCHI_ENROLLMENT_MANIFEST_SHA256 must be lowercase SHA-256")
+    endif()
 endif()
 set(_motchi_helper_output "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe")
 set(_motchi_helper_identity "${CMAKE_BINARY_DIR}/generated/motchi_helper_identity.h")
@@ -59,3 +63,8 @@ target_link_libraries(motchi_startup_shell PUBLIC motchi_contract_startup motchi
 target_compile_definitions(motchi_startup_shell PUBLIC
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_link_libraries(motchi_startup_shell PUBLIC comctl32 user32 gdi32 PRIVATE advapi32 bcrypt shell32 ole32)
+
+add_executable(motchi_standalone_startup WIN32 src/startup_main.cpp)
+target_link_libraries(motchi_standalone_startup PRIVATE motchi_hardening motchi_startup_shell
+    shell32 ole32 bcrypt)
+set_target_properties(motchi_standalone_startup PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin")

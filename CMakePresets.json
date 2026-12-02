@@ -82,7 +82,7 @@
     { "name": "windows-msvc-debug", "inherits": "test-base", "configurePreset": "windows-msvc-debug" },
     { "name": "windows-msvc-release", "inherits": "test-base", "configurePreset": "windows-msvc-release" },
     { "name": "windows-msvc-ci", "inherits": "test-base", "configurePreset": "windows-msvc-ci",
-      "filter": { "exclude": { "label": "gpu-hw" } } },
+      "filter": { "exclude": { "label": "gpu-hw|foreground" } } },
     { "name": "linux-contract-gcc", "inherits": "test-base", "configurePreset": "linux-contract-gcc" },
     { "name": "linux-contract-clang", "inherits": "test-base", "configurePreset": "linux-contract-clang" }
   ]
