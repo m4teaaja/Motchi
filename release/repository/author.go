@@ -8,6 +8,7 @@ package repository
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -589,7 +590,8 @@ func signRole[M metadata.Roles](doc *metadata.Metadata[M], signers []signature.S
 		return ErrSigner
 	}
 	for _, signer := range signers {
-		if _, err := doc.Sign(signer); err != nil {
+		sig, err := doc.Sign(signer)
+		if err != nil || !tuf.AdmitsEd25519Signature(sig.Signature) {
 			return ErrSigner
 		}
 	}
@@ -604,7 +606,11 @@ func signerKey(signer signature.Signer) (string, *metadata.Key, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	key, err := metadata.KeyFromPublicKey(public)
+	ed, ok := public.(ed25519.PublicKey)
+	if !ok || !tuf.AdmitsEd25519Key(ed) {
+		return "", nil, ErrSigner
+	}
+	key, err := metadata.KeyFromPublicKey(ed)
 	if err != nil || key.Type != metadata.KeyTypeEd25519 || key.Scheme != metadata.KeySchemeEd25519 {
 		return "", nil, ErrSigner
 	}

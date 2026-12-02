@@ -27,6 +27,7 @@
   "networkAllowedLayers": [],
   "generatedIncludes": ["motchi_helper_identity.h"],
   "externalGoModules": [
+    "filippo.io/edwards25519",
     "github.com/theupdateframework/go-tuf/v2",
     "github.com/sigstore/sigstore",
     "github.com/sigstore/protobuf-specs",

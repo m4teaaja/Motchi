@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.25)
+project(MotchiEd25519Comparison LANGUAGES CXX)
+
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "The comparison requires the pinned Windows x64 MSVC lane")
+endif()
+
+set(MOTCHI_SODIUM_INCLUDE "" CACHE PATH "Headers from the verified libsodium 1.0.22 source archive")
+set(MOTCHI_SODIUM_LIBRARY "" CACHE FILEPATH "Static library built from the verified source")
+set(MOTCHI_SODIUM_LIB_SHA256 "" CACHE STRING "Verified hash of the exact static library")
+file(SHA256 "${MOTCHI_SODIUM_LIBRARY}" actual_digest)
+string(TOLOWER "${MOTCHI_SODIUM_LIB_SHA256}" expected_digest)
+if(NOT actual_digest STREQUAL expected_digest)
+    message(FATAL_ERROR "The libsodium library must match its recorded digest")
+endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../../build/toolchains/cmake/MotchiHardening.cmake")
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+
+add_executable(strict_ed25519_comparison compare.cpp)
+target_compile_definitions(strict_ed25519_comparison PRIVATE SODIUM_STATIC)
+target_include_directories(strict_ed25519_comparison SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
+target_link_libraries(strict_ed25519_comparison PRIVATE motchi_hardening "${MOTCHI_SODIUM_LIBRARY}" advapi32)

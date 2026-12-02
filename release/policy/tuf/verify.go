@@ -62,6 +62,7 @@ func VerifyRotation(enrolled policy.MetadataIdentity, root, next []byte) (policy
 	if !validDocument(next, policy.MaxRootBytes) {
 		return policy.MetadataIdentity{}, stage("rotation", ErrMetadata)
 	}
+	previous := client.Root
 	rotated, err := client.UpdateRoot(next)
 	if err != nil {
 		return policy.MetadataIdentity{}, stage("rotation", classify(err))
@@ -69,6 +70,12 @@ func VerifyRotation(enrolled policy.MetadataIdentity, root, next []byte) (policy
 	result := identity(rotated.Signed.Version, next)
 	if !result.Valid(policy.MaxRootBytes) || !validRootLayout(&rotated.Signed) {
 		return policy.MetadataIdentity{}, stage("rotation", ErrMetadata)
+	}
+	if err := requireStrictRootSignatures(previous, metadata.ROOT, rotated); err != nil {
+		return policy.MetadataIdentity{}, stage("rotation", classify(err))
+	}
+	if err := requireStrictRootSignatures(rotated, metadata.ROOT, rotated); err != nil {
+		return policy.MetadataIdentity{}, stage("rotation", classify(err))
 	}
 	return result, nil
 }
@@ -104,6 +111,9 @@ func verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, n
 	if err != nil {
 		return VerifiedTarget{}, stage("timestamp", classify(err))
 	}
+	if err := requireStrictRootSignatures(client.Root, metadata.TIMESTAMP, timestamp); err != nil {
+		return VerifiedTarget{}, stage("timestamp", classify(err))
+	}
 	if !bound(timestamp.Signed.Meta["snapshot.json"]) {
 		return VerifiedTarget{}, stage("snapshot", ErrBinding)
 	}
@@ -115,6 +125,9 @@ func verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, n
 	if err != nil {
 		return VerifiedTarget{}, stage("snapshot", classify(err))
 	}
+	if err := requireStrictRootSignatures(client.Root, metadata.SNAPSHOT, snapshot); err != nil {
+		return VerifiedTarget{}, stage("snapshot", classify(err))
+	}
 	if !bound(snapshot.Signed.Meta["targets.json"]) {
 		return VerifiedTarget{}, stage("targets", ErrBinding)
 	}
@@ -124,6 +137,9 @@ func verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, n
 	}
 	targets, err := client.UpdateTargets(bundle.Targets)
 	if err != nil {
+		return VerifiedTarget{}, stage("targets", classify(err))
+	}
+	if err := requireStrictRootSignatures(client.Root, metadata.TARGETS, targets); err != nil {
 		return VerifiedTarget{}, stage("targets", classify(err))
 	}
 	channel := string(host.Channel)
@@ -142,6 +158,9 @@ func verify(enrolled policy.MetadataIdentity, bundle Bundle, host policy.Host, n
 	}
 	delegated, err := client.UpdateDelegatedTargets(bundle.Channel, channel, metadata.TARGETS)
 	if err != nil {
+		return VerifiedTarget{}, stage("channel", classify(err))
+	}
+	if err := requireStrictChannelSignatures(targets, channel, delegated); err != nil {
 		return VerifiedTarget{}, stage("channel", classify(err))
 	}
 	expires := earliest(timestamp.Signed.Expires, snapshot.Signed.Expires, targets.Signed.Expires,
@@ -232,6 +251,9 @@ func openRoot(enrolled policy.MetadataIdentity, raw []byte) (*trustedmetadata.Tr
 	}
 	if client.Root.Signed.Version != enrolled.Version || !validRootLayout(&client.Root.Signed) {
 		return nil, stage("root", ErrMetadata)
+	}
+	if err := requireStrictRootSignatures(client.Root, metadata.ROOT, client.Root); err != nil {
+		return nil, stage("root", classify(err))
 	}
 	return client, nil
 }
@@ -346,7 +368,7 @@ func validKeys(keys map[string]*metadata.Key, ids []string, threshold int, used 
 		}
 		publicKey, err := key.ToPublicKey()
 		ed, ok := publicKey.(ed25519.PublicKey)
-		if err != nil || !ok || len(ed) != ed25519.PublicKeySize || used[hex.EncodeToString(ed)] {
+		if err != nil || !ok || !AdmitsEd25519Key(ed) || used[hex.EncodeToString(ed)] {
 			return false
 		}
 		used[hex.EncodeToString(ed)] = true
