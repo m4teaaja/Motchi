@@ -536,6 +536,14 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			if !rr.ready || ctx.Err() != nil || offer == nil || !consumed {
 				return pipeFault("unexpected_type")
 			}
+			if transfer, ok := custody.(V2TransferCustody); ok {
+				if err := transfer.RelinquishTransfer(generationCtx, activeGen, offer.artifact, offer.ready); err != nil {
+					return failure(StageVerifyArtifact, CodeStaging, err)
+				}
+				// The fixed helper exits after transferring staged cleanup to the
+				// supervisor. This process exit is the native side's handoff proof.
+				return nil
+			}
 			if err := c.closeStage(offer.artifact.state); err != nil {
 				return err
 			}

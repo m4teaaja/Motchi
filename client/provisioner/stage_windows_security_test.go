@@ -121,3 +121,47 @@ func TestWindowsStageDirPinDeniesRenameBeforeArtifactOpen(t *testing.T) {
 	}
 	_ = os.Rename(dir+".moved", dir)
 }
+
+func TestWindowsSealedStageFileDeniesReplacementAndWrites(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pinned")
+	requireNTFS(t, dir)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "runtime.part")
+	file, err := openStage(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const payload = "authorized fixture bytes"
+	if _, err := file.Write([]byte(payload)); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	sealed, err := sealStageFile(file, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sealed.Close()
+	if err := os.Rename(path, path+".moved"); err == nil {
+		t.Fatal("sealed runtime file was renamed")
+	}
+	if err := os.Remove(path); err == nil {
+		t.Fatal("sealed runtime file was removed")
+	}
+	write, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err == nil {
+		_ = write.Close()
+		t.Fatal("sealed runtime file was opened for writing")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != payload {
+		t.Fatalf("sealed runtime read got %q, err=%v", data, err)
+	}
+	if err := sealed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatalf("file could not be renamed after its identity handle closed: %v", err)
+	}
+}

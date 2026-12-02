@@ -12,15 +12,16 @@ import (
 )
 
 type stagedFile struct {
-	mu                  sync.Mutex
-	dir, path           string
-	file                *os.File
-	unpinDir, unpinRoot func()
-	ready               Ready
-	readyAt, expires    time.Time
-	revalidate          func(context.Context, time.Time) error
-	now                 func() time.Time
-	closed, consumed    bool
+	mu                   sync.Mutex
+	dir, path            string
+	file                 *os.File
+	unpinDir, unpinRoot  func()
+	ready                Ready
+	readyAt, expires     time.Time
+	revalidate           func(context.Context, time.Time) error
+	now                  func() time.Time
+	closed, consumed     bool
+	sealed, relinquished bool
 }
 
 func createStage(ctx context.Context, root, digest string) (*stagedFile, error) {
@@ -74,10 +75,67 @@ func (s *stagedFile) read(size int64) ([]byte, error) {
 	return data, nil
 }
 
+// seal replaces the writable download handle with a read-only, deny-write and
+// deny-delete handle before an offer can be published. The shell acquires its
+// own overlapping read handle at launch and rechecks the digest at that
+// boundary. The platform implementation preserves file identity across the
+// close/reopen transition and fails closed if the name was replaced.
+func (s *stagedFile) seal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.consumed || s.file == nil || s.path == "" {
+		return failure(StageVerifyArtifact, CodeStaging, errors.New("staging file cannot be sealed"))
+	}
+	sealed, err := sealStageFile(s.file, s.path)
+	if err != nil {
+		return failure(StageVerifyArtifact, CodeStaging, err)
+	}
+	s.file = sealed
+	s.sealed = true
+	return nil
+}
+
+// relinquish closes the helper's deny-delete custody handles without deleting
+// the staged image. The native supervisor may remove only this exact scoped
+// image after its verified child exits.
+func (s *stagedFile) relinquish() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.consumed || !s.sealed || s.file == nil || s.path == "" || s.dir == "" {
+		return failure(StageVerifyArtifact, CodeStaging, errors.New("staging custody cannot be relinquished"))
+	}
+	if err := checkStageFile(s.file); err != nil {
+		return failure(StageVerifyArtifact, CodeStaging, err)
+	}
+	opened, statErr := s.file.Stat()
+	named, pathErr := os.Lstat(s.path)
+	if statErr != nil || pathErr != nil || !named.Mode().IsRegular() || !os.SameFile(opened, named) {
+		return failure(StageVerifyArtifact, CodeStaging, errors.New("staging identity changed before relinquishment"))
+	}
+	if err := s.file.Close(); err != nil {
+		s.file = nil
+		return failure(StageVerifyArtifact, CodeStaging, err)
+	}
+	s.file = nil
+	if s.unpinDir != nil {
+		s.unpinDir()
+		s.unpinDir = nil
+	}
+	if s.unpinRoot != nil {
+		s.unpinRoot()
+		s.unpinRoot = nil
+	}
+	s.relinquished = true
+	return nil
+}
+
 func (s *stagedFile) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
+	if s.relinquished {
+		return nil
+	}
 	var fileErr error
 	if s.file != nil {
 		fileErr = s.file.Close()

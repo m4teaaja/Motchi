@@ -1,0 +1,73 @@
+// Copyright (c) 2026 The Motchi authors. MIT License.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "motchi/startup/launch/handshake.h"
+#include "motchi/startup/launch/image_pin.h"
+#include "motchi/startup/pipe_v2_reader.h"
+
+namespace motchi::startup::launch {
+
+// Owns one independently pinned Go helper process and its private inherited
+// stdin/stdout pair. All frame reads and writes stay on one transport owner.
+class HelperProcess final {
+public:
+    using ReadPoll = void (*)(void*) noexcept;
+    HelperProcess() = default;
+    HelperProcess(const HelperProcess&) = delete;
+    HelperProcess& operator=(const HelperProcess&) = delete;
+    ~HelperProcess() { terminate(); }
+
+    [[nodiscard]] bool start(const StartupLaunchContext& context, PipeV2Reader& reader,
+                             Cancellation& cancellation, HANDLE supervisorLease = nullptr) noexcept;
+    void setCancellationGeneration(uint32_t generation) noexcept {
+        if (generation != 0) { generation_ = generation; cancelSent_ = false; }
+    }
+    void setReadPoll(ReadPoll callback, void* context) noexcept { readPoll_ = callback; readPollContext_ = context; }
+    void requestStop() noexcept { stopRequested_.store(true); }
+    [[nodiscard]] bool running() const noexcept { return static_cast<bool>(process_); }
+    [[nodiscard]] uint32_t processId() const noexcept { return processId_; }
+    [[nodiscard]] bool readExact(std::span<uint8_t> bytes) noexcept;
+    [[nodiscard]] bool writePayload(uint16_t type, uint32_t generation,
+                                    std::span<const uint8_t> payload) noexcept;
+    [[nodiscard]] bool writeNonce(uint16_t type, uint32_t generation,
+                                  const HandoffNonce& nonce) noexcept;
+    [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
+    void terminate() noexcept;
+
+    [[nodiscard]] static bool readCallback(void* context, std::span<uint8_t> bytes) noexcept;
+    [[nodiscard]] static bool writePayloadCallback(void* context, uint16_t type, uint32_t generation,
+                                                   std::span<const uint8_t> payload) noexcept;
+    [[nodiscard]] static bool writeNonceCallback(void* context, uint16_t type, uint32_t generation,
+                                                  const HandoffNonce& nonce) noexcept;
+
+private:
+    [[nodiscard]] bool readExactBefore(uint8_t* bytes, size_t size, uint64_t deadline) noexcept;
+    [[nodiscard]] bool writeFrame(uint16_t type, uint32_t generation,
+                                  std::span<const uint8_t> payload) noexcept;
+    [[nodiscard]] bool writeAll(std::span<const uint8_t> bytes) noexcept;
+    void reset() noexcept;
+
+    VerifiedImagePin image_;
+    detail::Handle job_;
+    detail::Handle process_;
+    detail::Handle parentInput_;
+    detail::Handle parentOutput_;
+    PipeV2Reader* reader_ = nullptr;
+    Cancellation* cancellation_ = nullptr;
+    ReadPoll readPoll_ = nullptr;
+    void* readPollContext_ = nullptr;
+    std::atomic<bool> stopRequested_{false};
+    uint32_t processId_ = 0;
+    uint32_t generation_ = 0;
+    uint32_t outputSequence_ = 0;
+    uint64_t deadline_ = 0;
+    bool cancelSent_ = false;
+};
+
+}  // namespace motchi::startup::launch

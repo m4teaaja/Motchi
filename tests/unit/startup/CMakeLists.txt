@@ -1,0 +1,41 @@
+motchi_add_test_executable(unit_startup_controller
+    SOURCES test_startup_controller.cpp test_image_pin.cpp test_host_startup_handshake.cpp
+    LIBS motchi_startup_shell
+)
+target_include_directories(unit_startup_controller PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(unit_startup_controller PRIVATE "${PROJECT_SOURCE_DIR}/client/host/standalone/include")
+target_compile_definitions(unit_startup_controller PRIVATE
+    MOTCHI_STARTUP_FIXTURES="${PROJECT_SOURCE_DIR}/contracts/startup/fixtures/pipe-v2")
+set_tests_properties(unit_startup_controller PROPERTIES LABELS "unit;startup")
+
+motchi_add_test_executable(unit_runtime_retirement
+    SOURCES test_runtime_retirement.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_runtime_retirement PROPERTIES LABELS "unit;startup;custody")
+
+# Manual local process-pair smoke only. It is omitted whenever a network
+# enrollment manifest is configured, and is never part of aggregate CTest.
+if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)
+    motchi_add_test_executable(startup_helper_pair_smoke NO_TEST
+        SOURCES test_helper_process.cpp
+        LIBS motchi_startup_shell)
+    target_include_directories(startup_helper_pair_smoke PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    add_custom_command(TARGET startup_helper_pair_smoke POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
+            "$<TARGET_FILE_DIR:startup_helper_pair_smoke>/motchi_provisioner.exe"
+        VERBATIM)
+endif()
+
+# Manual one-shot local QA only. The target digest/length are compiled from the
+# independently TUF-verified disposable smoke export; this target is never CTest.
+set(MOTCHI_SIGNED_SMOKE_SHA256 "2d16c90fd03532ee91d5b301e77af80416f65f5b904c1a885364ed45cfb36854"
+    CACHE STRING "Exact target digest for the disposable standalone runtime smoke")
+set(MOTCHI_SIGNED_SMOKE_BYTES "3071488" CACHE STRING "Exact target length for the disposable standalone runtime smoke")
+if(MOTCHI_SIGNED_SMOKE_SHA256 STREQUAL "2d16c90fd03532ee91d5b301e77af80416f65f5b904c1a885364ed45cfb36854"
+   AND MOTCHI_SIGNED_SMOKE_BYTES STREQUAL "3071488")
+    motchi_add_test_executable(startup_signed_runtime_smoke NO_TEST
+        SOURCES test_signed_runtime_smoke.cpp
+        LIBS motchi_startup_shell shell32 ole32 bcrypt)
+    target_compile_definitions(startup_signed_runtime_smoke PRIVATE MOTCHI_SIGNED_SMOKE_BYTES=${MOTCHI_SIGNED_SMOKE_BYTES})
+endif()
