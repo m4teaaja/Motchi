@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 
 type nativeParityInput struct {
 	Bundle       tuf.Bundle         `json:"bundle"`
+	RootBefore   []byte             `json:"rootBefore,omitempty"`
 	State        policy.State       `json:"state"`
 	Host         policy.Host        `json:"host"`
 	Now          time.Time          `json:"now"`
@@ -73,6 +75,50 @@ func nativeParityError(err error) string {
 	return "unexpected"
 }
 
+// Re-encode the signed object with different member order and whitespace,
+// retaining its signatures. The verifier must canonicalize signed JSON before
+// checking them rather than verifying the original byte slice.
+func reencodeSignedMetadata(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var envelope struct {
+		Signed     json.RawMessage `json:"signed"`
+		Signatures json.RawMessage `json:"signatures"`
+	}
+	must(t, json.Unmarshal(raw, &envelope))
+	if len(envelope.Signed) == 0 || len(envelope.Signatures) == 0 {
+		t.Fatal("metadata envelope is missing signed content or signatures")
+	}
+	var fields map[string]json.RawMessage
+	must(t, json.Unmarshal(envelope.Signed, &fields))
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
+
+	var signed bytes.Buffer
+	signed.WriteString("{\n")
+	for i, key := range keys {
+		encodedKey, err := json.Marshal(key)
+		must(t, err)
+		signed.WriteString("  ")
+		signed.Write(encodedKey)
+		signed.WriteString(": ")
+		signed.Write(fields[key])
+		if i+1 < len(keys) {
+			signed.WriteByte(',')
+		}
+		signed.WriteByte('\n')
+	}
+	signed.WriteByte('}')
+
+	result := []byte("{\"signatures\":")
+	result = append(result, envelope.Signatures...)
+	result = append(result, []byte(",\"signed\":")...)
+	result = append(result, signed.Bytes()...)
+	return append(result, '}')
+}
+
 // Keep the V2 order identical to the existing pipeline: metadata, read-only
 // preflight, exact payload, atomic acceptance. A rejection must not change
 // the disposable state's bytes. The counter models admission of the target
@@ -95,11 +141,23 @@ func nativeParityOracle(t *testing.T, p *launchDouble, in nativeParityInput) nat
 		must(t, err)
 		return result
 	}
-	effective, err := p.store.ClockPolicy.Check(in.Now, in.State.LastTrustedNano)
+	state := in.State
+	if len(in.RootBefore) != 0 {
+		rotated, rotateErr := tuf.VerifyRotation(state.Root, in.RootBefore, in.Bundle.Root)
+		if rotateErr != nil {
+			return finish("rotation", rotateErr)
+		}
+		if rotateErr = p.store.RotateRoot(ctx, state.Environment, state.Root, rotated); rotateErr != nil {
+			return finish("rotation", rotateErr)
+		}
+		state, err = p.store.Snapshot(ctx)
+		must(t, err)
+	}
+	effective, err := p.store.ClockPolicy.Check(in.Now, state.LastTrustedNano)
 	if err != nil {
 		return finish("clock", err)
 	}
-	v, err := tuf.VerifyApplicable(in.State.Root, in.Bundle, in.Host, in.Requested, effective)
+	v, err := tuf.VerifyApplicable(state.Root, in.Bundle, in.Host, in.Requested, effective)
 	if err != nil {
 		return finish("metadata", err)
 	}
@@ -158,11 +216,17 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	currentOpts := baseOpts
 	currentOpts.version, currentOpts.ordinal = 2, 2
 	current := makeRepository(t, keys, currentOpts)
+	rotatedKeys := freshKeys(t, 3)
+	rotationSigners := append(append([]testKey{}, keys["root"][:2]...), rotatedKeys[:2]...)
+	rotated := base
+	rotated.bundle.Root = fixtureRoot(t, keys, rotatedKeys, rotationSigners, 2)
+	rotated.root = rootIdentity(2, rotated.bundle.Root)
 
 	type parityCase struct {
 		name, stage, failure string
 		repo                 repository
 		prior                *repository
+		rootBefore           []byte
 		mutate               func(*nativeParityInput)
 	}
 	withOptions := func(edit func(*repositoryOptions)) repository {
@@ -172,6 +236,10 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	}
 	cases := []parityCase{
 		{name: "accepted", stage: "accepted", repo: base},
+		{name: "reencoded-canonical-json-signature", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = reencodeSignedMetadata(t, i.Bundle.Timestamp)
+		}},
+		{name: "sequential-root-rotation", stage: "accepted", repo: rotated, rootBefore: base.bundle.Root},
 		{name: "wrong-root-bytes", stage: "metadata", failure: "binding", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Root = append(bytes.Clone(i.Bundle.Root), ' ')
 		}},
@@ -264,7 +332,8 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 			must(t, err)
 			in := nativeParityInput{
 				Bundle: tc.repo.bundle, State: state, Host: host(), Now: now, Clock: p.store.ClockPolicy,
-				Requested: tc.repo.name, ObservedPath: "dev/" + tc.repo.name, Payload: bytes.Clone(tc.repo.target),
+				RootBefore: bytes.Clone(tc.rootBefore), Requested: tc.repo.name,
+				ObservedPath: "dev/" + tc.repo.name, Payload: bytes.Clone(tc.repo.target),
 			}
 			if tc.mutate != nil {
 				tc.mutate(&in)
