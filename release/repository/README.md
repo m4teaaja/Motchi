@@ -77,15 +77,21 @@ copied into the export and must stay in ignored local output or a separate
 operator-controlled location. Do not use these keys to qualify, authorize or
 publish production artifacts. A TUF-valid QA export is not a release approval.
 
-`-bootstrap` is mandatory for the first publication under a QA root.
-Subsequent authoring runs must pass `-previous <prior-export-directory>`.
-The author verifies that export's file hashes, enrolled-root identity and TUF
-signatures before enforcing higher top-level/channel metadata versions and a
-strictly higher promotion ordinal. The same-ordinal freshness-only renewal path
-described by ADR-005 is not implemented by this CLI; a repeat publication with
-the same or lower ordinal is rejected. This makes an intentional new QA root
-and initial bootstrap explicit rather than resetting floors on an ordinary
-repeat.
+`-bootstrap` is mandatory for the first publication under a QA root. Before
+writing the export, the CLI creates an owner-only `bootstrap-v1.json` marker in
+the protected key directory. It binds that root to the exact artifact/evidence
+hashes, role versions, ordinal and output path; a later bootstrap with a new
+request or destination is rejected. If an interruption occurs after recording
+the intent but before the export appears, the exact same request may retry to
+the same destination. Once an export exists, use it as
+`-previous <prior-export-directory>` for every subsequent authoring run. The
+author verifies the previous export's file hashes, enrolled-root identity and
+TUF signatures before enforcing higher top-level/channel metadata versions
+and a strictly higher promotion ordinal. A corrupt or incomplete marker fails
+closed; start a fresh disposable root instead of deleting/resetting the marker.
+The same-ordinal freshness-only renewal path described by ADR-005 is not
+implemented by this CLI; a repeat publication with the same or lower ordinal
+is rejected.
 
 Before loading private keys, the CLI reapplies and verifies a current-user-only
 directory ACL (Windows) or owner-only mode bits (Unix). It fails closed if that

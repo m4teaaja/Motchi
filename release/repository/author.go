@@ -392,7 +392,7 @@ func (a *Author) Create(ctx context.Context, req Request) (*Export, error) {
 		targetEntry.Custom = &targetCustom
 		assignmentPath := string(ch.Channel) + "/" + targetName + ".assignment.json"
 		assignmentFilePath := "assignments/" + assignmentPath
-		assignment, approvals, e := a.assignment(ctx, req, ch, targetID, evidenceDigest)
+		assignment, e := a.assignment(ctx, req, ch, targetID, evidenceDigest)
 		if e != nil {
 			return nil, e
 		}
@@ -439,7 +439,6 @@ func (a *Author) Create(ctx context.Context, req Request) (*Export, error) {
 			PromotionOrdinal: ch.PromotionOrdinal, Target: targetRecord, Assignment: assignmentRecord, Evidence: evidenceRecord,
 			ChannelMetadata: fileRecord(channelPath, channelRaw),
 			Metadata:        MetadataPaths{Root: "root.json", Channel: channelPath}})
-		_ = approvals
 	}
 
 	if err := signRole(topTargets, a.Keys[metadata.TARGETS], root.Signed.Roles[metadata.TARGETS].Threshold); err != nil {
@@ -504,26 +503,26 @@ func (a *Author) Create(ctx context.Context, req Request) (*Export, error) {
 	return export, nil
 }
 
-func (a *Author) assignment(ctx context.Context, req Request, ch ChannelRequest, target policy.TargetIdentity, evidenceDigest string) ([]byte, []Approval, error) {
+func (a *Author) assignment(ctx context.Context, req Request, ch ChannelRequest, target policy.TargetIdentity, evidenceDigest string) ([]byte, error) {
 	if a.Approver == nil {
-		return nil, nil, ErrApproval
+		return nil, ErrApproval
 	}
 	approval, err := a.Approver.Approve(ctx, ApprovalRequest{Channel: ch.Channel, Environment: req.Environment,
 		TargetSHA256: target.SHA256, TargetLength: target.Length, EvidenceSHA256: evidenceDigest, Ordinal: ch.PromotionOrdinal})
 	if err != nil || !validApproval(ch.Channel, approval) {
-		return nil, nil, ErrApproval
+		return nil, ErrApproval
 	}
 	var src struct {
 		Source evidenceSource `json:"source"`
 	}
 	if json.Unmarshal(req.Evidence, &src) != nil {
-		return nil, nil, ErrInvalid
+		return nil, ErrInvalid
 	}
 	var tag *string
 	if strings.TrimSpace(string(src.Source.Tag)) != "null" {
 		var parsed evidenceTag
 		if json.Unmarshal(src.Source.Tag, &parsed) != nil {
-			return nil, nil, ErrInvalid
+			return nil, ErrInvalid
 		}
 		tag = &parsed.Name
 	}
@@ -533,9 +532,9 @@ func (a *Author) assignment(ctx context.Context, req Request, ch ChannelRequest,
 		SignedRole: signedRole{Role: string(ch.Channel), Version: ch.RoleVersion}}
 	raw, err := json.Marshal(record)
 	if err != nil {
-		return nil, nil, ErrInvalid
+		return nil, ErrInvalid
 	}
-	return raw, []Approval{approval}, nil
+	return raw, nil
 }
 
 func (a *Author) validateTopSigners(root *metadata.RootType) error {

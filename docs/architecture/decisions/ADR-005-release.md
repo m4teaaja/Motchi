@@ -46,6 +46,13 @@ is not implemented by this initial authoring operation; an authored promotion
 must advance the ordinal and role versions. Existing expiry, exact-byte,
 channel authorization and rollback rules remain in force.
 
+The first QA bootstrap is fenced by an owner-only intent marker in the
+disposable key directory. It binds the enrolled root, exact artifact/evidence
+hashes, role versions, ordinal and output destination before the export is
+written. An exact same-intent retry is allowed only to recover an interrupted
+first write; a different request or destination requires `-previous` or a new
+disposable root. A corrupt marker fails closed and is not reset in place.
+
 Offline evidence handling validates the existing evidence schema and binds its
 artifact digest and length, but does not independently authenticate GitHub run
 records or execute Q01/Q12. The caller must supply evidence already reviewed by

@@ -137,6 +137,11 @@ func author(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *bootstrap {
+		if err = repository.ClaimQABootstrap(*keysDir, root, req, *approvalRef, *output); err != nil {
+			return fmt.Errorf("claim disposable QA root bootstrap: %w", err)
+		}
+	}
 	if err = export.Write(*output); err != nil {
 		return err
 	}

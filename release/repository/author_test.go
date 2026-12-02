@@ -131,6 +131,27 @@ func TestAuthorRejectsExpiredAndRollbackInputs(t *testing.T) {
 	}
 }
 
+func TestBootstrapFenceAllowsOnlyExactRecovery(t *testing.T) {
+	keyDirectory := t.TempDir()
+	output := filepath.Join(t.TempDir(), "first-export")
+	request := validRequest([]byte("disposable bootstrap fixture"), qaNow)
+	root := []byte("disposable enrolled QA root")
+	if err := repository.ClaimQABootstrap(keyDirectory, root, request, "qa-run:1", output); err != nil {
+		t.Fatalf("initial bootstrap claim: %v", err)
+	}
+	if err := repository.ClaimQABootstrap(keyDirectory, root, request, "qa-run:1", output); err != nil {
+		t.Fatalf("same-intent recovery: %v", err)
+	}
+	changed := request
+	changed.Artifact = []byte("different artifact")
+	if err := repository.ClaimQABootstrap(keyDirectory, root, changed, "qa-run:1", filepath.Join(t.TempDir(), "second-export")); !errors.Is(err, repository.ErrBootstrap) {
+		t.Fatalf("second bootstrap error=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(keyDirectory, "bootstrap-v1.json")); err != nil {
+		t.Fatalf("bootstrap fence missing: %v", err)
+	}
+}
+
 func validRequest(artifact []byte, now time.Time) repository.Request {
 	sha := policy.Digest(artifact)
 	commit := "6634a84d5f3b7515c3c0334a41d14f278566a0a6"

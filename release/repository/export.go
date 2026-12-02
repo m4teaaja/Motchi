@@ -222,11 +222,12 @@ func Load(directory string) (*Export, error) {
 		if !safeRelativePath(record.Path) {
 			return nil, ErrRepository
 		}
-		data, readErr := readNoFollow(base, record.Path)
-		if readErr != nil {
+		limit := maxFileLength(record.Path)
+		if record.Length < 1 || limit == 0 || record.Length > limit || !sourceDigestPattern.MatchString(record.SHA256) {
 			return nil, ErrRepository
 		}
-		if int64(len(data)) > policy.MaxArtifactBytes {
+		data, readErr := readNoFollow(base, record.Path, record.Length)
+		if readErr != nil {
 			return nil, ErrRepository
 		}
 		if old, ok := export.Files[record.Path]; ok && !bytes.Equal(old, data) {
@@ -241,7 +242,9 @@ func Load(directory string) (*Export, error) {
 }
 
 func recordMatches(files map[string][]byte, record FileRecord, path string) bool {
-	if record.Path != path || !safeRelativePath(path) || record.Length < 0 {
+	limit := maxFileLength(path)
+	if record.Path != path || !safeRelativePath(path) || record.Length < 1 || limit == 0 || record.Length > limit ||
+		!sourceDigestPattern.MatchString(record.SHA256) {
 		return false
 	}
 	data, ok := files[path]
@@ -264,12 +267,28 @@ func safeRelativePath(path string) bool {
 	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(path))) == path
 }
 
-func readNoFollow(base, relative string) ([]byte, error) {
+func maxFileLength(path string) int64 {
+	switch {
+	case path == "root.json", strings.HasPrefix(path, "metadata/"):
+		return 1 << 20
+	case strings.HasPrefix(path, "targets/"):
+		return policy.MaxArtifactBytes
+	case strings.HasPrefix(path, "assignments/"):
+		return maxAssignmentBytes
+	case strings.HasPrefix(path, "evidence/"):
+		return maxEvidenceBytes
+	default:
+		return 0
+	}
+}
+
+func readNoFollow(base, relative string, expected int64) ([]byte, error) {
 	if !safeRelativePath(relative) {
 		return nil, ErrRepository
 	}
 	current := base
 	parts := strings.Split(relative, "/")
+	var finalInfo os.FileInfo
 	for i, part := range parts {
 		current = filepath.Join(current, part)
 		info, err := os.Lstat(current)
@@ -279,11 +298,27 @@ func readNoFollow(base, relative string) ([]byte, error) {
 		if i < len(parts)-1 && !info.IsDir() {
 			return nil, ErrRepository
 		}
-		if i == len(parts)-1 && !info.Mode().IsRegular() {
-			return nil, ErrRepository
+		if i == len(parts)-1 {
+			if !info.Mode().IsRegular() || info.Size() != expected {
+				return nil, ErrRepository
+			}
+			finalInfo = info
 		}
 	}
-	return os.ReadFile(current)
+	file, err := os.Open(current)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	openedInfo, err := file.Stat()
+	if err != nil || !openedInfo.Mode().IsRegular() || openedInfo.Size() != expected || !os.SameFile(finalInfo, openedInfo) {
+		return nil, ErrRepository
+	}
+	data, err := io.ReadAll(io.LimitReader(file, expected+1))
+	if err != nil || int64(len(data)) != expected {
+		return nil, ErrRepository
+	}
+	return data, nil
 }
 
 func targetName(path string) string { return strings.TrimPrefix(path, "targets/") }
