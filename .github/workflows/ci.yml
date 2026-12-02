@@ -121,11 +121,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($IsWindows) {
-            # Keep external-configuration fixtures outside checkout on the runner workspace volume.
-            $env:TEMP = $env:RUNNER_TEMP
-            $env:TMP = $env:RUNNER_TEMP
-          }
           $allowlistPath = 'build/ci/foundation/go-modules.txt'
           if (-not (Test-Path -LiteralPath $allowlistPath -PathType Leaf)) { throw "Go module allowlist not found: $allowlistPath" }
 
@@ -151,15 +146,27 @@ jobs:
           }
           if (-not $moduleDirs.Count) { throw 'No tracked Go modules discovered' }
 
+          $defaultTemp = $env:TEMP
+          $defaultTmp = $env:TMP
           foreach ($dir in $moduleDirs) {
             Write-Host "Checking Go module: $dir"
             Push-Location $dir
             try {
+              if ($IsWindows -and $dir -eq 'tests/integration/service') {
+                # Service external-configuration fixtures require a sibling on the checkout volume.
+                # Keep the default fixed NTFS temp for verifier, provisioner and signed slice tests.
+                $env:TEMP = $env:RUNNER_TEMP
+                $env:TMP = $env:RUNNER_TEMP
+              }
               go vet ./...
               if ($LASTEXITCODE -ne 0) { throw "go vet failed in $dir ($LASTEXITCODE)" }
               go test -count=1 ./...
               if ($LASTEXITCODE -ne 0) { throw "go test failed in $dir ($LASTEXITCODE)" }
-            } finally { Pop-Location }
+            } finally {
+              $env:TEMP = $defaultTemp
+              $env:TMP = $defaultTmp
+              Pop-Location
+            }
           }
 
   c-header-linux:
