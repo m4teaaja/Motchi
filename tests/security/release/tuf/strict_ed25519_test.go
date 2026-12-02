@@ -1,11 +1,11 @@
 package tuf_test
 
 import (
-	"bytes"
 	"bufio"
+	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
