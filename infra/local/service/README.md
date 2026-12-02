@@ -51,6 +51,9 @@ Apply the checkpoint schema with that migration login; the schema grants the
 runtime role only `EXECUTE` on the fixed-definer `load_state` and
 `advance_state` functions. Do not grant the service login DML on
 `motchi_checkpoint.state`.
+Configuration loading rejects identical normalized host and port pairs even
+when the two connection strings name different databases; a separate database
+inside one PostgreSQL engine does not satisfy this failure-domain boundary.
 
 The primary cluster needs a separate schema owner and a runtime role. Apply
 primary migrations as the schema owner. Then grant the runtime role only the
@@ -106,3 +109,8 @@ authorize Stable or Beta. Keep release keys, test Discord credentials, signed
 exports and database passwords out of this checkout. The real PostgreSQL
 restart/recovery integration test is opt-in through
 `MOTCHI_PG_TEST_BIN`; see `tests/integration/service` for its exact command.
+That harness uses its `postgres` connection only to migrate and simulate a
+primary-only restore. V2 application transactions and restart reconciliation
+run with the separately created restricted `motchi_primary_runtime` role; the
+test rejects schema DDL and migration-metadata privileges for that role. The
+checkpoint runtime role is separately checked for denied table DML.

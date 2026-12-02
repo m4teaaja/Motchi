@@ -15,12 +15,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,6 +62,21 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if err := (&svc.PostgresStore{DB: primaryDB}).Migrate(ctx); err != nil {
 		t.Fatalf("primary migration failed: %v", err)
 	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE ROLE motchi_primary_runtime LOGIN PASSWORD '`+primary.runtimePassword+`'`); err != nil {
+		t.Fatal("create primary runtime role")
+	}
+	primaryRuntimeGrants := []string{
+		`GRANT USAGE ON SCHEMA public TO motchi_primary_runtime`,
+		`GRANT SELECT,INSERT,UPDATE ON public.accounts,public.devices,public.support_decisions TO motchi_primary_runtime`,
+		`GRANT SELECT,INSERT,UPDATE,DELETE ON public.v2_accounts,public.v2_tokens,public.v2_token_tombstones,public.v2_discord_claims TO motchi_primary_runtime`,
+		`GRANT SELECT,INSERT ON public.v2_audit_events TO motchi_primary_runtime`,
+		`GRANT SELECT,UPDATE ON public.v2_audit_checkpoint,public.v2_service_state TO motchi_primary_runtime`,
+	}
+	for _, grant := range primaryRuntimeGrants {
+		if _, err := primaryDB.ExecContext(ctx, grant); err != nil {
+			t.Fatalf("grant primary runtime privileges: %v", err)
+		}
+	}
 	checkpointAdminStore, err := svc.NewPostgresCheckpointStore(checkpointAdmin)
 	if err != nil || checkpointAdminStore.Migrate(ctx) != nil {
 		t.Fatal("checkpoint migration failed")
@@ -69,6 +88,11 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}
 	if _, err := checkpointRuntimeDB.ExecContext(ctx, `UPDATE motchi_checkpoint.state SET audit_last_event_id=1`); err == nil {
 		t.Fatal("checkpoint runtime role received direct table DML")
+	}
+	primaryRuntimeDB := openPGDatabase(t, ctx, primary.endpoint(ca, "postgres", "motchi_primary_runtime"))
+	var schemaCreate, migrationWrite bool
+	if err := primaryRuntimeDB.QueryRowContext(ctx, `SELECT has_schema_privilege(current_user,'public','CREATE'),has_table_privilege(current_user,'public.motchi_schema_migrations','INSERT')`).Scan(&schemaCreate, &migrationWrite); err != nil || schemaCreate || migrationWrite {
+		t.Fatal("primary runtime role received schema DDL or migration metadata privileges")
 	}
 	protected, err := checkpointStore.LoadProtected(ctx)
 	if err != nil || protected.InventoryPin != "" {
@@ -86,19 +110,22 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 			_ = current.Close()
 		}
 	})
-	store, err := svc.NewPostgresV2Store(primaryDB, checkpointStore, journal)
+	// The application store uses the restricted runtime login. `primaryDB` stays
+	// an administrator connection for migrations and restore simulation only.
+	store, err := svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
 	if err != nil {
 		t.Fatal("create durable V2 repository")
 	}
 	if store.V2Repository() != nil {
 		t.Fatal("an unreconciled durable repository escaped its package seal")
 	}
-	dir, pin, _, host, root, _ := makeInventoryFixture(t)
+	fixtureNow := time.Now().UTC().Truncate(time.Second)
+	dir, pin, _, host, root, _ := makeInventoryFixtureAt(t, fixtureNow)
 	inputs, loadedHost, loadedRoot, err := svc.LoadPinnedReleaseInventory(dir, pin, "test")
 	if err != nil || loadedHost != host || loadedRoot != root || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil {
 		t.Fatal("durable V2 repository did not initialize against the pinned QA inventory")
 	}
-	inventory, err := svc.NewSignedInventory(host, root, func() time.Time { return qaUTC }, store)
+	inventory, err := svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
 	if err != nil {
 		t.Fatalf("create signed QA inventory verifier: %v", err)
 	}
@@ -114,6 +141,23 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	})
 	if err != nil || provider == nil || !provider.RepositoryAuthorized(false) {
 		t.Fatal("reconciled durable V2 repository did not compose into the public provider")
+	}
+	if serviceExe := strings.TrimSpace(os.Getenv("MOTCHI_SVC_TEST_EXE")); serviceExe != "" {
+		if err := store.Close(ctx); err != nil {
+			t.Fatal("close harness store before CLI composition")
+		}
+		runDurableServiceProcess(t, serviceExe, durableServiceConfigValues(t, ca, cert, key, primary, checkpoint, journalPath, dir, pin))
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatal("reopen denial journal after CLI shutdown")
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatal("durable store did not recover after CLI shutdown")
+		}
+	} else {
+		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
 
 	accessDigest := sha256.Sum256([]byte("disposable QA access token"))
@@ -155,7 +199,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Fatal("reopen denial journal")
 	}
 	journals = append(journals, journal)
-	store, err = svc.NewPostgresV2Store(primaryDB, checkpointStore, journal)
+	store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
 	if err != nil {
 		t.Fatalf("recreate durable store after restart: %v", err)
 	}
@@ -188,7 +232,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Fatal("reopen journal for reconciliation")
 	}
 	journals = append(journals, journal)
-	store, err = svc.NewPostgresV2Store(primaryDB, checkpointStore, journal)
+	store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
 	if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
 		t.Fatal("restart did not reconcile and retire the staged denial")
 	}
@@ -225,6 +269,177 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Fatal("primary-only restore rewound the independent audit checkpoint without failing closed")
 	}
 	_ = journal.Close()
+}
+
+func durableServiceConfigValues(t *testing.T, ca, cert, key string, primary, checkpoint localPostgres, journalPath, inventoryDir, pin string) map[string]string {
+	t.Helper()
+	publicPort := unusedLoopbackPort(t)
+	internalPort := unusedLoopbackPort(t)
+	for internalPort == publicPort {
+		internalPort = unusedLoopbackPort(t)
+	}
+	spool := filepath.Join(t.TempDir(), "spool")
+	if err := os.Mkdir(spool, 0700); err != nil {
+		t.Fatal("create private CLI spool directory")
+	}
+	return map[string]string{
+		"MOTCHI_ENV": "test", "MOTCHI_PUBLIC_URL": "https://localhost",
+		"DISCORD_REDIRECT_URI": "https://localhost/v2/sessions/discord/callback",
+		"MOTCHI_PROOF_ISSUER":  "qa.motchi", "MOTCHI_PROOF_AUDIENCE": "qa.native.client",
+		"DISCORD_CLIENT_ID": "9002", "DISCORD_CLIENT_SECRET": "disposable-secret",
+		"DISCORD_BOT_TOKEN": "disposable-bot-token", "DISCORD_GUILD_ID": "9001",
+		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
+		"POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": fmt.Sprint(primary.port), "POSTGRES_DB": "postgres",
+		"POSTGRES_USER": "motchi_primary_runtime", "POSTGRES_PASSWORD": primary.runtimePassword, "POSTGRES_TLS_ROOT_CA": ca,
+		"CHECKPOINT_POSTGRES_HOST": "127.0.0.1", "CHECKPOINT_POSTGRES_PORT": fmt.Sprint(checkpoint.port), "CHECKPOINT_POSTGRES_DB": "postgres",
+		"CHECKPOINT_POSTGRES_USER": "motchi_checkpoint_runtime", "CHECKPOINT_POSTGRES_PASSWORD": checkpoint.runtimePassword,
+		"CHECKPOINT_POSTGRES_TLS_ROOT_CA": ca, "MOTCHI_AUDIT_JOURNAL": journalPath, "MOTCHI_SPOOL_DIR": spool,
+		"MOTCHI_RELEASE_INVENTORY_DIR": inventoryDir, "MOTCHI_RELEASE_INDEX_SHA256": pin,
+		"MOTCHI_BIND_PUBLIC":   fmt.Sprintf("127.0.0.1:%d", publicPort),
+		"MOTCHI_BIND_INTERNAL": fmt.Sprintf("127.0.0.1:%d", internalPort),
+		"MOTCHI_TLS_CERT_FILE": cert, "MOTCHI_TLS_KEY_FILE": key, "MOTCHI_V2_BINDING_KEY": strings.Repeat("3", 64),
+	}
+}
+
+func runDurableServiceProcess(t *testing.T, executable string, values map[string]string) {
+	t.Helper()
+	if !filepath.IsAbs(executable) {
+		t.Fatal("MOTCHI_SVC_TEST_EXE must be an absolute path")
+	}
+	if info, err := os.Stat(executable); err != nil || !info.Mode().IsRegular() {
+		t.Fatal("MOTCHI_SVC_TEST_EXE is not a regular file")
+	}
+	envPath := filepath.Join(t.TempDir(), "service.env")
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	var content strings.Builder
+	for _, key := range keys {
+		fmt.Fprintf(&content, "%s=%s\n", key, values[key])
+	}
+	if err := os.WriteFile(envPath, []byte(content.String()), 0600); err != nil {
+		t.Fatal("write disposable CLI environment file")
+	}
+
+	command := exec.Command(executable, "serve")
+	command.Env = sanitizedCLIEnvironment(envPath)
+	prepareServiceProcess(command)
+	diagnostic := &boundedServiceDiagnostic{limit: 4096}
+	command.Stdout, command.Stderr = diagnostic, diagnostic
+	if err := command.Start(); err != nil {
+		t.Fatal("start durable svc serve command")
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		_ = interruptServiceProcess(command)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = command.Process.Kill()
+			<-done
+		}
+	}()
+
+	internalBind := values["MOTCHI_BIND_INTERNAL"]
+	client := &http.Client{Timeout: 500 * time.Millisecond, Transport: &http.Transport{Proxy: nil}}
+	ready := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-done:
+			finished = true
+			detail := diagnostic.redacted(values, envPath)
+			if detail != "" {
+				t.Fatalf("durable svc serve exited before becoming ready: %v (%s)", err, detail)
+			}
+			t.Fatalf("durable svc serve exited before becoming ready: %v", err)
+		default:
+		}
+		response, requestErr := client.Get("http://" + internalBind + "/readyz")
+		if requestErr == nil {
+			_, _ = io.Copy(io.Discard, response.Body)
+			_ = response.Body.Close()
+			if response.StatusCode == http.StatusOK {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("durable svc serve did not reach internal readiness")
+	}
+	response, err := client.Get("http://" + internalBind + "/livez")
+	if err != nil {
+		t.Fatal("durable svc live health request failed")
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatal("durable svc live health request was not successful")
+	}
+	if err := interruptServiceProcess(command); err != nil {
+		t.Fatal("send graceful service stop signal")
+	}
+	select {
+	case err := <-done:
+		finished = true
+		if err != nil {
+			t.Fatal("durable svc serve did not shut down cleanly")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("durable svc serve shutdown exceeded five seconds")
+	}
+}
+
+type boundedServiceDiagnostic struct {
+	mu sync.Mutex
+	bytes.Buffer
+	limit int
+}
+
+func (d *boundedServiceDiagnostic) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := len(p)
+	remaining := d.limit - d.Len()
+	if remaining > 0 {
+		if n > remaining {
+			p = p[:remaining]
+		}
+		_, _ = d.Buffer.Write(p)
+	}
+	return n, nil
+}
+
+func (d *boundedServiceDiagnostic) redacted(values map[string]string, envPath string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	text := d.String()
+	for key, value := range values {
+		if value != "" && (strings.Contains(key, "PASSWORD") || strings.Contains(key, "SECRET") || strings.Contains(key, "TOKEN") || strings.Contains(key, "BINDING_KEY") || strings.Contains(key, "TLS_ROOT_CA") || strings.HasSuffix(key, "_FILE") || strings.HasSuffix(key, "_DIR") || strings.Contains(key, "JOURNAL")) {
+			text = strings.ReplaceAll(text, value, "[redacted]")
+		}
+	}
+	text = strings.ReplaceAll(text, envPath, "[external-config]")
+	return strings.TrimSpace(text)
+}
+
+func sanitizedCLIEnvironment(envPath string) []string {
+	env := []string{"MOTCHI_ENV_FILE=" + envPath}
+	for _, name := range []string{"PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"} {
+		if value := os.Getenv(name); value != "" {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
 }
 
 type localPostgres struct {
@@ -282,7 +497,7 @@ func startPGCluster(t *testing.T, ctx context.Context, bin, data, ca, cert, key 
 
 func (p localPostgres) endpoint(ca, database, user string) svc.PostgresEndpoint {
 	password := p.password
-	if user == "motchi_checkpoint_runtime" {
+	if user == "motchi_checkpoint_runtime" || user == "motchi_primary_runtime" {
 		password = p.runtimePassword
 	}
 	return svc.PostgresEndpoint{Host: "127.0.0.1", Port: p.port, Database: database, User: user, Password: password, TLSRootCA: ca}
@@ -401,7 +616,7 @@ func durableFlowConfig() svc.Config {
 		DiscordGuildID: "2", DiscordRoleCustomer: "3", DiscordRoleBetaTester: "4",
 		DiscordRoleDeveloper: "5", DiscordRoleAdmin: "6", PublicURL: "https://motchi.example",
 		DiscordRedirectURI: "https://motchi.example/v2/sessions/discord/callback",
-		ProofIssuer: "qa.motchi", ProofAudience: "qa.native.client", Environment: "test"}
+		ProofIssuer:        "qa.motchi", ProofAudience: "qa.native.client", Environment: "test"}
 }
 
 func randomQAPassword(t *testing.T) string {

@@ -25,8 +25,12 @@ func writeInventoryObject(t *testing.T, root, path string, raw []byte) map[strin
 }
 
 func makeInventoryFixture(t *testing.T) (string, string, []byte, policy.Host, policy.MetadataIdentity, svc.ReleaseInput) {
+	return makeInventoryFixtureAt(t, qaUTC)
+}
+
+func makeInventoryFixtureAt(t *testing.T, now time.Time) (string, string, []byte, policy.Host, policy.MetadataIdentity, svc.ReleaseInput) {
 	t.Helper()
-	fixture := newReleaseFixture(t)
+	fixture := newReleaseFixtureAt(t, now)
 	input := fixture.input(1, "")
 	var target []byte
 	r, err := input.Open(t.Context())
@@ -50,7 +54,7 @@ func makeInventoryFixture(t *testing.T) (string, string, []byte, policy.Host, po
 		"evidence":   writeInventoryObject(t, root, "evidence/"+policy.Digest(input.Evidence)+".json", input.Evidence),
 	}
 	index := map[string]any{
-		"schema": 1, "kind": "motchi-qa-release-inventory", "environment": "test", "authoredAt": qaUTC.Format(time.RFC3339),
+		"schema": 1, "kind": "motchi-qa-release-inventory", "environment": "test", "authoredAt": now.UTC().Format(time.RFC3339),
 		"profile": "standalone-dev-windows-x64", "osBuild": 22631, "abiMajor": 1, "abiMinor": 0,
 		"versions": map[string]any{"timestamp": 1, "snapshot": 1, "targets": 1},
 		"root":     records["root"], "timestamp": records["timestamp"], "snapshot": records["snapshot"], "targets": records["targets"],

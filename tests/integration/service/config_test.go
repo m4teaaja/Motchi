@@ -153,3 +153,56 @@ func TestConfigRejectsDotEnvFileInsideCheckout(t *testing.T) {
 		t.Fatalf("in-repository dotenv was accepted or leaked a value: %v", err)
 	}
 }
+
+func TestDurableConfigRequiresSeparateNormalizedPostgresEngines(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("disposable QA fixture\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	spool := filepath.Join(dir, "spool")
+	inventory := filepath.Join(dir, "inventory")
+	if err := os.Mkdir(spool, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(inventory, 0755); err != nil {
+		t.Fatal(err)
+	}
+	journal := write("audit.journal")
+	write("audit.journal.head")
+	values := map[string]string{
+		"DISCORD_CLIENT_ID": "fake-client-id", "DISCORD_CLIENT_SECRET": "fake-client-secret",
+		"DISCORD_BOT_TOKEN": "fake-bot-token", "DISCORD_GUILD_ID": "9001",
+		"DISCORD_ROLE_CUSTOMER": "1", "DISCORD_ROLE_BETA_TESTER": "2", "DISCORD_ROLE_DEVELOPER": "3", "DISCORD_ROLE_ADMIN": "4",
+		"DISCORD_REDIRECT_URI": "https://motchi.example/v2/sessions/discord/callback", "MOTCHI_ENV": "development",
+		"MOTCHI_PUBLIC_URL": "https://motchi.example", "POSTGRES_HOST": "LOCALHOST.", "POSTGRES_PORT": "5432",
+		"POSTGRES_DB": "primary", "POSTGRES_USER": "primary-user", "POSTGRES_PASSWORD": "fake-primary-password",
+		"POSTGRES_TLS_ROOT_CA":     write("primary-ca.pem"),
+		"CHECKPOINT_POSTGRES_HOST": "localhost", "CHECKPOINT_POSTGRES_PORT": "5432",
+		"CHECKPOINT_POSTGRES_DB": "different-database", "CHECKPOINT_POSTGRES_USER": "checkpoint-user",
+		"CHECKPOINT_POSTGRES_PASSWORD": "fake-checkpoint-password", "CHECKPOINT_POSTGRES_TLS_ROOT_CA": write("checkpoint-ca.pem"),
+		"MOTCHI_AUDIT_JOURNAL": journal, "MOTCHI_SPOOL_DIR": spool, "MOTCHI_RELEASE_INVENTORY_DIR": inventory,
+		"MOTCHI_RELEASE_INDEX_SHA256": strings.Repeat("a", 64), "MOTCHI_BIND_PUBLIC": "127.0.0.1:18443",
+		"MOTCHI_BIND_INTERNAL": "127.0.0.1:18444", "MOTCHI_TLS_CERT_FILE": write("service.crt"),
+		"MOTCHI_TLS_KEY_FILE": write("service.key"), "MOTCHI_V2_BINDING_KEY": strings.Repeat("b", 64),
+	}
+	lookup := func(name string) (string, bool) { value, ok := values[name]; return value, ok }
+	if _, err := svc.LoadDurableConfigFrom(lookup); err == nil || !strings.Contains(err.Error(), "engines must be separate") {
+		t.Fatalf("same normalized host and port were accepted for distinct databases: %v", err)
+	}
+
+	values["CHECKPOINT_POSTGRES_HOST"] = "127.0.0.1"
+	values["POSTGRES_HOST"] = "127.0.0.1"
+	if _, err := svc.LoadDurableConfigFrom(lookup); err == nil || !strings.Contains(err.Error(), "engines must be separate") {
+		t.Fatalf("same host and port with a different database were accepted: %v", err)
+	}
+
+	values["CHECKPOINT_POSTGRES_PORT"] = "5433"
+	if _, err := svc.LoadDurableConfigFrom(lookup); err != nil {
+		t.Fatalf("distinct PostgreSQL ports on the same host were rejected: %v", err)
+	}
+}

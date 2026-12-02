@@ -78,8 +78,8 @@ func LoadDurableConfigFrom(lookup func(string) (string, bool)) (DurableConfig, e
 			return DurableConfig{}, fmt.Errorf("missing required configuration %s", key)
 		}
 	}
-	if primary.Host == checkpoint.Host && primary.Port == checkpoint.Port && primary.Database == checkpoint.Database {
-		return DurableConfig{}, errors.New("primary and checkpoint PostgreSQL endpoints must be separate")
+	if samePostgresEngine(primary, checkpoint) {
+		return DurableConfig{}, errors.New("primary and checkpoint PostgreSQL engines must be separate")
 	}
 	for key, endpoint := range map[string]PostgresEndpoint{"POSTGRES_TLS_ROOT_CA": primary, "CHECKPOINT_POSTGRES_TLS_ROOT_CA": checkpoint} {
 		if err := validateExternalRegularFile(endpoint.TLSRootCA, 1<<20, false); err != nil {
@@ -129,6 +129,21 @@ func LoadDurableConfigFrom(lookup func(string) (string, bool)) (DurableConfig, e
 	return DurableConfig{Config: base, Primary: primary, Checkpoint: checkpoint, AuditJournalPath: journal, SpoolDir: spool,
 		ReleaseInventoryDir: releaseDir, ReleaseIndexSHA256: indexHash, PublicBind: publicBind, InternalBind: internalBind,
 		TLSCertificate: certificate, TLSKey: keyPath, V2BindingKey: bindingKey}, nil
+}
+
+func samePostgresEngine(left, right PostgresEndpoint) bool {
+	return left.Port == right.Port && normalizePostgresHost(left.Host) == normalizePostgresHost(right.Host)
+}
+
+func normalizePostgresHost(host string) string {
+	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if address := net.ParseIP(host); address != nil {
+		if v4 := address.To4(); v4 != nil {
+			return v4.String()
+		}
+		return address.String()
+	}
+	return strings.ToLower(host)
 }
 
 func LoadDurableConfig() (DurableConfig, error) { return LoadDurableConfigFrom(os.LookupEnv) }
