@@ -171,5 +171,8 @@ func RunStandaloneHelperProcess() error {
 	if err != nil {
 		return runInheritedHelper()
 	}
+	if !adoptInheritedProfileLease(os.Stderr.Fd()) {
+		return errors.New("supervisor profile lease unavailable")
+	}
 	return runConfiguredInheritedHelper(enrollment)
 }

@@ -183,6 +183,8 @@ bool VerifiedImagePin::open(std::wstring_view stagingRoot, const VerifiedHandoff
     if (!hashFile(raw, handoff.size, actual) || actual != handoff.digest) return false;
     try { candidate.imagePath_ = std::move(imagePath); }
     catch (...) { return false; }
+    try { candidate.stagingRoot_.assign(stagingRoot); }
+    catch (...) { return false; }
     out = std::move(candidate);
     return true;
 }
@@ -221,6 +223,82 @@ bool VerifiedImagePin::openFixedImage(std::wstring_view imagePath,
     try { candidate.imagePath_.assign(imagePath); }
     catch (...) { return false; }
     out = std::move(candidate);
+    return true;
+}
+
+bool VerifiedImagePin::retireStagedImage() noexcept {
+    if (!image_ || stagingRoot_.empty() || imagePath_.empty() || ancestors_.empty()) return false;
+    std::wstring prefix;
+    std::wstring digestDirectory;
+    std::wstring extendedImage;
+    std::wstring extendedDirectory;
+    try {
+        prefix = stagingRoot_;
+        if (prefix.back() != L'\\') prefix.push_back(L'\\');
+        if (imagePath_.size() != prefix.size() + 64 + 13 ||
+            CompareStringOrdinal(imagePath_.data(), static_cast<int>(prefix.size()), prefix.data(),
+                                 static_cast<int>(prefix.size()), TRUE) != CSTR_EQUAL ||
+            imagePath_.compare(prefix.size() + 64, 13, L"\\runtime.part") != 0) return false;
+        const std::wstring_view digest(imagePath_.data() + prefix.size(), 64);
+        for (wchar_t c : digest) {
+            if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+        }
+        digestDirectory = prefix + std::wstring(digest);
+        extendedImage = extendedPath(imagePath_);
+        extendedDirectory = extendedPath(digestDirectory);
+    } catch (...) { return false; }
+    if (!finalPathEquals(image_.get(), extendedImage) || !finalPathEquals(ancestors_.back().get(), extendedDirectory))
+        return false;
+    BY_HANDLE_FILE_INFORMATION expectedImage{};
+    BY_HANDLE_FILE_INFORMATION expectedDirectory{};
+    if (!GetFileInformationByHandle(image_.get(), &expectedImage) ||
+        !GetFileInformationByHandle(ancestors_.back().get(), &expectedDirectory) ||
+        (expectedImage.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        expectedImage.nNumberOfLinks != 1 ||
+        (expectedDirectory.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+            FILE_ATTRIBUTE_DIRECTORY) return false;
+
+    // Reopen each name with DELETE access while its relevant ancestor remains
+    // pinned. Compare the file ID and final path before marking that exact
+    // handle for deletion; a replacement in the close/reopen gap is refused.
+    image_ = detail::Handle{};
+    HANDLE rawFile = CreateFileW(extendedImage.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (rawFile == INVALID_HANDLE_VALUE) return false;
+    detail::Handle deleteFile(rawFile);
+    BY_HANDLE_FILE_INFORMATION actualImage{};
+    if (!GetFileInformationByHandle(rawFile, &actualImage) ||
+        actualImage.dwVolumeSerialNumber != expectedImage.dwVolumeSerialNumber ||
+        actualImage.nFileIndexHigh != expectedImage.nFileIndexHigh ||
+        actualImage.nFileIndexLow != expectedImage.nFileIndexLow ||
+        actualImage.nFileSizeHigh != expectedImage.nFileSizeHigh ||
+        actualImage.nFileSizeLow != expectedImage.nFileSizeLow || actualImage.nNumberOfLinks != 1 ||
+        (actualImage.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        !finalPathEquals(rawFile, extendedImage)) return false;
+    FILE_DISPOSITION_INFO fileDisposition{TRUE};
+    if (!SetFileInformationByHandle(rawFile, FileDispositionInfo, &fileDisposition, sizeof(fileDisposition)))
+        return false;
+    deleteFile = detail::Handle{};
+
+    ancestors_.pop_back();
+    HANDLE rawDirectory = CreateFileW(extendedDirectory.c_str(), DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (rawDirectory == INVALID_HANDLE_VALUE) return false;
+    detail::Handle deleteDirectory(rawDirectory);
+    BY_HANDLE_FILE_INFORMATION actualDirectory{};
+    if (!GetFileInformationByHandle(rawDirectory, &actualDirectory) ||
+        actualDirectory.dwVolumeSerialNumber != expectedDirectory.dwVolumeSerialNumber ||
+        actualDirectory.nFileIndexHigh != expectedDirectory.nFileIndexHigh ||
+        actualDirectory.nFileIndexLow != expectedDirectory.nFileIndexLow ||
+        (actualDirectory.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+            FILE_ATTRIBUTE_DIRECTORY || !finalPathEquals(rawDirectory, extendedDirectory)) return false;
+    FILE_DISPOSITION_INFO directoryDisposition{TRUE};
+    if (!SetFileInformationByHandle(rawDirectory, FileDispositionInfo, &directoryDisposition,
+                                    sizeof(directoryDisposition))) return false;
+    deleteDirectory = detail::Handle{};
+    imagePath_.clear();
+    stagingRoot_.clear();
     return true;
 }
 

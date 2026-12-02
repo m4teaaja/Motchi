@@ -58,29 +58,71 @@ func (c inheritedPipeClock) Sample() (time.Time, uint64, uint64, error) {
 	return utc, mono, c.deadline, nil
 }
 
-type inheritedCustody struct{}
+type inheritedCustody struct {
+	mu                 sync.Mutex
+	pairGeneration     uint32
+	deadline           uint64
+	transferGeneration uint32
+	artifact           *StagedArtifact
+	ready              Ready
+	relinquished       bool
+}
 
-func (inheritedCustody) Confirm(ctx context.Context, artifact *StagedArtifact, ready Ready) error {
+func (c *inheritedCustody) Confirm(ctx context.Context, artifact *StagedArtifact, ready Ready) error {
+	return c.ConfirmTransfer(ctx, 0, artifact, ready)
+}
+
+func (c *inheritedCustody) ConfirmTransfer(ctx context.Context, generation uint32,
+	artifact *StagedArtifact, ready Ready) error {
 	if ctx == nil || ctx.Err() != nil || artifact == nil || !ready.Valid() {
 		return errors.New("startup custody refused")
+	}
+	if generation == 0 || generation <= c.pairGeneration {
+		return errors.New("startup transfer generation mismatch")
 	}
 	staged := artifact.Handoff()
 	if staged.ProfileID != ready.ProfileID || staged.Channel != ready.Channel || staged.Size != ready.Size ||
 		staged.SHA256 != ready.SHA256 || staged.Nonce != ready.Nonce ||
-		ready.MonotonicDeadlineMS <= helperNow() {
+		ready.MonotonicDeadlineMS <= helperNow() || helperNow() >= c.deadline {
 		return errors.New("startup custody identity mismatch")
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.transferGeneration != 0 || c.relinquished {
+		return errors.New("startup transfer already bound")
+	}
+	c.transferGeneration = generation
+	c.artifact = artifact
+	c.ready = ready
 	return nil
 }
 
-type inheritedReadiness struct {
-	generation uint32
-	deadline   uint64
+func (c *inheritedCustody) CorrelatedReady(ctx context.Context, generation uint32, nonce [16]byte) bool {
+	if ctx == nil || ctx.Err() != nil || nonce == [16]byte{} || helperNow() >= c.deadline {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.transferGeneration != 0 && generation == c.transferGeneration && nonce == c.ready.Nonce &&
+		helperNow() < c.ready.MonotonicDeadlineMS
 }
 
-func (r inheritedReadiness) CorrelatedReady(ctx context.Context, generation uint32, nonce [16]byte) bool {
-	return ctx != nil && ctx.Err() == nil && generation == r.generation && nonce != [16]byte{} &&
-		helperNow() < r.deadline
+func (c *inheritedCustody) RelinquishTransfer(ctx context.Context, generation uint32,
+	artifact *StagedArtifact, ready Ready) error {
+	if ctx == nil || ctx.Err() != nil || artifact == nil || helperNow() >= c.deadline {
+		return errors.New("startup custody lease expired")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.relinquished || generation == 0 || generation != c.transferGeneration || artifact != c.artifact ||
+		ready != c.ready || helperNow() >= ready.MonotonicDeadlineMS {
+		return errors.New("startup custody handoff mismatch")
+	}
+	if err := artifact.state.relinquish(); err != nil {
+		return err
+	}
+	c.relinquished = true
+	return nil
 }
 
 func runConfiguredInheritedHelper(enrollment *ownedEnrollment) error {
@@ -93,7 +135,7 @@ func runConfiguredInheritedHelper(enrollment *ownedEnrollment) error {
 	}
 	conn := &inheritedPipeConn{in: os.Stdin, out: os.Stdout}
 	clock := inheritedPipeClock{enrollment: enrollment, deadline: ctx.deadline}
-	readiness := inheritedReadiness{generation: ctx.generation, deadline: ctx.deadline}
+	custody := &inheritedCustody{pairGeneration: ctx.generation, deadline: ctx.deadline}
 	return ServePipeV2Fixture(context.Background(), conn, enrollment.coordinator, nil, clock,
-		inheritedCustody{}, readiness)
+		custody, custody)
 }

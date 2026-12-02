@@ -277,6 +277,15 @@ type V2Custody interface {
 	Confirm(context.Context, *StagedArtifact, Ready) error
 }
 
+// V2TransferCustody is implemented by the owned Windows helper. The actor
+// supplies the generation that actually consumed the offer, then calls
+// RelinquishTransfer only after a correlated STARTED outcome. This is an
+// internal ownership handoff; it does not add fields to the frozen wire.
+type V2TransferCustody interface {
+	ConfirmTransfer(context.Context, uint32, *StagedArtifact, Ready) error
+	RelinquishTransfer(context.Context, uint32, *StagedArtifact, Ready) error
+}
+
 // pendingOffer is connection-scoped and copy-free. It spends before custody
 // confirmation, so a lost ACK cannot be retried into a launch-authorizing ACK.
 type pendingOffer struct {
@@ -368,8 +377,14 @@ func (o *pendingOffer) consume(parent context.Context, connection uint64, genera
 	if custody == nil {
 		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeStaging, errors.New("custody confirmation unavailable"))
 	}
-	if err := custody.Confirm(cctx, o.artifact, ready); err != nil {
-		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeStaging, err)
+	var custodyErr error
+	if transfer, ok := custody.(V2TransferCustody); ok {
+		custodyErr = transfer.ConfirmTransfer(cctx, generation, o.artifact, ready)
+	} else {
+		custodyErr = custody.Confirm(cctx, o.artifact, ready)
+	}
+	if custodyErr != nil {
+		return pipeV2Frame{}, time.Time{}, failure(StageVerifyArtifact, CodeStaging, custodyErr)
 	}
 	if err := cctx.Err(); err != nil {
 		return pipeV2Frame{}, time.Time{}, classify(StageVerifyArtifact, err)

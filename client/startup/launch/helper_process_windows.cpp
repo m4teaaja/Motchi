@@ -93,7 +93,7 @@ bool makeMinimalEnvironment(std::wstring& environment) noexcept {
 
 bool createPipes(detail::Handle& childInput, detail::Handle& parentInput,
                  detail::Handle& parentOutput, detail::Handle& childOutput,
-                 detail::Handle& childError) noexcept {
+                 detail::Handle& childError, HANDLE supervisorLease) noexcept {
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     HANDLE rawRead = INVALID_HANDLE_VALUE;
     HANDLE rawWrite = INVALID_HANDLE_VALUE;
@@ -107,8 +107,14 @@ bool createPipes(detail::Handle& childInput, detail::Handle& parentInput,
     childOutput = detail::Handle(rawWrite);
     rawRead = rawWrite = INVALID_HANDLE_VALUE;
     if (!SetHandleInformation(parentOutput.get(), HANDLE_FLAG_INHERIT, 0)) return false;
-    HANDLE rawError = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
-                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE rawError = INVALID_HANDLE_VALUE;
+    if (supervisorLease) {
+        if (!DuplicateHandle(GetCurrentProcess(), supervisorLease, GetCurrentProcess(), &rawError, 0, TRUE,
+                             DUPLICATE_SAME_ACCESS)) return false;
+    } else {
+        rawError = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (rawError == INVALID_HANDLE_VALUE) return false;
     childError = detail::Handle(rawError);
     return true;
@@ -129,7 +135,7 @@ bool helperContextValid(const StartupLaunchContext& context, const Cancellation&
 }  // namespace
 
 bool HelperProcess::start(const StartupLaunchContext& context, PipeV2Reader& reader,
-                          Cancellation& cancellation) noexcept {
+                          Cancellation& cancellation, HANDLE supervisorLease) noexcept {
     if (running() || !helperContextValid(context, cancellation)) return false;
     stopRequested_.store(false);
     std::array<wchar_t, 32768> modulePath{};
@@ -155,7 +161,9 @@ bool HelperProcess::start(const StartupLaunchContext& context, PipeV2Reader& rea
     }
 
     detail::Handle childInput, parentInput, parentOutput, childOutput, childError;
-    if (!createPipes(childInput, parentInput, parentOutput, childOutput, childError)) { reset(); return false; }
+    if (!createPipes(childInput, parentInput, parentOutput, childOutput, childError, supervisorLease)) {
+        reset(); return false;
+    }
     SIZE_T attributeBytes = 0;
     (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
     if (attributeBytes == 0) { reset(); return false; }

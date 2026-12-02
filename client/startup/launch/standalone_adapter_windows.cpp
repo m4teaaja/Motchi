@@ -6,6 +6,7 @@
 #include <bcrypt.h>
 #include <chrono>
 #include <cstring>
+#include <sddl.h>
 
 #include "motchi/startup_pipe_v2.h"
 #include "motchi/startup_v2.h"
@@ -19,6 +20,36 @@ bool randomBytes(void* output, ULONG length) noexcept {
     return BCryptGenRandom(nullptr, static_cast<PUCHAR>(output), length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
 }
 
+bool createProfileLease(detail::Handle& lease) noexcept {
+    detail::Handle token;
+    HANDLE rawToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) return false;
+    token = detail::Handle(rawToken);
+    DWORD needed = 0;
+    (void)GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed);
+    if (needed == 0) return false;
+    std::vector<uint8_t> userBytes;
+    try { userBytes.resize(needed); }
+    catch (...) { return false; }
+    if (!GetTokenInformation(token.get(), TokenUser, userBytes.data(), needed, &needed)) return false;
+    auto* user = reinterpret_cast<TOKEN_USER*>(userBytes.data());
+    LPWSTR sid = nullptr;
+    if (!ConvertSidToStringSidW(user->User.Sid, &sid)) return false;
+    std::wstring name;
+    try { name = L"Global\\Motchi.Standalone.Profile1."; name += sid; }
+    catch (...) { LocalFree(sid); return false; }
+    LocalFree(sid);
+    SetLastError(ERROR_SUCCESS);
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
+    if (!event) return false;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(event);
+        return false;
+    }
+    lease = detail::Handle(event);
+    return true;
+}
+
 }  // namespace
 
 StandaloneAdapter::StandaloneAdapter(std::shared_ptr<StartupEventQueue> events, std::wstring stagingRoot) noexcept
@@ -29,8 +60,9 @@ StandaloneAdapter::~StandaloneAdapter() { stop(); }
 bool StandaloneAdapter::start() noexcept {
     if (!events_ || !cancellation_ || pairContext_.hostDeadlineMs <= GetTickCount64() ||
         pairContext_.hostDeadlineMs - GetTickCount64() > kOverallStartupDeadlineMs || worker_.joinable()) return false;
+    if (!acquireProfileLease()) return false;
     try { worker_ = std::thread([this] { run(); }); }
-    catch (...) { return false; }
+    catch (...) { profileLease_ = detail::Handle{}; return false; }
     return true;
 }
 
@@ -54,6 +86,7 @@ void StandaloneAdapter::stop() noexcept {
     helper_.requestStop();
     wake_.notify_all();
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
+    profileLease_ = detail::Handle{};
 }
 
 bool StandaloneAdapter::waitForRuntimeExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept {
@@ -121,8 +154,10 @@ bool StandaloneAdapter::enqueueLaunchOutcome(uint32_t generation, uint8_t outcom
     if (!reader_ || !cancellation_ || generation == 0 || outcome < MOTCHI_SP_V2_OUTCOME_STARTED ||
         outcome > MOTCHI_SP_V2_OUTCOME_ABANDONED) return false;
     const std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_LAUNCH_OUTCOME> payload{outcome, 0, 0, 0};
-    return reader_->sendOperationPayload(MOTCHI_SP_V2_LAUNCH_OUTCOME, generation, *cancellation_, payload,
-                                         &HelperProcess::writePayloadCallback, &helper_);
+    const bool sent = reader_->sendOperationPayload(MOTCHI_SP_V2_LAUNCH_OUTCOME, generation, *cancellation_, payload,
+                                                     &HelperProcess::writePayloadCallback, &helper_);
+    if (sent && outcome == MOTCHI_SP_V2_OUTCOME_STARTED) startedOutcomeSent_ = true;
+    return sent;
 }
 
 bool StandaloneAdapter::executeVerifiedLaunch(uint32_t generation, const VerifiedHandoff& handoff,
@@ -145,7 +180,7 @@ bool StandaloneAdapter::createPair() noexcept {
     if (!makeNewPairContext()) return false;
     try { reader_ = std::make_unique<PipeV2Reader>(pairContext_.pairId); }
     catch (...) { return false; }
-    if (!helper_.start(pairContext_, *reader_, *cancellation_)) {
+    if (!helper_.start(pairContext_, *reader_, *cancellation_, profileLease_.get())) {
         reader_.reset();
         return false;
     }
@@ -225,6 +260,7 @@ void StandaloneAdapter::run() noexcept {
         if (runtime_.running()) {
             uint32_t code = 0;
             if (runtime_.waitForExit(0, code)) {
+                if (!runtime_.cleanupSucceeded()) code = 1;
                 std::lock_guard lock(mutex_);
                 runtimeFinished_ = true;
                 runtimeExitCode_ = code;
@@ -300,9 +336,12 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
         if (result != PipeV2Reader::Result::Frame) {
             uint32_t exitCode = 0;
             if (runtime_.running()) {
-                // EOF after the accepted launch outcome is normal; the runtime owns its own UI lifetime.
-                (void)helper_.waitForExit(kPairCleanupMs, exitCode);
-                finishPair(controllerGeneration, false);
+                const bool helperExited = helper_.waitForExit(kPairCleanupMs, exitCode);
+                const bool relinquished = startedOutcomeSent_ && helperExited && exitCode == 0;
+                if (!relinquished) {
+                    runtime_.terminateStartup();
+                }
+                finishPair(controllerGeneration, !relinquished, helperExited, exitCode);
                 return;
             }
             if (!cancellation_ || cancellation_->requestedGeneration() != controllerGeneration)
@@ -363,9 +402,15 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
     }
 }
 
-void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired) noexcept {
+void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired, bool helperAlreadyExited,
+                                   uint32_t helperExitCode) noexcept {
     uint32_t exitCode = 0;
-    if (!helper_.waitForExit(kPairCleanupMs, exitCode)) helper_.terminate();
+    const bool helperExited = helperAlreadyExited || helper_.waitForExit(kPairCleanupMs, exitCode);
+    if (helperAlreadyExited) exitCode = helperExitCode;
+    if (!helperExited) helper_.terminate();
+    if (!retired && startedOutcomeSent_ && helperExited && exitCode == 0) {
+        runtime_.allowScopedCleanup();
+    }
     stagingImage_ = VerifiedImagePin{};
     stagedHandoff_ = {};
     if (retired && cancellation_ && controllerGeneration != 0) {
@@ -386,6 +431,7 @@ void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired) 
         activeControllerGeneration_ = 0;
         commandActive_ = false;
     }
+    startedOutcomeSent_ = false;
     wake_.notify_all();
 }
 
@@ -420,6 +466,11 @@ uint64_t StandaloneAdapter::makeLeaseId() noexcept {
     uint64_t lease = 0;
     if (!randomBytes(&lease, sizeof(lease))) return 0;
     return lease == 0 ? 1 : lease;
+}
+
+bool StandaloneAdapter::acquireProfileLease() noexcept {
+    if (profileLease_) return true;
+    return createProfileLease(profileLease_);
 }
 
 }  // namespace motchi::startup::launch

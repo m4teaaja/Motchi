@@ -1,5 +1,6 @@
 // Copyright (c) 2026 The Motchi authors. MIT License.
 #include "motchi/startup/launch/runtime_process.h"
+#include "motchi/startup/launch/runtime_retirement.h"
 
 #include <array>
 #include <string>
@@ -109,19 +110,19 @@ bool createDirectoryComponent(std::wstring_view path, bool requireNew) noexcept 
     return directoryWithoutReparse(full);
 }
 
-bool pairedSettingsDirectory(uint64_t pairId, std::wstring& output) noexcept {
+bool pairedSettingsDirectory(uint64_t pairId, std::wstring& rootOutput, std::wstring& output) noexcept {
     if (pairId == 0) return false;
     PWSTR local = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &local))) return false;
     std::wstring root;
     std::wstring qa;
-    std::wstring runtime;
+    std::wstring qaRuntime;
     std::wstring pair;
     try {
         root.assign(local);
         qa = root + L"\\MotchiStandaloneQA";
-        runtime = qa + L"\\runtime";
-        pair = runtime + L"\\";
+        qaRuntime = root + L"\\MotchiStandaloneQA\\runtime";
+        pair = qaRuntime + L"\\";
         constexpr wchar_t hex[] = L"0123456789abcdef";
         for (size_t shift = 0; shift < 16; ++shift) {
             const size_t nibble = 15 - shift;
@@ -133,9 +134,38 @@ bool pairedSettingsDirectory(uint64_t pairId, std::wstring& output) noexcept {
     }
     CoTaskMemFree(local);
     if (!directoryWithoutReparse(root) || !createDirectoryComponent(qa, false) ||
-        !createDirectoryComponent(runtime, false) || !createDirectoryComponent(pair, true)) return false;
+        !createDirectoryComponent(qaRuntime, false) || !createDirectoryComponent(pair, true)) return false;
+    rootOutput = std::move(qaRuntime);
     output = std::move(pair);
     return true;
+}
+
+bool retireScopedResources(VerifiedImagePin& image, const std::wstring& settingsRoot,
+                            const std::wstring& workingDirectory, uint64_t pairId) noexcept {
+    const bool stageRemoved = image.retireStagedImage();
+    image = VerifiedImagePin{};
+    const bool settingsRemoved = retirePairedRuntimeSettings(settingsRoot, workingDirectory, pairId);
+    return stageRemoved && settingsRemoved;
+}
+
+struct SettingsCleanupGuard final {
+    const std::wstring& root;
+    const std::wstring& path;
+    uint64_t pairId;
+    bool childStarted = false;
+    bool childExited = false;
+    bool released = false;
+
+    ~SettingsCleanupGuard() {
+        if (!released && (!childStarted || childExited))
+            (void)retirePairedRuntimeSettings(root, path, pairId);
+    }
+};
+
+bool terminateAndWait(HANDLE job, HANDLE process, SettingsCleanupGuard& settings, DWORD reason) noexcept {
+    if (job) (void)TerminateJobObject(job, reason);
+    settings.childExited = WaitForSingleObject(process, kLaunchCleanupMs) == WAIT_OBJECT_0;
+    return settings.childExited;
 }
 
 bool createPipes(detail::Handle& childInput, detail::Handle& parentInput,
@@ -240,13 +270,15 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
     detail::Handle processThread;
     std::wstring application;
     std::wstring workingDirectory;
+    std::wstring settingsRoot;
     std::wstring environment;
     std::wstring commandLine;
+    SettingsCleanupGuard settingsCleanup{settingsRoot, workingDirectory, pairId};
     try {
         application.assign(image.imagePath());
         const size_t slash = application.find_last_of(L'\\');
         if (slash == std::wstring::npos || application.find(L'"') != std::wstring::npos) return false;
-        if (!pairedSettingsDirectory(pairId, workingDirectory)) return false;
+        if (!pairedSettingsDirectory(pairId, settingsRoot, workingDirectory)) return false;
         commandLine = kChildSwitch;
     } catch (...) {
         return false;
@@ -256,6 +288,7 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
         environment.data(), workingDirectory.c_str(), &startup.StartupInfo, &processInfo);
     if (!created) return false;
+    settingsCleanup.childStarted = true;
     detail::Handle localProcess(processInfo.hProcess);
     processThread = detail::Handle(processInfo.hThread);
     childInput = detail::Handle{};
@@ -264,36 +297,38 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
     if (!AssignProcessToJobObject(localJob.get(), localProcess.get()) ||
         !processImageMatches(localProcess.get(), image, processInfo.dwProcessId) ||
         GetTickCount64() >= expiresMs || !cancellation.launchAllowed(generation, expiresMs)) {
-        (void)TerminateJobObject(localJob.get(), ERROR_CANCELLED);
-        (void)WaitForSingleObject(localProcess.get(), kLaunchCleanupMs);
+        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_CANCELLED);
         return false;
     }
     if (!transfer(parentInput.get(), &context, static_cast<DWORD>(sizeof(context)), true)) {
-        (void)TerminateJobObject(localJob.get(), ERROR_BROKEN_PIPE);
-        (void)WaitForSingleObject(localProcess.get(), kLaunchCleanupMs);
+        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_BROKEN_PIPE);
         return false;
     }
     parentInput = detail::Handle{};
     if (GetTickCount64() >= expiresMs || !cancellation.launchAllowed(generation, expiresMs) ||
         ResumeThread(processThread.get()) == static_cast<DWORD>(-1)) {
-        (void)TerminateJobObject(localJob.get(), ERROR_CANCELLED);
-        (void)WaitForSingleObject(localProcess.get(), kLaunchCleanupMs);
+        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_CANCELLED);
         return false;
     }
     processThread = detail::Handle{};
     StartupReadyNotice notice{};
     if (!readReady(parentOutput.get(), localProcess.get(), expiresMs, generation, pairId, handoff, context,
                    cancellation, processInfo.dwProcessId, notice)) {
-        (void)TerminateJobObject(localJob.get(), ERROR_TIMEOUT);
-        (void)WaitForSingleObject(localProcess.get(), kLaunchCleanupMs);
+        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_TIMEOUT);
         return false;
     }
     parentOutput = detail::Handle{};
     job_ = std::move(localJob);
     process_ = std::move(localProcess);
     image_ = std::move(image);
+    settingsRoot_ = std::move(settingsRoot);
+    workingDirectory_ = std::move(workingDirectory);
+    pairId_ = pairId;
     processId_ = processInfo.dwProcessId;
     runtimeGeneration_ = notice.runtimeGeneration;
+    scopedCleanupAuthorized_ = false;
+    cleanupSucceeded_ = true;
+    settingsCleanup.released = true;
     return true;
 }
 
@@ -305,21 +340,42 @@ bool RuntimeProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcep
     exitCode = code;
     process_ = detail::Handle{};
     job_ = detail::Handle{};
-    image_ = VerifiedImagePin{};
+    if (scopedCleanupAuthorized_) {
+        cleanupSucceeded_ = retireScopedResources(image_, settingsRoot_, workingDirectory_, pairId_);
+    } else {
+        image_ = VerifiedImagePin{};
+        cleanupSucceeded_ = retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
+    }
+    settingsRoot_.clear();
+    workingDirectory_.clear();
+    pairId_ = 0;
     processId_ = 0;
     runtimeGeneration_ = 0;
+    scopedCleanupAuthorized_ = false;
     return true;
 }
 
 void RuntimeProcess::terminateStartup() noexcept {
     if (!running()) return;
     if (job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
-    (void)WaitForSingleObject(process_.get(), kLaunchCleanupMs);
+    const bool exited = WaitForSingleObject(process_.get(), kLaunchCleanupMs) == WAIT_OBJECT_0;
+    if (exited && scopedCleanupAuthorized_) {
+        process_ = detail::Handle{};
+        job_ = detail::Handle{};
+        cleanupSucceeded_ = retireScopedResources(image_, settingsRoot_, workingDirectory_, pairId_);
+    } else if (exited) {
+        image_ = VerifiedImagePin{};
+        cleanupSucceeded_ = retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
+    }
     process_ = detail::Handle{};
     job_ = detail::Handle{};
-    image_ = VerifiedImagePin{};
+    if (!exited || !scopedCleanupAuthorized_) image_ = VerifiedImagePin{};
+    settingsRoot_.clear();
+    workingDirectory_.clear();
+    pairId_ = 0;
     processId_ = 0;
     runtimeGeneration_ = 0;
+    scopedCleanupAuthorized_ = false;
 }
 
 }  // namespace motchi::startup::launch

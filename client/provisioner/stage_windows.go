@@ -21,14 +21,32 @@ const (
 )
 
 var (
-	kernel      = syscall.NewLazyDLL("kernel32.dll")
-	createEvent = kernel.NewProc("CreateEventW")
-	localFree   = kernel.NewProc("LocalFree")
-	convertSDDL = syscall.NewLazyDLL("advapi32.dll").NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
-	finalPath   = kernel.NewProc("GetFinalPathNameByHandleW")
-	driveType   = kernel.NewProc("GetDriveTypeW")
-	volumeInfo  = kernel.NewProc("GetVolumeInformationW")
+	kernel              = syscall.NewLazyDLL("kernel32.dll")
+	createEvent         = kernel.NewProc("CreateEventW")
+	localFree           = kernel.NewProc("LocalFree")
+	convertSDDL         = syscall.NewLazyDLL("advapi32.dll").NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+	finalPath           = kernel.NewProc("GetFinalPathNameByHandleW")
+	driveType           = kernel.NewProc("GetDriveTypeW")
+	volumeInfo          = kernel.NewProc("GetVolumeInformationW")
+	waitForSingleObject = kernel.NewProc("WaitForSingleObject")
 )
+
+// True only when the fixed native supervisor supplied its inherited
+// per-profile event handle on stderr. The native process owns the event until
+// both helper and runtime have retired.
+var inheritedProfileLease bool
+
+func adoptInheritedProfileLease(handle uintptr) bool {
+	if handle == 0 {
+		return false
+	}
+	result, _, _ := waitForSingleObject.Call(handle, 0)
+	if result != 258 { // WAIT_TIMEOUT: a valid, unsignaled event is still owned.
+		return false
+	}
+	inheritedProfileLease = true
+	return true
+}
 
 func userSID() (string, error) {
 	token, err := syscall.OpenCurrentProcessToken()
@@ -46,6 +64,9 @@ func userSID() (string, error) {
 // A process-independent object provides the lease without binding ownership
 // to a Go thread. Global scope covers multiple sessions for the same SID.
 func acquireLease(root string, fixture bool) (func() error, error) {
+	if inheritedProfileLease {
+		return func() error { return nil }, nil
+	}
 	scope, err := userSID()
 	if err != nil {
 		return nil, err

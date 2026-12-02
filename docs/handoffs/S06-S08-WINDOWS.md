@@ -43,3 +43,18 @@ The pinned Go linker in `src/cmd/link/internal/ld/pe.go` emits only `SECURITY_CO
 ## Rollback and next action
 
 Revert the two commits independently in reverse order. Keep the Go helper hardening failure visible and block shipping/Dev promotion until a supported toolchain produces a helper satisfying CFG and CET checks. Resume service-backed enrollment only after durable-service supplies a qualified TLS identity and registered QA values; then regenerate exact-byte release evidence and rerun the applicable CI and quality gates on the reviewed combined SHA.
+
+## Follow-up: Started ownership and retirement
+
+The paired helper now binds custody to the actual Pipe V2 transfer generation that consumed the offer (the first SELECT transfer is generation 2 after generation 1 authentication). The exact Ready nonce and deadline remain correlated, and Pipe V2 wire bytes are unchanged. Only a valid correlated STARTED relinquishes helper staging custody; the helper then exits successfully. A native per-profile event is inherited by the fixed helper and held by the supervisor through runtime lifetime, so helper lease release cannot release the supervisor's lease.
+
+After the exact runtime child exits, native cleanup retires only `runtime.part`, its digest directory, and that pair's QA settings. Staged image and digest-directory deletion reopen the fixed names with DELETE access, compare saved volume/file IDs, type, link count and final path, then mark the verified handles for deletion. Start rejection and pre-relinquishment termination remove pair settings only after child exit is confirmed; staged-image cleanup stays with helper custody in that case. The directory-attribute predicate now admits only ordinary directories, and path construction in `noexcept` cleanup paths is caught.
+
+| Follow-up check | Result | Evidence |
+| --- | --- | --- |
+| Focused native build | PASS | Pinned VS BuildTools CMake/Ninja build of `unit_runtime_retirement` |
+| Joined STARTED generation/custody regression | PASS | `go.exe test ./client/provisioner -run 'TestPipeV2StartedUsesConsumedGenerationAndTransfersStageCleanup|TestInheritedProfileLeaseDoesNotReleaseSupervisorEvent' -count=1`; the first test exercises auth generation 1, consumed SELECT/STARTED generation 2, helper relinquishment, and supervisor retirement of the exact staged file/digest directory |
+| Native staged-image and paired-settings retirement regression | PASS, 1 case / 20 checks | `out/build/windows-msvc-debug/test/bin/unit_runtime_retirement.exe`; confirms file and digest directory removal, pair settings removal, and preservation of the staging root and neighboring settings directory |
+| Whitespace/error check | PASS | `git diff --check` |
+| Interactive enrolled runtime on the follow-up source | NOT_RUN | No foreground slot was reserved; prior exact-image smoke did not exercise the enrolled helper STARTED handoff fixed here. A fresh signed artifact and reserved QA slot are required for that qualification. |
+| Go helper PE CFG/CET | FAIL | Still reports `FAIL motchi_provisioner.exe: missing Control Flow Guard; CET shadow stack compat`; this follow-up does not waive or hide the hardening gate. |

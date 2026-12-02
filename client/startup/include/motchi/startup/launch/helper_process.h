@@ -24,7 +24,7 @@ public:
     ~HelperProcess() { terminate(); }
 
     [[nodiscard]] bool start(const StartupLaunchContext& context, PipeV2Reader& reader,
-                             Cancellation& cancellation) noexcept;
+                             Cancellation& cancellation, HANDLE supervisorLease = nullptr) noexcept;
     void setCancellationGeneration(uint32_t generation) noexcept {
         if (generation != 0) { generation_ = generation; cancelSent_ = false; }
     }

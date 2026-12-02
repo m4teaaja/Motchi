@@ -48,6 +48,7 @@ motchi_add_shipping_library(motchi_startup_shell STATIC
         src/startup_window.cpp
         launch/image_pin_windows.cpp
         launch/runtime_process_windows.cpp
+        launch/runtime_retirement_windows.cpp
         launch/helper_process_windows.cpp
         launch/standalone_adapter_windows.cpp
 )
@@ -57,4 +58,4 @@ add_dependencies(motchi_startup_shell motchi_provisioner)
 target_link_libraries(motchi_startup_shell PUBLIC motchi_contract_startup motchi_platform_windows)
 target_compile_definitions(motchi_startup_shell PUBLIC
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-target_link_libraries(motchi_startup_shell PUBLIC comctl32 user32 gdi32 PRIVATE bcrypt shell32 ole32)
+target_link_libraries(motchi_startup_shell PUBLIC comctl32 user32 gdi32 PRIVATE advapi32 bcrypt shell32 ole32)

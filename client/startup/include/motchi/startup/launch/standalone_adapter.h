@@ -61,11 +61,13 @@ private:
     void run() noexcept;
     void runCommand(Command command) noexcept;
     void readFrames(uint32_t controllerGeneration, uint16_t operationType) noexcept;
-    void finishPair(uint32_t controllerGeneration, bool retired) noexcept;
+    void finishPair(uint32_t controllerGeneration, bool retired, bool helperAlreadyExited = false,
+                    uint32_t helperExitCode = 0) noexcept;
     void publishFailure(uint32_t generation, uint16_t code, bool retryable) noexcept;
     void pumpReadOwner() noexcept;
     [[nodiscard]] bool queueCommand(Command command) noexcept;
     [[nodiscard]] uint64_t makeLeaseId() noexcept;
+    [[nodiscard]] bool acquireProfileLease() noexcept;
 
     std::shared_ptr<StartupEventQueue> events_;
     std::shared_ptr<Cancellation> cancellation_;
@@ -79,6 +81,7 @@ private:
     HelperProcess helper_;
     RuntimeProcess runtime_;
     VerifiedImagePin stagingImage_;
+    detail::Handle profileLease_;
     VerifiedHandoff stagedHandoff_{};
     AuthenticatedPipePair pairReceipt_{};
     uint64_t previousPairId_ = 0;
@@ -90,6 +93,7 @@ private:
     bool commandActive_ = false;
     bool stopRequested_ = false;
     bool runtimeFinished_ = false;
+    bool startedOutcomeSent_ = false;
     uint32_t runtimeExitCode_ = 0;
 };
 

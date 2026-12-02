@@ -61,11 +61,17 @@ public:
                                              uint64_t size, VerifiedImagePin& out) noexcept;
     [[nodiscard]] HANDLE imageHandle() const noexcept { return image_.get(); }
     [[nodiscard]] std::wstring_view imagePath() const noexcept { return imagePath_; }
+    [[nodiscard]] std::wstring_view stagingRoot() const noexcept { return stagingRoot_; }
+    // Called only after the exact staged runtime process has exited. Deletes
+    // the pinned runtime.part and its digest directory, leaving the staging
+    // root and all of its other entries untouched.
+    [[nodiscard]] bool retireStagedImage() noexcept;
 
 private:
     std::vector<detail::Handle> ancestors_;
     detail::Handle image_;
     std::wstring imagePath_;
+    std::wstring stagingRoot_;
 };
 
 }  // namespace motchi::startup::launch

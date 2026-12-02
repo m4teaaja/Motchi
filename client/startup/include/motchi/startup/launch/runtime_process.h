@@ -23,6 +23,8 @@ public:
     [[nodiscard]] bool running() const noexcept { return static_cast<bool>(process_); }
     [[nodiscard]] uint32_t processId() const noexcept { return processId_; }
     [[nodiscard]] uint32_t runtimeGeneration() const noexcept { return runtimeGeneration_; }
+    void allowScopedCleanup() noexcept { scopedCleanupAuthorized_ = true; }
+    [[nodiscard]] bool cleanupSucceeded() const noexcept { return cleanupSucceeded_; }
     [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
     void terminateStartup() noexcept;
 
@@ -30,8 +32,13 @@ private:
     VerifiedImagePin image_;
     detail::Handle job_;
     detail::Handle process_;
+    std::wstring settingsRoot_;
+    std::wstring workingDirectory_;
+    uint64_t pairId_ = 0;
     uint32_t processId_ = 0;
     uint32_t runtimeGeneration_ = 0;
+    bool scopedCleanupAuthorized_ = false;
+    bool cleanupSucceeded_ = true;
 };
 
 }  // namespace motchi::startup::launch
