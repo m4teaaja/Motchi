@@ -40,7 +40,9 @@ Test image `out/s02-idle-closure/windows/test/bin/integration_overlay.exe`, SHA-
 | **BLOCKED** | `integration_overlay.warp.idle-ignores-unrelated-foreground` — Windows denied foreground activation to the CTest process, so the real transition could not be exercised. It is labeled `foreground` and excluded from nonforeground CTest. |
 | **FAIL (out of assignment)** | `ctest --test-dir out/s02-idle-closure/windows --output-on-failure -LE 'gpu-hw|foreground'` in the locked developer prompt — 85/86 PASS; `foundation_pe_hardening` reports `motchi_provisioner.exe` missing CFG and CET shadow-stack compatibility. The deliberate rejected-fixture test passes. This is the known S09 helper failure and remains visible. |
 
-The same nonforeground suite was first run outside the Visual Studio developer prompt; both PE-hardening tests then failed because `dumpbin.exe` was unavailable. The recorded 85/86 result is the rerun in the correct prompt. Hardware-adapter and interactive foreground lanes are **NOT_RUN/BLOCKED** respectively. Pinned Gitleaks 8.30.1 reported no leaks across all changed paths. No hosted CI result is claimed here; remote checks are recorded after push if available.
+The same nonforeground suite was first run outside the Visual Studio developer prompt; both PE-hardening tests then failed because `dumpbin.exe` was unavailable. The recorded 85/86 result is the rerun in the correct prompt. Hardware-adapter and interactive foreground lanes are **NOT_RUN/BLOCKED** respectively. Pinned Gitleaks 8.30.1 reported no leaks across all changed paths.
+
+Hosted [CI run 46982526191](https://github.com/m4teaaja/Motchi/actions/runs/46982526191) on source commit `741320eace943efcc21040b9bb466db5a2252279` completed with 7/8 jobs passing. The Windows job built successfully and passed CTest except the same `foundation_pe_hardening` failure for `motchi_provisioner.exe` missing Control Flow Guard and CET shadow-stack compatibility. The rejected-fixture hardening test passed. WARP `coalescing-and-idle` passed in hosted CTest. No unrelated run was used as evidence.
 
 ## Plan, rollback and handoff
 
