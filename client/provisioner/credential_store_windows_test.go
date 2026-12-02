@@ -14,7 +14,11 @@ import (
 )
 
 func TestDPAPIUserCredentialStoreProtectsDeviceKeyAndRotatingSession(t *testing.T) {
-	store, err := newUserCredentialStoreAt(filepath.Join(t.TempDir(), "auth"))
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("test root could not be resolved: %v", err)
+	}
+	store, err := newUserCredentialStoreAt(filepath.Join(root, "auth"))
 	if err != nil {
 		t.Fatalf("protected test root could not be established: %v", err)
 	}
