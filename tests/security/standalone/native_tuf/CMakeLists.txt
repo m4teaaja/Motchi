@@ -35,7 +35,7 @@ FetchContent_Declare(nlohmann_json
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)
 
-add_executable(native_tuf_profile_test verifier.cpp metadata.cpp)
+add_executable(native_tuf_profile_test verifier.cpp metadata.cpp state/state.cpp)
 target_compile_definitions(native_tuf_profile_test PRIVATE SODIUM_STATIC)
 target_include_directories(native_tuf_profile_test SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
 target_link_libraries(native_tuf_profile_test PRIVATE

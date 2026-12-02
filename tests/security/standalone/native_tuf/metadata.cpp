@@ -996,6 +996,25 @@ std::string requiredDigest(const Json& file, std::string_view phase) {
     return encodeHex(bytes);
 }
 
+std::map<std::string, std::string> requiredTargetHashes(const Json& file,
+                                                        std::string_view phase) {
+    const auto hashes = file.find("hashes");
+    if (hashes == file.end() || !hashes->is_object()) reject(phase, "target");
+    std::map<std::string, std::string> result;
+    for (auto it = hashes->begin(); it != hashes->end(); ++it) {
+        if (!it.value().is_string()) reject(phase, "target");
+        const std::string& raw = it.value().get_ref<const std::string&>();
+        const std::string normalized = asciiLowerHex(raw);
+        if (normalized.empty() && !raw.empty()) reject(phase, "target");
+        result.emplace(it.key(), normalized);
+    }
+    const auto sha256Hash = result.find("sha256");
+    if (sha256Hash == result.end() || sha256Hash->second.size() != crypto_hash_sha256_BYTES * 2U) {
+        reject(phase, "target");
+    }
+    return result;
+}
+
 bool validEnvironment(std::string_view value) {
     return value == "local" || value == "test" || value == "staging" || value == "production";
 }
@@ -1313,7 +1332,8 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
     if (targetEntry == targetEntries.end() || targetEntry->is_null()) reject("target", "target");
     const Json& entry = *targetEntry;
     const std::int64_t targetLength = integerField(entry, "length", "target");
-    const std::string targetDigest = requiredDigest(entry, "target");
+    const std::map<std::string, std::string> targetHashes = requiredTargetHashes(entry, "target");
+    const std::string targetDigest = targetHashes.at("sha256");
     const auto customField = entry.find("custom");
     if (targetLength < 1 || targetLength > static_cast<std::int64_t>(kMaxArtifactBytes)
         || customField == entry.end() || customField->is_null()) reject("target", "target");
@@ -1359,7 +1379,7 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
         {"applicability", applicabilityJson},
         {"roles", roleFloorsJson(rootIdentity, timestamp, snapshot, targets, channel)},
         {"expires", expires.canonical}};
-    return VerifiedTarget{std::move(verified), repoPath, targetDigest, targetLength};
+    return VerifiedTarget{std::move(verified), repoPath, targetDigest, targetHashes, targetLength};
 }
 
 Document openRoot(const Bytes& raw, const MetadataIdentity& enrolled, Budget& budget,
@@ -1450,8 +1470,22 @@ VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolle
 
 void verifyBytes(std::string_view repoPath, std::span<const unsigned char> payload,
                 const VerifiedTarget& verified) {
-    if (repoPath != verified.repoPath || payload.size() != static_cast<std::size_t>(verified.length)
-        || sha256(payload) != verified.sha256) reject("payload", "target");
+    if (repoPath != verified.repoPath || payload.size() != static_cast<std::size_t>(verified.length)) {
+        reject("payload", "target");
+    }
+    const auto primaryHash = verified.hashes.find("sha256");
+    if (primaryHash == verified.hashes.end() || primaryHash->second != verified.sha256) {
+        reject("payload", "target");
+    }
+    const std::string actualSha256 = sha256(payload);
+    if (actualSha256 != verified.sha256) reject("payload", "target");
+    for (const auto& [algorithm, expected] : verified.hashes) {
+        std::string actual;
+        if (algorithm == "sha256") actual = actualSha256;
+        else if (algorithm == "sha512") actual = sha512(payload);
+        else reject("payload", "target");
+        if (actual != expected) reject("payload", "target");
+    }
 }
 
 void verifyParserBounds() {
@@ -1472,6 +1506,47 @@ void verifyParserBounds() {
         || !rejectsMetadata(tooDeep, kMaxTimestampBytes)
         || !rejectsMetadata(tooLarge, kMaxTimestampBytes)) {
         throw std::runtime_error("bounded metadata parser self-check failed");
+    }
+    const std::string unicodeKey{"\xC3\xA9", 2U};
+    Json canonicalProbe = Json::object();
+    canonicalProbe["z"] = "quote\"and\\slash";
+    canonicalProbe["a"] = true;
+    canonicalProbe[unicodeKey] = 1;
+    const std::string expected = std::string("{\"a\":true,\"z\":\"quote\\\"and\\\\slash\",\"")
+        + unicodeKey + "\":1}";
+    if (canonical(canonicalProbe) != expected) {
+        throw std::runtime_error("canonical signed-data string or key ordering self-check failed");
+    }
+}
+
+void verifyPayloadHashChecks() {
+    const std::string payloadText = "Motchi native target hash check";
+    const auto payload = std::span<const unsigned char>(
+        reinterpret_cast<const unsigned char*>(payloadText.data()), payloadText.size());
+    const std::string sha256Digest = sha256(payload);
+    const std::string sha512Digest = sha512(payload);
+    const VerifiedTarget verified{Json::object(), "dev/fixture.exe", sha256Digest,
+        {{"sha256", sha256Digest}, {"sha512", sha512Digest}},
+        static_cast<std::int64_t>(payload.size())};
+    verifyBytes("dev/fixture.exe", payload, verified);
+    const VerifiedTarget sha256Only{Json::object(), "dev/fixture.exe", sha256Digest,
+        {{"sha256", sha256Digest}}, static_cast<std::int64_t>(payload.size())};
+    verifyBytes("dev/fixture.exe", payload, sha256Only);
+
+    const auto rejectsTarget = [&](const VerifiedTarget& candidate) {
+        try {
+            verifyBytes("dev/fixture.exe", payload, candidate);
+        } catch (const VerificationError& error) {
+            return error.phase() == "payload" && error.category() == "target";
+        }
+        return false;
+    };
+    VerifiedTarget wrongSha512 = verified;
+    wrongSha512.hashes["sha512"] = std::string(crypto_hash_sha512_BYTES * 2U, '0');
+    VerifiedTarget unknownHash = verified;
+    unknownHash.hashes["sha3"] = "00";
+    if (!rejectsTarget(wrongSha512) || !rejectsTarget(unknownHash)) {
+        throw std::runtime_error("target hash algorithm self-check failed");
     }
 }
 

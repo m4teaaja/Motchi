@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -35,6 +36,7 @@ struct VerifiedTarget {
     Json goJson;
     std::string repoPath;
     std::string sha256;
+    std::map<std::string, std::string> hashes;
     std::int64_t length{};
 };
 
@@ -58,5 +60,6 @@ VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolle
 void verifyBytes(std::string_view repoPath, std::span<const unsigned char> payload,
                 const VerifiedTarget& verified);
 void verifyParserBounds();
+void verifyPayloadHashChecks();
 
 } // namespace motchi::native_tuf
