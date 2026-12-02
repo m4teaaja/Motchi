@@ -18,8 +18,8 @@ Start one fresh implementation conversation per assigned prompt after P00. P00 d
 | [S10 · Performance and reliability engineer](S10-performance.md) | PERF-01, PERF-02 | S09; runs in parallel with S11 after input freeze | Strong performance model, high reasoning |
 | [S11 · Build, supply-chain and SRE engineer](S11-release-operations.md) | BLD-01, BLD-02, OPS-01 | S09; can run parallel with S10 | Strong build/SRE model, high reasoning |
 | [S12 · Independent architecture, security and readiness reviewer](S12-independent-review.md) | REV-01 | S09–S11 | Most capable review model, very high reasoning, independent of build authors |
-| S13a · OD-01 feasibility review | Read-only review of existing PoCs against first-execution trust and host-approval checklist; draft `docs/research/OD01_FEASIBILITY_REVIEW.md` on `docs/OD01-feasibility` | Early; parallel with S06–S08 completion and before S10/S11 final package and operations qualification | Security-capable independent reviewer |
-| [S13 · Approved platform integration and game QA engineer](S13-approved-game-host.md) | HOST-03 | S12 for acceptance, complete supported OD-01 bootstrap proof and independent host review | Most capable platform model, very high reasoning |
+| S13a · OD-01 feasibility review | Offline review recorded in `77fbdb5`. The five experiments and remaining evidence are tracked in the [S13 status record](../handoffs/S13.md) | Early; parallel with S06–S08 completion and before S10/S11 final package and operations qualification | Security-capable independent reviewer |
+| [S13 · Approved platform integration and game QA engineer](S13-approved-game-host.md) | HOST-03 | Supported OD-01 bootstrap proof and host clearance before real-game work. S12 for acceptance. [Current gate status](../handoffs/S13.md) | Most capable platform model, very high reasoning |
 | [S14 · Release readiness lead with independent acceptance](S14-production-decision.md) | PROD-01 | S12 and S13 exact-artifact evidence, OD-02 environment limits and OD-08/11 owner-only decisions | Most capable security/SRE review model, very high reasoning |
 
 ## Scheduling and ownership

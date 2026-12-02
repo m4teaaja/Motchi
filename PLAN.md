@@ -58,7 +58,7 @@ Stable, Beta and Dev are signed release assignments of one codebase. Eligible re
 | P5 | NOT_RUN | S06/S07/S08 remain WIP and unaccepted while aligning to V2; S07 A3 (browser login provider side) handed to Sol, A4 routes and B audit/inventory remain. S09a is NOT_RUN until composition and acceptance prerequisites; full S09 matrix remains required |
 | P6 | NOT_RUN for standalone, BLOCKED for approved game | Recorded resource and tail analysis with acknowledged owner budgets |
 | P7 | NOT_RUN for isolated evidence | Reproducible isolated candidate, promotion/recovery and independent findings |
-| P8 | BLOCKED | S13a Sol review REWORK; revised draft `77fbdb5` awaits final Sol review and lists five decisive experiments. OD-01 remains technically unresolved. S13 remains gated on S13a result, approved host, independent review and exact-artifact game acceptance. S14 needs production evidence and owner-only publication decisions. B 02G remains research evidence for one profile |
+| P8 | BLOCKED for S13 real-game integration and acceptance | S13a offline review is complete. The supported one-argument first execution boundary, approved host and exact-artifact acceptance remain open. Owned fixture and component work may continue. S14 distribution remains NO-GO. [S13 status and exit criteria](docs/handoffs/S13.md) |
 
 Use [Q01–Q16](docs/quality/TEST_STRATEGY.md) for pass criteria and [session prompts](docs/sessions/SESSION_INDEX.md) for file-level ownership. Each work package has a single primary owner. A gate is evidence-bound to artifact hash, scope and capabilities. A phase can end with independent work complete and an explicit blocked outcome. Do not report an unrun acceptance as complete.
 

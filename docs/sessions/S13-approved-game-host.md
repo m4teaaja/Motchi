@@ -11,6 +11,8 @@ You are responsible for **HOST-03** in the Motchi product workspace. Treat the t
 | Session reading | ADR-007 amendment, binding OD-01 and independent evidence, S12 verdict, Q05/Q14/Q15, B final handoff and RUN-NEW-2, A compatibility profile limits. [Native game integration findings](../research/NATIVE_GAME_INTEGRATION_FINDINGS.md): research-only harness results covering re-entrant frames during world load, fullscreen modes, AFK/focus throttling and capture method. They are not an approved host mechanism. |
 | Shared interfaces | Use Runtime V1 with approved explicit host interface. Seek steward review if surface/input timing needs an additive capability. Release target/package changes require S11/S12 review. |
 
+The [S13 status record](../handoffs/S13.md) is authoritative for current permission, remaining experiments and measurable exit criteria.
+
 ## Scope and expected changes
 
 Keep provisioning semantics transport-neutral. Establish the entire supported OD-01 flow: one configured JVM argument, regular launcher start, temporary JVM suspension, verified temporary loader, Discord/device auth and current entitlement checks, authorized build selection, fresh signed runtime download and verified initialization, normal resume, loader termination and temporary cleanup once no longer needed. No permanent installation or additional setup. Preserve normal visibility, scoped input, supported activity updates and fallback on unsupported modes. Use disposable QA instances and copied worlds.

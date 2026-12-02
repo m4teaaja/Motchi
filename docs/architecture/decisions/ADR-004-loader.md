@@ -21,7 +21,7 @@ A's bootstrap illustrates exact-file checks, secure file replacement and conserv
 - S06 verification, exact-byte staging and file-identity binding.
 - For any future in-process module on an approved host, a further amendment under OD-01. It must bind the verified bytes and identity to the load itself, restrict dependency search to the module directory and System32, negotiate Runtime V1 before allocation, and honor the no-unload-while-active rule of [ADR-003](ADR-003-runtime.md).
 
-Until OD-01 is decided, verified native provisioning for the game host is unresolved, and canonical Stage 0 stays BLOCKED / NO-GO. [Findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md)
+OD-01 defines the allowed footprint. Verified native provisioning for the game host requires a demonstrated supported first entry and an independently reviewed host interface. Canonical Stage 0 stays BLOCKED / NO-GO. [Current S13 status](../../handoffs/S13.md) · [Research findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md)
 
 ## Amendment 2026-11-29
 
