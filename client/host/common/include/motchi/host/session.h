@@ -91,6 +91,7 @@ public:
 
     [[nodiscard]] motchi_rt_status result() const noexcept { return result_; }
     [[nodiscard]] uint32_t state() const noexcept { return state_; }
+    [[nodiscard]] uint64_t runtimeGeneration() const noexcept { return generation_; }
 
 private:
     static void MOTCHI_RT_CALL readiness(void*, uint64_t, motchi_rt_status) noexcept;
