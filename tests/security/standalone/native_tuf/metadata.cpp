@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <ostream>
 #include <regex>
 #include <set>
 #include <span>
@@ -816,15 +817,22 @@ const Json& roleFor(const Json& signedPart, std::string_view name, std::string_v
     return *role;
 }
 
-bool verifyRole(const Document& document, const Json& role, const Json& keys,
-                std::string_view phase) {
+struct RoleWork {
+    std::size_t signatureChecks{};
+    std::size_t signedBytesChecked{};
+};
+
+RoleWork verifyRole(const Document& document, const Json& role, const Json& keys,
+                    std::string_view phase) {
     const auto ids = role.find("keyids");
     if (ids == role.end() || !ids->is_array()) reject(phase, "metadata");
     const std::int64_t threshold = integerField(role, "threshold", phase);
     if (threshold < 1 || static_cast<std::uint64_t>(threshold) > ids->size()) reject(phase, "metadata");
+    const auto required = static_cast<std::size_t>(threshold);
     const std::string message = canonical(document.signedPart);
     std::set<std::string> allowed;
-    std::set<std::string> verified;
+    std::size_t verified = 0;
+    RoleWork work;
     for (const Json& idValue : *ids) {
         if (!idValue.is_string()) reject(phase, "metadata");
         const std::string id = idValue.get<std::string>();
@@ -836,20 +844,23 @@ bool verifyRole(const Document& document, const Json& role, const Json& keys,
                 reinterpret_cast<const unsigned char*>(keyBytes.data()), keyBytes.size())) != id) {
             reject(phase, "metadata");
         }
-        if (!admitsPoint(key.publicKey)) continue;
+        // Keep validating authorization layout after reaching the threshold.
+        // Additional signatures cannot change the threshold decision.
+        if (verified == required) continue;
         const auto signatureIndex = document.signatureByKeyId.find(id);
-        if (signatureIndex != document.signatureByKeyId.end()) {
-            const SignatureEntry& signature = document.signatures[signatureIndex->second];
-            if (!admitsSignature(signature.signature)) continue;
-            if (crypto_sign_ed25519_verify_detached(signature.signature.data(),
-                    reinterpret_cast<const unsigned char*>(message.data()),
-                    static_cast<unsigned long long>(message.size()), key.publicKey.data()) == 0) {
-                verified.insert(id);
-            }
+        if (signatureIndex == document.signatureByKeyId.end() || !admitsPoint(key.publicKey)) continue;
+        const SignatureEntry& signature = document.signatures[signatureIndex->second];
+        if (!admitsSignature(signature.signature)) continue;
+        ++work.signatureChecks;
+        work.signedBytesChecked += message.size();
+        if (crypto_sign_ed25519_verify_detached(signature.signature.data(),
+                reinterpret_cast<const unsigned char*>(message.data()),
+                static_cast<unsigned long long>(message.size()), key.publicKey.data()) == 0) {
+            ++verified;
         }
     }
-    if (verified.size() < static_cast<std::size_t>(threshold)) reject(phase, "signature");
-    return true;
+    if (verified < required) reject(phase, "signature");
+    return work;
 }
 
 bool validKeys(const Json& keys, const Json& role, std::set<std::string>& used,
@@ -1554,6 +1565,74 @@ void verifyPayloadHashChecks() {
     if (!rejectsTarget(wrongSha512) || !rejectsTarget(unknownHash)) {
         throw std::runtime_error("target hash algorithm self-check failed");
     }
+}
+
+void measureRoleWork(std::ostream& out) {
+    constexpr std::size_t keyCount = 64;
+    constexpr std::string_view phase = "workload";
+    Document document;
+    document.signedPart = Json{{"payload", std::string(4U * 1024U * 1024U, 'x')}};
+    const std::string message = canonical(document.signedPart);
+    const auto* messageBytes = reinterpret_cast<const unsigned char*>(message.data());
+    Json keys = Json::object();
+    Json ids = Json::array();
+    for (std::size_t i = 0; i < keyCount; ++i) {
+        std::array<unsigned char, crypto_sign_ed25519_PUBLICKEYBYTES> publicKey{};
+        std::array<unsigned char, crypto_sign_ed25519_SECRETKEYBYTES> privateKey{};
+        std::array<unsigned char, crypto_sign_ed25519_SEEDBYTES> seed{};
+        seed[0] = static_cast<unsigned char>(i);
+        if (crypto_sign_ed25519_seed_keypair(publicKey.data(), privateKey.data(), seed.data()) != 0) {
+            throw std::runtime_error("fixture key generation failed");
+        }
+        const Json key{{"keytype", "ed25519"}, {"scheme", "ed25519"},
+            {"keyval", {{"public", encodeHex(publicKey)}}}};
+        const std::string keyBytes = canonical(key);
+        const auto id = sha256(std::span<const unsigned char>(
+            reinterpret_cast<const unsigned char*>(keyBytes.data()), keyBytes.size()));
+        Bytes signature(crypto_sign_ed25519_BYTES);
+        const int signedOk = crypto_sign_ed25519_detached(signature.data(), nullptr, messageBytes,
+            message.size(), privateKey.data());
+        sodium_memzero(privateKey.data(), privateKey.size());
+        if (signedOk != 0) throw std::runtime_error("fixture signing failed");
+        document.signatureByKeyId.emplace(id, document.signatures.size());
+        document.signatures.push_back(SignatureEntry{id, std::move(signature)});
+        keys[id] = key;
+        ids.push_back(id);
+    }
+
+    for (const std::size_t threshold : {std::size_t{1}, keyCount}) {
+        const Json role{{"keyids", ids}, {"threshold", threshold}};
+        for (int sample = 0; sample < 5; ++sample) {
+            const auto start = std::chrono::steady_clock::now();
+            const RoleWork work = verifyRole(document, role, keys, phase);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            if (work.signatureChecks != threshold || work.signedBytesChecked != threshold * message.size()) {
+                throw std::runtime_error("unexpected authorized signature workload");
+            }
+            out << "keys=" << keyCount << " threshold=" << threshold << " checks=" << work.signatureChecks
+                << " signed-bytes=" << work.signedBytesChecked << " elapsed-ms="
+                << std::chrono::duration<double, std::milli>(elapsed).count() << '\n';
+        }
+    }
+
+    const auto expectRejection = [&](const Json& role, std::string_view category) {
+        try {
+            (void)verifyRole(document, role, keys, phase);
+        } catch (const VerificationError& error) {
+            if (error.phase() == phase && error.category() == category) return;
+            throw;
+        }
+        throw std::runtime_error("authorized role unexpectedly accepted");
+    };
+    Json duplicate = ids;
+    duplicate.back() = duplicate.front();
+    expectRejection(Json{{"keyids", duplicate}, {"threshold", 1}}, "metadata");
+    Json unknown = ids;
+    unknown.back() = std::string(64, '0');
+    expectRejection(Json{{"keyids", unknown}, {"threshold", 1}}, "metadata");
+    document.signatureByKeyId.erase(ids.front().get_ref<const std::string&>());
+    expectRejection(Json{{"keyids", ids}, {"threshold", keyCount}}, "signature");
+    out << "PASS: duplicate and unknown key IDs reject after threshold; missing signature rejects at full threshold\n";
 }
 
 } // namespace motchi::native_tuf

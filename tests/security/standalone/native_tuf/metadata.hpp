@@ -5,6 +5,7 @@
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <iosfwd>
 #include <map>
 #include <span>
 #include <stdexcept>
@@ -66,5 +67,6 @@ void verifyBytes(std::string_view repoPath, std::span<const unsigned char> paylo
                 const VerifiedTarget& verified);
 void verifyParserBounds();
 void verifyPayloadHashChecks();
+void measureRoleWork(std::ostream& out);
 
 } // namespace motchi::native_tuf
