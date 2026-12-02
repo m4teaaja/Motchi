@@ -66,3 +66,5 @@ func checkStageFile(file *os.File) error {
 	}
 	return nil
 }
+
+func sealStageFile(file *os.File, _ string) (*os.File, error) { return file, nil }

@@ -556,6 +556,20 @@ func (c *Coordinator) provision(parent context.Context, generation uint32, chann
 		return nil, classify(StageVerifyArtifact, err)
 	}
 	if policy.Digest(data) != id.SHA256 || verified.VerifyPayload(data) != nil {
+		wipe(data)
+		return nil, failure(StageVerifyArtifact, CodeDigestMismatch, nil)
+	}
+	wipe(data)
+	if err := staged.seal(); err != nil {
+		return nil, failure(StageVerifyArtifact, CodeStaging, err)
+	}
+	sealedData, err := staged.read(id.Length)
+	if err != nil {
+		return nil, classify(StageVerifyArtifact, err)
+	}
+	sealedDigest := policy.Digest(sealedData)
+	wipe(sealedData)
+	if sealedDigest != id.SHA256 {
 		return nil, failure(StageVerifyArtifact, CodeDigestMismatch, nil)
 	}
 	if err := ctx.Err(); err != nil {

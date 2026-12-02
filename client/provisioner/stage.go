@@ -74,6 +74,25 @@ func (s *stagedFile) read(size int64) ([]byte, error) {
 	return data, nil
 }
 
+// seal replaces the writable download handle with a read-only, deny-write and
+// deny-delete handle before an offer can be published. The shell acquires its
+// own overlapping read handle at launch and rechecks the digest at that
+// boundary. The platform implementation preserves file identity across the
+// close/reopen transition and fails closed if the name was replaced.
+func (s *stagedFile) seal() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.consumed || s.file == nil || s.path == "" {
+		return failure(StageVerifyArtifact, CodeStaging, errors.New("staging file cannot be sealed"))
+	}
+	sealed, err := sealStageFile(s.file, s.path)
+	if err != nil {
+		return failure(StageVerifyArtifact, CodeStaging, err)
+	}
+	s.file = sealed
+	return nil
+}
+
 func (s *stagedFile) close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

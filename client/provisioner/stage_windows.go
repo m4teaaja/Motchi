@@ -192,6 +192,59 @@ func openStage(path string) (*os.File, error) {
 	return file, checkStageFile(file)
 }
 
+func openStageReadOnly(path string) (*os.File, error) {
+	if len(filepath.VolumeName(path)) != 2 {
+		return nil, errors.New("staging requires a drive path")
+	}
+	name, err := syscall.UTF16PtrFromString(`\\?\` + path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := syscall.CreateFile(name, syscall.GENERIC_READ|readAttributes, syscall.FILE_SHARE_READ,
+		nil, syscall.OPEN_EXISTING, openReparsePoint|syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(h), path)
+	if err := checkStageFile(file); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+func stageFileIdentity(file *os.File) (uint32, uint32, uint32, uint64, error) {
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &info); err != nil {
+		return 0, 0, 0, 0, err
+	}
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	return info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow, size, nil
+}
+
+func sealStageFile(file *os.File, path string) (*os.File, error) {
+	volume, indexHigh, indexLow, size, err := stageFileIdentity(file)
+	if err != nil {
+		return nil, err
+	}
+	if err = file.Close(); err != nil {
+		return nil, err
+	}
+	sealed, err := openStageReadOnly(path)
+	if err != nil {
+		return nil, err
+	}
+	sealedVolume, sealedIndexHigh, sealedIndexLow, sealedSize, err := stageFileIdentity(sealed)
+	if err != nil || sealedVolume != volume || sealedIndexHigh != indexHigh || sealedIndexLow != indexLow || sealedSize != size {
+		_ = sealed.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("staging file identity changed while sealing")
+	}
+	return sealed, nil
+}
+
 func checkStageFile(file *os.File) error {
 	var info syscall.ByHandleFileInformation
 	err := syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &info)
