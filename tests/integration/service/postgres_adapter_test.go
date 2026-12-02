@@ -119,6 +119,12 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	c := &clock{now: time.Unix(1000, 0)}
 	actorQuery := "SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled,d.revoked,d.hwid_reset_pending,COALESCE(d.hwid_signal,'') FROM access_sessions s JOIN accounts a ON a.discord_id=s.account_id JOIN devices d ON d.device_id=s.device_id AND d.account_id=s.account_id WHERE s.token_digest=$1 AND a.discord_id=$2 FOR UPDATE OF s,d"
 	accountLocks := []sqlStep{
+		{query: "pg_advisory_xact_lock($1)::text", args: 1, row: []driver.Value{""}, check: func(a []driver.NamedValue) error {
+			if a[0].Value != int64(774118206) {
+				return errors.New("identity mutation did not take the V2 serialization lock")
+			}
+			return nil
+		}},
 		{query: "SELECT discord_id FROM accounts WHERE discord_id=$1 FOR UPDATE", args: 1, row: []driver.Value{"admin"}, check: func(a []driver.NamedValue) error {
 			if a[0].Value != "admin" {
 				return errors.New("account locks were not ordered by ID")
@@ -171,7 +177,7 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	})
 	t.Run("actor-expiry-rechecked-after-account-locks", func(t *testing.T) {
 		steps := append([]sqlStep(nil), accountLocks...)
-		steps[1].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
+		steps[2].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
 		steps = append(steps, sqlStep{query: actorQuery, args: 2,
 			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), time.Unix(1060, 0), false, false, false, false, "signal"}})
 		script := &sqlScript{steps: steps}
@@ -187,7 +193,7 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	t.Run("support-decision-expiry-rechecked-after-account-locks", func(t *testing.T) {
 		c.now = time.Unix(1000, 0)
 		steps := append([]sqlStep(nil), accountLocks...)
-		steps[1].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
+		steps[2].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
 		steps = append(steps,
 			sqlStep{query: actorQuery, args: 2,
 				row: []driver.Value{"admin", "admin-device", int64(1), int64(1), time.Unix(5000, 0), false, false, false, false, "signal"}},
@@ -287,6 +293,29 @@ func TestPostgresV2AuditAndSupportDecisionMigrationsRunAfterLegacySchema(t *test
 		{query: "INSERT INTO motchi_schema_migrations", args: 1, check: func(a []driver.NamedValue) error {
 			if a[0].Value != int64(5) {
 				return errors.New("unexpected support decision state migration version")
+			}
+			return nil
+		}},
+		{query: "ALTER TABLE public.v2_audit_checkpoint", args: 0},
+		{query: "existing audit prefix cannot be reconstructed", args: 0},
+		{query: "v2_audit_checkpoint_prefix_order", args: 0},
+		{query: "CREATE OR REPLACE FUNCTION public.motchi_prune_v2_audit", args: 0},
+		{query: "REVOKE ALL ON FUNCTION public.motchi_prune_v2_audit", args: 0},
+		{query: "ALTER TABLE public.accounts", args: 0},
+		{query: "CREATE TABLE public.v2_accounts", args: 0},
+		{query: "CREATE TABLE public.v2_tokens", args: 0},
+		{query: "CREATE INDEX v2_tokens_expiry", args: 0},
+		{query: "CREATE TABLE public.v2_token_tombstones", args: 0},
+		{query: "CREATE INDEX v2_token_tombstones_account", args: 0},
+		{query: "CREATE TABLE public.v2_discord_claims", args: 0},
+		{query: "CREATE UNIQUE INDEX v2_discord_claim_start", args: 0},
+		{query: "CREATE UNIQUE INDEX v2_discord_claim_browser", args: 0},
+		{query: "CREATE INDEX v2_discord_claim_expiry", args: 0},
+		{query: "CREATE TABLE public.v2_service_state", args: 0},
+		{query: "INSERT INTO public.v2_service_state", args: 0},
+		{query: "INSERT INTO motchi_schema_migrations", args: 1, check: func(a []driver.NamedValue) error {
+			if a[0].Value != int64(6) {
+				return errors.New("unexpected durable V2 migration version")
 			}
 			return nil
 		}},

@@ -27,6 +27,9 @@ var supportDecisionMigration string
 //go:embed migrations/005_support_decision_state.sql
 var supportDecisionStateMigration string
 
+//go:embed migrations/006_durable_v2.sql
+var durableV2Migration string
+
 type PostgresStore struct {
 	DB    *sql.DB
 	Clock Clock
@@ -58,7 +61,7 @@ func (p *PostgresStore) Migrate(ctx context.Context) error {
 	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM motchi_schema_migrations`).Scan(&v); e != nil {
 		return e
 	}
-	migrations := []string{identityMigration, retentionMigration, v2AuditMigration, supportDecisionMigration, supportDecisionStateMigration}
+	migrations := []string{identityMigration, retentionMigration, v2AuditMigration, supportDecisionMigration, supportDecisionStateMigration, durableV2Migration}
 	if v > len(migrations) {
 		return ErrUnavailable
 	}
@@ -147,6 +150,9 @@ func (p *PostgresStore) CreateAccount(ctx context.Context, id string) (Account, 
 		return Account{}, e
 	}
 	defer tx.Rollback()
+	if e = lockV2(tx, ctx); e != nil {
+		return Account{}, e
+	}
 	var a Account
 	e = tx.QueryRowContext(ctx, `INSERT INTO accounts(discord_id) VALUES($1) ON CONFLICT(discord_id) DO NOTHING RETURNING discord_id,disabled,epoch`, id).Scan(&a.ID, &a.Disabled, &a.Epoch)
 	if e == sql.ErrNoRows {
@@ -181,6 +187,9 @@ func (p *PostgresStore) RegisterDevice(ctx context.Context, d Device) error {
 		return e
 	}
 	defer tx.Rollback()
+	if e = lockV2(tx, ctx); e != nil {
+		return e
+	}
 	var enabled bool
 	if e = tx.QueryRowContext(ctx, `SELECT NOT disabled FROM accounts WHERE discord_id=$1 FOR UPDATE`, d.AccountID).Scan(&enabled); e != nil {
 		return e
@@ -328,6 +337,9 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 		return e
 	}
 	defer tx.Rollback()
+	if e = lockV2(tx, ctx); e != nil {
+		return e
+	}
 	// Lock actor and subject accounts in canonical order before locking either
 	// credential. Reciprocal resets therefore share one lock order.
 	ids := []string{actor, account}
@@ -435,6 +447,9 @@ func (p *PostgresStore) BindHWID(ctx context.Context, d Device, epoch int64) err
 		return e
 	}
 	defer tx.Rollback()
+	if e = lockV2(tx, ctx); e != nil {
+		return e
+	}
 	var enabled bool
 	if e = tx.QueryRowContext(ctx, `SELECT NOT disabled AND epoch=$2 FROM accounts WHERE discord_id=$1 FOR UPDATE`, d.AccountID, epoch).Scan(&enabled); e != nil {
 		return e
@@ -464,6 +479,9 @@ func (p *PostgresStore) RevokeDevice(ctx context.Context, account, actor, reason
 		return e
 	}
 	defer tx.Rollback()
+	if e = lockV2(tx, ctx); e != nil {
+		return e
+	}
 	var device string
 	e = tx.QueryRowContext(ctx, `UPDATE devices SET revoked=true WHERE account_id=$1 AND revoked=false RETURNING device_id`, account).Scan(&device)
 	if e == sql.ErrNoRows {
@@ -493,6 +511,9 @@ func (p *PostgresStore) DisableAccount(ctx context.Context, account, actor, reas
 		return e
 	}
 	defer tx.Rollback()
+	if e = lockV2(tx, ctx); e != nil {
+		return e
+	}
 	res, e := tx.ExecContext(ctx, `UPDATE accounts SET disabled=true,epoch=epoch+1 WHERE discord_id=$1 AND disabled=false`, account)
 	if e != nil {
 		return e
