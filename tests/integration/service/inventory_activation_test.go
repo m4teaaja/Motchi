@@ -37,6 +37,7 @@ type releaseFixture struct {
 	t       *testing.T
 	keys    map[string]releaseKey
 	root    []byte
+	now     time.Time
 }
 
 func releaseMust(t *testing.T, err error) {
@@ -56,8 +57,12 @@ func signRole[M metadata.Roles](t *testing.T, r *metadata.Metadata[M], k release
 }
 
 func newReleaseFixture(t *testing.T) *releaseFixture {
-	f := &releaseFixture{t: t, payload: inventoryImage, keys: make(map[string]releaseKey)}
-	root := metadata.Root(qaUTC.Add(time.Hour))
+	return newReleaseFixtureAt(t, qaUTC)
+}
+
+func newReleaseFixtureAt(t *testing.T, now time.Time) *releaseFixture {
+	f := &releaseFixture{t: t, payload: inventoryImage, keys: make(map[string]releaseKey), now: now.UTC()}
+	root := metadata.Root(f.now.Add(time.Hour))
 	for _, role := range []string{"root", "timestamp", "snapshot", "targets", "stable", "beta", "dev"} {
 		pub, priv, err := ed25519.GenerateKey(rand.Reader)
 		releaseMust(t, err)
@@ -172,7 +177,7 @@ func (f *releaseFixture) input(version int64, change string) svc.ReleaseInput {
 		a["evidenceSha256"] = strings.Repeat("0", 64)
 	}
 	assignment := []byte(jsonText(a))
-	expires := qaUTC.Add(time.Minute)
+	expires := f.now.Add(time.Minute)
 	parents, delegated := metadata.Targets(expires), metadata.Targets(expires)
 	snapshot, stamp := metadata.Snapshot(expires), metadata.Timestamp(expires)
 	parents.Signed.Version, delegated.Signed.Version = version, channelVersion
