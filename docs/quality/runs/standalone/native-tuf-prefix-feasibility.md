@@ -20,19 +20,21 @@ Pinned lane used:
 - libsodium 1.0.22, preverified static library; CMake rechecked its SHA-256 at configure time
 - nlohmann/json 3.12.0, source archive SHA-256 pinned in CMake
 
-The unchanged Go `TestNativeVerifierParityCorpus` passed and emitted all 27 temporary vectors, using Go-generated TUF signed metadata and a synthetic payload. The C++ test compared the nine cases that enter the selected prefix:
+The Go `TestNativeVerifierParityCorpus` passed and emitted 31 temporary vectors, using Go-generated TUF signed metadata and a synthetic payload. The original C++ comparison retained the nine cases that enter the selected prefix. This revision adds four Go-oracle cases for unsupported and malformed `spec_version`, globally duplicated signature key IDs, and a malformed unauthorized signature. The C++ test now compares all 13 selected prefix cases:
 
 - Two valid cases, `accepted` and `reencoded-canonical-json-signature`, passed the root, timestamp and snapshot checks. The SHA-256, byte length and version for all three roles matched the Go oracle's `Verified.Roles` identities. The re-encoded timestamp retained its signature after member reordering and whitespace changes.
 - Seven negative cases matched the Go oracle's stage and error category: wrong enrolled-root bytes, wrong timestamp signer, mixed snapshot, malformed JSON, duplicate member, expired timestamp and timestamp-expiry equality.
 - Three local parser checks rejected duplicate keys, nesting deeper than 24, and metadata larger than the timestamp byte bound.
 
+The four new negative vectors all matched the Go stage/category as `metadata/metadata`. The pinned go-tuf v2.6.0 rules are enforced for root, timestamp and snapshot envelopes: `spec_version` must contain two or three dot-separated ASCII-decimal components and major version `1`; every signature entry is parsed before role threshold use, and key IDs must be unique across the full envelope. Hex syntax is validated even for an unauthorized key ID.
+
 **PASS — build:** standalone `native_tuf_profile_test.exe` compiled under the pinned MSVC lane.
 
-**PASS — selected Go-prefix differential:** 9 of 9 selected Go vectors matched the reported prefix outcome; both positive vectors matched exact root/timestamp/snapshot identities.
+**PASS — selected Go-prefix differential:** 13 of 13 selected Go vectors matched the reported prefix outcome; both positive vectors matched exact root/timestamp/snapshot identities.
 
 **PASS — parser bounds:** duplicate, depth and size self-checks rejected the inputs.
 
-The temporary test executable SHA-256 was `ca5ea2f2d208ac9ae39ca7a43822037dc9017918028bb7d3a60e072e19245011`. The generated ephemeral corpus SHA-256 was `e0f35cc912b4a2033ab803beb866d6a554971afcd27b84c183485ed4c970ea8f`. These hashes identify this test run only; neither file is a release artifact.
+For the prefix-parity revision run, the temporary test executable SHA-256 was `cf07e105a3801b98855be01192fb491b51d3fb3412ba5793678f82652530cee1`. The generated ephemeral 31-vector corpus SHA-256 was `ec0eb9c47b12670dce27b9ff959c1b1f8931f03e4a48b2d8799955e9261e93b0`. These hashes identify this test run only; neither file is a release artifact.
 
 ## Semantics exercised
 
@@ -50,7 +52,7 @@ The temporary test executable SHA-256 was `ca5ea2f2d208ac9ae39ca7a43822037dc9017
 
 **NOT_RUN — remaining 18 Go vectors:** the full native differential process contract, TUF targets and terminating channel roles, signed compatibility/profile fields, assignment applicability, runtime target hash/length and payload binding, host/profile rejection, root rotation, durable role/promotion floors, clock rollback and state mutation.
 
-**Known differential gaps in the selected prefix:** this prototype does not validate TUF `spec_version` or enforce globally unique envelope signature key IDs. The Go metadata reader validates both. They require explicit native vectors before a larger parity claim.
+**Known differential gaps outside the selected prefix:** the expanded cases do not qualify the full native differential process contract, TUF targets and terminating channel roles, signed compatibility/profile fields, assignment applicability, runtime target hash/length and payload binding, host/profile rejection, root rotation, durable role/promotion floors, clock rollback or state mutation. The envelope checks are bounded to the root/timestamp/snapshot feasibility slice and are not a provider qualification.
 
 **BLOCKED — native provider qualification:** this prefix prototype does not qualify as a TUF provider or authorize changing the release path. The current ADR-005 selects the maintained Go TUF implementation. Replacing it with a first-party bounded native TUF profile requires an ADR-005 architecture-policy amendment, contract-steward and affected-consumer review, expanded unchanged-Go differential vectors, and independent security review before any cutover. No contract, ADR, trust state, service or runtime policy was changed here.
 

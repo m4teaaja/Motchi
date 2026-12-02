@@ -9,6 +9,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <regex>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -230,7 +231,7 @@ Bytes decodeHexSignature(const Json& value) {
     if (!value.is_string()) throw std::runtime_error("expected signature hex");
     const std::string text = value.get<std::string>();
     if (text.size() != crypto_sign_ed25519_BYTES * 2U
-        || text.find_first_not_of("0123456789abcdef") != std::string::npos) {
+        || text.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
         throw std::runtime_error("invalid signature hex");
     }
     Bytes result(crypto_sign_ed25519_BYTES);
@@ -381,6 +382,41 @@ bool verifyRole(const Json& envelope, const Json& role,
     return verified.size() >= static_cast<std::size_t>(threshold);
 }
 
+void validateSignatureEnvelope(const Json& envelope) {
+    const auto signatures = envelope.find("signatures");
+    if (signatures == envelope.end() || signatures->is_null()) return;
+    if (!signatures->is_array()) reject("metadata", "metadata");
+    std::set<std::string> seen;
+    for (const Json& signature : *signatures) {
+        if (signature.is_null()) {
+            if (!seen.insert("").second) reject("metadata", "metadata");
+            continue;
+        }
+        if (!signature.is_object()) reject("metadata", "metadata");
+        const auto idValue = signature.find("keyid");
+        const auto sigValue = signature.find("sig");
+        if ((idValue != signature.end() && !idValue->is_string())
+            || (sigValue != signature.end() && !sigValue->is_string())) {
+            reject("metadata", "metadata");
+        }
+        const std::string id = idValue == signature.end() ? "" : idValue->get<std::string>();
+        if (!seen.insert(id).second) reject("metadata", "metadata");
+        if (sigValue != signature.end()) {
+            const std::string sig = sigValue->get<std::string>();
+            if (sig.size() % 2U != 0U
+                || sig.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+                reject("metadata", "metadata");
+            }
+        }
+    }
+}
+
+void validateSpecVersion(const Json& envelope) {
+    const std::string specVersion = stringField(envelope.at("signed"), "spec_version");
+    static const std::regex supportedSpecVersion(R"(^1\.[0-9]+(\.[0-9]+)?$)", std::regex::ECMAScript);
+    if (!std::regex_match(specVersion, supportedSpecVersion)) reject("metadata", "metadata");
+}
+
 void requireRole(const Json& envelope, const Json& role,
                 const std::map<std::string, Bytes>& keys) {
     try {
@@ -415,6 +451,7 @@ void checkMetaLink(const Json& references, std::string_view name,
 std::string versionType(const Json& metadata, std::string_view expectedType) {
     const Json& signedPart = metadata.at("signed");
     if (stringField(signedPart, "_type") != expectedType) reject("metadata", "metadata");
+    validateSpecVersion(metadata);
     const auto version = integer(signedPart.at("version"));
     if (version < 1) reject("metadata", "metadata");
     return std::to_string(version);
@@ -447,6 +484,8 @@ PrefixResult verifyRootTimestampSnapshot(const Json& input) {
         || stringField(enrolled, "sha256") != sha256(rootBytes)) reject("metadata", "binding");
     Json root = parseStrict(std::string_view(reinterpret_cast<const char*>(rootBytes.data()), rootBytes.size()),
                             kMaxRootBytes, "metadata", true);
+    validateSignatureEnvelope(root);
+    validateSpecVersion(root);
     const auto rootVersion = integer(root.at("signed").at("version"));
     if (versionType(root, "root") != std::to_string(integer(enrolled.at("version")))) {
         reject("metadata", "metadata");
@@ -459,12 +498,16 @@ PrefixResult verifyRootTimestampSnapshot(const Json& input) {
 
     Json timestamp = parseStrict(std::string_view(reinterpret_cast<const char*>(timestampBytes.data()),
         timestampBytes.size()), kMaxTimestampBytes, "metadata", true);
+    validateSignatureEnvelope(timestamp);
+    validateSpecVersion(timestamp);
     (void)versionType(timestamp, "timestamp");
     requireRole(timestamp, rootRoles.at("timestamp"), rootKeys);
     requireNotExpired(timestamp.at("signed"), now);
 
     Json snapshot = parseStrict(std::string_view(reinterpret_cast<const char*>(snapshotBytes.data()),
         snapshotBytes.size()), kMaxSnapshotBytes, "metadata", true);
+    validateSignatureEnvelope(snapshot);
+    validateSpecVersion(snapshot);
     checkMetaLink(timestamp.at("signed").at("meta"), "snapshot.json", snapshotBytes, snapshot);
     (void)versionType(snapshot, "snapshot");
     requireRole(snapshot, rootRoles.at("snapshot"), rootKeys);
@@ -519,13 +562,15 @@ int main(int argc, char** argv) {
         checkParserBounds();
         const std::string raw = readBoundedFile(argv[1]);
         Json vectors = parseStrict(raw, kMaxCorpusBytes, "corpus", false);
-        if (!vectors.is_array() || vectors.size() != 27U) {
-            throw std::runtime_error("unchanged Go parity contract case count changed");
+        if (!vectors.is_array() || vectors.size() != 31U) {
+            throw std::runtime_error("Go parity corpus case count changed");
         }
         const std::set<std::string> selected{
             "accepted", "reencoded-canonical-json-signature", "wrong-root-bytes",
             "wrong-timestamp-key", "mixed-snapshot", "malformed-json", "duplicate-member",
-            "expired-timestamp", "timestamp-expiry-equality"};
+            "expired-timestamp", "timestamp-expiry-equality", "unsupported-spec-version-major",
+            "invalid-spec-version-components", "duplicate-signature-keyid",
+            "malformed-unauthorized-signature"};
         std::size_t compared = 0;
         std::size_t positive = 0;
         for (const Json& vector : vectors) {

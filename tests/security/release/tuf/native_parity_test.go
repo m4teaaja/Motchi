@@ -119,6 +119,44 @@ func reencodeSignedMetadata(t *testing.T, raw []byte) []byte {
 	return append(result, '}')
 }
 
+func replaceMetadataSpecVersion(t *testing.T, raw []byte, version string) []byte {
+	t.Helper()
+	var envelope map[string]json.RawMessage
+	must(t, json.Unmarshal(raw, &envelope))
+	var signed map[string]json.RawMessage
+	must(t, json.Unmarshal(envelope["signed"], &signed))
+	signed["spec_version"], _ = json.Marshal(version)
+	envelope["signed"], _ = json.Marshal(signed)
+	result, err := json.Marshal(envelope)
+	must(t, err)
+	return result
+}
+
+func appendSignature(t *testing.T, raw []byte, keyID, signature string, duplicateLast bool) []byte {
+	t.Helper()
+	var envelope struct {
+		Signatures []json.RawMessage `json:"signatures"`
+		Signed     json.RawMessage   `json:"signed"`
+	}
+	must(t, json.Unmarshal(raw, &envelope))
+	if duplicateLast {
+		if len(envelope.Signatures) == 0 {
+			t.Fatal("metadata envelope has no signature to duplicate")
+		}
+		envelope.Signatures = append(envelope.Signatures, bytes.Clone(envelope.Signatures[len(envelope.Signatures)-1]))
+	} else {
+		encoded, err := json.Marshal(struct {
+			KeyID string `json:"keyid"`
+			Sig   string `json:"sig"`
+		}{keyID, signature})
+		must(t, err)
+		envelope.Signatures = append(envelope.Signatures, encoded)
+	}
+	result, err := json.Marshal(envelope)
+	must(t, err)
+	return result
+}
+
 // Keep the V2 order identical to the existing pipeline: metadata, read-only
 // preflight, exact payload, atomic acceptance. A rejection must not change
 // the disposable state's bytes. The counter models admission of the target
@@ -260,6 +298,18 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		}},
 		{name: "duplicate-member", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = append([]byte("{\"signatures\":[],"), i.Bundle.Timestamp[1:]...)
+		}},
+		{name: "unsupported-spec-version-major", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceMetadataSpecVersion(t, i.Bundle.Timestamp, "2.0")
+		}},
+		{name: "invalid-spec-version-components", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceMetadataSpecVersion(t, i.Bundle.Timestamp, "1.0.0.0")
+		}},
+		{name: "duplicate-signature-keyid", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = appendSignature(t, i.Bundle.Timestamp, "", "", true)
+		}},
+		{name: "malformed-unauthorized-signature", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = appendSignature(t, i.Bundle.Timestamp, "not-in-root", "zz", false)
 		}},
 		{name: "expired-timestamp", stage: "metadata", failure: "expired", repo: withOptions(func(o *repositoryOptions) {
 			o.expires = now.Add(-time.Second)
