@@ -41,8 +41,9 @@ The prior S12 prefix probes for duplicate authorized signatures, duplicate unaut
 Run from the repository root in the Windows QA environment with the pinned Go 1.27.4 and the baseline comparator binary available. The file-based native runner must not be used for this 51-case corpus because it requires exactly 31 cases.
 
 ```powershell
-$go = 'C:/Users/mateaaja/Documents/Motchi-worktrees/standalone-s09/out/s09-helper-tools/go-extract/go/bin/go.exe'
-$exe = 'C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-extend/out/s09-native-tuf-extend/build-baseline/native_tuf_profile_test.exe'
+$worktrees = Split-Path -Parent (git rev-parse --show-toplevel).Trim()
+$go = Join-Path $worktrees 'standalone-s09/out/s09-helper-tools/go-extract/go/bin/go.exe'
+$exe = Join-Path $worktrees 's09-native-tuf-extend/out/s09-native-tuf-extend/build-baseline/native_tuf_profile_test.exe'
 $repo = (git rev-parse --show-toplevel).Trim()
 $corpus = Join-Path $repo 'out/s09-native-tuf-expanded.json'
 Remove-Item -LiteralPath $corpus -ErrorAction SilentlyContinue
