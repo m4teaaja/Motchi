@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/json"
 	"errors"
 	"os"
@@ -102,18 +103,23 @@ type repository struct {
 }
 
 type repositoryOptions struct {
-	version, ordinal       int64
-	channelVersion         int64
-	timestampSigner        []testKey
-	targetsSigner          []testKey
-	channelSigner          []testKey
-	expires                time.Time
-	environment            policy.Environment
-	profile                string
-	includeApplicability   bool
-	omitRuntime            bool
-	applicabilityExpires   time.Time
-	mutateAssignmentCustom func(*policy.AssignmentTargetCustom)
+	version, ordinal        int64
+	channelVersion          int64
+	timestampSigner         []testKey
+	targetsSigner           []testKey
+	channelSigner           []testKey
+	expires                 time.Time
+	environment             policy.Environment
+	profile                 string
+	includeApplicability    bool
+	omitRuntime             bool
+	applicabilityExpires    time.Time
+	mutateAssignmentCustom  func(*policy.AssignmentTargetCustom)
+	targetSHA512            bool
+	targetUnsupportedHash   string
+	metadataSHA512          bool
+	metadataBadSHA512       bool
+	metadataUnsupportedHash string
 }
 
 func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) repository {
@@ -135,6 +141,13 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 	name := policy.Digest(payload) + ".motchi-standalone-windows-x64.exe"
 	entry, err := metadata.TargetFile().FromBytes("dev/"+name, payload, "sha256")
 	must(t, err)
+	if opts.targetSHA512 {
+		sum := sha512.Sum512(payload)
+		entry.Hashes["sha512"] = sum[:]
+	}
+	if opts.targetUnsupportedHash != "" {
+		entry.Hashes[opts.targetUnsupportedHash] = bytes.Repeat([]byte{0x5a}, 32)
+	}
 	targetCustom := policy.TargetCustom{
 		Schema: 1, Environment: opts.environment, Product: "motchi", ArtifactKind: "standalone-runtime-exe",
 		DisplayVersion: "1.0.0", Platform: "windows-x64", RuntimeABI: policy.RuntimeABI{Major: 1},
@@ -216,6 +229,16 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 	timestamp := metadata.Timestamp(expires)
 	timestamp.Signed.Version = opts.version
 	timestamp.Signed.Meta["snapshot.json"] = link(opts.version, bundle.Snapshot)
+	if opts.metadataSHA512 || opts.metadataBadSHA512 {
+		sum := sha512.Sum512(bundle.Snapshot)
+		if opts.metadataBadSHA512 {
+			sum[0] ^= 1
+		}
+		timestamp.Signed.Meta["snapshot.json"].Hashes["sha512"] = sum[:]
+	}
+	if opts.metadataUnsupportedHash != "" {
+		timestamp.Signed.Meta["snapshot.json"].Hashes[opts.metadataUnsupportedHash] = bytes.Repeat([]byte{0x5a}, 32)
+	}
 	if opts.timestampSigner == nil {
 		opts.timestampSigner = keys["timestamp"]
 	}

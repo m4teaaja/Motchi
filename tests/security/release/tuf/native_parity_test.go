@@ -8,16 +8,19 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
 	policy "github.com/m4teaaja/Motchi/release/policy"
 	"github.com/m4teaaja/Motchi/release/policy/tuf"
+	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
 type nativeParityInput struct {
@@ -157,6 +160,32 @@ func appendSignature(t *testing.T, raw []byte, keyID, signature string, duplicat
 	return result
 }
 
+func resignTimestamp(t *testing.T, raw []byte, keys []testKey, edit func(*metadata.Metadata[metadata.TimestampType])) []byte {
+	t.Helper()
+	var doc metadata.Metadata[metadata.TimestampType]
+	_, err := doc.FromBytes(raw)
+	must(t, err)
+	doc.ClearSignatures()
+	edit(&doc)
+	return encode(t, &doc, keys...)
+}
+
+func replaceTimestampField(t *testing.T, raw []byte, field string, value any) []byte {
+	t.Helper()
+	var envelope map[string]json.RawMessage
+	var signed map[string]json.RawMessage
+	must(t, json.Unmarshal(raw, &envelope))
+	must(t, json.Unmarshal(envelope["signed"], &signed))
+	encoded, err := json.Marshal(value)
+	must(t, err)
+	signed[field] = encoded
+	envelope["signed"], err = json.Marshal(signed)
+	must(t, err)
+	result, err := json.Marshal(envelope)
+	must(t, err)
+	return result
+}
+
 // Keep the V2 order identical to the existing pipeline: metadata, read-only
 // preflight, exact payload, atomic acceptance. A rejection must not change
 // the disposable state's bytes. The counter models admission of the target
@@ -259,6 +288,9 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	rotated := base
 	rotated.bundle.Root = fixtureRoot(t, keys, rotatedKeys, rotationSigners, 2)
 	rotated.root = rootIdentity(2, rotated.bundle.Root)
+	rotatedShort := rotated
+	rotatedShort.bundle.Root = fixtureRoot(t, keys, rotatedKeys,
+		append(append([]testKey{}, keys["root"][:2]...), rotatedKeys[:1]...), 2)
 
 	type parityCase struct {
 		name, stage, failure string
@@ -278,6 +310,7 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 			i.Bundle.Timestamp = reencodeSignedMetadata(t, i.Bundle.Timestamp)
 		}},
 		{name: "sequential-root-rotation", stage: "accepted", repo: rotated, rootBefore: base.bundle.Root},
+		{name: "root-rotation-successor-threshold-shortfall", stage: "rotation", failure: "signature", repo: rotatedShort, rootBefore: base.bundle.Root},
 		{name: "wrong-root-bytes", stage: "metadata", failure: "binding", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Root = append(bytes.Clone(i.Bundle.Root), ' ')
 		}},
@@ -311,6 +344,74 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		{name: "malformed-unauthorized-signature", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = appendSignature(t, i.Bundle.Timestamp, "not-in-root", "zz", false)
 		}},
+		{name: "duplicate-unauthorized-keyid", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = appendSignature(t, i.Bundle.Timestamp, "not-in-root", "00", false)
+			i.Bundle.Timestamp = appendSignature(t, i.Bundle.Timestamp, "not-in-root", "00", false)
+		}},
+		{name: "malformed-unauthorized-signature-type", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			var envelope map[string]json.RawMessage
+			must(t, json.Unmarshal(i.Bundle.Timestamp, &envelope))
+			var signatures []json.RawMessage
+			must(t, json.Unmarshal(envelope["signatures"], &signatures))
+			signatures = append(signatures, json.RawMessage(`{"keyid":"not-in-root","sig":false}`))
+			envelope["signatures"], _ = json.Marshal(signatures)
+			i.Bundle.Timestamp, _ = json.Marshal(envelope)
+		}},
+		{name: "unsupported-spec-version-99", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.SpecVersion = "99.0.0"
+			})
+		}},
+		{name: "timestamp-expiry-before-representable-utc", stage: "metadata", failure: "expired", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.Expires = time.Date(0, time.January, 1, 0, 0, 0, 0, time.UTC)
+			})
+		}},
+		{name: "timestamp-expiry-invalid-month", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "expires", "2026-13-01T00:00:00Z")
+		}},
+		{name: "timestamp-expiry-wrong-type", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "expires", 1785672000)
+		}},
+		{name: "timestamp-expiry-non-utc-offset", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.Expires = now.Add(time.Hour).In(time.FixedZone("test", 3600))
+			})
+		}},
+		{name: "timestamp-expiry-fractional-second", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.Expires = now.Add(time.Minute).Add(100 * time.Nanosecond)
+			})
+		}},
+		{name: "timestamp-version-int64-max", stage: "metadata", failure: "invalid", repo: withOptions(func(o *repositoryOptions) {
+			o.version, o.channelVersion, o.ordinal = math.MaxInt64, math.MaxInt64, math.MaxInt64
+		})},
+		{name: "timestamp-extension-utf8-escaped", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.UnrecognizedFields = map[string]any{"é漢": map[string]any{"quote": "a\"b", "slash": "a/b", "line": "a\nb"}}
+			})
+		}},
+		{name: "timestamp-extension-int64-safe-integer", stage: "metadata", failure: "signature", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.UnrecognizedFields = map[string]any{"extension_number": int64(9007199254740993)}
+			})
+		}},
+		{name: "timestamp-extension-over-native-limit", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.UnrecognizedFields = map[string]any{"padding": strings.Repeat("p", 20_000)}
+			})
+		}},
+		{name: "snapshot-link-sha512-valid", stage: "accepted", repo: withOptions(func(o *repositoryOptions) { o.metadataSHA512 = true })},
+		{name: "snapshot-link-sha512-mismatch", stage: "metadata", failure: "binding", repo: withOptions(func(o *repositoryOptions) { o.metadataBadSHA512 = true })},
+		{name: "snapshot-link-unsupported-hash", stage: "metadata", failure: "binding", repo: withOptions(func(o *repositoryOptions) { o.metadataUnsupportedHash = "sha3-256" })},
+		{name: "target-sha512-valid", stage: "accepted", repo: withOptions(func(o *repositoryOptions) { o.targetSHA512 = true })},
+		{name: "target-sha512-mismatch", stage: "payload", failure: "target", repo: withOptions(func(o *repositoryOptions) { o.targetSHA512 = true }), mutate: func(i *nativeParityInput) {
+			i.Payload[len(i.Payload)-1] ^= 1
+		}},
+		{name: "target-unsupported-hash", stage: "payload", failure: "target", repo: withOptions(func(o *repositoryOptions) { o.targetUnsupportedHash = "sha3-256" })},
+		{name: "assignment-exact-target-identity-mismatch", stage: "metadata", failure: "invalid", repo: withOptions(func(o *repositoryOptions) {
+			o.mutateAssignmentCustom = func(d *policy.AssignmentTargetCustom) { d.Target.SHA256 = strings.Repeat("0", 64) }
+		})},
 		{name: "expired-timestamp", stage: "metadata", failure: "expired", repo: withOptions(func(o *repositoryOptions) {
 			o.expires = now.Add(-time.Second)
 		})},
