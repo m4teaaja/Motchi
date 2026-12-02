@@ -391,6 +391,9 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 				doc.Signed.Expires = now.Add(time.Minute).Add(100 * time.Nanosecond)
 			})
 		}},
+		{name: "timestamp-expiry-fraction-over-nanosecond-precision", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "expires", "2026-11-29T13:00:00.000000000123456789Z")
+		}},
 		{name: "timestamp-version-int64-max", stage: "metadata", failure: "invalid", repo: withOptions(func(o *repositoryOptions) {
 			o.version, o.channelVersion, o.ordinal = math.MaxInt64, math.MaxInt64, math.MaxInt64
 		})},

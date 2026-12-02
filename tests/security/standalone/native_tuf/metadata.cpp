@@ -325,16 +325,14 @@ bool parseTime(std::string_view text, ParsedTime& result) {
     int nanos = 0;
     if (position < text.size() && (text[position] == '.' || text[position] == ',')) {
         ++position;
-        const std::size_t start = position;
         std::size_t digits = 0;
         while (position < text.size() && text[position] >= '0' && text[position] <= '9') {
             if (digits < 9U) nanos = nanos * 10 + static_cast<int>(text[position] - '0');
             ++digits;
             ++position;
         }
-        if (digits == 0U || digits > 9U) return false;
+        if (digits == 0U) return false;
         for (std::size_t i = digits; i < 9U; ++i) nanos *= 10;
-        if (position == start) return false;
     }
     int offsetMinutes = 0;
     if (position < text.size() && text[position] == 'Z') {
