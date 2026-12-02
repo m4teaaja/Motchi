@@ -31,6 +31,17 @@ func requireNTFS(t *testing.T, path string) {
 	}
 }
 
+// Test roots are owned by testing.T. Hosted Windows may expose its temporary
+// directory through an alias, while pinStageDir requires a canonical path.
+func canonicalStageTestRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve isolated test directory: %v", err)
+	}
+	return root
+}
+
 func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 	root := filepath.Join(os.TempDir(), "Motchi-pin-test", "child")
 	var reached []string
@@ -53,7 +64,7 @@ func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 }
 
 func TestWindowsStageDirPinAllowsOverlappingGuards(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "pinned")
+	dir := filepath.Join(canonicalStageTestRoot(t), "pinned")
 	requireNTFS(t, dir)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -86,7 +97,7 @@ func TestWindowsStageDirPinAllowsOverlappingGuards(t *testing.T) {
 }
 
 func TestWindowsStageDirPinDeniesRenameBeforeArtifactOpen(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "pinned")
+	dir := filepath.Join(canonicalStageTestRoot(t), "pinned")
 	requireNTFS(t, dir)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)

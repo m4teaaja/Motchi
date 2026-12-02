@@ -245,7 +245,10 @@ func newHarness(t *testing.T, wrappers ...func(http.Handler) http.Handler) *harn
 	h.caPool = ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 
 	// Staging root and enrolled S05 store (shell-supplied trust inputs).
-	h.stagingRoot = t.TempDir()
+	h.stagingRoot, err = filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve isolated staging root: %v", err)
+	}
 	if err := os.MkdirAll(h.stagingRoot, 0700); err != nil {
 		t.Fatalf("staging root: %v", err)
 	}
