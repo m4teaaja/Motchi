@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <compare>
 #include <cstdint>
 #include <map>
 #include <span>
@@ -13,7 +14,11 @@
 namespace motchi::native_tuf {
 
 using Json = nlohmann::json;
-using EffectiveTime = std::chrono::sys_time<std::chrono::nanoseconds>;
+struct EffectiveTime final {
+    std::int64_t unixSeconds{};
+    std::int32_t nanoseconds{};
+    auto operator<=>(const EffectiveTime&) const = default;
+};
 
 EffectiveTime parseEffectiveTime(const Json& value);
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -283,6 +284,9 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	currentOpts := baseOpts
 	currentOpts.version, currentOpts.ordinal = 2, 2
 	current := makeRepository(t, keys, currentOpts)
+	crossChannelPriorOpts := baseOpts
+	crossChannelPriorOpts.version, crossChannelPriorOpts.channelVersion, crossChannelPriorOpts.ordinal = 2, 2, 2
+	crossChannelPrior := makeRepository(t, keys, crossChannelPriorOpts)
 	rotatedKeys := freshKeys(t, 3)
 	rotationSigners := append(append([]testKey{}, keys["root"][:2]...), rotatedKeys[:2]...)
 	rotated := base
@@ -297,6 +301,7 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		repo                 repository
 		prior                *repository
 		rootBefore           []byte
+		crossChannelFloor    bool
 		mutate               func(*nativeParityInput)
 	}
 	withOptions := func(edit func(*repositoryOptions)) repository {
@@ -370,6 +375,9 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		{name: "timestamp-expiry-invalid-month", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "expires", "2026-13-01T00:00:00Z")
 		}},
+		{name: "timestamp-expiry-negative-hour-component", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "expires", "2026-01-01T-1:00:00Z")
+		}},
 		{name: "timestamp-expiry-wrong-type", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "expires", 1785672000)
 		}},
@@ -386,6 +394,15 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		{name: "timestamp-version-int64-max", stage: "metadata", failure: "invalid", repo: withOptions(func(o *repositoryOptions) {
 			o.version, o.channelVersion, o.ordinal = math.MaxInt64, math.MaxInt64, math.MaxInt64
 		})},
+		{name: "timestamp-version-uint64-overflow", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = replaceTimestampField(t, i.Bundle.Timestamp, "version", uint64(math.MaxUint64))
+		}},
+		{name: "maximum-safe-role-version-and-ordinal", stage: "accepted", repo: withOptions(func(o *repositoryOptions) {
+			o.version, o.channelVersion, o.ordinal = 9_007_199_254_740_991, 9_007_199_254_740_991, 9_007_199_254_740_991
+		})},
+		{name: "role-version-above-maximum-safe-integer", stage: "metadata", failure: "invalid", repo: withOptions(func(o *repositoryOptions) {
+			o.version, o.channelVersion, o.ordinal = 9_007_199_254_740_992, 9_007_199_254_740_992, 9_007_199_254_740_992
+		})},
 		{name: "timestamp-extension-utf8-escaped", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
 				doc.Signed.UnrecognizedFields = map[string]any{"é漢": map[string]any{"quote": "a\"b", "slash": "a/b", "line": "a\nb"}}
@@ -395,6 +412,33 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
 				doc.Signed.UnrecognizedFields = map[string]any{"extension_number": int64(9007199254740993)}
 			})
+		}},
+		{name: "timestamp-extension-uint64-boundary", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
+			var envelope map[string]json.RawMessage
+			must(t, json.Unmarshal(i.Bundle.Timestamp, &envelope))
+			var signed map[string]json.RawMessage
+			must(t, json.Unmarshal(envelope["signed"], &signed))
+			signed["extension_number"] = json.RawMessage("18446744073709551615")
+			envelope["signed"], _ = json.Marshal(signed)
+			i.Bundle.Timestamp, _ = json.Marshal(envelope)
+		}},
+		{name: "timestamp-expiry-go-year-9999", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
+				doc.Signed.Expires = time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC)
+			})
+		}},
+		{name: "signature-envelope-bounded-unauthorized-work", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			var envelope map[string]json.RawMessage
+			must(t, json.Unmarshal(i.Bundle.Timestamp, &envelope))
+			var signatures []json.RawMessage
+			must(t, json.Unmarshal(envelope["signatures"], &signatures))
+			for n := 0; n < 64; n++ {
+				entry, err := json.Marshal(map[string]string{"keyid": fmt.Sprintf("untrusted-%03d", n), "sig": "00"})
+				must(t, err)
+				signatures = append(signatures, entry)
+			}
+			envelope["signatures"], _ = json.Marshal(signatures)
+			i.Bundle.Timestamp, _ = json.Marshal(envelope)
 		}},
 		{name: "timestamp-extension-over-native-limit", stage: "metadata", failure: "metadata", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = resignTimestamp(t, i.Bundle.Timestamp, keys["timestamp"], func(doc *metadata.Metadata[metadata.TimestampType]) {
@@ -408,6 +452,7 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		{name: "target-sha512-mismatch", stage: "payload", failure: "target", repo: withOptions(func(o *repositoryOptions) { o.targetSHA512 = true }), mutate: func(i *nativeParityInput) {
 			i.Payload[len(i.Payload)-1] ^= 1
 		}},
+		{name: "target-sha256-correct-sha512-metadata-wrong", stage: "payload", failure: "target", repo: withOptions(func(o *repositoryOptions) { o.targetBadSHA512 = true })},
 		{name: "target-unsupported-hash", stage: "payload", failure: "target", repo: withOptions(func(o *repositoryOptions) { o.targetUnsupportedHash = "sha3-256" })},
 		{name: "assignment-exact-target-identity-mismatch", stage: "metadata", failure: "invalid", repo: withOptions(func(o *repositoryOptions) {
 			o.mutateAssignmentCustom = func(d *policy.AssignmentTargetCustom) { d.Target.SHA256 = strings.Repeat("0", 64) }
@@ -452,6 +497,7 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		{name: "changed-channel-at-same-ordinal", stage: "preflight", failure: "rollback", prior: &base, repo: withOptions(func(o *repositoryOptions) {
 			o.version = 2
 		})},
+		{name: "cross-channel-accepted-role-rollback-floor", stage: "preflight", failure: "rollback", repo: base, prior: &crossChannelPrior, crossChannelFloor: true},
 		{name: "same-ordinal-freshness-renewal", stage: "accepted", prior: &base, repo: withOptions(func(o *repositoryOptions) {
 			o.version, o.channelVersion = 2, 1
 		})},
@@ -485,6 +531,15 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 				Bundle: tc.repo.bundle, State: state, Host: host(), Now: now, Clock: p.store.ClockPolicy,
 				RootBefore: bytes.Clone(tc.rootBefore), Requested: tc.repo.name,
 				ObservedPath: "dev/" + tc.repo.name, Payload: bytes.Clone(tc.repo.target),
+			}
+			if tc.crossChannelFloor {
+				accepted := in.State.Accepted[policy.Dev]
+				accepted.Channel = policy.Beta
+				in.State.Accepted = map[policy.Channel]policy.Accepted{policy.Beta: accepted}
+				in.State.Applicable = map[policy.Channel]policy.ApplicableAccepted{}
+				stateBytes, marshalErr := json.Marshal(in.State)
+				must(t, marshalErr)
+				must(t, os.WriteFile(p.store.Path, stateBytes, 0600))
 			}
 			if tc.mutate != nil {
 				tc.mutate(&in)

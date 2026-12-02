@@ -7,6 +7,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -95,7 +96,20 @@ NativeResult runVector(const Json& input) {
         }
         result.state = *currentState;
         const auto operationNow = motchi::native_tuf::parseEffectiveTime(input.at("now"));
-        const std::int64_t operationNowNano = operationNow.time_since_epoch().count();
+        constexpr std::int64_t billion = 1'000'000'000LL;
+        if (operationNow.unixSeconds > std::numeric_limits<std::int64_t>::max() / billion
+            || operationNow.unixSeconds < std::numeric_limits<std::int64_t>::min() / billion) {
+            result.stage = "clock";
+            result.error = "clock";
+            return result;
+        }
+        const std::int64_t baseNano = operationNow.unixSeconds * billion;
+        if (baseNano > std::numeric_limits<std::int64_t>::max() - operationNow.nanoseconds) {
+            result.stage = "clock";
+            result.error = "clock";
+            return result;
+        }
+        const std::int64_t operationNowNano = baseNano + operationNow.nanoseconds;
         const std::string environment = input.at("host").at("Environment").get<std::string>();
         const auto previousRoot = input.find("rootBefore");
         if (previousRoot != input.end() && !previousRoot->is_null()
@@ -122,7 +136,7 @@ NativeResult runVector(const Json& input) {
             return result;
         }
         const auto verified = motchi::native_tuf::verifyMetadata(input, enrolled,
-            motchi::native_tuf::EffectiveTime{std::chrono::nanoseconds{*effective}});
+            motchi::native_tuf::EffectiveTime{*effective / billion, static_cast<std::int32_t>(*effective % billion)});
         result.verified = verified.goJson;
         const auto stateVerified = state::VerifiedFromGoJson(result.verified);
         if (!stateVerified) {
@@ -206,15 +220,15 @@ int main(int argc, char** argv) {
         }
         const std::string raw = readBoundedFile(argv[1]);
         const Json vectors = Json::parse(raw);
-        if (!vectors.is_array() || vectors.size() != 31U) {
-            throw std::runtime_error("Go parity corpus case count changed");
+        if (!vectors.is_array() || vectors.empty()) {
+            throw std::runtime_error("Go parity corpus must be a nonempty array");
         }
         std::size_t compared = 0;
         std::size_t accepted = 0;
         std::size_t payloadChecks = 0;
         for (const Json& vector : vectors) compareVector(vector, compared, accepted, payloadChecks);
-        if (compared != 31U) {
-            throw std::runtime_error("full differential inventory changed");
+        if (compared != vectors.size()) {
+            throw std::runtime_error("incomplete differential inventory");
         }
         std::cout << "PASS: " << compared << " complete metadata/state/payload vectors match the Go oracle\n";
         std::cout << "PASS: " << accepted << " accepted results preserve exact Go Verified JSON and state\n";

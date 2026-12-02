@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace motchi::native_tuf::state;
@@ -86,13 +87,26 @@ int main(int argc, char** argv) {
         const auto offsetTime = GoTimeToUnixNano("2026-11-29T13:00:00+01:00");
         require(exactNano && *exactNano == last + 1 && offsetTime && *offsetTime == last,
                 "Go RFC3339Nano adapter lost precision or offset semantics");
+        require(ParseGoTime("9999-12-31T23:59:59.999999999Z").has_value() &&
+                !GoTimeToUnixNano("9999-12-31T23:59:59.999999999Z").has_value(),
+                "Go time domain and checked Unix-nanosecond domain were conflated");
+        const auto minUnixNano = GoTimeToUnixNano("1677-09-21T00:12:43.145224192Z");
+        const auto maxUnixNano = GoTimeToUnixNano("2262-04-11T23:47:16.854775807Z");
+        require(minUnixNano && *minUnixNano == std::numeric_limits<std::int64_t>::min() &&
+                maxUnixNano && *maxUnixNano == std::numeric_limits<std::int64_t>::max(),
+                "representable Unix-nanosecond boundary was rejected or truncated");
+        require(!ParseGoTime("2026-01-01T-1:00:00Z") && !ParseGoTime("2026-00-01T00:00:00Z") &&
+                !ParseGoTime("2026-01-01T24:00:00Z") && !ParseGoTime("2026-01-01T00:00:00.1234567890Z"),
+                "malformed or out-of-range Go time component was accepted");
 
         const Json& expiryVector = vectors.front();
         const auto expiryState = *StateFromGoJson(expiryVector.at("input").at("state"));
         const auto expiryClock = *ClockFromGoJson(expiryVector.at("input").at("clock"));
         const auto expiryVerified = *VerifiedFromGoJson(expiryVector.at("authenticated"));
         const auto expiryEnvironment = expiryVector.at("input").at("host").at("Environment").get<std::string>();
-        const auto expired = checkApplicable(expiryState, expiryClock, expiryVerified.expiresUnixNano,
+        const auto expiryEqualNano = GoTimeToUnixNano(expiryVector.at("authenticated").at("expires").get<std::string>());
+        require(expiryEqualNano.has_value(), "fixture expiry does not fit the state clock domain");
+        const auto expired = checkApplicable(expiryState, expiryClock, *expiryEqualNano,
                                              expiryEnvironment, expiryVerified);
         require(!expired.accepted && expired.error == "expired" && expired.state == expiryState,
                 "expiry equality was not rejected without state change");

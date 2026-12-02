@@ -116,6 +116,7 @@ type repositoryOptions struct {
 	applicabilityExpires    time.Time
 	mutateAssignmentCustom  func(*policy.AssignmentTargetCustom)
 	targetSHA512            bool
+	targetBadSHA512         bool
 	targetUnsupportedHash   string
 	metadataSHA512          bool
 	metadataBadSHA512       bool
@@ -141,8 +142,11 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 	name := policy.Digest(payload) + ".motchi-standalone-windows-x64.exe"
 	entry, err := metadata.TargetFile().FromBytes("dev/"+name, payload, "sha256")
 	must(t, err)
-	if opts.targetSHA512 {
+	if opts.targetSHA512 || opts.targetBadSHA512 {
 		sum := sha512.Sum512(payload)
+		if opts.targetBadSHA512 {
+			sum[0] ^= 1
+		}
 		entry.Hashes["sha512"] = sum[:]
 	}
 	if opts.targetUnsupportedHash != "" {

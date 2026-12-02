@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -164,12 +165,12 @@ void appendCanonical(const Json& value, std::string& out) {
         out.push_back(']');
     } else if (value.is_string()) {
         appendCanonicalString(value.get_ref<const std::string&>(), out);
-    } else if (value.is_number_integer()) {
-        out += value.dump();
     } else if (value.is_number_unsigned()) {
         if (value.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             reject("metadata", "metadata");
         }
+        out += value.dump();
+    } else if (value.is_number_integer()) {
         out += value.dump();
     } else if (value.is_number_float()) {
         const double number = value.get<double>();
@@ -263,13 +264,13 @@ std::string encodeHex(std::span<const unsigned char> bytes) {
 }
 
 std::int64_t integer(const Json& value, std::string_view phase) {
-    if (value.is_number_integer()) return value.get<std::int64_t>();
     if (value.is_number_unsigned()) {
         const auto number = value.get<std::uint64_t>();
         if (number <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             return static_cast<std::int64_t>(number);
         }
     }
+    if (value.is_number_integer()) return value.get<std::int64_t>();
     reject(phase, "metadata");
 }
 
@@ -318,7 +319,8 @@ bool parseTime(std::string_view text, ParsedTime& result) {
     int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
     if (!part(0, 4, year) || !part(5, 2, month) || !part(8, 2, day)
         || !part(11, 2, hour) || !part(14, 2, minute) || !part(17, 2, second)
-        || year < 0 || year > 9999 || hour > 23 || minute > 59 || second > 59) return false;
+        || year < 0 || year > 9999 || month < 1 || month > 12 || day < 1 ||
+        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return false;
     std::size_t position = 19U;
     int nanos = 0;
     if (position < text.size() && (text[position] == '.' || text[position] == ',')) {
@@ -342,18 +344,17 @@ bool parseTime(std::string_view text, ParsedTime& result) {
             || text[position + 3U] != ':') return false;
         int offsetHour = 0, offsetMinute = 0;
         if (!part(position + 1U, 2U, offsetHour) || !part(position + 4U, 2U, offsetMinute)
-            || offsetHour > 23 || offsetMinute > 59) return false;
+            || offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) return false;
         offsetMinutes = offsetHour * 60 + offsetMinute;
         if (text[position] == '-') offsetMinutes = -offsetMinutes;
     }
     const std::chrono::year_month_day calendar{std::chrono::year{year},
         std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
     if (!calendar.ok()) return false;
-    const auto wall = std::chrono::sys_days{calendar}.time_since_epoch()
-        + std::chrono::hours{hour} + std::chrono::minutes{minute}
-        + std::chrono::seconds{second} - std::chrono::minutes{offsetMinutes}
-        + std::chrono::nanoseconds{nanos};
-    result.instant = EffectiveTime{std::chrono::duration_cast<std::chrono::nanoseconds>(wall)};
+    const std::int64_t days = std::chrono::sys_days{calendar}.time_since_epoch().count();
+    const std::int64_t seconds = days * 86'400LL + hour * 3'600LL + minute * 60LL + second
+        - static_cast<std::int64_t>(offsetMinutes) * 60LL;
+    result.instant = EffectiveTime{seconds, nanos};
     result.year = year;
     result.month = month;
     result.day = day;
@@ -407,11 +408,11 @@ bool expiredAt(EffectiveTime now, const ParsedTime& expires) {
 }
 
 Json normalizeGoUnknown(const Json& value, std::string_view phase) {
-    if (value.is_number_integer()) {
-        return static_cast<double>(value.get<std::int64_t>());
-    }
     if (value.is_number_unsigned()) {
         return static_cast<double>(value.get<std::uint64_t>());
+    }
+    if (value.is_number_integer()) {
+        return static_cast<double>(value.get<std::int64_t>());
     }
     if (value.is_array()) {
         Json result = Json::array();
@@ -682,6 +683,7 @@ struct Document {
     Json envelope;
     Json signedPart;
     std::vector<SignatureEntry> signatures;
+    std::unordered_map<std::string, std::size_t> signatureByKeyId;
     ParsedTime expires;
     std::int64_t version{};
 };
@@ -761,8 +763,13 @@ Document parseDocument(Bytes bytes, std::size_t maximum, std::string_view expect
     const ParsedTime expires = timeField(signedPart, "expires", phase);
     std::vector<SignatureEntry> signatures = validateSignatureEnvelope(envelope, phase);
     Json typed = typedSigned(envelope, expectedType, phase);
+    std::unordered_map<std::string, std::size_t> signatureByKeyId;
+    signatureByKeyId.reserve(signatures.size());
+    for (std::size_t index = 0; index < signatures.size(); ++index) {
+        signatureByKeyId.emplace(signatures[index].keyId, index);
+    }
     return Document{std::move(bytes), std::move(envelope), std::move(typed),
-        std::move(signatures), expires, version};
+        std::move(signatures), std::move(signatureByKeyId), expires, version};
 }
 
 struct KeyMaterial {
@@ -832,13 +839,14 @@ bool verifyRole(const Document& document, const Json& role, const Json& keys,
             reject(phase, "metadata");
         }
         if (!admitsPoint(key.publicKey)) continue;
-        for (const SignatureEntry& signature : document.signatures) {
-            if (signature.keyId != id || !admitsSignature(signature.signature)) continue;
+        const auto signatureIndex = document.signatureByKeyId.find(id);
+        if (signatureIndex != document.signatureByKeyId.end()) {
+            const SignatureEntry& signature = document.signatures[signatureIndex->second];
+            if (!admitsSignature(signature.signature)) continue;
             if (crypto_sign_ed25519_verify_detached(signature.signature.data(),
                     reinterpret_cast<const unsigned char*>(message.data()),
                     static_cast<unsigned long long>(message.size()), key.publicKey.data()) == 0) {
                 verified.insert(id);
-                break;
             }
         }
     }
