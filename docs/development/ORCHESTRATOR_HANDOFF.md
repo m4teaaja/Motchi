@@ -1,12 +1,11 @@
 # Orchestrator handoff
 
-Resume point for a lead architect taking over the autonomous campaign. Read [AGENTS](../../AGENTS.md), [PLAN](../../PLAN.md), the [status dashboard](AUTONOMOUS_DEVELOPMENT_STATUS.md) and this file, then continue from **Next action**. Machine-local locations are written with environment variables. No absolute workstation path belongs in tracked files.
+Historical campaign notes for an assigned lead. Read [AGENTS](../../AGENTS.md), [PLAN](../../PLAN.md), the [status dashboard](AUTONOMOUS_DEVELOPMENT_STATUS.md) and this file as context. Do not treat this handoff as a work order: start only from a fresh owner-assigned prompt with an approved baseline and scope. Machine-local locations are written with environment variables. No absolute workstation path belongs in tracked files.
 
 ## Operating rules
 
-- The owner resumed the campaign on 2026-11-30 with the same Claude Sonnet 5.5 lead model in a new lead session. Minimize Claude token use (weekly limit about 89% used; reset 2026-12-04) and delegate reviews, debugging, verification and documentation maintenance to Codex.
-- **Team model (owner, 2026-11-30).** Up to five concurrent Codex `gpt-6-luna`; exactly one concurrent `gpt-6.2-sol`. Astra models are forbidden. Keep agent reports compact (at most 250 words) and include evidence file paths. Run targeted verification during development and full verification at integration boundaries. Update the dashboard after every accepted session. Agents do not delegate further. Each order carries session ID, base SHA, allowed paths, file references and acceptance criteria. Pattern: Luna draft/fix, Sol read-only review or hard fix, lead verifies, atomic commits, push, CI on exact SHA, merge. Resume interrupted Codex work when it reports a usage limit.
-- **Owner limit handling:** the owner resets the Codex limit only when it is EMPTY. When a run reports "hit your usage limit", ping with `-Important`, then continue the interrupted session through `codex exec resume`. Never ask for a reset otherwise.
+- **Agent orchestration (owner, 2026-12-02).** Use one active agent by default. Start a fresh session and separate worktree for each assigned prompt. Do not automatically resume interrupted work or delegate. Temporary parallelism requires explicit owner authorization for bounded tasks with separate worktrees and non-overlapping ownership. A dependency opportunity is not authorization.
+- **Session continuity:** when interrupted, stop. Do not automatically resume or reassign work; wait for a fresh owner-assigned session. Temporary parallelism requires explicit owner authorization, bounded tasks, separate worktrees and non-overlapping ownership.
 - Codex binary: the desktop app bundles `codex.exe` under `%ProgramFiles%\WindowsApps\OpenAI.Codex_*\app\resources\`. It is not on PATH. Its login lives in `%USERPROFILE%\.codex`, whose `auth.json` the lead never reads or copies. Prompt files are written to the scratchpad, not the repo.
 - Each session works in its own worktree under `%USERPROFILE%\Documents\Motchi-worktrees\<branch-slug>` and branches from the current `integration/autonomous-dev` head.
 - The lead reviews the diff, reruns the claimed tests, checks the GitHub Actions run for the exact head SHA, then merges with `--no-ff` into `integration/autonomous-dev` and pushes. Never push to or merge into `main`, never force-push.
@@ -118,9 +117,9 @@ Worktrees are under `%USERPROFILE%\Documents\Motchi-worktrees\`. These checkpoin
 - S07 follow-up is composed service qualification: normal startup (four metadata requests and one artifact request) under production-shaped default admission limits; abusive callers exhaust only their own bucket, with per-account/device/source keys and F-01 attempt charging; durable mandatory security/admin audit that fails closed; routine telemetry outside the serialized hash-chain transaction; retain per-request artifact spool/re-hash until immutable inventory bytes are bound and verified at snapshot activation. Per-request authorization and zero-byte denial remain unchanged.
 - Maintain one evidence record per revision, with targeted checks during development and complete applicable suites only at integration and final-artifact boundaries. Do not rerun unchanged verification; run timing and hardware lanes on suitable hardware. Independent review and exact-SHA CI remain mandatory. The dashboard uses one line per session pointing to its handoff/evidence record.
 
-## Next action
+## Historical campaign queue (not current authorization)
 
-The owner resumed the campaign on 2026-11-30. Continue in this order, with exactly one Sol task at a time:
+The following queue was recorded on 2026-11-30 and is retained as historical context only. It is not a current work order and does not authorize resumption, delegation, live operations, branch integration, or release activity. Each future assignment needs a fresh owner prompt, approved baseline, allowed paths and separate worktree.
 
 1. Complete S07 A3 (browser login provider side; handed to Sol).
 2. Complete S07 A4 (sessions, refresh, `/me` and admin routes).
