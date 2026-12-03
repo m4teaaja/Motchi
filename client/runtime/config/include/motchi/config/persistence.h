@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <atomic>
 
 namespace motchi::app {
 
@@ -52,6 +53,7 @@ private:
 class PersistenceWorker {
 public:
     using Job = std::function<void()>;
+    enum class StopOutcome : uint8_t { Stopped, TimedOut };
     static constexpr size_t kMaxQueued = 64;
 
     // Starts the worker thread; nullptr if no thread could be created (callers then run jobs inline).
@@ -70,6 +72,10 @@ public:
     // finished within the timeout. Idempotent; a later call may wait further for a worker that was late.
     // flush() and stop() must not be called from a job running on this worker (they would wait for themselves).
     bool stop(uint32_t timeoutMs);
+    // Same bounded stop with an explicit result. On Windows, timeout requests cancellation of pending
+    // synchronous I/O issued by the worker thread (CancelSynchronousIo); it never terminates the thread.
+    [[nodiscard]] StopOutcome stopWithOutcome(uint32_t timeoutMs);
+    [[nodiscard]] bool cancellationRequested() const { return cancellationRequested_.load(std::memory_order_acquire); }
 
     [[nodiscard]] bool accepting() const;
     [[nodiscard]] uint64_t executed() const { return executed_.load(std::memory_order_relaxed); }
@@ -87,6 +93,7 @@ private:
     bool closed_ = false;  // admission closed (stop requested)
     bool exited_ = false;
     std::atomic<uint64_t> executed_{0}, rejected_{0};
+    std::atomic<bool> cancellationRequested_{false};
     std::jthread thread_;
 };
 

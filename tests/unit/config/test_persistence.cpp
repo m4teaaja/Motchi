@@ -4,10 +4,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <string>
 #include <stdexcept>
 #include <thread>
 #include <vector>
 
+#include "motchi/platform/win32.h"
 #include "motchi/config/persistence.h"
 #include "../model/motchi_test.h"
 
@@ -121,13 +123,65 @@ TEST_CASE("worker: a stuck job makes stop report failure, and the worker stays v
         finished = true;
     }));
     started.wait();
-    CHECK(!w->stop(50));  // bounded: reports the timeout instead of hanging
+    CHECK(w->stopWithOutcome(50) == PersistenceWorker::StopOutcome::TimedOut);  // bounded: no thread termination
+    CHECK(w->cancellationRequested());
     CHECK(!finished);
     CHECK(!w->submit([] {}));  // admission stays closed
     hold.open();
-    CHECK(w->stop(5000));  // a later stop observes the clean exit
+    CHECK(w->stopWithOutcome(5000) == PersistenceWorker::StopOutcome::Stopped);  // repeated stop observes clean exit
     CHECK(finished);
 }
+
+#ifdef _WIN32
+TEST_CASE("worker: Windows cancels a pending synchronous pipe read without terminating the worker") {
+    const std::wstring name = L"\\\\.\\pipe\\motchi-cancel-read-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    HANDLE client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(client != INVALID_HANDLE_VALUE);
+    CHECK(ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    auto worker = PersistenceWorker::start();
+    std::atomic<DWORD> error{ERROR_SUCCESS};
+    Gate entered;
+    CHECK(worker->submit([&] {
+        char byte = 0;
+        DWORD read = 0;
+        entered.open();
+        if (!ReadFile(server, &byte, 1, &read, nullptr)) error = GetLastError();
+    }));
+    entered.wait();
+    CHECK(worker->stopWithOutcome(100) == PersistenceWorker::StopOutcome::TimedOut);
+    CHECK(worker->cancellationRequested());
+    CHECK(worker->stopWithOutcome(5000) == PersistenceWorker::StopOutcome::Stopped);
+    CHECK(error == ERROR_OPERATION_ABORTED);
+    CloseHandle(client);
+    CloseHandle(server);
+}
+
+TEST_CASE("worker: Windows cancels a blocked synchronous pipe write and repeated stop stays safe") {
+    const std::wstring name = L"\\\\.\\pipe\\motchi-cancel-write-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    HANDLE client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(client != INVALID_HANDLE_VALUE);
+    CHECK(ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    auto worker = PersistenceWorker::start();
+    std::atomic<DWORD> error{ERROR_SUCCESS};
+    Gate entered;
+    CHECK(worker->submit([&] {
+        std::string bytes(16u * 1024u * 1024u, 'x');
+        DWORD written = 0;
+        entered.open();
+        if (!WriteFile(client, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)) error = GetLastError();
+    }));
+    entered.wait();
+    CHECK(worker->stopWithOutcome(100) == PersistenceWorker::StopOutcome::TimedOut);
+    CHECK(worker->stopWithOutcome(5000) == PersistenceWorker::StopOutcome::Stopped);
+    CHECK(error == ERROR_OPERATION_ABORTED);
+    CloseHandle(client);
+    CloseHandle(server);
+}
+#endif
 
 TEST_CASE("worker: destroying a worker joins it after the accepted jobs ran") {
     std::atomic<int> ran{0};
