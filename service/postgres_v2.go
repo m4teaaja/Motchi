@@ -480,14 +480,37 @@ func (p *PostgresV2Store) GuardV2(ctx context.Context, digest [32]byte, visit fu
 	if err != nil {
 		return ErrUnavailable
 	}
-	defer conn.Close() // closing the dedicated connection releases the session lock
+	defer conn.Close() // retain the dedicated session until its deferred unlock runs
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock_shared($1)`, v2IdentityLock); err != nil {
+		// PostgreSQL may have granted the session lock before the driver reports
+		// cancellation or a transport error. Discard this session rather than
+		// returning a possibly locked connection to the pool.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return ErrUnavailable
+	}
+	// Conn.Close returns a healthy connection to database/sql's pool; it does
+	// not release PostgreSQL session advisory locks. Register the bounded unlock
+	// immediately so every later return and panic releases the shared fence.
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		var unlocked bool
+		if err := conn.QueryRowContext(unlockCtx, `SELECT pg_advisory_unlock_shared($1)`, v2IdentityLock).Scan(&unlocked); err != nil || !unlocked {
+			p.failClosed()
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		}
+	}()
+	// Admission may close while this request waits to acquire the shared lock.
+	// Recheck before any authorization reads so a request that crossed the
+	// checkpoint fence cannot proceed using stale admission state.
+	if p.AdmissionClosed() || ctx.Err() != nil {
 		return ErrUnavailable
 	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return ErrUnavailable
 	}
+	defer tx.Rollback()
 	state, err := loadV2ServiceState(ctx, tx, false)
 	if err != nil || !state.reconciled || state.accepted.Before(p.protected.AcceptedAt) {
 		_ = tx.Rollback()
@@ -507,15 +530,7 @@ func (p *PostgresV2Store) GuardV2(ctx context.Context, digest [32]byte, visit fu
 	// The session advisory lock remains held, while the read transaction is
 	// already committed. Unlock failure fences future requests but cannot change
 	// a response that the callback may already have started.
-	callbackErr := visit(account, state.accepted)
-	unlockCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	var unlocked bool
-	if err := conn.QueryRowContext(unlockCtx, `SELECT pg_advisory_unlock_shared($1)`, v2IdentityLock).Scan(&unlocked); err != nil || !unlocked {
-		p.failClosed()
-		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-	}
-	return callbackErr
+	return visit(account, state.accepted)
 }
 
 func (p *PostgresV2Store) Commit(ctx context.Context, records []DiscordAudit, apply, releaseSerialization func()) error {
