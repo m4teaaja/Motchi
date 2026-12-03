@@ -451,10 +451,10 @@ TEST_CASE("window-event-retry-deadline-survives-render-wakes") {
     FakeWinEventApi fake;
     ActiveFakeWinEventApi active(fake);
     const overlay::detail::WinEventApi api{&FakeWinEventApi::registerHook, &FakeWinEventApi::unregisterHook};
+    std::atomic<unsigned> injectedWakeRequests{0};
     Fixture f;
     f.options.winEventApiForTests = api;
     f.content.setMode(TestContent::Mode::FullViewport);
-    std::atomic<unsigned> injectedWakeRequests{0};
     f.content.onNextBuild([&] {
         f.ov->invalidate();  // remains queued until the deliberately slow render tick finishes
         injectedWakeRequests.fetch_add(1);
@@ -492,6 +492,7 @@ TEST_CASE("window-event-disable-unhook-honors-retry-deadline") {
     FakeWinEventApi fake;
     ActiveFakeWinEventApi active(fake);
     const overlay::detail::WinEventApi api{&FakeWinEventApi::registerHook, &FakeWinEventApi::unregisterHook};
+    std::atomic<bool> destroyInjected{false};
     Fixture f;
     f.options.winEventApiForTests = api;
     f.content.setMode(TestContent::Mode::FullViewport);
@@ -505,7 +506,6 @@ TEST_CASE("window-event-disable-unhook-honors-retry-deadline") {
     fake.failUnregister.store(fake.locationHook.load());
     fake.failUnregisterAttempts.store(1);
 
-    std::atomic<bool> destroyInjected{false};
     f.content.onNextBuild([&] {
         const auto callback = fake.destroyCallback.load();
         if (callback) callback(fake.destroyHook.load(), EVENT_OBJECT_DESTROY, f.host.hwnd(), OBJID_WINDOW, 0, 0, 0);
