@@ -91,7 +91,7 @@ TEST_CASE("import: a cancelled destination preflight never replaces an existing 
     writeAll(destination, sentinel);
     const int replacesBefore = fault->count("replace ");
     const int writesBefore = fault->count("writeNew ");
-    fault->add({Op::Read, 0, 1, IoCode::Cancelled, Mode::Fail, "Imported-"});
+    fault->add({Op::Read, 0, 1, config::IoCode::Cancelled, Mode::Fail, "Imported-"});
 
     const ImportOutcome cancelled = store->importNow(copy);
     CHECK(cancelled.result == ImportResult::Unreadable);
