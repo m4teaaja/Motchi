@@ -154,14 +154,18 @@ struct motchi_rt_instance final : overlay::ContentProvider {
         lock.unlock();
 
         // Admission and UI callbacks have drained. Finish accepted persistence
-        // before requesting GPU retirement. pollStop owns the 5 second deadline
-        // and retains this whole instance while an I/O operation remains stuck.
+        // before requesting GPU retirement. A timed-out I/O job is handed back
+        // to poll(), which keeps the instance quarantined and retries boundedly.
         if (mailbox) mailbox->close();
-        if (worker) {
-            while (!worker->stop(250)) {
-                // Each attempt is bounded. Keep ownership and retry until drained.
-            }
+        if (worker && worker->stopWithOutcome(250) == app::PersistenceWorker::StopOutcome::TimedOut) {
+            std::lock_guard lock(gate);
+            persistencePending = true;
+            return;
         }
+        finishPersistenceAndRetire(reason);
+    }
+
+    void finishPersistenceAndRetire(uint32_t reason) noexcept {
         if (settings && checkpoint.pending()) {
             bool saved = false;
             try {
@@ -173,6 +177,9 @@ struct motchi_rt_instance final : overlay::ContentProvider {
                 saved ? MOTCHI_RT_OK : MOTCHI_RT_E_IO, "final settings checkpoint");
         }
         (void)renderer->requestStop(reason);
+        std::lock_guard lock(gate);
+        persistencePending = false;
+        retirementRequested = true;
     }
 
     motchi_rt_status stop(uint32_t reason) noexcept {
@@ -199,6 +206,17 @@ struct motchi_rt_instance final : overlay::ContentProvider {
     motchi_rt_status poll(motchi_rt_stop_status* out) {
         if (!out) return MOTCHI_RT_E_NULL_ARGUMENT;
         if (out->struct_size < sizeof(*out)) return MOTCHI_RT_E_BUFFER_TOO_SMALL;
+        bool retryPersistence = false;
+        uint32_t reason = 0;
+        {
+            std::lock_guard lock(gate);
+            retryPersistence = stopReason && persistencePending && supervisor.exited();
+            reason = stopReason;
+        }
+        if (retryPersistence && worker &&
+            worker->stopWithOutcome(0) == app::PersistenceWorker::StopOutcome::Stopped) {
+            finishPersistenceAndRetire(reason);
+        }
         std::lock_guard lock(gate);
         uint64_t elapsed = 0;
         motchi_rt_status result = MOTCHI_RT_E_WRONG_STATE;
@@ -206,7 +224,7 @@ struct motchi_rt_instance final : overlay::ContentProvider {
             elapsed = (core::Clock::nanoseconds() - stopAt) / 1'000'000;
             motchi_rt_stop_status gpu{};
             gpu.struct_size = sizeof(gpu);
-            if (supervisor.exited() && renderer->pollStop(&gpu) == MOTCHI_RT_OK) {
+            if (supervisor.exited() && retirementRequested && renderer->pollStop(&gpu) == MOTCHI_RT_OK) {
                 state = MOTCHI_RT_STATE_STOPPED;
                 result = MOTCHI_RT_OK;
             } else if (elapsed >= MOTCHI_RT_STOP_QUIESCENCE_TIMEOUT_MS) {
@@ -606,6 +624,8 @@ struct motchi_rt_instance final : overlay::ContentProvider {
     bool renderActive = false;
     bool fault = false;
     bool uiAdmitting = false;
+    bool persistencePending = false;
+    bool retirementRequested = false;
     host::InputPairs pairs;
     host::CaptureRelease release;
     host::InputBuffer inbox;
