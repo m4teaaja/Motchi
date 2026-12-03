@@ -21,7 +21,7 @@ The deterministic integration coverage uses an optional copied per-instance `Win
 | **FAIL (test setup, corrected)** | Initial placement case configured both registration slots to fail but asserted the single-slot count. The test now leaves the destroy slot successful and isolates location-hook recovery; scoped rerun passed with all assertions retained. |
 | **NOT_RUN** | Full non-hardware CTest suite. The previous candidate's hosted CI `47014172232` had the known unrelated provisioner CFG/CET failure at 86/87; check CI for the pushed correction SHA independently. |
 
-Implementation status **COMPLETE**; scoped tests **PASS**; independent review **NEEDS_REVIEW** on the exact pushed SHA. No imported source, contract, trust-policy, game-host or release changes. [Independent review handoff](../../../handoffs/S02-LIFECYCLE-REVIEW.md).
+Implementation status **COMPLETE**; scoped tests **PASS**; independent review **NEEDS_REVIEW** on the exact pushed SHA. No imported source, contract, trust-policy, game-host or release changes. [Independent review handoff](https://github.com/m4teaaja/Motchi/blob/788bfafafc55880a5b309afde51980433337808e/docs/handoffs/S02-LIFECYCLE-REVIEW.md).
 
 **2026-12-03 · Europe/Berlin** · baseline `4f8b99faec82718c33b1379d9d10657b4df76cc5` · branch `feature/S02-window-event-lifecycle`
 
