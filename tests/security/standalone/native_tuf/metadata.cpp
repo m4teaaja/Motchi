@@ -1527,19 +1527,23 @@ Json measureAggregateWork(const Json& input) {
         Json byPhase = Json::object();
         for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
         return Json{{"accepted", true}, {"stage", "accepted"}, {"error", ""},
+            {"phase", "accepted"},
             {"activated", false}, {"signatureChecks", work.signatureChecks},
             {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase},
-            {"target", verified.goJson.at("identity")}};
+            {"target", verified.goJson.at("identity")},
+            {"assignment", verified.goJson.at("applicability").at("AssignmentTarget")}};
     } catch (const VerificationError& error) {
         Json byPhase = Json::object();
         for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
         return Json{{"accepted", false}, {"stage", stage}, {"error", error.category()},
+            {"phase", error.phase()},
             {"activated", false}, {"signatureChecks", work.signatureChecks},
             {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase}};
     } catch (const std::exception&) {
         Json byPhase = Json::object();
         for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
         return Json{{"accepted", false}, {"stage", stage}, {"error", "metadata"},
+            {"phase", stage},
             {"activated", false}, {"signatureChecks", work.signatureChecks},
             {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase}};
     }

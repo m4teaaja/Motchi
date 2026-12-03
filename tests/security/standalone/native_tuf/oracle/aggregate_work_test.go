@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,21 +127,24 @@ type aggregateRequest struct {
 }
 
 type aggregateResult struct {
-	Accepted           bool            `json:"accepted"`
-	Stage              string          `json:"stage"`
-	Error              string          `json:"error"`
-	Activated          bool            `json:"activated"`
-	SignatureChecks    int             `json:"signatureChecks"`
-	SignedBytesChecked int             `json:"signedBytesChecked"`
-	ChecksByPhase      map[string]int  `json:"checksByPhase"`
-	Target             json.RawMessage `json:"target"`
+	Accepted           bool                            `json:"accepted"`
+	Stage              string                          `json:"stage"`
+	Error              string                          `json:"error"`
+	Phase              string                          `json:"phase"`
+	Activated          bool                            `json:"activated"`
+	SignatureChecks    int                             `json:"signatureChecks"`
+	SignedBytesChecked int                             `json:"signedBytesChecked"`
+	ChecksByPhase      map[string]int                  `json:"checksByPhase"`
+	Target             policy.TargetIdentity           `json:"target"`
+	Assignment         policy.AssignmentTargetIdentity `json:"assignment"`
 }
 
 func aggregateIdentity(version int64, raw []byte) policy.MetadataIdentity {
 	return policy.MetadataIdentity{Version: version, Length: int64(len(raw)), SHA256: policy.Digest(raw)}
 }
 
-func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte, devSigners []aggregateKey) (tuf.Bundle, string) {
+func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
+	devSigners []aggregateKey) (tuf.Bundle, string, policy.AssignmentTargetIdentity) {
 	t.Helper()
 	const version int64 = 1
 	expires := aggregateNow.Add(time.Hour)
@@ -223,7 +227,7 @@ func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte, devSigner
 	timestamp.Signed.Version = version
 	timestamp.Signed.Meta["snapshot.json"] = aggregateLink(bundle.Snapshot, version)
 	bundle.Timestamp = encodeAggregate(t, timestamp, keys["timestamp"]...)
-	return bundle, name
+	return bundle, name, assignmentIdentity
 }
 
 func runAggregateNative(t *testing.T, exe string, input aggregateRequest) aggregateResult {
@@ -253,6 +257,13 @@ func runAggregateNative(t *testing.T, exe string, input aggregateRequest) aggreg
 	return result
 }
 
+func assertGoSignatureFailure(t *testing.T, err error, phase string) {
+	t.Helper()
+	if err == nil || !errors.Is(err, tuf.ErrSignature) || !strings.Contains(err.Error(), "TUF "+phase+":") {
+		t.Fatalf("Go oracle error = %v; want signature rejection in %s phase", err, phase)
+	}
+}
+
 func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 	exe := os.Getenv("MOTCHI_NATIVE_TUF_AGGREGATE_EXE")
 	if exe == "" {
@@ -265,6 +276,11 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 	if err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("native aggregate executable is unavailable: %v", err)
 	}
+	exeBytes, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeDigest := sha256.Sum256(exeBytes)
 
 	keys := aggregateKeyringFor(t)
 	root1 := aggregateRoot(t, keys, keys["root"], keys["root"][:aggregateThreshold], 1)
@@ -278,7 +294,7 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 	keys3["root"] = root3Keys
 	root3 := aggregateRoot(t, keys3, root3Keys,
 		append(append([]aggregateKey{}, root2Keys[:aggregateThreshold]...), root3Keys[:aggregateThreshold]...), 3)
-	bundle, name := aggregateBundle(t, keys3, root3, nil)
+	bundle, name, assignmentIdentity := aggregateBundle(t, keys3, root3, nil)
 	host := policy.Host{Environment: policy.Test, Channel: policy.Dev,
 		Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 2}
 	identity1 := aggregateIdentity(1, root1)
@@ -290,8 +306,16 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second consecutive root rotation rejected by Go oracle: %v", err)
 	}
-	if _, err := tuf.Verify(identity3, bundle, host, name, aggregateNow); err != nil {
-		t.Fatalf("whole-graph verification rejected by Go oracle: %v", err)
+	goVerified, err := tuf.VerifyApplicable(identity3, bundle, host, name, aggregateNow)
+	if err != nil {
+		t.Fatalf("whole-graph applicability verification rejected by Go oracle: %v", err)
+	}
+	wantTarget := policy.TargetIdentity{Name: name,
+		SHA256: policy.Digest([]byte("owned synthetic aggregate verification target")),
+		Length: int64(len("owned synthetic aggregate verification target"))}
+	if goVerified.Identity != wantTarget || goVerified.Applicability.AssignmentTarget != assignmentIdentity {
+		t.Fatalf("Go applicable identities = target %+v assignment %+v; want target %+v assignment %+v",
+			goVerified.Identity, goVerified.Applicability.AssignmentTarget, wantTarget, assignmentIdentity)
 	}
 	request := aggregateRequest{Enrolled: identity1, Rotations: []aggregateRotation{
 		{RootBefore: root1, Bundle: struct {
@@ -302,8 +326,13 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 		}{Root: root3}},
 	}, Final: aggregateFinal{Bundle: bundle, Host: host, Requested: name, Now: aggregateNow}}
 	got := runAggregateNative(t, exe, request)
-	if !got.Accepted || got.Activated || got.SignatureChecks != 22 || got.SignedBytesChecked == 0 {
-		t.Fatalf("aggregate acceptance/work = %+v; want accepted, not activated, 22 checks", got)
+	const wantSignatureChecks = 22
+	const wantSignedBytesChecked = 58504
+	if !got.Accepted || got.Stage != "accepted" || got.Error != "" || got.Phase != "accepted" || got.Activated ||
+		got.SignatureChecks != wantSignatureChecks || got.SignedBytesChecked != wantSignedBytesChecked ||
+		got.Target != goVerified.Identity || got.Assignment != goVerified.Applicability.AssignmentTarget {
+		t.Fatalf("aggregate result = %+v; want accepted, exact applicable identities, %d checks/%d signed bytes",
+			got, wantSignatureChecks, wantSignedBytesChecked)
 	}
 	wantPhaseChecks := map[string]int{"rotation": 12, "root": 2, "timestamp": 2,
 		"snapshot": 2, "targets": 2, "channel": 2}
@@ -315,31 +344,32 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 			t.Fatalf("%s checks = %d, want %d", phase, got.ChecksByPhase[phase], count)
 		}
 	}
-	t.Logf("PASS aggregate workload: 3-of-3 role graph, 2-of-3 thresholds, two consecutive rotations, %d signature checks across phases %#v", got.SignatureChecks, got.ChecksByPhase)
+	t.Logf("PASS aggregate workload: seven-role graph, 2-of-3 thresholds, two consecutive rotations; 69 keypairs generated, 45 distinct keys embedded; %d signature checks/%d signed bytes; exe_sha256=%x; phases=%#v",
+		got.SignatureChecks, got.SignedBytesChecked, exeDigest, got.ChecksByPhase)
 
 	badRotationRoot := aggregateRoot(t, keys2, root2Keys,
 		append(append([]aggregateKey{}, keys["root"][:1]...), root2Keys[:aggregateThreshold]...), 2)
-	if _, err := tuf.VerifyRotation(identity1, root1, badRotationRoot); err == nil {
-		t.Fatal("Go oracle accepted root rotation missing the old-root threshold")
-	}
+	_, goRotationErr := tuf.VerifyRotation(identity1, root1, badRotationRoot)
+	assertGoSignatureFailure(t, goRotationErr, "rotation")
 	badRotation := request
 	badRotation.Rotations = []aggregateRotation{{RootBefore: root1,
 		Bundle: struct {
 			Root []byte `json:"Root"`
 		}{Root: badRotationRoot}}}
 	badRotationResult := runAggregateNative(t, exe, badRotation)
-	if badRotationResult.Accepted || badRotationResult.Activated || badRotationResult.SignatureChecks == 0 {
-		t.Fatalf("native accepted or activated invalid old-root threshold: %+v", badRotationResult)
+	if badRotationResult.Accepted || badRotationResult.Stage != "rotation" || badRotationResult.Phase != "rotation" ||
+		badRotationResult.Error != "signature" || badRotationResult.Activated || badRotationResult.SignatureChecks != 3 {
+		t.Fatalf("native old-root threshold result = %+v; want rotation/signature rejection after 3 checks", badRotationResult)
 	}
 
-	badBundle, _ := aggregateBundle(t, keys3, root3, keys3["dev"][:1])
-	if _, err := tuf.Verify(identity3, badBundle, host, name, aggregateNow); err == nil {
-		t.Fatal("Go oracle accepted delegated channel below threshold")
-	}
+	badBundle, _, _ := aggregateBundle(t, keys3, root3, keys3["dev"][:1])
+	_, goChannelErr := tuf.VerifyApplicable(identity3, badBundle, host, name, aggregateNow)
+	assertGoSignatureFailure(t, goChannelErr, "channel")
 	badChannel := request
 	badChannel.Final.Bundle = badBundle
 	badChannelResult := runAggregateNative(t, exe, badChannel)
-	if badChannelResult.Accepted || badChannelResult.Activated || badChannelResult.SignatureChecks != 21 {
-		t.Fatalf("native accepted/activated bad channel threshold or work diverged: %+v", badChannelResult)
+	if badChannelResult.Accepted || badChannelResult.Stage != "metadata" || badChannelResult.Phase != "channel" ||
+		badChannelResult.Error != "signature" || badChannelResult.Activated || badChannelResult.SignatureChecks != 21 {
+		t.Fatalf("native below-threshold dev result = %+v; want channel/signature rejection after 21 checks", badChannelResult)
 	}
 }
