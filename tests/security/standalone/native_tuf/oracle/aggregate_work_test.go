@@ -28,9 +28,9 @@ const aggregateThreshold = 2
 var aggregateNow = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
 type aggregateKey struct {
-	key    *metadata.Key
-	id     string
-	signer signature.Signer
+	key     *metadata.Key
+	id      string
+	signer  signature.Signer
 	private ed25519.PrivateKey
 }
 
@@ -175,19 +175,19 @@ type aggregateRequest struct {
 }
 
 type aggregateResult struct {
-	Accepted           bool                            `json:"accepted"`
-	Stage              string                          `json:"stage"`
-	Error              string                          `json:"error"`
-	Phase              string                          `json:"phase"`
-	Activated          bool                            `json:"activated"`
-	RequestBytesParsed      int                        `json:"requestBytesParsed"`
-	MetadataBytesParsed     int                        `json:"metadataBytesParsed"`
-	CanonicalBytesProduced int                         `json:"canonicalBytesProduced"`
-	SignatureChecks    int                             `json:"signatureChecks"`
-	SignedBytesChecked int                             `json:"signedBytesChecked"`
-	ChecksByPhase      map[string]int                  `json:"checksByPhase"`
-	Target             policy.TargetIdentity           `json:"target"`
-	Assignment         policy.AssignmentTargetIdentity `json:"assignment"`
+	Accepted               bool                            `json:"accepted"`
+	Stage                  string                          `json:"stage"`
+	Error                  string                          `json:"error"`
+	Phase                  string                          `json:"phase"`
+	Activated              bool                            `json:"activated"`
+	RequestBytesParsed     int                             `json:"requestBytesParsed"`
+	MetadataBytesParsed    int                             `json:"metadataBytesParsed"`
+	CanonicalBytesProduced int                             `json:"canonicalBytesProduced"`
+	SignatureChecks        int                             `json:"signatureChecks"`
+	SignedBytesChecked     int                             `json:"signedBytesChecked"`
+	ChecksByPhase          map[string]int                  `json:"checksByPhase"`
+	Target                 policy.TargetIdentity           `json:"target"`
+	Assignment             policy.AssignmentTargetIdentity `json:"assignment"`
 }
 
 func aggregateIdentity(version int64, raw []byte) policy.MetadataIdentity {
@@ -261,7 +261,8 @@ func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
 			channel.Signed.Targets["dev/"+name] = entry
 			channel.Signed.Targets[assignmentPath] = assignmentEntry
 		}
-		signers := roleKeys
+		// Reach each 2-of-3 threshold only after visiting its final key ID.
+		signers := roleKeys[1:]
 		if roleName == "dev" && devSigners != nil {
 			signers = devSigners
 		}
@@ -271,13 +272,13 @@ func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
 			bundle.Channel = channelRaw
 		}
 	}
-	bundle.Targets = encodeAggregate(t, top, keys["targets"]...)
+	bundle.Targets = encodeAggregate(t, top, keys["targets"][1:]...)
 	snapshot.Signed.Meta["targets.json"] = aggregateLink(bundle.Targets, version)
-	bundle.Snapshot = encodeAggregate(t, snapshot, keys["snapshot"]...)
+	bundle.Snapshot = encodeAggregate(t, snapshot, keys["snapshot"][1:]...)
 	timestamp := metadata.Timestamp(expires)
 	timestamp.Signed.Version = version
 	timestamp.Signed.Meta["snapshot.json"] = aggregateLink(bundle.Snapshot, version)
-	bundle.Timestamp = encodeAggregate(t, timestamp, keys["timestamp"]...)
+	bundle.Timestamp = encodeAggregate(t, timestamp, keys["timestamp"][1:]...)
 	return bundle, name, assignmentIdentity
 }
 
@@ -475,18 +476,30 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 			Root []byte `json:"Root"`
 		}{Root: root3}},
 	}, Final: aggregateFinal{Bundle: bundle, Host: host, Requested: name, Now: aggregateNow}}
+	requestRaw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
 	first := runAggregateNative(t, exe, request)
 	second := runAggregateNative(t, exe, request)
 	if !first.Accepted || first.Stage != "accepted" || first.Error != "" || first.Phase != "accepted" || first.Activated ||
 		first.Target != goVerified.Identity || first.Assignment != goVerified.Applicability.AssignmentTarget {
 		t.Fatalf("late-threshold aggregate result = %+v; want Go-parity acceptance without activation", first)
 	}
-	if first.SignatureChecks <= 22 || first.SignedBytesChecked <= 58504 {
-		t.Fatalf("late-threshold work = %d checks/%d signed bytes; want more than early 22/58504 baseline",
-			first.SignatureChecks, first.SignedBytesChecked)
+	wantAcceptedPhases := map[string]int{"rotation": 18, "root": 3, "timestamp": 2,
+		"snapshot": 2, "targets": 2, "channel": 2}
+	wantAcceptedMetadataBytes := 2*len(root2) + 2*len(root3) + len(root1) +
+		len(bundle.Timestamp) + len(bundle.Snapshot) + len(bundle.Targets) + len(bundle.Channel)
+	if first.SignatureChecks != 29 || first.SignatureChecks != sumPhaseChecks(wantAcceptedPhases) ||
+		!reflect.DeepEqual(first.ChecksByPhase, wantAcceptedPhases) {
+		t.Fatalf("late-threshold checks = %d by phase %#v; want 29 total and %#v",
+			first.SignatureChecks, first.ChecksByPhase, wantAcceptedPhases)
 	}
-	if first.RequestBytesParsed <= 0 || first.MetadataBytesParsed <= 0 || first.CanonicalBytesProduced <= 0 {
-		t.Fatalf("late-threshold byte work counters are incomplete: %+v", first)
+	if first.RequestBytesParsed != len(requestRaw) || first.MetadataBytesParsed != wantAcceptedMetadataBytes ||
+		first.CanonicalBytesProduced <= 0 {
+		t.Fatalf("late-threshold byte work = request %d/%d, metadata %d/%d, canonical %d",
+			first.RequestBytesParsed, len(requestRaw), first.MetadataBytesParsed,
+			wantAcceptedMetadataBytes, first.CanonicalBytesProduced)
 	}
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("same request produced nondeterministic aggregate work: first=%+v second=%+v", first, second)
@@ -510,13 +523,28 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 			Root []byte `json:"Root"`
 		}{Root: failedRoot}},
 	}
+	failedRequestRaw, err := json.Marshal(failedRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
 	failed := runAggregateNative(t, exe, failedRequest)
 	if failed.Accepted || failed.Stage != "rotation" || failed.Phase != "rotation" ||
-		failed.Error != "signature" || failed.Activated || failed.SignatureChecks <= 6 ||
-		failed.MetadataBytesParsed <= 0 || failed.CanonicalBytesProduced <= 0 {
+		failed.Error != "signature" || failed.Activated || failed.SignatureChecks != 17 ||
+		!reflect.DeepEqual(failed.ChecksByPhase, map[string]int{"rotation": 17}) ||
+		failed.RequestBytesParsed != len(failedRequestRaw) ||
+		failed.MetadataBytesParsed != len(root1)+2*len(root2)+len(failedRoot) ||
+		failed.CanonicalBytesProduced <= 0 {
 		t.Fatalf("late-threshold failure result = %+v; want final rotation signature rejection with accumulated work", failed)
 	}
-	t.Logf("PASS late-threshold failure: two rotation phases accumulated %d checks/%d signed bytes, %d metadata bytes, %d canonical bytes; activated=false",
-		failed.SignatureChecks, failed.SignedBytesChecked,
+	t.Logf("PASS late-threshold failure: request=%d bytes, two rotations accumulated %d checks/%d signed bytes and %d metadata/%d canonical bytes; activated=false",
+		failed.RequestBytesParsed, failed.SignatureChecks, failed.SignedBytesChecked,
 		failed.MetadataBytesParsed, failed.CanonicalBytesProduced)
+}
+
+func sumPhaseChecks(phases map[string]int) int {
+	total := 0
+	for _, count := range phases {
+		total += count
+	}
+	return total
 }
