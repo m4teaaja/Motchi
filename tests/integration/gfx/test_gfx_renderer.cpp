@@ -72,7 +72,7 @@ TEST_CASE("one-batch-timestamps-no-waits-no-allocations") {
     gfx::DrawList scene = fixedScene(s.text);
     const std::vector<std::pair<const gfx::DrawList*, float>> lists{{&scene, 1.0f}};
     auto renderRequired = [&]() {
-        const Status status = s.frame(lists, nullptr, 100, nullptr, 1000, true);
+        const Status status = s.frame(lists);
         if (status == Status::Ok) return true;
         CHECK(status == Status::Ok);
         return false;
@@ -141,13 +141,13 @@ TEST_CASE("dirty-atlas-rows") {
     REQUIRE(s.create(win.hwnd(), 320, 200));
     gfx::DrawList dl;
     s.text.draw(dl, gfx::Font::Regular, 14, 4, 20, "abc", Color::rgb(0xFFFFFF));
-    REQUIRE(s.frame({{&dl, 1.0f}}) == Status::Ok);
-    REQUIRE(s.frame({{&dl, 1.0f}}) == Status::Ok);
+    if (!s.frameOrRelease({{&dl, 1.0f}})) return;
+    if (!s.frameOrRelease({{&dl, 1.0f}})) return;
     const gfx::RendererStats a = s.renderer.stats();
     s.text.draw(dl, gfx::Font::Regular, 31, 4, 60, "XYZ", Color::rgb(0xFFFFFF));  // new glyphs
     const gfx::AtlasSource src = s.text.atlas();
     REQUIRE(src.dirtyBottom > src.dirtyTop);
-    REQUIRE(s.frame({{&dl, 1.0f}}) == Status::Ok);
+    if (!s.frameOrRelease({{&dl, 1.0f}})) return;
     const gfx::RendererStats b = s.renderer.stats();
     CHECK(b.atlasUploads == a.atlasUploads + 1);
     CHECK(b.fullAtlasUploads == a.fullAtlasUploads);  // only the dirty rows
@@ -163,7 +163,7 @@ TEST_CASE("busy-slots-under-gpu-stall") {
     DirectStack s;
     REQUIRE(s.create(win.hwnd(), 320, 200));
     gfx::DrawList scene = fixedScene(s.text);
-    REQUIRE(s.frame({{&scene, 1.0f}}) == Status::Ok);
+    if (!s.frameOrRelease({{&scene, 1.0f}})) return;
     REQUIRE(s.device.waitIdle(2000) == gfx::WaitResult::Completed);
     QueueBlocker blocker;
     REQUIRE(blocker.block(s.device.device(), s.device.queue()));
@@ -185,7 +185,7 @@ TEST_CASE("busy-slots-under-gpu-stall") {
     CHECK(s.device.waitIdle(100) == gfx::WaitResult::Timeout);
     blocker.release();
     CHECK(s.device.waitIdle(5000) == gfx::WaitResult::Completed);
-    CHECK(s.frame({{&scene, 1.0f}}) == Status::Ok);
+    if (!s.frameOrRelease({{&scene, 1.0f}})) return;
     CHECK(s.release());
 }
 
@@ -195,7 +195,7 @@ TEST_CASE("resize-after-idle") {
     DirectStack s;
     REQUIRE(s.create(win.hwnd(), 320, 200));
     gfx::DrawList scene = fixedScene(s.text);
-    REQUIRE(s.frame({{&scene, 1.0f}}) == Status::Ok);
+    if (!s.frameOrRelease({{&scene, 1.0f}})) return;
     CHECK(!s.surface.fits(640, 400));
     REQUIRE(s.device.waitIdle(2000) == gfx::WaitResult::Completed);
     REQUIRE(s.surface.resizeBuffers(640, 400));
@@ -213,7 +213,7 @@ TEST_CASE("device-removal") {
     DirectStack s;
     REQUIRE(s.create(win.hwnd(), 320, 200));
     gfx::DrawList scene = fixedScene(s.text);
-    REQUIRE(s.frame({{&scene, 1.0f}}) == Status::Ok);
+    if (!s.frameOrRelease({{&scene, 1.0f}})) return;
     ComPtr<ID3D12Device5> d5;
     REQUIRE(SUCCEEDED(s.device.device()->QueryInterface(IID_PPV_ARGS(&d5))));
     d5->RemoveDevice();
@@ -236,7 +236,7 @@ TEST_CASE("device-removal") {
     // A new device on the same adapter works once every reference to the removed one is gone.
     DirectStack again;
     REQUIRE(again.create(win.hwnd(), 320, 200));
-    CHECK(again.frame({{&scene, 1.0f}}) == Status::Ok);
+    if (!again.frameOrRelease({{&scene, 1.0f}})) return;
     CHECK(again.release());
 }
 
