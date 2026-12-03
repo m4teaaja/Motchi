@@ -92,6 +92,7 @@ bool OverlayWindow::clientOrigin(POINT& out) const {
 }
 
 bool OverlayWindow::setTracking(bool on) {
+    const detail::WinEventApi& api = eventApi_ ? *eventApi_ : detail::WinEventApi{};
     if (on) {
         if (hooks_[0] && hooks_[1]) {
             t_tracked = this;
@@ -101,23 +102,44 @@ bool OverlayWindow::setTracking(bool on) {
         // Subscribe only to the target process for the two events not otherwise covered by host snapshots.
         // A system-wide foreground hook wakes this render thread for unrelated application focus changes.
         if (!hooks_[0])
-            hooks_[0] = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-                                        &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
+            hooks_[0] = api.registerHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                         &OverlayWindow::winEvent, targetPid_, 0, WINEVENT_OUTOFCONTEXT);
         // Target destruction without a prior stop must be noticed promptly (host contract breach).
         if (!hooks_[1])
-            hooks_[1] = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
-                                        targetPid_, 0, WINEVENT_OUTOFCONTEXT);
-        if (tracking()) t_tracked = this;
+            hooks_[1] = api.registerHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr, &OverlayWindow::winEvent,
+                                         targetPid_, 0, WINEVENT_OUTOFCONTEXT);
+        const bool complete = hooks_[0] && hooks_[1];
+        // Never expose a partial subscription: if either event is unavailable, its sibling must not route
+        // callbacks into this instance as if tracking were complete. Later updates retry the missing slot.
+        if (complete) t_tracked = this;
+        else if (t_tracked == this) t_tracked = nullptr;
         changed_ = true;
-        return tracking();
+        if (!complete && log_) {
+            log::Context c;
+            c.text("WinEvent registration incomplete (location=").text(hooks_[0] ? "installed" : "missing")
+                .text(", destroy=").text(hooks_[1] ? "installed" : "missing").text("); retrying");
+            log_->warnEvery("overlay.winevent.register", 1.0, MOTCHI_RT_STAGE_FRAME, MOTCHI_RT_E_INTERNAL, c.view());
+        }
+        return complete;
     } else {
         // Clear the callback route before deregistration; retain any failed handle so a later stop can retry.
         if (t_tracked == this) t_tracked = nullptr;
         bool removed = true;
-        for (HWINEVENTHOOK& hook : hooks_) {
+        constexpr const char* names[] = {"location", "destroy"};
+        for (size_t i = 0; i < std::size(hooks_); ++i) {
+            HWINEVENTHOOK& hook = hooks_[i];
             if (!hook) continue;
-            if (UnhookWinEvent(hook)) hook = nullptr;
-            else removed = false;
+            if (api.unregisterHook(hook)) {
+                hook = nullptr;
+            } else {
+                removed = false;
+                if (log_) {
+                    log::Context c;
+                    c.text("WinEvent deregistration failed; ").text(names[i]).text(" hook retained for retry");
+                    log_->warnEvery("overlay.winevent.unregister", 1.0, MOTCHI_RT_STAGE_FRAME, MOTCHI_RT_E_INTERNAL,
+                                    c.view());
+                }
+            }
         }
         return removed && !tracking();
     }

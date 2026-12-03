@@ -59,4 +59,4 @@ motchi_add_gpu_test(integration_overlay
           target-destroyed-before-stop stop-sequence stop-quarantine stop-before-ready restart-cycles
           input-queue-attachment-observation
     WARP_ONLY_CASES out-of-memory-backoff idle-ignores-unrelated-foreground wait-accounting
-    NO_GPU_CASES create-validation)
+    NO_GPU_CASES create-validation window-event-lifecycle)

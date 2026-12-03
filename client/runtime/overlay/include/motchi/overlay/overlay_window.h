@@ -7,6 +7,7 @@
 #pragma once
 #include <cstdint>
 
+#include "motchi/overlay/detail/win_event_api.h"
 #include "motchi/platform/win32.h"
 
 namespace motchi::log {
@@ -21,7 +22,7 @@ namespace motchi::overlay {
 // published by the host; no system-wide WinEvent hook is used. No display affinity is set: normal capture visibility.
 class OverlayWindow {
 public:
-    OverlayWindow() = default;
+    explicit OverlayWindow(const detail::WinEventApi* eventApi = nullptr) : eventApi_(eventApi) {}
     ~OverlayWindow() { destroy(); }
     OverlayWindow(const OverlayWindow&) = delete;
     OverlayWindow& operator=(const OverlayWindow&) = delete;
@@ -62,6 +63,7 @@ private:
     HWND target_ = nullptr;
     DWORD targetPid_ = 0;
     HWINEVENTHOOK hooks_[2] = {};
+    const detail::WinEventApi* eventApi_ = nullptr;
     log::Log* log_ = nullptr;
     bool changed_ = true;
     bool shown_ = false;

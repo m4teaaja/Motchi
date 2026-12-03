@@ -20,6 +20,8 @@
 #include "../../unit/gfx/alloc_counter.h"
 #include "gfx_harness.h"
 #include "motchi/overlay/detail/wait_accounting.h"
+#include "motchi/overlay/overlay_window.h"
+#include "motchi/core/log.h"
 
 using namespace motchi;
 using namespace motchi::gfxtest;
@@ -40,6 +42,45 @@ struct RejectQueueSignals {
     }
     ~RejectQueueSignals() { rejectSignalsFor = nullptr; }
 };
+
+struct FakeWinEventApi {
+    static FakeWinEventApi* active;
+    int registrations = 0;
+    int unregistrations = 0;
+    int failDestroyRegistrations = 1;
+    HWINEVENTHOOK failUnregister = nullptr;
+    WINEVENTPROC locationCallback = nullptr;
+    WINEVENTPROC destroyCallback = nullptr;
+    HWINEVENTHOOK locationHook = nullptr;
+    HWINEVENTHOOK destroyHook = nullptr;
+
+    static HWINEVENTHOOK WINAPI registerHook(DWORD eventMin, DWORD, HMODULE, WINEVENTPROC callback, DWORD, DWORD,
+                                              DWORD) {
+        FakeWinEventApi& self = *active;
+        ++self.registrations;
+        if (eventMin == EVENT_OBJECT_DESTROY && self.failDestroyRegistrations > 0) {
+            --self.failDestroyRegistrations;
+            return nullptr;
+        }
+        const auto token = reinterpret_cast<HWINEVENTHOOK>(static_cast<uintptr_t>(0x100 + self.registrations));
+        if (eventMin == EVENT_OBJECT_LOCATIONCHANGE) {
+            self.locationCallback = callback;
+            self.locationHook = token;
+        } else {
+            self.destroyCallback = callback;
+            self.destroyHook = token;
+        }
+        return token;
+    }
+
+    static BOOL WINAPI unregisterHook(HWINEVENTHOOK hook) {
+        FakeWinEventApi& self = *active;
+        ++self.unregistrations;
+        return hook == self.failUnregister ? FALSE : TRUE;
+    }
+};
+
+FakeWinEventApi* FakeWinEventApi::active = nullptr;
 
 std::string countersText(const OverlayCounters& k);
 
@@ -281,6 +322,57 @@ HRESULT signalQueue(ID3D12CommandQueue& queue, ID3D12Fence& fence, uint64_t valu
 }  // namespace motchi::gfx
 
 // ------------------------------------------------------------------------------------------ lifecycle
+
+TEST_CASE("window-event-lifecycle") {
+    HostWindow host;
+    FakeWinEventApi fake;
+    FakeWinEventApi::active = &fake;
+    const overlay::detail::WinEventApi api{&FakeWinEventApi::registerHook, &FakeWinEventApi::unregisterHook};
+    log::Log sink;
+    overlay::OverlayWindow window(&api);
+    REQUIRE(window.create(host.hwnd(), &sink));
+    CHECK(window.takeTargetChanged());  // create() marks the initial placement dirty
+
+    // The first registration is intentionally partial. Its installed sibling must not route callbacks, and
+    // the next tracking request retries only the missing event slot.
+    CHECK(!window.setTracking(true));
+    CHECK(window.tracking());
+    CHECK(window.takeTargetChanged());  // registration status itself schedules a placement refresh
+    REQUIRE(fake.locationCallback != nullptr);
+    fake.locationCallback(fake.locationHook, EVENT_OBJECT_LOCATIONCHANGE, host.hwnd(), OBJID_WINDOW, 0, 0, 0);
+    CHECK(!window.takeTargetChanged());
+    CHECK(window.setTracking(true));
+    CHECK(fake.registrations == 3);
+    fake.locationCallback(fake.locationHook, EVENT_OBJECT_LOCATIONCHANGE, host.hwnd(), OBJID_WINDOW, 0, 0, 0);
+    CHECK(window.takeTargetChanged());
+
+    // A failed unhook is returned to the caller and logged. Its handle is retained, but callbacks are inert
+    // after the thread-local route is cleared; a later stop retry can remove the retained handle.
+    CHECK(!window.takeTargetChanged());
+    fake.failUnregister = fake.locationHook;
+    CHECK(!window.setTracking(false));
+    CHECK(window.tracking());
+    fake.locationCallback(fake.locationHook, EVENT_OBJECT_LOCATIONCHANGE, host.hwnd(), OBJID_WINDOW, 0, 0, 0);
+    CHECK(!window.takeTargetChanged());
+    fake.failUnregister = nullptr;
+    CHECK(window.setTracking(false));
+    CHECK(!window.tracking());
+    fake.locationCallback(fake.locationHook, EVENT_OBJECT_LOCATIONCHANGE, host.hwnd(), OBJID_WINDOW, 0, 0, 0);
+    CHECK(!window.takeTargetChanged());
+    CHECK(fake.unregistrations == 3);
+
+    log::Record records[log::Log::kRingSize]{};
+    const size_t count = sink.recent(records, std::size(records));
+    bool registrationLogged = false, deregistrationLogged = false;
+    for (size_t i = 0; i < count; ++i) {
+        const std::string_view message = records[i].contextView();
+        registrationLogged |= message.find("WinEvent registration incomplete") != std::string_view::npos;
+        deregistrationLogged |= message.find("WinEvent deregistration failed") != std::string_view::npos;
+    }
+    CHECK(registrationLogged);
+    CHECK(deregistrationLogged);
+    FakeWinEventApi::active = nullptr;
+}
 
 TEST_CASE("ready") {
     Fixture f;

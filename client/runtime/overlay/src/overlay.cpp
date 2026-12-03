@@ -312,6 +312,12 @@ void Render::tick() {
     auto consider = [&wake](double t) {
         if (t > 0 && (wake == 0 || t < wake)) wake = t;
     };
+    auto updateTracking = [&] {
+        if (!window_.setTracking(window_.shown())) {
+            // Retry incomplete registration or failed unhooks without waiting for another window event.
+            consider(now + 0.25);
+        }
+    };
 
     if (!disabled_ && (window_.destroyedExternally() || !window_.targetAlive()))
         disable(now, "target or overlay window destroyed before stop (host must stop before destroying the surface)",
@@ -328,7 +334,7 @@ void Render::tick() {
     if (retired_ && !retirementOverlap_) consider(retiredRemoved_ ? retireDeadline() : now + 0.05);
     if (disabled_) {
         scheduler_.reset();
-        window_.setTracking(false);
+        updateTracking();
         armTimer(wake);
         return;
     }
@@ -350,7 +356,7 @@ void Render::tick() {
     } else {
         hideOverlay(now);  // wait for a usable surface generation
     }
-    window_.setTracking(window_.shown());
+    updateTracking();
     armTimer(wake);
 }
 
