@@ -1,10 +1,23 @@
 {
   "gaps": [
     "third-party license texts are not inventoried for Go modules/toolchain tools",
-    "hosted runner images are not pinned in the toolchain lock",
-    "test-only native nlohmann/json archive has no tracked digest pin",
-    "native libsodium digest is supplied from external local evidence, not a tracked manifest"
+    "hosted runner images are not pinned in the toolchain lock"
   ],
+  "github_actions": [
+    {
+      "commit": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "name": "actions/checkout",
+      "source_evidence": ".github/workflows/ci.yml:285",
+      "version": "v7.0.1"
+    },
+    {
+      "commit": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+      "name": "actions/upload-artifact",
+      "source_evidence": ".github/workflows/ci.yml:303",
+      "version": "v7.0.2"
+    }
+  ],
+  "github_actions_source_sha256": "8c30071d3592e023137c3c08cd9971e70140f181b5016d86b2ba5bddd3ee4de0",
   "go_modules": [
     {
       "dependencies": [
@@ -152,6 +165,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "..",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -299,6 +314,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "../../..",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -306,6 +323,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi/service",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "../../../service",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -453,6 +472,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "../../..",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -460,6 +481,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi/service",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "../../../service",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -607,6 +630,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "../../..",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -614,6 +639,8 @@
           "checksum_evidence": "first-party workspace source",
           "license": "PRODUCT_LICENSE",
           "name": "github.com/m4teaaja/Motchi/service",
+          "provenance_status": "PASS_LOCAL_TARGET_EXISTS",
+          "replacement": "../../../service",
           "source": "local replace directive in go.mod",
           "version": "v0.0.0"
         },
@@ -716,19 +743,31 @@
   ],
   "native_test_inputs": [
     {
-      "digest": "provided by caller and checked at configure time",
-      "license": "NOT_RECORDED_IN_TRACKED_NATIVE_FIXTURE_MANIFEST",
+      "license": {
+        "name": "ISC",
+        "text_sha256": "508a76d186356c0dd807a670ef510964f8724557024796a2c426c6c0e19ab683"
+      },
       "name": "libsodium",
-      "scope": "test-only native TUF fixture",
-      "source_evidence": "tests/security/standalone/native_tuf/CMakeLists.txt",
+      "scope": "test-only native TUF comparator",
+      "source_archive_sha256": "adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349",
+      "source_evidence": "tests/security/release/tuf/testdata/README.md",
+      "static_library_sha256": "44de7c91780f6a97d362879bf02b72d5b17c76979f45d58ba5168bd89fca65a9",
       "version": "1.0.22"
     },
     {
-      "digest": "NOT_PINNED_BY_TRACKED_FETCHCONTENT_HASH",
       "license": "NOT_RECORDED_IN_TRACKED_NATIVE_FIXTURE_MANIFEST",
       "name": "nlohmann/json",
       "scope": "test-only native TUF fixture",
-      "source_evidence": "FetchContent URL in tests/security/standalone/native_tuf/CMakeLists.txt",
+      "source_evidence": [
+        {
+          "path": "tests/security/standalone/native_tuf/CMakeLists.txt",
+          "sha256": "42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa"
+        },
+        {
+          "path": "tests/security/standalone/native_tuf/state/CMakeLists.txt",
+          "sha256": "42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa"
+        }
+      ],
       "version": "3.12.0"
     }
   ],
