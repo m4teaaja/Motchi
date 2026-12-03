@@ -204,14 +204,13 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}
 	assertExclusiveV2UpdateProgresses := func(label string) {
 		t.Helper()
-		callbackErr := errors.New("stop after acquiring the exclusive V2 lock")
 		visited := false
 		updateErr := store.UpdateV2(ctx, func(svc.V2Transaction) error {
 			visited = true
-			return callbackErr
+			return nil
 		})
-		if !visited || !errors.Is(updateErr, svc.ErrV2NotCommitted) || !errors.Is(updateErr, callbackErr) {
-			t.Fatalf("%s: exclusive V2 update did not reach its callback: visited=%t err=%v", label, visited, updateErr)
+		if !visited || updateErr != nil {
+			t.Fatalf("%s: exclusive V2 update did not reach and commit its callback: visited=%t err=%v", label, visited, updateErr)
 		}
 	}
 	guardErr := errors.New("injected GuardV2 callback error")
