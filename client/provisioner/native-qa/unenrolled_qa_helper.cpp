@@ -5,10 +5,19 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string_view>
+#include <sodium.h>
+#include <nlohmann/json.hpp>
 #include "motchi/startup_pipe_v2.h"
+#include "synthetic_verifier.hpp"
 
 namespace {
 using Byte = std::uint8_t;
+struct SecretKeyWiper {
+    std::array<Byte,crypto_sign_SECRETKEYBYTES>& bytes;
+    ~SecretKeyWiper() { sodium_memzero(bytes.data(), bytes.size()); }
+};
+
 template<class T>
 T little(const Byte* bytes) {
     T value{};
@@ -75,9 +84,48 @@ bool serve(HANDLE in, HANDLE out) {
         static_cast<Byte>(unavailable >> 8),1,2};
     return transfer(out,frame,true) && transfer(out,error,true);
 }
+
+bool syntheticVerifierSelfTest() {
+    using motchi::provisioner::qa::verifySyntheticTarget;
+    constexpr std::array<Byte,32> seed{
+        0x4d,0x6f,0x74,0x63,0x68,0x69,0x20,0x53,0x30,0x36,0x20,0x51,0x41,0x20,0x73,0x65,
+        0x65,0x64,0x20,0x6f,0x6e,0x6c,0x79,0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07};
+    constexpr std::array<Byte,21> payload{
+        's','y','n','t','h','e','t','i','c',' ','M','o','t','c','h','i',' ','t','a','r','g'};
+    std::array<Byte,crypto_sign_PUBLICKEYBYTES> publicKey{};
+    std::array<Byte,crypto_sign_SECRETKEYBYTES> secretKey{};
+    const SecretKeyWiper wipe{secretKey};
+    if (sodium_init() < 0 || std::string_view(sodium_version_string()) != "1.0.22"
+        || crypto_sign_seed_keypair(publicKey.data(), secretKey.data(), seed.data()) != 0) return false;
+    std::array<Byte,crypto_hash_sha256_BYTES> digest{};
+    if (crypto_hash_sha256(digest.data(), payload.data(), payload.size()) != 0) return false;
+    std::array<char,crypto_hash_sha256_BYTES * 2 + 1> digestText{};
+    sodium_bin2hex(digestText.data(), digestText.size(), digest.data(), digest.size());
+    const std::string statement = std::string("motchi-native-qa-target-v1\n")
+        + digestText.data() + "\n" + std::to_string(payload.size()) + "\n";
+    std::array<Byte,crypto_sign_BYTES> signature{};
+    unsigned long long signatureLength = 0;
+    if (crypto_sign_detached(signature.data(), &signatureLength,
+            reinterpret_cast<const Byte*>(statement.data()), statement.size(), secretKey.data()) != 0
+        || signatureLength != signature.size()) return false;
+    std::array<char,crypto_sign_BYTES * 2> encoded{};
+    sodium_bin2base64(encoded.data(), encoded.size(), signature.data(), signature.size(),
+        sodium_base64_VARIANT_ORIGINAL);
+    const auto descriptor = nlohmann::json{{"schema","motchi-native-qa-target-v1"},
+        {"target",{{"sha256",digestText.data()},{"length",payload.size()}}},
+        {"signature",{{"method","ed25519"},{"value",encoded.data()}}}}.dump();
+    auto mutated = payload;
+    mutated[0] ^= 0x01;
+    const bool positive = verifySyntheticTarget(descriptor, payload, publicKey);
+    const bool rejectedMutation = !verifySyntheticTarget(descriptor, mutated, publicKey);
+    return positive && rejectedMutation;
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--synthetic-verifier-self-test")
+        return syntheticVerifierSelfTest() ? 0 : 3;
+    if (argc != 1) return 2;
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     return GetFileType(in) == FILE_TYPE_PIPE && GetFileType(out) == FILE_TYPE_PIPE && serve(in,out) ? 0 : 1;
