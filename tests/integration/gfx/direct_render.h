@@ -55,11 +55,12 @@ struct DirectStack {
                renderer.create(device, gfx::TextSystem::kAtlasSize) && text.create();
     }
     // Waits for the frame-latency object like the overlay, then renders `lists` (with opacities) in one batch.
-    // A caller can supply a waitable override for deterministic timeout coverage. A timeout is backpressure:
-    // do not enter beginFrame, which would turn a missed display deadline into a blocking GPU-fence wait.
+    // A caller can supply a waitable override for deterministic timeout coverage. The separate 1 s default
+    // accommodates the WARP lane's 250 ms GPU timing bound. A timeout is backpressure: do not enter beginFrame,
+    // which would turn a missed display deadline into a blocking GPU-fence wait.
     gfx::Renderer::Status frame(const std::vector<std::pair<const gfx::DrawList*, float>>& lists, UINT* renderedIndex = nullptr,
                                 DWORD waitMs = 100, HANDLE latencyWaitableOverride = nullptr,
-                                DWORD latencyTimeoutMs = 100) {
+                                DWORD latencyTimeoutMs = 1000) {
         HANDLE latencyWaitable = latencyWaitableOverride ? latencyWaitableOverride : surface.frameLatencyWaitable();
         if (latencyWaitable) {
             const DWORD wait = WaitForSingleObject(latencyWaitable, latencyTimeoutMs);
