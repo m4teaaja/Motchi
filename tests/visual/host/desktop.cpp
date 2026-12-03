@@ -247,25 +247,38 @@ int verifyOplockStop(HWND window, const std::filesystem::path& root, const std::
         status.struct_size = sizeof(status);
         return api.poll_stop(observed.instance, &status);
     };
-    const bool timedOut = readEntered && until(Clock::nanoseconds() + 6'000'000'000ull,
-        [&] { return poll() == MOTCHI_RT_E_QUIESCENCE_TIMEOUT; });
+    motchi_rt_status terminal = MOTCHI_RT_PENDING;
+    const bool reachedTerminal = readEntered && until(Clock::nanoseconds() + 6'000'000'000ull, [&] {
+        terminal = poll();
+        return terminal == MOTCHI_RT_OK || terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT;
+    });
+    const bool stoppedEarly = reachedTerminal && terminal == MOTCHI_RT_OK &&
+                              status.state == MOTCHI_RT_STATE_STOPPED;
+    const bool timedOut = reachedTerminal && terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT &&
+                          status.state == MOTCHI_RT_STATE_QUARANTINED;
     motchi_rt_instance* competing = nullptr;
-    const bool retained = timedOut && status.state == MOTCHI_RT_STATE_QUARANTINED && IsWindow(window) &&
+    const bool retained = (stoppedEarly || timedOut) && IsWindow(window) &&
         !motchi_rt_unload_permitted(1, 1) && api.create(&create, &competing) == MOTCHI_RT_E_BUSY &&
-        api.destroy(observed.instance) == MOTCHI_RT_E_WRONG_STATE;
+        (stoppedEarly || api.destroy(observed.instance) == MOTCHI_RT_E_WRONG_STATE);
     if (readEntered) file.reset();  // Closing the oplock handle acknowledges the break and releases the read.
     else cancelLock();
-    if (!until(Clock::nanoseconds() + 7'000'000'000ull, [&] { return poll() == MOTCHI_RT_OK; }) ||
+    const bool recovered = stoppedEarly || until(Clock::nanoseconds() + 7'000'000'000ull, [&] {
+        terminal = poll();
+        return terminal == MOTCHI_RT_OK;
+    });
+    if (!recovered || status.state != MOTCHI_RT_STATE_STOPPED ||
         api.destroy(observed.instance) != MOTCHI_RT_OK) {
-        std::puts("FAIL concrete runtime failed to quiesce after releasing the oplock");
+        std::puts("FAIL concrete runtime did not reach STOPPED before destroying callback backing");
         std::abort();
     }
     observed.destroyed.store(true);
     const auto callbackCount = observed.callbacks.load();
-    if (initialized != MOTCHI_RT_PENDING || requested != MOTCHI_RT_OK || !readEntered || !retained ||
+    if (initialized != MOTCHI_RT_PENDING || requested != MOTCHI_RT_OK || !readEntered || !reachedTerminal ||
+        (!stoppedEarly && !timedOut) || !retained ||
         !IsWindow(window) || observed.late.load() || callbackCount == 0) {
-        std::printf("FAIL blocked worker initialized=%d requested=%d read=%d timeout=%d ownership=%d callbacks=%u\n",
-            initialized, requested, readEntered, timedOut, retained, callbackCount);
+        std::printf("FAIL oplock stop initialized=%d requested=%d read=%d early_stop=%d quarantine=%d "
+                    "ownership=%d recovered=%d callbacks=%u\n",
+            initialized, requested, readEntered, stoppedEarly, timedOut, retained, recovered, callbackCount);
         return 1;
     }
     auto restart = create;
@@ -277,7 +290,91 @@ int verifyOplockStop(HWND window, const std::filesystem::path& root, const std::
         api.request_stop(next, MOTCHI_RT_STOP_SURFACE_CLOSING) != MOTCHI_RT_OK) return 1;
     status.struct_size = sizeof(status);
     if (api.poll_stop(next, &status) != MOTCHI_RT_OK || api.destroy(next) != MOTCHI_RT_OK) std::abort();
-    return observed.late.load() || observed.callbacks.load() != callbackCount ? 1 : 0;
+    if (observed.late.load() || observed.callbacks.load() != callbackCount) return 1;
+    std::printf("PASS oplock stop outcome=%s; ownership retained through STOPPED and destroy\n",
+                stoppedEarly ? "cancelled-early" : "quarantined-then-recovered");
+    return 0;
+}
+
+struct BlockedReadiness {
+    HANDLE entered = nullptr;
+    HANDLE release = nullptr;
+    std::atomic<unsigned> callbacks{0};
+    std::atomic<bool> releaseObserved{false};
+    std::atomic<bool> completed{false};
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> late{false};
+
+    static void MOTCHI_RT_CALL ready(void* context, uint64_t, motchi_rt_status) {
+        auto& self = *static_cast<BlockedReadiness*>(context);
+        ++self.callbacks;
+        if (self.destroyed.load()) self.late.store(true);
+        SetEvent(self.entered);
+        self.releaseObserved.store(WaitForSingleObject(self.release, INFINITE) == WAIT_OBJECT_0);
+        self.completed.store(true);
+        if (self.destroyed.load()) self.late.store(true);
+    }
+};
+
+int verifyCallbackQuarantine(HWND window, const std::string& encoded) {
+    motchi::UniqueHandle entered(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    motchi::UniqueHandle release(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!entered || !release) {
+        std::puts("BLOCKED readiness callback gate unavailable");
+        return 3;
+    }
+    BlockedReadiness observed;
+    observed.entered = entered.get();
+    observed.release = release.get();
+    const motchi_rt_host_v1 callbacks{{sizeof(callbacks), 1, 0, MOTCHI_RT_HOST_CAPS_REQUIRED_V1_0,
+        0, 0}, &observed, nullptr, BlockedReadiness::ready, nullptr, nullptr};
+    const motchi_rt_create_info create{sizeof(create), MOTCHI_RT_PROFILE_STANDALONE_DEV,
+        MOTCHI_RT_PLATFORM_WINDOWS_X64, 0, &callbacks, reinterpret_cast<uintptr_t>(window),
+        {encoded.data(), static_cast<uint32_t>(encoded.size()), 0}, {}};
+    const auto& api = *motchi_runtime_v1_get_api(1);
+    motchi_rt_instance* instance = nullptr;
+    if (api.create(&create, &instance) != MOTCHI_RT_OK || !instance) return 1;
+    const motchi_rt_init_info init{sizeof(init), 10000, 1};
+    const auto initialized = api.initialize(instance, &init);
+    const bool callbackEntered = initialized == MOTCHI_RT_PENDING &&
+        WaitForSingleObject(entered.get(), 11000) == WAIT_OBJECT_0;
+    const auto requested = api.request_stop(instance, MOTCHI_RT_STOP_SURFACE_CLOSING);
+    motchi_rt_stop_status status{};
+    const auto poll = [&] {
+        status.struct_size = sizeof(status);
+        return api.poll_stop(instance, &status);
+    };
+    motchi_rt_status terminal = MOTCHI_RT_PENDING;
+    const bool quarantined = callbackEntered && requested == MOTCHI_RT_OK &&
+        until(Clock::nanoseconds() + 6'000'000'000ull, [&] {
+            terminal = poll();
+            return terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT;
+        }) && status.state == MOTCHI_RT_STATE_QUARANTINED && !observed.completed.load();
+    motchi_rt_instance* competing = nullptr;
+    const bool retained = quarantined && IsWindow(window) && !motchi_rt_unload_permitted(1, 1) &&
+        api.create(&create, &competing) == MOTCHI_RT_E_BUSY &&
+        api.destroy(instance) == MOTCHI_RT_E_WRONG_STATE;
+
+    SetEvent(release.get());
+    const bool stopped = until(Clock::nanoseconds() + 7'000'000'000ull, [&] {
+        terminal = poll();
+        return terminal == MOTCHI_RT_OK;
+    }) && status.state == MOTCHI_RT_STATE_STOPPED;
+    if (!stopped || api.destroy(instance) != MOTCHI_RT_OK) {
+        std::puts("FAIL callback quarantine did not quiesce before destroying callback backing");
+        std::abort();
+    }
+    observed.destroyed.store(true);
+    if (!callbackEntered || !retained || !observed.releaseObserved.load() ||
+        !observed.completed.load() || observed.late.load() ||
+        observed.callbacks.load() != 1) {
+        std::printf("FAIL callback quarantine entered=%d retained=%d released=%d completed=%d callbacks=%u\n",
+            callbackEntered, retained, observed.releaseObserved.load(), observed.completed.load(),
+            observed.callbacks.load());
+        return 1;
+    }
+    std::puts("PASS blocked readiness callback quarantined, then completed before destroy");
+    return 0;
 }
 
 void MOTCHI_RT_CALL unexpectedReady(void*, uint64_t, motchi_rt_status) {
@@ -598,7 +695,8 @@ int wmain(int argc, wchar_t** argv) {
     const bool smoke = argc == 4 && std::wstring_view(argv[3]) == L"--smoke";
     const bool oplock = argc == 4 && std::wstring_view(argv[3]) == L"--oplock";
     const bool noSupervisorStop = argc == 4 && std::wstring_view(argv[3]) == L"--no-supervisor-stop";
-    if (argc != 3 && !smoke && !oplock && !noSupervisorStop) {
+    const bool callbackQuarantine = argc == 4 && std::wstring_view(argv[3]) == L"--callback-quarantine";
+    if (argc != 3 && !smoke && !oplock && !noSupervisorStop && !callbackQuarantine) {
         std::puts("FAIL expected evidence and scratch directories");
         return 2;
     }
@@ -632,6 +730,14 @@ int wmain(int argc, wchar_t** argv) {
         DestroyWindow(target);
         if (passed) std::puts("PASS Runtime V1 create-stop-poll-destroy without initialize");
         return passed ? 0 : 1;
+    }
+    if (callbackQuarantine) {
+        const HWND target = CreateWindowExW(0, kClass, L"Motchi runtime callback fixture", WS_POPUP,
+            0, 0, kWidth, kHeight, nullptr, nullptr, module, nullptr);
+        if (!target) return 3;
+        const int result = verifyCallbackQuarantine(target, *encoded);
+        DestroyWindow(target);
+        return result;
     }
     if (oplock) {
         const HWND target = CreateWindowExW(0, kClass, L"Motchi runtime stop fixture", WS_POPUP,
