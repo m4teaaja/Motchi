@@ -28,6 +28,7 @@ IoStatus fail(DWORD error) {
         case ERROR_UNABLE_TO_REMOVE_REPLACED: s.code = IoCode::SharingViolation; break;  // nothing changed yet
         case ERROR_DISK_FULL:
         case ERROR_HANDLE_DISK_FULL: s.code = IoCode::DiskFull; break;
+        case ERROR_OPERATION_ABORTED: s.code = IoCode::Cancelled; break;
         case ERROR_ALREADY_EXISTS:
         case ERROR_FILE_EXISTS: s.code = IoCode::AlreadyExists; break;
         case ERROR_UNABLE_TO_MOVE_REPLACEMENT:

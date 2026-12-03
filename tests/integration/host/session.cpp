@@ -4,11 +4,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string_view>
 
 #include "motchi/host/session.h"
 #include "motchi/host/desktop.h"
 #include "motchi/host/settings_checkpoint.h"
+#include "motchi/config/persistence.h"
 #include "motchi/model/frame_sample.h"
 #include "motchi/platform/unique_handle.h"
 #include "motchi/runtime_v1_reference.h"
@@ -554,6 +556,34 @@ void reviewCheckpoint(const char* directory) {
     }
     CHECK(std::filesystem::remove_all(path) > 0);
 }
+
+void reviewWorkerStopOutcome() {
+    auto worker = motchi::app::PersistenceWorker::start();
+    motchi::UniqueHandle entered(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    motchi::UniqueHandle unblock(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    auto callbackBacking = std::make_shared<int>(17);
+    std::weak_ptr<int> callbackLifetime = callbackBacking;
+    CHECK(worker && entered && unblock);
+    CHECK(worker->submit([enteredEvent = entered.get(), unblockEvent = unblock.get(), callbackBacking] {
+        SetEvent(enteredEvent);
+        CHECK(WaitForSingleObject(unblockEvent, 4000) == WAIT_OBJECT_0);
+        CHECK(*callbackBacking == 17);
+    }));
+    callbackBacking.reset();
+    CHECK(WaitForSingleObject(entered.get(), 4000) == WAIT_OBJECT_0);
+
+    CHECK(worker->stopWithOutcome(10) == motchi::app::PersistenceWorker::StopOutcome::TimedOut);
+    CHECK(worker->cancellationRequested());
+    CHECK(!worker->accepting());
+    CHECK(!callbackLifetime.expired());  // The accepted worker job retains its callback backing while active.
+
+    SetEvent(unblock.get());
+    CHECK(worker->stopWithOutcome(4000) == motchi::app::PersistenceWorker::StopOutcome::Stopped);
+    CHECK(callbackLifetime.expired());  // The completed job is released before stopWithOutcome returns.
+    CHECK(worker->stopWithOutcome(10) == motchi::app::PersistenceWorker::StopOutcome::Stopped);
+    CHECK(worker->executed() == 1);
+    worker.reset();
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -574,6 +604,7 @@ int main(int argc, char** argv) {
     else if (name == "review-release") reviewRelease();
     else if (name == "review-overflow") reviewOverflow();
     else if (name == "review-window") reviewWindow();
+    else if (name == "review-worker-stop") reviewWorkerStopOutcome();
     else return 2;
     std::printf("PASS %s\n", argv[1]);
     return 0;

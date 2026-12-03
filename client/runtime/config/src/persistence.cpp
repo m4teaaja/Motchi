@@ -6,6 +6,10 @@
 #include <new>
 #include <system_error>
 
+#ifdef _WIN32
+#include "motchi/platform/win32.h"
+#endif
+
 namespace motchi::app {
 
 // ---------------------------------------------------------------- Mailbox
@@ -106,12 +110,25 @@ bool PersistenceWorker::flush(uint32_t timeoutMs) {
 }
 
 bool PersistenceWorker::stop(uint32_t timeoutMs) {
+    return stopWithOutcome(timeoutMs) == StopOutcome::Stopped;
+}
+
+PersistenceWorker::StopOutcome PersistenceWorker::stopWithOutcome(uint32_t timeoutMs) {
+    std::lock_guard stopOwner(stopMutex_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     bool drained = false;
     {
         std::unique_lock lock(mutex_);
         closed_ = true;  // admission closed before anything else: no job can arrive behind the drain
         drained = idle_.wait_until(lock, deadline, [this] { return jobs_.empty() && !busy_; });
+    }
+    if (!drained) {
+        cancellationRequested_.store(true, std::memory_order_release);
+#ifdef _WIN32
+        // This only asks Windows to cancel pending synchronous I/O issued by this thread. It cannot safely
+        // cancel arbitrary waits or guarantee that a filesystem/driver completes promptly.
+        if (thread_.joinable()) (void)CancelSynchronousIo(thread_.native_handle());
+#endif
     }
     thread_.request_stop();
     bool exited = false;
@@ -120,7 +137,7 @@ bool PersistenceWorker::stop(uint32_t timeoutMs) {
         exited = idle_.wait_until(lock, deadline, [this] { return exited_; });
     }
     if (exited && thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
-    return drained && exited;
+    return drained && exited ? StopOutcome::Stopped : StopOutcome::TimedOut;
 }
 
 void PersistenceWorker::run(std::stop_token stop) {
