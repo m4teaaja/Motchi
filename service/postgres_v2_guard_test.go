@@ -75,6 +75,32 @@ func TestPostgresV2GuardUnlockFailureClosesAdmissionAndDiscardsSession(t *testin
 	}
 }
 
+func TestPostgresV2GuardAcquisitionErrorDiscardsPossiblyLockedSession(t *testing.T) {
+	session := &guardSession{acquireErr: errors.New("canceled after lock grant")}
+	db := sql.OpenDB(guardSessionConnector{session: session})
+	defer db.Close()
+	store := &PostgresV2Store{DB: db}
+	store.ready.Store(true)
+	callbackCalled := false
+
+	if err := store.GuardV2(context.Background(), [32]byte{1}, func(*V2Account, time.Time) error {
+		callbackCalled = true
+		return nil
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("GuardV2 acquisition error changed: %v", err)
+	}
+	if callbackCalled {
+		t.Fatal("GuardV2 invoked callback after advisory-lock acquisition error")
+	}
+	session.mu.Lock()
+	closed := session.closed
+	locked := session.locked
+	session.mu.Unlock()
+	if closed == 0 || locked {
+		t.Fatalf("possibly locked session was not discarded: close count=%d, lock held=%t", closed, locked)
+	}
+}
+
 func asError(value any) error {
 	if err, ok := value.(error); ok {
 		return err
@@ -83,10 +109,11 @@ func asError(value any) error {
 }
 
 type guardSession struct {
-	mu        sync.Mutex
-	locked    bool
-	closed    int
-	unlockErr error
+	mu         sync.Mutex
+	locked     bool
+	closed     int
+	acquireErr error
+	unlockErr  error
 }
 
 func (s *guardSession) isLocked() bool {
@@ -129,6 +156,9 @@ func (c *guardSessionConn) ExecContext(_ context.Context, query string, _ []driv
 		c.session.mu.Lock()
 		defer c.session.mu.Unlock()
 		c.session.locked = true
+		if c.session.acquireErr != nil {
+			return nil, c.session.acquireErr
+		}
 		return driver.RowsAffected(1), nil
 	}
 	return nil, errors.New("unexpected exec")

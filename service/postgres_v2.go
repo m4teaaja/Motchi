@@ -482,6 +482,10 @@ func (p *PostgresV2Store) GuardV2(ctx context.Context, digest [32]byte, visit fu
 	}
 	defer conn.Close() // retain the dedicated session until its deferred unlock runs
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock_shared($1)`, v2IdentityLock); err != nil {
+		// PostgreSQL may have granted the session lock before the driver reports
+		// cancellation or a transport error. Discard this session rather than
+		// returning a possibly locked connection to the pool.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		return ErrUnavailable
 	}
 	// Conn.Close returns a healthy connection to database/sql's pool; it does
@@ -496,6 +500,12 @@ func (p *PostgresV2Store) GuardV2(ctx context.Context, digest [32]byte, visit fu
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
+	// Admission may close while this request waits to acquire the shared lock.
+	// Recheck before any authorization reads so a request that crossed the
+	// checkpoint fence cannot proceed using stale admission state.
+	if p.AdmissionClosed() || ctx.Err() != nil {
+		return ErrUnavailable
+	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return ErrUnavailable
