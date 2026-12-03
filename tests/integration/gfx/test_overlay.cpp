@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -620,7 +621,7 @@ TEST_CASE("coalescing-and-idle") {
             std::unique_lock lock(mutex);
             parked = true;
             changed.notify_all();
-            changed.wait_for(lock, std::chrono::seconds(10), [&] { return released; });
+            changed.wait(lock, [&] { return released; });
         }
         bool waitUntilParked(std::chrono::milliseconds timeout) {
             std::unique_lock lock(mutex);
@@ -647,11 +648,13 @@ TEST_CASE("coalescing-and-idle") {
     sleepMs(300);  // settle
     const OverlayCounters beforeBurst = f.c();
     const uint64_t presentsBeforeBurst = beforeBurst.presents;
+    f.content.setMode(TestContent::Mode::Empty);
     auto gate = std::make_shared<BuildGate>();
     ReleaseOnExit releaseOnExit{gate};
     f.content.onNextBuild([gate] { gate->park(); });
     f.ov->invalidate();  // pause after the current build has drained its mailbox slot
     REQUIRE(gate->waitUntilParked(std::chrono::seconds(5)));
+    f.content.setMode(TestContent::Mode::Hud);  // the parked build already captured Empty
 
     const OverlayCounters a = f.c();  // includes the request that entered the parked build
     for (int i = 0; i < 1000; ++i) CHECK(f.ov->requestFrame(f.gen) == MOTCHI_RT_OK);
@@ -660,10 +663,10 @@ TEST_CASE("coalescing-and-idle") {
     CHECK(burst.coalescedRequests - a.coalescedRequests == 999);
 
     gate->release();
-    REQUIRE(f.waitPresents(presentsBeforeBurst + 2, 5000));  // in-flight build and queued burst both progress
+    REQUIRE(f.waitPresents(presentsBeforeBurst + 1, 5000));  // only the queued burst can present Hud content
     sleepMs(300);
     const OverlayCounters b = f.c();
-    CHECK(b.presents - presentsBeforeBurst >= 2);
+    CHECK(b.presents - presentsBeforeBurst == 1);
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
