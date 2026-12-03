@@ -9,10 +9,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "motchi/core/log.h"
 #include "motchi/gfx/gpu_device.h"
 #include "motchi/overlay/content.h"
+#include "motchi/overlay/detail/win_event_api.h"
 #include "motchi/overlay/recovery_policy.h"
 #include "motchi/platform/win32.h"
 #include "motchi/runtime_v1.h"
@@ -54,6 +56,8 @@ struct OverlayOptions {
     uint32_t quiescenceTimeoutMs = MOTCHI_RT_STOP_QUIESCENCE_TIMEOUT_MS;
     RecoveryLimits recovery;
     GpuLifecycleObserver* gpuObserver = nullptr;
+    // Narrow test seam for deterministic WinEvent lifecycle tests. Product instances leave this empty.
+    std::optional<detail::WinEventApi> winEventApiForTests;
 };
 
 // Lifecycle trace (bounded). Teardown events are recorded in the order they happen.

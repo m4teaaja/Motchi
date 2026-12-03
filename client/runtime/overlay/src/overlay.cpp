@@ -168,7 +168,9 @@ struct Overlay::Core {
 // Everything owned by the render thread. Created and destroyed on that thread.
 class Render {
 public:
-    explicit Render(Overlay::Core& c) : core_(c), policy_(c.options.recovery) {}
+    explicit Render(Overlay::Core& c)
+        : core_(c), window_(c.options.winEventApiForTests ? &*c.options.winEventApiForTests : nullptr),
+          policy_(c.options.recovery) {}
 
     motchi_rt_status initialize();
     void loop();
@@ -216,7 +218,8 @@ private:
     bool gpuReady_ = false;
     bool disabled_ = false;
     bool attached_ = false;
-    double gpuRetryAt_ = 0, hiddenAt_ = 0, armedAt_ = -1, contentWakeAt_ = 0, pendingNext_ = 0;
+    double gpuRetryAt_ = 0, trackingRetryAt_ = 0, hiddenAt_ = 0, armedAt_ = -1, contentWakeAt_ = 0, pendingNext_ = 0;
+    bool trackingRetryVisible_ = false;
     uint64_t frameIndex_ = 0;
 };
 
@@ -313,10 +316,25 @@ void Render::tick() {
         if (t > 0 && (wake == 0 || t < wake)) wake = t;
     };
     auto updateTracking = [&] {
-        if (!window_.setTracking(window_.shown())) {
-            // Retry incomplete registration or failed unhooks without waiting for another window event.
-            consider(now + 0.25);
+        const bool visible = window_.shown();
+        if (trackingRetryAt_ > 0 && trackingRetryVisible_ == visible) {
+            if (now < trackingRetryAt_) {
+                consider(trackingRetryAt_);
+                return;
+            }
+        } else {
+            // A visibility transition supersedes the pending retry and must be applied immediately.
+            trackingRetryAt_ = 0;
         }
+        if (!window_.setTracking(visible)) {
+            // Keep the deadline stable across unrelated render and message wakes.
+            trackingRetryAt_ = now + 0.25;
+            trackingRetryVisible_ = visible;
+            consider(trackingRetryAt_);
+            return;
+        }
+        trackingRetryAt_ = 0;
+        if (window_.takeTargetChanged()) syncPlacement();
     };
 
     if (!disabled_ && (window_.destroyedExternally() || !window_.targetAlive()))

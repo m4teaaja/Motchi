@@ -58,5 +58,6 @@ motchi_add_gpu_test(integration_overlay
           device-removed-while-idle busy-fence-timeout resize-while-gpu-busy bounded-device-recovery failed-submit-signal
           target-destroyed-before-stop stop-sequence stop-quarantine stop-before-ready restart-cycles
           input-queue-attachment-observation
-    WARP_ONLY_CASES out-of-memory-backoff idle-ignores-unrelated-foreground wait-accounting
+    WARP_ONLY_CASES window-event-recovery-refreshes-placement window-event-retry-deadline-survives-render-wakes
+                    out-of-memory-backoff idle-ignores-unrelated-foreground wait-accounting
     NO_GPU_CASES create-validation window-event-lifecycle)
