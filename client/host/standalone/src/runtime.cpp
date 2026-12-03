@@ -154,13 +154,14 @@ struct motchi_rt_instance final : overlay::ContentProvider {
         lock.unlock();
 
         // Admission and UI callbacks have drained. Finish accepted persistence
-        // before requesting GPU retirement. A timed-out I/O job is handed back
-        // to poll(), which keeps the instance quarantined and retries boundedly.
+        // before requesting GPU retirement. Keep retries on the supervisor so
+        // Runtime V1 dispatch polling never performs persistence I/O or waits.
         if (mailbox) mailbox->close();
-        if (worker && worker->stopWithOutcome(250) == app::PersistenceWorker::StopOutcome::TimedOut) {
-            std::lock_guard lock(gate);
-            persistencePending = true;
-            return;
+        if (worker) {
+            while (worker->stopWithOutcome(250) == app::PersistenceWorker::StopOutcome::TimedOut) {
+                // The worker has closed admission and requested cancellation. Keep
+                // the instance and its callback backing alive until it actually exits.
+            }
         }
         finishPersistenceAndRetire(reason);
     }
@@ -199,24 +200,17 @@ struct motchi_rt_instance final : overlay::ContentProvider {
             wake.notify_all();
         }
         renderer->invalidate();
-        if (stopWithoutSupervisor) (void)renderer->requestStop(reason);
+        if (stopWithoutSupervisor) {
+            (void)renderer->requestStop(reason);
+            std::lock_guard lock(gate);
+            retirementRequested = true;
+        }
         return MOTCHI_RT_OK;
     }
 
     motchi_rt_status poll(motchi_rt_stop_status* out) {
         if (!out) return MOTCHI_RT_E_NULL_ARGUMENT;
         if (out->struct_size < sizeof(*out)) return MOTCHI_RT_E_BUFFER_TOO_SMALL;
-        bool retryPersistence = false;
-        uint32_t reason = 0;
-        {
-            std::lock_guard lock(gate);
-            retryPersistence = stopReason && persistencePending && supervisor.exited();
-            reason = stopReason;
-        }
-        if (retryPersistence && worker &&
-            worker->stopWithOutcome(0) == app::PersistenceWorker::StopOutcome::Stopped) {
-            finishPersistenceAndRetire(reason);
-        }
         std::lock_guard lock(gate);
         uint64_t elapsed = 0;
         motchi_rt_status result = MOTCHI_RT_E_WRONG_STATE;
@@ -624,7 +618,6 @@ struct motchi_rt_instance final : overlay::ContentProvider {
     bool renderActive = false;
     bool fault = false;
     bool uiAdmitting = false;
-    bool persistencePending = false;
     bool retirementRequested = false;
     host::InputPairs pairs;
     host::CaptureRelease release;

@@ -315,6 +315,30 @@ bool verifyContract(HWND window, const std::string& root) {
     return capture == MOTCHI_RT_E_MISSING_CAPABILITY && surface == MOTCHI_RT_E_SURFACE_MISMATCH;
 }
 
+bool verifyStopWithoutSupervisor(HWND window, const std::string& root) {
+    const motchi_rt_host_v1 host{{sizeof(host), 1, 0, MOTCHI_RT_HOST_CAPS_REQUIRED_V1_0, 0, 0},
+        nullptr, nullptr, unexpectedReady, nullptr, nullptr};
+    const motchi_rt_create_info create{sizeof(create), MOTCHI_RT_PROFILE_STANDALONE_DEV,
+        MOTCHI_RT_PLATFORM_WINDOWS_X64, 0, &host, reinterpret_cast<uintptr_t>(window),
+        {root.data(), static_cast<uint32_t>(root.size()), 0}, {}};
+    const auto* api = motchi_runtime_v1_get_api(1);
+    motchi_rt_instance* instance = nullptr;
+    if (!api || api->create(&create, &instance) != MOTCHI_RT_OK || !instance) return false;
+    motchi_rt_stop_status status{};
+    status.struct_size = sizeof(status);
+    const bool stopped = api->request_stop(instance, MOTCHI_RT_STOP_SURFACE_CLOSING) == MOTCHI_RT_OK &&
+        until(Clock::nanoseconds() + 5'000'000'000ull, [&] {
+            status.struct_size = sizeof(status);
+            return api->poll_stop(instance, &status) == MOTCHI_RT_OK &&
+                   status.state == MOTCHI_RT_STATE_STOPPED;
+        });
+    if (!stopped || api->destroy(instance) != MOTCHI_RT_OK) {
+        std::fputs("FAIL stop without a supervisor did not reach STOPPED\n", stderr);
+        std::abort();
+    }
+    return true;
+}
+
 bool verifyStopDiagnostics(HWND window, const std::string& root) {
     motchi::UniqueHandle entered(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     motchi::UniqueHandle completed(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -573,7 +597,8 @@ int exercise(HINSTANCE module, const std::string& root, Capture& image, Scenario
 int wmain(int argc, wchar_t** argv) {
     const bool smoke = argc == 4 && std::wstring_view(argv[3]) == L"--smoke";
     const bool oplock = argc == 4 && std::wstring_view(argv[3]) == L"--oplock";
-    if (argc != 3 && !smoke && !oplock) {
+    const bool noSupervisorStop = argc == 4 && std::wstring_view(argv[3]) == L"--no-supervisor-stop";
+    if (argc != 3 && !smoke && !oplock && !noSupervisorStop) {
         std::puts("FAIL expected evidence and scratch directories");
         return 2;
     }
@@ -599,6 +624,15 @@ int wmain(int argc, wchar_t** argv) {
     if (!encoded) return 3;
     Capture baseline;
     Capture repeated;
+    if (noSupervisorStop) {
+        const HWND target = CreateWindowExW(0, kClass, L"Motchi runtime stop fixture", WS_POPUP,
+            0, 0, kWidth, kHeight, nullptr, nullptr, module, nullptr);
+        if (!target) return 3;
+        const bool passed = verifyStopWithoutSupervisor(target, *encoded);
+        DestroyWindow(target);
+        if (passed) std::puts("PASS Runtime V1 create-stop-poll-destroy without initialize");
+        return passed ? 0 : 1;
+    }
     if (oplock) {
         const HWND target = CreateWindowExW(0, kClass, L"Motchi runtime stop fixture", WS_POPUP,
             0, 0, kWidth, kHeight, nullptr, nullptr, module, nullptr);
