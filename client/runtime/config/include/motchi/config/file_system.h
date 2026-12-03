@@ -24,6 +24,7 @@ enum class IoCode : uint8_t {
     NotRegularFile,    // directory, device or reparse point where a plain file is required
     ReplacePartial,    // replace() stopped half way: the target may be gone, the previous copy sits at the backup
     Injected,          // a fault-injection wrapper failed this operation on purpose
+    Cancelled,         // Windows cancelled a pending synchronous read/write request
     Other,
 };
 
@@ -51,8 +52,13 @@ public:
     virtual ~FileLock() = default;
 };
 
-// Every operation is a single, bounded, synchronous disk action. Callers run them on the persistence worker.
-// Paths are always built by ScopedRoot; the interface itself never resolves relative paths.
+// Every operation is a single synchronous disk action. Callers run them on the persistence worker. Windows
+// CancelSynchronousIo requests cancellation of a pending synchronous operation on that worker thread.
+// ReadFile/WriteFile can report ERROR_OPERATION_ABORTED, but completion can race and drivers may delay or
+// ignore cancellation. Windows documents CopyFile, MoveFileEx and ReplaceFile as non-cancellable; directory
+// and metadata calls also have no cancellation callback here. FlushFileBuffers is synchronous, but its
+// cancellation latency is not guaranteed. A timed-out worker therefore remains owned and quarantined until
+// it exits. Paths are always built by ScopedRoot; the interface itself never resolves relative paths.
 class FileSystem {
 public:
     virtual ~FileSystem() = default;

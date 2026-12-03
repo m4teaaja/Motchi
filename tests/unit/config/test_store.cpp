@@ -367,6 +367,80 @@ TEST_CASE("interrupted writes at store level leave the previous configuration lo
     CHECK(restarted->load(after.r, after.gui) == LoadResult::Loaded && countOf(after) == 11);
 }
 
+TEST_CASE("cancelled config reads never trigger backup recovery or replacement") {
+    TempDir t("cancel-read");
+    auto fault = std::make_shared<FaultFs>();
+    auto store = openStore(t.root(), fault);
+    Reg reg;
+    reg.get<NumberSetting>("sliders", "count").set(10);
+    CHECK(store->writeNow(ConfigStore::snapshot(reg.r, reg.gui)));
+    reg.get<NumberSetting>("sliders", "count").set(11);
+    CHECK(store->writeNow(ConfigStore::snapshot(reg.r, reg.gui)));
+    const std::string before = readAll(t.root() / "config.json");
+    const std::string backup = readAll(t.root() / "config.json.bak");
+
+    const int replacesBefore = fault->count("replace ");
+    fault->add({Op::Read, 0, 1, IoCode::Cancelled, Mode::Fail, "config.json"});
+    reg.get<NumberSetting>("sliders", "count").set(12);
+    CHECK(!store->writeNow(ConfigStore::snapshot(reg.r, reg.gui)));
+    CHECK(store->status() == StoreStatus::IoError);
+    CHECK(readAll(t.root() / "config.json") == before);
+    CHECK(readAll(t.root() / "config.json.bak") == backup);
+    CHECK(fault->count("replace ") == replacesBefore);
+
+    fault->add({Op::WriteNew, 0, 1, IoCode::Cancelled, Mode::Fail, "config.json"});
+    CHECK(!store->writeNow(ConfigStore::snapshot(reg.r, reg.gui)));
+    CHECK(store->status() == StoreStatus::IoError);
+    CHECK(readAll(t.root() / "config.json") == before);
+    CHECK(readAll(t.root() / "config.json.bak") == backup);
+    CHECK(fault->count("replace ") == replacesBefore);
+
+    fault->add({Op::Read, 0, 1, IoCode::Cancelled, Mode::Fail, "config.json"});
+    const int renamesBefore = fault->count("rename ");
+    CHECK(store->read().result == LoadResult::Cancelled);
+    CHECK(readAll(t.root() / "config.json") == before);
+    CHECK(readAll(t.root() / "config.json.bak") == backup);
+    CHECK(fault->count("rename ") == renamesBefore);
+}
+
+TEST_CASE("cancelled backup read preserves a corrupt primary without repair") {
+    TempDir t("cancel-backup");
+    const std::string broken = "{invalid json";
+    const std::string backup = R"({"version":1,"modules":{}})";
+    writeAll(t.root() / "config.json", broken);
+    writeAll(t.root() / "config.json.bak", backup);
+    auto fault = std::make_shared<FaultFs>();
+    auto store = openStore(t.root(), fault);
+    fault->add({Op::Read, 0, 1, IoCode::Cancelled, Mode::Fail, "config.json.bak"});
+    const int renamesBefore = fault->count("rename ");
+    CHECK(store->read().result == LoadResult::Cancelled);
+    CHECK(readAll(t.root() / "config.json") == broken);
+    CHECK(readAll(t.root() / "config.json.bak") == backup);
+    CHECK(!fileExists(t.root() / "config.json.broken"));
+    CHECK(fault->count("rename ") == renamesBefore);
+}
+
+TEST_CASE("cancelled migration comparison retains future-schema protection") {
+    TempDir t("cancel-migrate");
+    const std::string future = R"({"version":7,"future":true})";
+    writeAll(t.root() / "config.json", future);
+    writeAll(t.root() / "config.json.v7.bak", "preserve this existing copy");
+    auto fault = std::make_shared<FaultFs>();
+    auto store = openStore(t.root(), fault);
+    Reg reg;
+    CHECK(store->load(reg.r, reg.gui) == LoadResult::NewerVersion);
+    fault->add({Op::Read, 0, 1, IoCode::Cancelled, Mode::Fail, "config.json.v7.bak"});
+    const int copiesBefore = fault->count("copy ");
+    bool migrated = true;
+    store->migrateAsync([&](bool ok) { migrated = ok; });
+    CHECK(!migrated && store->status() == StoreStatus::IoError);
+    CHECK(store->readOnly() && store->futureVersion() == 7);
+    CHECK(readAll(t.root() / "config.json") == future);
+    CHECK(readAll(t.root() / "config.json.v7.bak") == "preserve this existing copy");
+    CHECK(!fileExists(t.root() / "config.json.v7.1.bak"));
+    CHECK(fault->count("copy ") == copiesBefore + 1);
+}
+
 TEST_CASE("interrupted writes: a replace that stops half way is rolled back at store level") {
     TempDir t("s16");
     auto fault = std::make_shared<FaultFs>();

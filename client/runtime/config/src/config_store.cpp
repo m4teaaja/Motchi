@@ -140,11 +140,12 @@ struct ConfigStore::Impl {
     }
 
     // Reads one versioned file. Corrupt covers unreadable, oversized, not-a-file and invalid content.
-    config::ParsedFile readParsed(const fs::path& path, bool* wasInvalidFile = nullptr) {
+    config::ParsedFile readParsed(const fs::path& path, bool* wasInvalidFile = nullptr, bool* wasCancelled = nullptr) {
         config::ParsedFile out;
         std::string text;
         const IoStatus r = fs->readFile(path, config::kMaxConfigBytes, text, false);
         if (!r.ok()) {
+            if (r.code == IoCode::Cancelled && wasCancelled) *wasCancelled = true;
             out.status = r.code == IoCode::NotFound ? config::FileStatus::Missing : config::FileStatus::Corrupt;
             if (out.status == config::FileStatus::Corrupt) {
                 out.error = r.code == IoCode::TooLarge ? "larger than 2 MiB" : "unreadable";
@@ -170,15 +171,24 @@ struct ConfigStore::Impl {
             return out;
         }
         bool moveAside = false;
-        config::ParsedFile main = readParsed(root.configFile(), &moveAside);
-        bool fromBackup = false;
-        if (main.status == config::FileStatus::Corrupt && moveAside && lock) {
-            // Keep the broken file for diagnosis; never let it shadow the backup.
-            std::lock_guard io(ioMutex);
-            (void)fs->rename(root.configFile(), root.configBroken(), true);
+        bool cancelled = false;
+        config::ParsedFile main = readParsed(root.configFile(), &moveAside, &cancelled);
+        if (cancelled) {
+            out.result = LoadResult::Cancelled;
+            return out;
         }
+        bool fromBackup = false;
         if (main.status != config::FileStatus::Ok) {
-            config::ParsedFile bak = readParsed(root.configBackup());
+            config::ParsedFile bak = readParsed(root.configBackup(), nullptr, &cancelled);
+            if (cancelled) {
+                out.result = LoadResult::Cancelled;
+                return out;
+            }
+            if (main.status == config::FileStatus::Corrupt && moveAside && lock) {
+                // Defer repair until the fallback read completed; cancellation must not mutate either file.
+                std::lock_guard io(ioMutex);
+                (void)fs->rename(root.configFile(), root.configBroken(), true);
+            }
             if (bak.status == config::FileStatus::Ok) {
                 main = std::move(bak);
                 fromBackup = true;
@@ -218,6 +228,10 @@ struct ConfigStore::Impl {
         const fs::path* backupArg = nullptr;
         std::string current;
         const IoStatus rs = fs->readFile(target, config::kMaxConfigBytes, current, false);
+        if (rs.code == IoCode::Cancelled) {
+            status = StoreStatus::IoError;
+            return false;  // cancellation is not evidence that the file is corrupt or safe to replace
+        }
         if (rs.ok()) {
             const config::ParsedFile pf = config::parseVersioned(current);
             if (pf.status == config::FileStatus::Ok) {
@@ -341,6 +355,11 @@ struct ConfigStore::Impl {
         std::lock_guard io(ioMutex);
         std::string existing;
         const IoStatus es = fs->readFile(dest, config::kMaxConfigBytes, existing, false);
+        if (es.code == IoCode::Cancelled) {
+            status = StoreStatus::IoError;
+            out.result = ImportResult::Unreadable;
+            return out;  // cancellation is not proof that this destination is absent
+        }
         if (es.ok()) {
             out.result = existing == data ? ImportResult::Duplicate : ImportResult::NameTaken;
             return out;
@@ -377,7 +396,12 @@ struct ConfigStore::Impl {
             }
             if (!c.ok()) {  // a copy exists: reuse it when identical, otherwise try the next name
                 std::string existing;
-                if (!fs->readFile(dest, config::kMaxConfigBytes, existing, false).ok() || existing != original) continue;
+                const IoStatus rs = fs->readFile(dest, config::kMaxConfigBytes, existing, false);
+                if (rs.code == IoCode::Cancelled) {
+                    status = StoreStatus::IoError;
+                    return false;
+                }
+                if (!rs.ok() || existing != original) continue;
             }
             futureVersion.store(0, std::memory_order_release);
             futureFromBackup.store(false, std::memory_order_release);
