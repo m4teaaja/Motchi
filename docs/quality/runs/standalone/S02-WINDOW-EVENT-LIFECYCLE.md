@@ -1,5 +1,27 @@
 # S02 standalone WinEvent lifecycle correction
 
+## Correction after independent re-review · 2026-12-03
+
+Baseline `7407943f6ef6c4637950675158b188d31dd7a29b`; implementation commit `300134458d21cd2b9ce97b67852a4236a99ceb30`; review findings `0bec88f2d205576a7e96998b30b2faed054c191a` ([review report](https://github.com/m4teaaja/Motchi/blob/0bec88f2d205576a7e96998b30b2faed054c191a/docs/handoffs/S02-LIFECYCLE-CORRECTION-REVIEW.md)).
+
+### Changes
+
+One render-thread `updateTracking(visible)` path now serves normal tracking and `disable()`. A same-state pending retry is gated until its deadline; a new visibility request is attempted promptly, and any failure starts a new 250 ms deadline from a monotonic reading taken after the API returns. Thus slow work earlier in a tick and a disable-time failed unhook cannot shorten the retry interval. `disable()` still calls `OverlayWindow::setTracking(false)` immediately; that method clears callback routing before attempting unhook.
+
+The fake WinEvent API now records a completed timestamp before release-publishing the attempt count. The retry timing case pauses the render thread for 350 ms before the first failed hook attempt, queues an invalidation during that slow tick, then continues sending invalidations while the retry is pending. It requires two nonzero ordered timestamps before subtracting and confirms a render wake was observed. The disable case injects the destroy callback on the render thread, makes the first location unhook fail once, then verifies a repeated wake cannot cause an early retry.
+
+### Verification
+
+| Classification | Check / result |
+| --- | --- |
+| **PASS** | Strict locked Debug configure and `integration_overlay` build: CMake 3.31.6-msvc6, Ninja 1.12.1, MSVC 19.44.35230.0, Windows SDK 10.0.26100.0, Go 1.27.4. Toolchain identity JSON SHA-256 `ab7df4944727dfb79d13ff926d8382c99ce1fc85bf88c9447af1200785684593`. |
+| **PASS** | Focused CTest `-R 'window-event|warp.coalescing-and-idle'` — 5/5. |
+| **PASS** | WARP event lifecycle repeat `-R 'integration_overlay.warp.window-event' --repeat until-fail:10` — 3 cases, 10/10 each (30/30). |
+| **PASS** | Final `integration_overlay.exe` SHA-256 `cbb3e7048dbfa5c63ff8246a54b1d1732b36c6d06fcbe286161d803f7ea43d01`; `git diff --check`; pinned Gitleaks 8.30.1 scan of staged implementation paths. |
+| **NOT_RUN** | Full non-hardware CTest suite and hosted CI for this `codex/` branch. Current workflow push filters exclude the branch. Prior hosted run `47014172232` on the earlier candidate had the existing provisioner CFG/CET failure (86/87). |
+
+Implementation status **COMPLETE**; scoped tests **PASS**; independent review **NEEDS_REVIEW** on the exact new pushed head. No source was imported and no contract, trust-policy, game-host or release scope changed.
+
 ## Independent-review correction · 2026-12-03
 
 Baseline `0a1376506ef96a793468d7dd1f2396c05b8705ab`; implementation commit `97169526787ba4fd7c2b4a037c1a04829732834c` on `codex/s02-lifecycle-correction`; review findings `788bfafafc55880a5b309afde51980433337808e`.
