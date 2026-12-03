@@ -22,6 +22,6 @@ Final Debug `integration_overlay.exe` SHA-256: `6f75b622d3431114e19e1753ee222c4c
 | **PASS** | Pinned Gitleaks 8.30.1 scan of all eight staged paths — no leaks found. |
 | **FAIL (outside assignment)** | `ctest --test-dir out/build/windows-msvc-debug --output-on-failure -LE 'gpu-hw|foreground'` — 86/87. Existing `foundation_pe_hardening` reports `motchi_provisioner.exe` missing CFG and CET shadow-stack compatibility; other 86 tests passed. |
 | **BLOCKED** | Foreground activation remains excluded by its existing `foreground` label; Windows denied activation in the prior S02 closure run. |
-| **NOT_RUN** | Hosted CI for this branch SHA, pending push. |
+| **FAIL (existing blocker)** | [Hosted CI run 47012827846](https://github.com/m4teaaja/Motchi/actions/runs/47012827846) on code commit `19ddcb18c10a74abe7a5d71b700b9618815ed492`: all jobs except `windows-native` succeeded. Windows CTest was 86/87; the lifecycle case and WARP idle case passed, with only `foundation_pe_hardening` failing on the existing provisioner CFG/CET issue. `ci-gate` therefore failed. |
 
 The first local targeted attempt had two incorrect expectations around `OverlayWindow::create()` and the tracking transition's dirty signal; the fixture was corrected to consume those signals explicitly. The final targeted run passed without weakening assertions. The existing helper CFG/CET failure is unchanged. No interactive foreground test, game integration, shared contract, release policy or deployment was changed.
