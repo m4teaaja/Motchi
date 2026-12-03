@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -608,20 +610,60 @@ TEST_CASE("external-wm-close") {
 // ------------------------------------------------------------------------------------------ scheduling (Q15)
 
 TEST_CASE("coalescing-and-idle") {
+    struct BuildGate {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool parked = false;
+        bool released = false;
+
+        void park() {
+            std::unique_lock lock(mutex);
+            parked = true;
+            changed.notify_all();
+            changed.wait_for(lock, std::chrono::seconds(10), [&] { return released; });
+        }
+        bool waitUntilParked(std::chrono::milliseconds timeout) {
+            std::unique_lock lock(mutex);
+            return changed.wait_for(lock, timeout, [&] { return parked; });
+        }
+        void release() {
+            {
+                std::lock_guard lock(mutex);
+                released = true;
+            }
+            changed.notify_all();
+        }
+    };
+    struct ReleaseOnExit {
+        std::shared_ptr<BuildGate> gate;
+        ~ReleaseOnExit() { gate->release(); }
+    };
+
     Fixture f;
     f.options.frameRateLimit = 60;
     REQUIRE(f.start());
     REQUIRE(f.publish() == MOTCHI_RT_OK);
     REQUIRE(f.waitPresents(1));
     sleepMs(300);  // settle
-    const OverlayCounters a = f.c();
+    const OverlayCounters beforeBurst = f.c();
+    const uint64_t presentsBeforeBurst = beforeBurst.presents;
+    auto gate = std::make_shared<BuildGate>();
+    ReleaseOnExit releaseOnExit{gate};
+    f.content.onNextBuild([gate] { gate->park(); });
+    f.ov->invalidate();  // pause after the current build has drained its mailbox slot
+    REQUIRE(gate->waitUntilParked(std::chrono::seconds(5)));
+
+    const OverlayCounters a = f.c();  // includes the request that entered the parked build
     for (int i = 0; i < 1000; ++i) CHECK(f.ov->requestFrame(f.gen) == MOTCHI_RT_OK);
-    CHECK(f.waitPresents(a.presents + 1));
+    const OverlayCounters burst = f.c();
+    CHECK(burst.frameRequests - a.frameRequests == 1000);
+    CHECK(burst.coalescedRequests - a.coalescedRequests == 999);
+
+    gate->release();
+    REQUIRE(f.waitPresents(presentsBeforeBurst + 2, 5000));  // in-flight build and queued burst both progress
     sleepMs(300);
     const OverlayCounters b = f.c();
-    CHECK(b.frameRequests - a.frameRequests == 1000);
-    CHECK(b.presents - a.presents >= 1 && b.presents - a.presents <= 3);  // 1000 requests, at most a few frames
-    CHECK(b.coalescedRequests - a.coalescedRequests >= 990);
+    CHECK(b.presents - presentsBeforeBurst >= 2);
     CHECK(f.ov->requestFrame(f.gen - 1) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.ov->requestFrame(0) == MOTCHI_RT_E_STALE_GENERATION);
     CHECK(f.c().staleRequests == b.staleRequests + 2);
@@ -636,8 +678,8 @@ TEST_CASE("coalescing-and-idle") {
     std::snprintf(line, sizeof line,
                   "settled 1000 ms: renders %llu presents %llu wakeups %llu; burst of 1000 requests -> %llu presents, %llu coalesced\n",
                   (unsigned long long)(s1.renders - s0.renders), (unsigned long long)(s1.presents - s0.presents),
-                  (unsigned long long)(s1.wakeups - s0.wakeups), (unsigned long long)(b.presents - a.presents),
-                  (unsigned long long)(b.coalescedRequests - a.coalescedRequests));
+                  (unsigned long long)(s1.wakeups - s0.wakeups), (unsigned long long)(b.presents - presentsBeforeBurst),
+                  (unsigned long long)(burst.coalescedRequests - a.coalescedRequests));
     std::printf("%s", line);
     writeText("q15-idle-" + args().adapterName + ".txt", std::string(line) + countersText(s1));
 }
