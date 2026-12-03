@@ -21,6 +21,12 @@ on:
       - 'integration/**'
       - 'feature/**'
       - 'fix/**'
+      - 'codex/**'
+    # Review-only Codex branches are documentation-only. Implementation or CI changes
+    # run the complete workflow on push, including the exact candidate SHA.
+    paths:
+      - '**'
+      - '!docs/**'
   workflow_dispatch:
 
 permissions:
@@ -169,6 +175,28 @@ jobs:
             }
           }
 
+  python-tests:
+    name: python-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up locked Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.0.0
+        with:
+          python-version: '3.14.10'
+      - name: Verify Python and run mock/security/package tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python -m unittest discover -s tests/mock/discord_admin_bot -p 'test_*.py' -v
+          python -m unittest discover -s tests/security/packaging -p 'test_*.py' -v
+          python release/packaging/dependency_inventory.py --root . --output "$RUNNER_TEMP/dependency-inventory.json"
+
   c-header-linux:
     name: c-header-linux (${{ matrix.compiler }})
     strategy:
@@ -247,7 +275,7 @@ jobs:
   ci-gate:
     name: ci-gate
     if: always()
-    needs: [windows-native, go-test, c-header-linux, dependency-graph, forbidden-paths, secret-scan]
+    needs: [windows-native, go-test, python-tests, c-header-linux, dependency-graph, forbidden-paths, secret-scan]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -260,20 +288,20 @@ jobs:
           $needs = $env:NEEDS_JSON | ConvertFrom-Json
           $checks = @()
           foreach ($p in $needs.PSObject.Properties) { $checks += [ordered]@{ name = $p.Name; conclusion = $p.Value.result } }
-          if ($checks.Count -ne 6) { throw "expected 6 required jobs, got $($checks.Count)" }
+          if ($checks.Count -ne 7) { throw "expected 7 required jobs, got $($checks.Count)" }
           $green = @($checks | Where-Object { $_.conclusion -ne 'success' }).Count -eq 0
           $q01 = @('windows-native', 'go-test', 'c-header-linux') | ForEach-Object { $n = $_; ($checks | Where-Object { $_.name -eq $n }).conclusion -eq 'success' }
-          $q12 = @('windows-native', 'dependency-graph', 'forbidden-paths', 'secret-scan') | ForEach-Object { $n = $_; ($checks | Where-Object { $_.name -eq $n }).conclusion -eq 'success' }
+          $q12 = @('windows-native', 'python-tests', 'dependency-graph', 'forbidden-paths', 'secret-scan') | ForEach-Object { $n = $_; ($checks | Where-Object { $_.name -eq $n }).conclusion -eq 'success' }
           $result = { param($ok) if (@($ok | Where-Object { -not $_ }).Count -eq 0) { 'PASS' } else { 'FAIL' } }
           $evidence = [ordered]@{
             schema = 1; kind = 'ci-evidence'
             source = [ordered]@{ repository = 'm4teaaja/Motchi'; commit = $env:GITHUB_SHA; ref = $env:GITHUB_REF; tag = $null }
-            build = [ordered]@{ toolchainLockSha256 = ('0' * 64); matchesLock = $false; invocations = @('cmake --preset windows-msvc-ci', 'ctest --preset windows-msvc-ci', 'cmake --preset linux-contract-{gcc,clang}', 'go test -count=1 ./...', 'foundationcheck selftest|deps|paths|cmake-graph', 'gitleaks git|dir') }
+            build = [ordered]@{ toolchainLockSha256 = ('0' * 64); matchesLock = $false; invocations = @('cmake --preset windows-msvc-ci', 'ctest --preset windows-msvc-ci', 'cmake --preset linux-contract-{gcc,clang}', 'go test -count=1 ./...', 'python 3.14.10 unittest tests/mock/discord_admin_bot and tests/security/packaging', 'python release/packaging/dependency_inventory.py', 'foundationcheck selftest|deps|paths|cmake-graph', 'gitleaks git|dir') }
             artifacts = @()
             ci = [ordered]@{ provider = 'github-actions'; workflow = '.github/workflows/ci.yml'; runId = [int64]$env:GITHUB_RUN_ID; runAttempt = [int]$env:GITHUB_RUN_ATTEMPT; event = $env:GITHUB_EVENT_NAME; checks = $checks; gate = [ordered]@{ name = 'ci-gate'; conclusion = $(if ($green) { 'success' } else { 'failure' }) } }
             tests = @(
               [ordered]@{ id = 'Q01'; scope = 'contract ABI layout, negotiation and startup framing on hosted runners (Windows MSVC, Linux gcc/clang, Go windows/linux)'; result = (& $result $q01); artifactSha256 = $null; evidence = "GitHub Actions run $env:GITHUB_RUN_ID" },
-              [ordered]@{ id = 'Q12'; scope = 'PR/main gate subset: PE hardening, dependency and packaging graph, forbidden paths, secret scan; no packaged candidate'; result = (& $result $q12); artifactSha256 = $null; evidence = "GitHub Actions run $env:GITHUB_RUN_ID" }
+              [ordered]@{ id = 'Q12'; scope = 'PR/main gate subset: PE hardening, Python mock/security/package checks, dependency and packaging graph, forbidden paths, secret scan; no packaged candidate'; result = (& $result $q12); artifactSha256 = $null; evidence = "GitHub Actions run $env:GITHUB_RUN_ID" }
             )
             channelAssignment = $null
           }
