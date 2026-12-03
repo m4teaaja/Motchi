@@ -52,6 +52,8 @@ struct FakeWinEventApi {
     std::atomic<int> failLocationRegistrations{0};
     std::atomic<int> locationAttempts{0};
     std::array<std::atomic<ULONGLONG>, 16> locationAttemptAtMs{};
+    std::array<std::atomic<ULONGLONG>, 16> unregistrationAttemptAtMs{};
+    std::atomic<int> failUnregisterAttempts{0};
     std::atomic<HWINEVENTHOOK> failUnregister{nullptr};
     std::atomic<WINEVENTPROC> locationCallback{nullptr};
     std::atomic<WINEVENTPROC> destroyCallback{nullptr};
@@ -69,15 +71,22 @@ struct FakeWinEventApi {
         return false;
     }
 
+    static void recordLocationAttempt(FakeWinEventApi& self) {
+        const int index = self.locationAttempts.load(std::memory_order_relaxed);
+        if (index < static_cast<int>(self.locationAttemptAtMs.size()))
+            self.locationAttemptAtMs[index].store(GetTickCount64(), std::memory_order_relaxed);
+        self.locationAttempts.store(index + 1, std::memory_order_release);
+    }
+
     static HWINEVENTHOOK WINAPI registerHook(DWORD eventMin, DWORD, HMODULE, WINEVENTPROC callback, DWORD, DWORD,
                                               DWORD) {
         FakeWinEventApi& self = *active;
         const int registration = self.registrations.fetch_add(1) + 1;
         if (eventMin == EVENT_OBJECT_LOCATIONCHANGE) {
-            const int index = self.locationAttempts.fetch_add(1);
-            if (index < static_cast<int>(self.locationAttemptAtMs.size()))
-                self.locationAttemptAtMs[index].store(GetTickCount64());
-            if (consumeFailure(self.failLocationRegistrations)) return nullptr;
+            if (consumeFailure(self.failLocationRegistrations)) {
+                recordLocationAttempt(self);
+                return nullptr;
+            }
         }
         if (eventMin == EVENT_OBJECT_DESTROY && consumeFailure(self.failDestroyRegistrations)) return nullptr;
         if (eventMin == EVENT_OBJECT_LOCATIONCHANGE && self.moveOnLocationRegister.exchange(false)) {
@@ -92,13 +101,18 @@ struct FakeWinEventApi {
             self.destroyCallback.store(callback);
             self.destroyHook.store(token);
         }
+        if (eventMin == EVENT_OBJECT_LOCATIONCHANGE) recordLocationAttempt(self);
         return token;
     }
 
     static BOOL WINAPI unregisterHook(HWINEVENTHOOK hook) {
         FakeWinEventApi& self = *active;
-        ++self.unregistrations;
-        return hook == self.failUnregister.load() ? FALSE : TRUE;
+        const int index = self.unregistrations.load(std::memory_order_relaxed);
+        const bool failed = hook == self.failUnregister.load() && consumeFailure(self.failUnregisterAttempts);
+        if (index < static_cast<int>(self.unregistrationAttemptAtMs.size()))
+            self.unregistrationAttemptAtMs[index].store(GetTickCount64(), std::memory_order_relaxed);
+        self.unregistrations.store(index + 1, std::memory_order_release);
+        return failed ? FALSE : TRUE;
     }
 };
 
@@ -379,6 +393,7 @@ TEST_CASE("window-event-lifecycle") {
     // after the thread-local route is cleared; a later stop retry can remove the retained handle.
     CHECK(!window.takeTargetChanged());
     fake.failUnregister.store(fake.locationHook.load());
+    fake.failUnregisterAttempts.store(1);
     CHECK(!window.setTracking(false));
     CHECK(window.tracking());
     fake.locationCallback.load()(fake.locationHook.load(), EVENT_OBJECT_LOCATIONCHANGE, host.hwnd(), OBJID_WINDOW, 0,
@@ -439,12 +454,22 @@ TEST_CASE("window-event-retry-deadline-survives-render-wakes") {
     Fixture f;
     f.options.winEventApiForTests = api;
     f.content.setMode(TestContent::Mode::FullViewport);
+    std::atomic<unsigned> injectedWakeRequests{0};
+    f.content.onNextBuild([&] {
+        f.ov->invalidate();  // remains queued until the deliberately slow render tick finishes
+        injectedWakeRequests.fetch_add(1);
+        Sleep(350);  // exceeds the retry interval before the first failed hook call
+    });
+    fake.failDestroyRegistrations.store(0);
     fake.failLocationRegistrations.store(8);
 
     REQUIRE(f.start());
+    const uint64_t wakeupsBeforePublish = f.c().wakeups;
     REQUIRE(f.publish() == MOTCHI_RT_OK);
     REQUIRE(f.waitPresents(1));
     REQUIRE(waitUntil([&] { return fake.registrations.load() >= 2; }, 5000));
+    REQUIRE(waitUntil([&] { return fake.locationAttempts.load(std::memory_order_acquire) >= 1; }, 1000));
+    const uint64_t wakeupsAfterFirstFailure = f.c().wakeups;
     const ULONGLONG firstAttemptAt = fake.locationAttemptAtMs[0].load();
     const ULONGLONG retryDeadline = GetTickCount64() + 2000;
     while (fake.locationAttempts.load() < 2 && GetTickCount64() < retryDeadline) {
@@ -452,7 +477,58 @@ TEST_CASE("window-event-retry-deadline-survives-render-wakes") {
         Sleep(10);
     }
     REQUIRE(fake.locationAttempts.load() >= 2);
-    CHECK(fake.locationAttemptAtMs[1].load() - firstAttemptAt >= 200);  // unrelated wakes honor the retry deadline
+    const ULONGLONG retryAttemptAt = fake.locationAttemptAtMs[1].load();
+    REQUIRE(firstAttemptAt > 0);
+    REQUIRE(retryAttemptAt > 0);
+    REQUIRE(retryAttemptAt >= firstAttemptAt);  // validate ordering before unsigned subtraction
+    CHECK(retryAttemptAt - firstAttemptAt >= 250);  // deadline starts after the failed API attempt, even on a slow tick
+    CHECK(injectedWakeRequests.load() > 0);
+    CHECK(f.c().wakeups > wakeupsAfterFirstFailure);
+    CHECK(f.c().wakeups >= wakeupsBeforePublish + 2);  // observe the queued wake after the slow tick
+    CHECK(f.stop() == MOTCHI_RT_OK);
+}
+
+TEST_CASE("window-event-disable-unhook-honors-retry-deadline") {
+    FakeWinEventApi fake;
+    ActiveFakeWinEventApi active(fake);
+    const overlay::detail::WinEventApi api{&FakeWinEventApi::registerHook, &FakeWinEventApi::unregisterHook};
+    Fixture f;
+    f.options.winEventApiForTests = api;
+    f.content.setMode(TestContent::Mode::FullViewport);
+    fake.failDestroyRegistrations.store(0);
+
+    REQUIRE(f.start());
+    REQUIRE(f.publish() == MOTCHI_RT_OK);
+    REQUIRE(f.waitPresents(1));
+    REQUIRE(waitUntil([&] { return fake.registrations.load() == 2; }, 5000));
+    REQUIRE(fake.destroyCallback.load() != nullptr);
+    fake.failUnregister.store(fake.locationHook.load());
+    fake.failUnregisterAttempts.store(1);
+
+    std::atomic<bool> destroyInjected{false};
+    f.content.onNextBuild([&] {
+        const auto callback = fake.destroyCallback.load();
+        if (callback) callback(fake.destroyHook.load(), EVENT_OBJECT_DESTROY, f.host.hwnd(), OBJID_WINDOW, 0, 0, 0);
+        destroyInjected.store(callback != nullptr);
+        f.ov->invalidate();
+    });
+    f.ov->invalidate();
+    REQUIRE(waitUntil([&] { return destroyInjected.load(); }, 5000));
+    REQUIRE(waitUntil([&] { return fake.unregistrations.load(std::memory_order_acquire) >= 2; }, 5000));
+    const uint64_t wakeupsAfterDisable = f.c().wakeups;
+    const ULONGLONG failedUnhookAt = fake.unregistrationAttemptAtMs[0].load();
+    const ULONGLONG retryDeadline = GetTickCount64() + 2000;
+    while (fake.unregistrations.load(std::memory_order_acquire) < 3 && GetTickCount64() < retryDeadline) {
+        f.ov->invalidate();
+        Sleep(10);
+    }
+    REQUIRE(fake.unregistrations.load() >= 3);
+    const ULONGLONG retryUnhookAt = fake.unregistrationAttemptAtMs[2].load();
+    REQUIRE(failedUnhookAt > 0);
+    REQUIRE(retryUnhookAt > 0);
+    REQUIRE(retryUnhookAt >= failedUnhookAt);
+    CHECK(retryUnhookAt - failedUnhookAt >= 250);  // failed disable-time unhook is not retried in the same tick
+    CHECK(f.c().wakeups > wakeupsAfterDisable);
     CHECK(f.stop() == MOTCHI_RT_OK);
 }
 

@@ -181,6 +181,7 @@ private:
     void tick();
     void applySurface(double now);
     void syncPlacement();
+    bool updateTracking(bool visible);
     bool renderFrame(double now);
     bool ensureSurface(double now, UINT w, UINT h);
     void onRenderStatus(Status status, double now);
@@ -315,26 +316,8 @@ void Render::tick() {
     auto consider = [&wake](double t) {
         if (t > 0 && (wake == 0 || t < wake)) wake = t;
     };
-    auto updateTracking = [&] {
-        const bool visible = window_.shown();
-        if (trackingRetryAt_ > 0 && trackingRetryVisible_ == visible) {
-            if (now < trackingRetryAt_) {
-                consider(trackingRetryAt_);
-                return;
-            }
-        } else {
-            // A visibility transition supersedes the pending retry and must be applied immediately.
-            trackingRetryAt_ = 0;
-        }
-        if (!window_.setTracking(visible)) {
-            // Keep the deadline stable across unrelated render and message wakes.
-            trackingRetryAt_ = now + 0.25;
-            trackingRetryVisible_ = visible;
-            consider(trackingRetryAt_);
-            return;
-        }
-        trackingRetryAt_ = 0;
-        if (window_.takeTargetChanged()) syncPlacement();
+    auto applyTracking = [&] {
+        if (!updateTracking(window_.shown())) consider(trackingRetryAt_);
     };
 
     if (!disabled_ && (window_.destroyedExternally() || !window_.targetAlive()))
@@ -352,7 +335,7 @@ void Render::tick() {
     if (retired_ && !retirementOverlap_) consider(retiredRemoved_ ? retireDeadline() : now + 0.05);
     if (disabled_) {
         scheduler_.reset();
-        updateTracking();
+        applyTracking();
         armTimer(wake);
         return;
     }
@@ -374,7 +357,7 @@ void Render::tick() {
     } else {
         hideOverlay(now);  // wait for a usable surface generation
     }
-    updateTracking();
+    applyTracking();
     armTimer(wake);
 }
 
@@ -409,6 +392,24 @@ void Render::syncPlacement() {
         window_.place(RECT{origin_.x + LONG(g.x), origin_.y + LONG(g.y), origin_.x + LONG(g.right()),
                            origin_.y + LONG(g.bottom())});
     }
+}
+
+bool Render::updateTracking(bool visible) {
+    const double now = Clock::seconds();
+    if (trackingRetryAt_ > 0 && trackingRetryVisible_ == visible && now < trackingRetryAt_) return false;
+    if (trackingRetryAt_ > 0 && trackingRetryVisible_ != visible) {
+        // A visibility transition supersedes the old request; a failure below starts a new full deadline.
+        trackingRetryAt_ = 0;
+    }
+    if (!window_.setTracking(visible)) {
+        // Start after the OS call, so a slow tick or transition cannot consume the retry interval.
+        trackingRetryAt_ = Clock::seconds() + 0.25;
+        trackingRetryVisible_ = visible;
+        return false;
+    }
+    trackingRetryAt_ = 0;
+    if (window_.takeTargetChanged()) syncPlacement();
+    return true;
 }
 
 bool Render::ensureSurface(double now, UINT w, UINT h) {
@@ -780,7 +781,7 @@ void Render::disable(double /*now*/, const char* reason, motchi_rt_status code) 
         core_.log.error(MOTCHI_RT_STAGE_FRAME, code, reason);
     }
     window_.hide();
-    window_.setTracking(false);
+    updateTracking(false);
     scheduler_.reset();
     hiddenAt_ = 0;
     gpuRetryAt_ = 0;
