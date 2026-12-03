@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -81,6 +82,22 @@ bool writeImage(const std::filesystem::path& path, const Image& image) {
     }
     output.flush();
     return output.good();
+}
+
+bool cleanupScratchRoot(const std::filesystem::path& root) {
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    if (error) {
+        std::printf("FAIL scratch data-root cleanup: %s\n", error.message().c_str());
+        return false;
+    }
+    const bool remains = std::filesystem::exists(root, error);
+    if (error || remains) {
+        std::printf("FAIL scratch data-root remains after cleanup (query_error=%d)\n",
+                    error ? error.value() : 0);
+        return false;
+    }
+    return true;
 }
 
 struct Window final : motchi::host::WindowPort {
@@ -390,11 +407,23 @@ int verifyCallbackQuarantine(HWND window, const std::string& encoded) {
     }
 
     SetEvent(release.get());
+    bool sawQuarantine = quarantined;
+    bool invalidRecoveryPair = false;
     const bool stopped = until(Clock::nanoseconds() + 7'000'000'000ull, [&] {
         terminal = poll();
-        return terminal == MOTCHI_RT_OK;
-    }) && status.state == MOTCHI_RT_STATE_STOPPED;
-    if (!stopped || !observed.completed.load()) {
+        if (terminal == MOTCHI_RT_OK && status.state == MOTCHI_RT_STATE_STOPPED) return true;
+        if (terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT && status.state == MOTCHI_RT_STATE_QUARANTINED) {
+            sawQuarantine = true;
+            return false;
+        }
+        if (!sawQuarantine && terminal == MOTCHI_RT_PENDING && status.state == MOTCHI_RT_STATE_STOPPING)
+            return false;
+        invalidRecoveryPair = true;
+        return false;
+    });
+    const bool callbackCompleted = observed.completed.load() ||
+                                   (!callbackEntered && observed.callbacks.load() == 0);
+    if (!stopped || !callbackCompleted) {
         std::puts("FAIL callback did not complete before Runtime reported STOPPED");
         std::abort();
     }
@@ -403,7 +432,7 @@ int verifyCallbackQuarantine(HWND window, const std::string& encoded) {
         std::abort();
     }
     observed.destroyed.store(true);
-    if (!callbackEntered || !retained || !observed.releaseObserved.load() ||
+    if (!callbackEntered || !retained || !observed.releaseObserved.load() || invalidRecoveryPair ||
         !observed.completed.load() || observed.late.load() ||
         observed.callbacks.load() != 1) {
         std::printf("FAIL callback quarantine entered=%d pre_release_status=%d quarantined=%d retained=%d "
@@ -767,8 +796,8 @@ int wmain(int argc, wchar_t** argv) {
         if (!target) return 3;
         const bool passed = verifyStopWithoutSupervisor(target, *encoded);
         DestroyWindow(target);
-        std::error_code ignored;
-        std::filesystem::remove_all(root, ignored);
+        const bool cleaned = cleanupScratchRoot(root);
+        if (!cleaned) return 1;
         if (passed) std::puts("PASS Runtime V1 create-stop-poll-destroy without initialize");
         return passed ? 0 : 1;
     }
@@ -778,9 +807,8 @@ int wmain(int argc, wchar_t** argv) {
         if (!target) return 3;
         const int result = verifyCallbackQuarantine(target, *encoded);
         DestroyWindow(target);
-        std::error_code ignored;
-        std::filesystem::remove_all(root, ignored);
-        return result;
+        const bool cleaned = cleanupScratchRoot(root);
+        return cleaned ? result : 1;
     }
     if (oplock) {
         const HWND target = CreateWindowExW(0, kClass, L"Motchi runtime stop fixture", WS_POPUP,
@@ -788,8 +816,8 @@ int wmain(int argc, wchar_t** argv) {
         if (!target) return 3;
         const int result = verifyOplockStop(target, root, *encoded);
         DestroyWindow(target);
-        std::error_code ignored;
-        std::filesystem::remove_all(root, ignored);
+        const bool cleaned = cleanupScratchRoot(root);
+        if (!cleaned) return 1;
         if (!result) std::puts("PASS concrete filesystem-blocked stop, retained ownership and eventual destruction");
         return result;
     }
@@ -800,8 +828,8 @@ int wmain(int argc, wchar_t** argv) {
     int result = exercise(module, *encoded, baseline, Scenario::InitClose);
     if (!result) result = exercise(module, *encoded, baseline, smoke ? Scenario::Hidden : Scenario::Pixels);
     if (!result) result = exercise(module, *encoded, repeated, smoke ? Scenario::Hidden : Scenario::Pixels);
-    std::error_code ignored;
-    std::filesystem::remove_all(root, ignored);
+    const bool cleaned = cleanupScratchRoot(root);
+    if (!cleaned) return 1;
     if (result) return result;
     if (smoke) {
         std::puts("PASS actual ABI init-close, two hidden presented-frame/stop cycles and exact window close");

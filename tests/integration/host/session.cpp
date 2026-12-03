@@ -579,9 +579,9 @@ void reviewWorkerStopOutcome() {
 
     SetEvent(unblock.get());
     CHECK(worker->stopWithOutcome(4000) == motchi::app::PersistenceWorker::StopOutcome::Stopped);
+    CHECK(callbackLifetime.expired());  // The completed job is released before stopWithOutcome returns.
     CHECK(worker->stopWithOutcome(10) == motchi::app::PersistenceWorker::StopOutcome::Stopped);
     CHECK(worker->executed() == 1);
-    CHECK(callbackLifetime.expired());  // Stopped includes joining the thread and releasing its completed job.
     worker.reset();
 }
 }  // namespace
