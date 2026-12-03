@@ -20,6 +20,20 @@ Both implementations rejected a root rotation missing the old-root threshold wit
 
 The fixture stayed within existing owned-profile bounds: root metadata 512,000 bytes; timestamp 16,384; snapshot 2,000,000; targets/delegated targets 5,000,000; assignment 8,192; strict JSON events 1,000,000; canonical metadata 32 MiB. Current verifier code has no explicit authorized-key/signature-count cap. This finite workload demonstrates agreement and measured work for the stated graph and threshold profile. It is not a worst-case bound, production budget, or authorization to add a count limit. An owner decision is still required to establish an aggregate authorized-key profile limit or runtime budget.
 
+## Late-threshold workload increment · 2026-12-03
+
+**Implementation branch:** `codex/mot-004-native-workload`
+**Starting SHA:** `54ac431fd0206ef409ba46a23136ed10fd038de6`
+**Scope:** Test-only native TUF aggregate verifier and Go oracle under `tests/security/standalone/native_tuf/`. The existing 22-check / 58,504 signed-byte assertion remains unchanged.
+
+The new synthetic case signs each 2-of-3 root threshold with three keys, then replaces the first key's signature with a well-formed signature over a different message. This forces successful root checks to reach the final key while preserving Ed25519 encoding and the verifier's normal rejection path. It covers the enrolled root and both consecutive rotations, then compares the accepted final graph's native result with Go `VerifyRotation` and `VerifyApplicable`. The negative case succeeds late through the old-root threshold on rotation two, then has only one valid new-root signature and fails that threshold. Both paths assert no activation. The same accepted request is submitted twice and its complete decoded result (including counters and identities) is compared for determinism.
+
+Native aggregate output now reports outer request bytes parsed, raw metadata bytes parsed, canonical bytes emitted, signature checks and signed bytes checked, accumulated over all work reached before success or failure. These are diagnostic counts; no time target, profile cap, budget, state publication, activation, provider change or qualification is claimed.
+
+- **NOT_RUN:** Go test/build and native rebuild could not run because Go/gofmt, CMake/Ninja and MSVC are unavailable in this worktree environment. Hosted CI and a pinned Windows rebuild are required before treating the assertions as executed evidence.
+- **PASS, source hygiene only:** `git diff --check`.
+- **BLOCKED:** Owner-approved aggregate profile and runtime budget remain blocked. This increment makes no profile or release decision.
+
 ## Commands and artifact identities
 
 - **PASS:** Clean native rebuild via the pinned Visual Studio 2022 `VsDevCmd.bat -arch=amd64 -host_arch=amd64`, then `cmake --build out/s09-aggregate-work-qualification-native --clean-first --target native_tuf_profile_test`; MSVC 19.44.35207 x64, Windows SDK 10.0.26100.0, CMake 3.31.6, Ninja, C++20 Release, hardening enabled.
