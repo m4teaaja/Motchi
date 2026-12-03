@@ -822,6 +822,21 @@ struct RoleWork {
     std::size_t signedBytesChecked{};
 };
 
+thread_local SignatureWork* activeSignatureWork{};
+
+class ScopedSignatureWork final {
+public:
+    explicit ScopedSignatureWork(SignatureWork* work) : previous_(activeSignatureWork) {
+        activeSignatureWork = work;
+    }
+    ~ScopedSignatureWork() { activeSignatureWork = previous_; }
+    ScopedSignatureWork(const ScopedSignatureWork&) = delete;
+    ScopedSignatureWork& operator=(const ScopedSignatureWork&) = delete;
+
+private:
+    SignatureWork* previous_;
+};
+
 RoleWork verifyRole(const Document& document, const Json& role, const Json& keys,
                     std::string_view phase) {
     const auto ids = role.find("keyids");
@@ -853,6 +868,11 @@ RoleWork verifyRole(const Document& document, const Json& role, const Json& keys
         if (!admitsSignature(signature.signature)) continue;
         ++work.signatureChecks;
         work.signedBytesChecked += message.size();
+        if (activeSignatureWork != nullptr) {
+            ++activeSignatureWork->signatureChecks;
+            activeSignatureWork->signedBytesChecked += message.size();
+            ++activeSignatureWork->checksByPhase[std::string(phase)];
+        }
         if (crypto_sign_ed25519_verify_detached(signature.signature.data(),
                 reinterpret_cast<const unsigned char*>(message.data()),
                 static_cast<unsigned long long>(message.size()), key.publicKey.data()) == 0) {
@@ -1452,7 +1472,9 @@ VerificationError::VerificationError(std::string phase, std::string category)
     : std::runtime_error(phase + "/" + category),
       phase_(std::move(phase)), category_(std::move(category)) {}
 
-RootRotation rotateMetadata(const Json& input, const MetadataIdentity& enrolled) {
+RootRotation rotateMetadata(const Json& input, const MetadataIdentity& enrolled,
+                            SignatureWork* work) {
+    ScopedSignatureWork active(work);
     Budget budget;
     try {
         return rotateMetadataCore(input, enrolled, budget);
@@ -1474,7 +1496,8 @@ EffectiveTime parseEffectiveTime(const Json& value) {
 }
 
 VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolled,
-                              EffectiveTime effectiveTime) {
+                              EffectiveTime effectiveTime, SignatureWork* work) {
+    ScopedSignatureWork active(work);
     Budget budget;
     try {
         return verifyMetadataCore(input, enrolled, effectiveTime, budget);
@@ -1482,6 +1505,43 @@ VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolle
         throw;
     } catch (const std::exception&) {
         reject("metadata", "metadata");
+    }
+}
+
+Json measureAggregateWork(const Json& input) {
+    SignatureWork work;
+    MetadataIdentity enrolled;
+    std::string stage = "rotation";
+    try {
+        enrolled = MetadataIdentity::fromJson(input.at("enrolled"));
+        const Json& rotations = input.at("rotations");
+        if (!rotations.is_array() || rotations.empty()) reject("rotation", "metadata");
+        for (const Json& rotationInput : rotations) {
+            const RootRotation rotation = rotateMetadata(rotationInput, enrolled, &work);
+            enrolled = rotation.nextRoot;
+        }
+        stage = "metadata";
+        const Json& finalInput = input.at("final");
+        const EffectiveTime now = parseEffectiveTime(finalInput.at("now"));
+        const VerifiedTarget verified = verifyMetadata(finalInput, enrolled, now, &work);
+        Json byPhase = Json::object();
+        for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
+        return Json{{"accepted", true}, {"stage", "accepted"}, {"error", ""},
+            {"activated", false}, {"signatureChecks", work.signatureChecks},
+            {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase},
+            {"target", verified.goJson.at("identity")}};
+    } catch (const VerificationError& error) {
+        Json byPhase = Json::object();
+        for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
+        return Json{{"accepted", false}, {"stage", stage}, {"error", error.category()},
+            {"activated", false}, {"signatureChecks", work.signatureChecks},
+            {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase}};
+    } catch (const std::exception&) {
+        Json byPhase = Json::object();
+        for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
+        return Json{{"accepted", false}, {"stage", stage}, {"error", "metadata"},
+            {"activated", false}, {"signatureChecks", work.signatureChecks},
+            {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase}};
     }
 }
 

@@ -207,12 +207,17 @@ void compareVector(const Json& vector, std::size_t& compared, std::size_t& accep
 int main(int argc, char** argv) {
     if (argc != 2 || sodium_init() < 0
         || std::string_view(sodium_version_string()) != "1.0.22") {
-        std::cerr << "usage: native_tuf_profile_test <Go parity corpus|--parity-stdin|--role-work>; expected libsodium 1.0.22\n";
+        std::cerr << "usage: native_tuf_profile_test <Go parity corpus|--parity-stdin|--role-work|--aggregate-work>; expected libsodium 1.0.22\n";
         return 2;
     }
     try {
         if (std::string_view(argv[1]) == "--role-work") {
             motchi::native_tuf::measureRoleWork(std::cout);
+            return 0;
+        }
+        if (std::string_view(argv[1]) == "--aggregate-work") {
+            const Json input = Json::parse(readBounded(std::cin, "aggregate workload input"));
+            std::cout << motchi::native_tuf::measureAggregateWork(input).dump() << '\n';
             return 0;
         }
         motchi::native_tuf::verifyParserBounds();

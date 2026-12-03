@@ -37,6 +37,12 @@ struct RootRotation {
     MetadataIdentity nextRoot;
 };
 
+struct SignatureWork final {
+    std::size_t signatureChecks{};
+    std::size_t signedBytesChecked{};
+    std::map<std::string, std::size_t> checksByPhase;
+};
+
 struct VerifiedTarget {
     // This is the Go VerifiedTarget's wire shape used by native parity tests.
     Json goJson;
@@ -60,9 +66,11 @@ private:
 // input uses the JSON encoding emitted by tests/security/release/tuf's Go
 // oracle. `enrolled` is independently supplied trusted state, never read from
 // the input when deciding whether root bytes are trusted.
-RootRotation rotateMetadata(const Json& input, const MetadataIdentity& enrolled);
+RootRotation rotateMetadata(const Json& input, const MetadataIdentity& enrolled,
+                            SignatureWork* work = nullptr);
 VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolled,
-                              EffectiveTime effectiveTime);
+                              EffectiveTime effectiveTime, SignatureWork* work = nullptr);
+Json measureAggregateWork(const Json& input);
 void verifyBytes(std::string_view repoPath, std::span<const unsigned char> payload,
                 const VerifiedTarget& verified);
 void verifyParserBounds();
