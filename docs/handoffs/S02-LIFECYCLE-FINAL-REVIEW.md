@@ -1,0 +1,27 @@
+# S02 final independent WinEvent lifecycle review
+
+**2026-12-03 · REVIEWED_WITH_FINDINGS**
+
+Reviewed verified remote `codex/s02-lifecycle-correction` head `cdf6407a7033b9a624bb0f47cea39f93a16d3bd1` against `0a1376506ef96a793468d7dd1f2396c05b8705ab`. The latest implementation commit is `300134458d21cd2b9ce97b67852a4236a99ceb30`. Review covered all six paths in the full correction sequence, including timing, placement, callback and thread lifetime, test coverage and evidence. This review adds only this record. [Prior independent re-review](https://github.com/m4teaaja/Motchi/blob/0bec88f2d205576a7e96998b30b2faed054c191a/docs/handoffs/S02-LIFECYCLE-CORRECTION-REVIEW.md) · [Implementation handoff](S02.md)
+
+## Prior findings closed
+
+- **Retry timing.** Normal ticks and disable share the retry state. After a failed transition, a fresh monotonic reading starts the 250 ms deadline. Same-state wakes hold the deadline and a visibility change can apply immediately. Disable reuses the pending deadline even in the same tick. Terminal teardown cancels the timer and performs its bounded immediate cleanup attempts while routing is inert. [Retry and timer scheduling](../../client/runtime/overlay/src/overlay.cpp#L304-L412) · [Disable](../../client/runtime/overlay/src/overlay.cpp#L775-L795) · [Teardown](../../client/runtime/overlay/src/overlay.cpp#L871-L941)
+- **Placement and ownership.** Completing the pair refreshes the origin in the same tick. The installing render thread owns callback routing, deregistration clears that route before the API call, and the per-instance API value lives in `Core` through render-thread exit. GPU quiescence and the join still govern resource release and destruction. [Refresh and ownership](../../client/runtime/overlay/src/overlay.cpp#L381-L411) · [Callback routing](../../client/runtime/overlay/src/overlay_window.cpp#L94-L165) · [Render-thread exit](../../client/runtime/overlay/src/overlay.cpp#L944-L980)
+- **Timestamp publication.** The fake's single writer stores each sample before release-publishing the count. Tests acquire the count and check both timestamps are nonzero and ordered before subtraction. The slow-tick and disable fixtures exercise their respective failure paths and observe additional wakes. [Sample publication](../../tests/integration/gfx/test_overlay.cpp#L74-L115) · [Retry fixtures](../../tests/integration/gfx/test_overlay.cpp#L449-L533)
+
+## Remaining finding
+
+- **P3 · The retry fixtures can end captured state before the render thread stops.** `injectedWakeRequests` and `destroyInjected` are captured by reference in render-thread callbacks and declared after `Fixture f`. A timeout in `REQUIRE` throws and unwinds those atomics before the fixture destructor requests stop and waits. A callback delayed at that point can access expired stack state and obscure the test failure. Give the captured state a lifetime that covers callback teardown, for example by declaring it before the fixture. The passing paths stop cleanly. [Slow-tick fixture](../../tests/integration/gfx/test_overlay.cpp#L449-L480) · [Disable fixture](../../tests/integration/gfx/test_overlay.cpp#L491-L518) · [Fixture destructor](../../tests/integration/gfx/test_overlay.cpp#L263-L269) · [Throwing assertion](../../tests/unit/gfx/gfx_test.h#L116-L123)
+
+## Independent checks
+
+- **PASS** fresh strict Windows 11 x64 Debug configure with `cmake --preset windows-msvc-debug -DMOTCHI_GO_EXECUTABLE=<locked-go.exe>` and build with `cmake --build --preset windows-msvc-debug --target integration_overlay --parallel 2`. Toolchain identity SHA-256 `ab7df4944727dfb79d13ff926d8382c99ce1fc85bf88c9447af1200785684593`. `integration_overlay.exe` SHA-256 `8df3c4007224bc513e0bbef4963c3cba0421c11d890261a935287b46e3ad5e5b`.
+- **PASS 9/9** with `ctest --test-dir out/build/windows-msvc-debug --output-on-failure -R '^integration_overlay\.(window-event-lifecycle|warp\.(window-event-.*|coalescing-and-idle|target-destroyed-before-stop|stop-sequence|stop-quarantine|restart-cycles))$'`. **PASS 10/10 each** for the three WARP WinEvent cases with `ctest --test-dir out/build/windows-msvc-debug --output-on-failure -R '^integration_overlay\.warp\.window-event-' --repeat until-fail:10`. The test failure-path lifetime issue was identified in source and was **NOT_RUN** as an induced timeout.
+- **PASS** whitespace check for the baseline-to-candidate diff.
+
+## Implementation and hosted evidence
+
+The implementation author recorded locked Debug build **PASS**, focused CTest **PASS 5/5**, and all three WARP WinEvent cases **PASS 10/10 each** on their build. The full non-hardware implementation suite was **NOT_RUN**. GitHub returned no push, pull-request, or dispatch workflow runs or combined status entries for the exact candidate. Hosted CI is **NOT_RUN** for this SHA, and the `codex/` branch is outside the configured push filters. The earlier baseline's CI `47014172232` failed on the provisioner's CFG/CET check. [Implementation evidence](../quality/runs/standalone/S02-WINDOW-EVENT-LIFECYCLE.md) · [Workflow filters](../../.github/workflows/ci.yml#L16-L24) · [Baseline CI](https://github.com/m4teaaja/Motchi/actions/runs/47014172232)
+
+The prior implementation blockers are closed in this review's scope. The S02 owner should address the fixture lifetime issue, and the steward can record the disposition in PLAN. Integration requires the applicable independent review and green CI on the exact candidate. The review-only checkpoint can be reverted independently of implementation.
