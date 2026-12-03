@@ -1,5 +1,28 @@
 # S02 standalone WinEvent lifecycle correction
 
+## Independent-review correction · 2026-12-03
+
+Baseline `0a1376506ef96a793468d7dd1f2396c05b8705ab`; implementation commit `97169526787ba4fd7c2b4a037c1a04829732834c` on `codex/s02-lifecycle-correction`; review findings `788bfafafc55880a5b309afde51980433337808e`.
+
+### Changes
+
+After `setTracking(true)` completes a partial subscription, the render loop consumes the placement-dirty signal and reads the current target origin during the same tick. This closes the race where the owner moved after an earlier origin read but before the location hook became active. A per-visible-state retry deadline now gates repeated WinEvent registration and deregistration attempts. Other render/message wakes preserve that deadline; a visibility transition bypasses an obsolete deadline so the requested tracking state changes promptly.
+
+The deterministic integration coverage uses an optional copied per-instance `WinEventApi` value in `OverlayOptions`. Product instances leave it empty and use the real Win32 APIs. The tests move the target inside the successful missing-hook registration call before the callback pair is active, then assert full-viewport overlay placement matches the target client rectangle. A second test drives repeated frame invalidations between retries and checks that successive location-hook attempts are separated by at least 200 ms, consistent with the 250 ms deadline.
+
+### Verification
+
+| Classification | Check / result |
+| --- | --- |
+| **PASS** | `cmake --preset windows-msvc-debug -DMOTCHI_GO_EXECUTABLE=<locked-go.exe>` followed by `cmake --build --preset windows-msvc-debug --target integration_overlay --parallel 2`. Strict identity: MSVC 19.44.35230.0, Windows SDK 10.0.26100.0, CMake 3.31.6-msvc6, Ninja 1.12.1, Go 1.27.4. Toolchain identity JSON SHA-256 `ab7df4944727dfb79d13ff926d8382c99ce1fc85bf88c9447af1200785684593`. |
+| **PASS** | Focused CTest `-R 'window-event|warp.coalescing-and-idle'` — 4/4: `window-event-lifecycle`, `window-event-recovery-refreshes-placement`, `window-event-retry-deadline-survives-render-wakes`, and `warp.coalescing-and-idle`. |
+| **PASS** | WARP idle repeat `-R 'integration_overlay.warp.coalescing-and-idle' --repeat until-fail:10` — 10/10. |
+| **PASS** | Final Debug `integration_overlay.exe` SHA-256 `fa0f7b2e2673c5c865ad95d88a75586b6bbd34b281f7947ff4a9fbbf031be32d`; `git diff --check`. |
+| **FAIL (test setup, corrected)** | Initial placement case configured both registration slots to fail but asserted the single-slot count. The test now leaves the destroy slot successful and isolates location-hook recovery; scoped rerun passed with all assertions retained. |
+| **NOT_RUN** | Full non-hardware CTest suite. The previous candidate's hosted CI `47014172232` had the known unrelated provisioner CFG/CET failure at 86/87; check CI for the pushed correction SHA independently. |
+
+Implementation status **COMPLETE**; scoped tests **PASS**; independent review **NEEDS_REVIEW** on the exact pushed SHA. No imported source, contract, trust-policy, game-host or release changes. [Independent review handoff](../../../handoffs/S02-LIFECYCLE-REVIEW.md).
+
 **2026-12-03 · Europe/Berlin** · baseline `4f8b99faec82718c33b1379d9d10657b4df76cc5` · branch `feature/S02-window-event-lifecycle`
 
 ## Change
