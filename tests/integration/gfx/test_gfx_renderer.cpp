@@ -71,19 +71,42 @@ TEST_CASE("one-batch-timestamps-no-waits-no-allocations") {
     REQUIRE(s.create(win.hwnd(), 320, 200));
     gfx::DrawList scene = fixedScene(s.text);
     const std::vector<std::pair<const gfx::DrawList*, float>> lists{{&scene, 1.0f}};
-    REQUIRE(s.frame(lists) == Status::Ok);
+    auto renderRequired = [&]() {
+        const Status status = s.frame(lists, nullptr, 100, nullptr, 1000, true);
+        if (status == Status::Ok) return true;
+        CHECK(status == Status::Ok);
+        return false;
+    };
+    // Busy is a failed sample, but still retire the GPU stack in order before returning.
+    if (!renderRequired()) {
+        CHECK(s.release());
+        return;
+    }
     CHECK(s.renderer.stats().fullAtlasUploads == 1);  // first frame uploads the whole atlas
-    for (int i = 0; i < 20; ++i) REQUIRE(s.frame(lists) == Status::Ok);  // warmup
+    for (int i = 0; i < 20; ++i) {  // warmup
+        if (!renderRequired()) {
+            CHECK(s.release());
+            return;
+        }
+    }
     const gfx::GpuDeviceStats d0 = s.device.stats();
     const gfx::RendererStats r0 = s.renderer.stats();
     const unsigned long long a0 = allocations();
     double gpuMin = 1e9, gpuMax = 0;
+    bool measuredFramesCompleted = true;
     for (int i = 0; i < 120; ++i) {
-        REQUIRE(s.frame(lists) == Status::Ok);
+        if (!renderRequired()) {
+            measuredFramesCompleted = false;
+            break;
+        }
         CHECK(s.renderer.timings().drawCalls == 1);
         CHECK(s.renderer.timings().instances == scene.size());
         gpuMin = std::min(gpuMin, s.renderer.timings().gpuMs);
         gpuMax = std::max(gpuMax, s.renderer.timings().gpuMs);
+    }
+    if (!measuredFramesCompleted) {
+        CHECK(s.release());
+        return;
     }
     const unsigned long long a1 = allocations();
     const gfx::GpuDeviceStats d1 = s.device.stats();
@@ -145,12 +168,17 @@ TEST_CASE("busy-slots-under-gpu-stall") {
     QueueBlocker blocker;
     REQUIRE(blocker.block(s.device.device(), s.device.queue()));
     // Both frame slots get used by work queued behind the stall; the next slot must report Busy, not reuse.
+    // The test-only signaled override bypasses compositor pacing so this intentionally unpaced
+    // renderer backpressure probe reaches beginFrame even if DXGI will not admit another Present.
+    HANDLE unpaced = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    REQUIRE(unpaced != nullptr);
     int ok = 0, busy = 0;
     for (int i = 0; i < 4; ++i) {
-        const Status st = s.frame({{&scene, 1.0f}}, nullptr, 50);
+        const Status st = s.frame({{&scene, 1.0f}}, nullptr, 50, unpaced);
         if (st == Status::Ok) ++ok;
         else if (st == Status::Busy) ++busy;
     }
+    CloseHandle(unpaced);
     CHECK(ok <= 2);
     CHECK(busy >= 2);
     CHECK(s.device.stats().timeouts >= 2);
@@ -197,8 +225,12 @@ TEST_CASE("device-removal") {
     CHECK(s.device.waitFor(1, 0) == gfx::WaitResult::DeviceRemoved);
     CHECK(!s.device.isComplete(1));  // a removed fence never counts as completion
     CHECK(s.device.completedValue() == 0);
+    // Bypass frame-latency pacing in this deliberate device-fault probe so renderer status is observed.
+    HANDLE unpaced = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    REQUIRE(unpaced != nullptr);
     Status st = Status::Ok;
-    for (int i = 0; i < 3 && st == Status::Ok; ++i) st = s.frame({{&scene, 1.0f}});
+    for (int i = 0; i < 3 && st == Status::Ok; ++i) st = s.frame({{&scene, 1.0f}}, nullptr, 100, unpaced);
+    CloseHandle(unpaced);
     CHECK(st == Status::DeviceLost);
     CHECK(s.release());  // removal permits release
     // A new device on the same adapter works once every reference to the removed one is gone.
