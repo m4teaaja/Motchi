@@ -86,3 +86,7 @@ Final Debug `integration_overlay.exe` SHA-256: `6f75b622d3431114e19e1753ee222c4c
 | **FAIL (existing blocker)** | [Hosted CI run 47012827846](https://github.com/m4teaaja/Motchi/actions/runs/47012827846) on code commit `19ddcb18c10a74abe7a5d71b700b9618815ed492`: all jobs except `windows-native` succeeded. Windows CTest was 86/87; the lifecycle case and WARP idle case passed, with only `foundation_pe_hardening` failing on the existing provisioner CFG/CET issue. `ci-gate` therefore failed. |
 
 The first local targeted attempt had two incorrect expectations around `OverlayWindow::create()` and the tracking transition's dirty signal; the fixture was corrected to consume those signals explicitly. The final targeted run passed without weakening assertions. The existing helper CFG/CET failure is unchanged. No interactive foreground test, game integration, shared contract, release policy or deployment was changed.
+
+## Review-status reconciliation · 2026-12-03
+
+The **NEEDS_REVIEW** lines above describe earlier snapshots. The callback-fixture lifetime finding was subsequently **REVIEWED_PASS** at `f3b604f87995e89c6cedaa81ebebc534cf35669b`. The original lifecycle/placement reviews and their findings remain preserved. Hosted CI for the exact candidate remains **NOT_RUN**; the existing provisioner CFG/CET failure remains visible and unresolved. This record does not claim full S02 acceptance.
