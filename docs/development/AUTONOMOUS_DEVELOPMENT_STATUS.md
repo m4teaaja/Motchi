@@ -1,6 +1,8 @@
 # Autonomous development status
 
-Live dashboard for the campaign resumed by the owner on 2026-11-30. The repository, not any conversation, is the source of truth. The lead architect updates this file after every accepted session. See [orchestrator handoff](ORCHESTRATOR_HANDOFF.md) for the current sequence.
+> **Historical snapshot only — 2026-11-30.** The status below records the campaign state at that date and is retained for audit history. It is not the live dashboard; several branch tips, decisions, CI results, and session states have since changed. Use [INTEGRATION_CANDIDATE.md](INTEGRATION_CANDIDATE.md) for the 2026-12-03 candidate selection and current verified status. Historical rows below do not imply that their branch is current or that later work is accepted.
+
+The repository, not any conversation, is the source of truth. Current candidate evidence and source precedence are recorded in [the integration candidate snapshot](INTEGRATION_CANDIDATE.md); older session evidence remains scoped to its exact recorded commit.
 
 ## Current state
 
