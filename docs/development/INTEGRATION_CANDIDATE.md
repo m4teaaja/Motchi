@@ -1,8 +1,44 @@
 # Integration candidate and current campaign status
 
-**Snapshot: 2026-12-03.** This is the current campaign status source. It replaces the live-status claims in [AUTONOMOUS_DEVELOPMENT_STATUS.md](AUTONOMOUS_DEVELOPMENT_STATUS.md), which is retained as a historical snapshot through 2026-11-30. It does not change phase assumptions or acceptance gates in [PLAN.md](../../PLAN.md), owner decisions, ADRs, or the test strategy.
+## Current combined candidate snapshot · 2026-12-03
 
-## Candidate selection
+This is the current campaign source of truth. It supersedes the older 54ac baseline snapshot below and the live-status claims in [AUTONOMOUS_DEVELOPMENT_STATUS.md](AUTONOMOUS_DEVELOPMENT_STATUS.md), which remains historical through 2026-11-30. Phase assumptions and acceptance gates in [PLAN.md](../../PLAN.md), owner decisions, ADRs and the test strategy remain unchanged.
+
+**Local testing candidate:** `codex/integration-development-candidate` at `3c2b6a8c17c8fbb7fa9d33491757a5c99b7739c7`, built from `54ac431fd0206ef409ba46a23136ed10fd038de6`. It locally combines draft PRs #1, #2, #3, #4, #5 and #7. It also merges `origin/main` at `2371bd5e580bc34a10edc034de39a656cf02f1cf` through local merge commit `1c5143d`; this preserves the owner’s Stage 0 closed-Beta risk decision in `README.md`. The local candidate is not pushed, merged to `main`, accepted or a release candidate. Exact-candidate hosted CI is **NOT_RUN**.
+
+### PR selection and dependencies
+
+All seven PRs remain open drafts against `feature/S00-overnight-checkpoint` at `54ac431`. PR #6 is not separately merged into the local candidate: its corrected S03 commit `79a0d6d65f1a166a995df76ed8f1ce3cd7d50a8c` is an ancestor of PR #7, so PR #7 is the only S03/S04 integration unit in the candidate. PR #3’s test correction is in its updated head `82d3e5bc3071dc20965cdda75259c1e0c30a55cb`.
+
+| PR | Candidate role | Exact PR head | Latest known hosted CI | Current evidence |
+| --- | --- | --- | --- | --- |
+| [#1](https://github.com/m4teaaja/Motchi/pull/1) | MOT-004 native TUF workload tests | `45c2d7b482f6e149ec00b5bb15436d207624b9d4` | Run #63, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Aggregate native workload: scoped local **PASS**; aggregate owner budget/provider qualification **BLOCKED**. |
+| [#2](https://github.com/m4teaaja/Motchi/pull/2) | MOT-002 renderer pacing regression | `08ead229ce881ed6a92c1576f4f7af00342f7620` | Run #75, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Local combined-candidate renderer WARP suite: 7/7 **PASS**, including the exact no-waits/no-allocations assertion. |
+| [#3](https://github.com/m4teaaja/Motchi/pull/3) | MOT-008 GuardV2 lock correction and test repair | `82d3e5bc3071dc20965cdda75259c1e0c30a55cb` | Run #78 is **IN_PROGRESS**. | PostgreSQL 17.12 durable integration: **PASS**. Deterministic queued checkpoint-failure race and optional service subprocess: **NOT_RUN**. |
+| [#4](https://github.com/m4teaaja/Motchi/pull/4) | MOT-007 reconciliation documentation | `8c4b50817f674e91476ce03bdb9a8359abc28648` | Run #77, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Documentation diff check **PASS**; this snapshot supersedes its older candidate claims. |
+| [#5](https://github.com/m4teaaja/Motchi/pull/5) | MOT-005/006 Python CI and Codex branch coverage | `34a4067933bd3b3eea5d9ecaa35715ad92d475ba` | Run #67, **FAIL** at the Windows PE hardening CTest and `ci-gate`; the Python job **PASS**. | Python test gate is present in the local candidate; no gate was relaxed. |
+| [#6](https://github.com/m4teaaja/Motchi/pull/6) | Standalone S03 alternative | `79a0d6d65f1a166a995df76ed8f1ce3cd7d50a8c` | Run #70, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Source is included once through PR #7; do not integrate this PR separately when selecting #7. |
+| [#7](https://github.com/m4teaaja/Motchi/pull/7) | Combined S03 + S04 lifecycle | `f5236633c6202569d38aae05c780261d5f23a7dd` | Run #71, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Combined-candidate S04 host lifecycle tests on WARP and hardware: 2/2 **PASS**. |
+
+### Combined-candidate verification
+
+| Classification | Evidence at candidate `3c2b6a8c17c8fbb7fa9d33491757a5c99b7739c7` |
+| --- | --- |
+| **PASS** | Strict Windows Debug preset configured against the pinned MSVC/CMake/Ninja/SDK; the full 181-step native build completed successfully. The Go executable SHA matched the repository lock. |
+| **PASS** | Nine targeted CTests: all seven renderer WARP integration cases and both S04 host lifecycle cases (`integration_host.overlay-lifetime.warp` and `.hw`). |
+| **NOT_RUN** | Full hosted CI on this combined candidate SHA; local build and targeted tests do not replace the required exact-SHA CI gate. |
+| **FAIL** | Prior exact-head CI for each draft branch still rejects the Go helper at `foundation_pe_hardening`; this gate remains unchanged. |
+| **BLOCKED** | MOT-001 product helper hardening/qualification. The separate native S06 slice at `79bea93fc97266f392929b2d49e7ca3c82c184e8` is **REWORK** after independent review and is not included in this candidate. Go remains the selected helper. |
+| **NOT_RUN** | MOT-008 deterministic queued-GuardV2/checkpoint-failure race; no timing-based assertion or production test hook was introduced. |
+| **BLOCKED** | MOT-004 provider qualification and aggregate work budget; no owner cap or runtime threshold was added. |
+
+Build and CTest transcripts are in ignored `out/candidate-build.log` and `out/candidate-targeted-ctest.log` in the local candidate worktree. The exact candidate SHA and these local results are development evidence only; no `ACCEPTED` or release status is claimed.
+
+## Historical 54ac baseline snapshot · 2026-12-03
+
+The following baseline selection and branch comparisons are retained as a historical snapshot, not as the current integration state.
+
+## Historical candidate selection
 
 The coordinated development candidate is `feature/S00-overnight-checkpoint` at **`54ac431fd0206ef409ba46a23136ed10fd038de6`**. It is the selected coherent baseline for the current scoped PRs, not an assertion that it contains all newer branch work. No later ref is both an accepted integration and a full replacement for this baseline; several later refs contain substantive, unintegrated deltas listed below. This designation is for development coordination only: it is not an accepted integration, release candidate, or replacement for the repository's `main` integration branch. No candidate PR has been merged.
 
@@ -16,7 +52,7 @@ The coordinated development candidate is `feature/S00-overnight-checkpoint` at *
 
 The prior externally examined `54ac431fd0206ef409ba46a23136ed10fd038de6` is still the exact selected tip, rather than a proxy for a newer head. Targeted ancestry checks also found `origin/feature/S02-window-event-lifecycle` (`0a137650`), `origin/codex/s05-durable-state-specification` (`4f8b99f`), and `origin/codex/s09-native-tuf-compatibility` (`86b7a7c`) to be ancestors of the candidate. The newer `origin/codex/s11-go-licenses-review` (`723fe2e`), `origin/codex/s13a-supported-host-decision` (`5db3574`), and `origin/codex/s00-s09-evidence-reconciliation` (`0caca6d`) are divergent from it and remain unaccepted. These refs are not silently folded into the selected candidate.
 
-## Later unintegrated branch work
+## Historical branch comparison relative to 54ac
 
 The following newer refs were compared by merge-base and unique commit-range paths against `54ac431`. Their code or evidence is not part of the selected candidate unless noted as an ancestor. Branch existence, tests, and review artifacts do not imply acceptance.
 
@@ -35,7 +71,7 @@ The following newer refs were compared by merge-base and unique commit-range pat
 
 Current `main` adds the owner's 2026-12-02 closed-Beta risk decision in `README.md`: development may proceed with that explicitly scoped intent while public/Stable release remains blocked and the technical Stage 0 gate is unchanged. The selected candidate predates and does not contain that commit. Any later integration must reconcile this owner record with the candidate on the reviewed integration base; the draft PRs here do not supersede it or authorize a release.
 
-## Current audit workstreams
+## Historical audit workstreams at 54ac baseline
 
 Classifications follow the project test strategy. `IMPLEMENTED` describes code present on a named branch; it is not acceptance. `INTEGRATED` and `ACCEPTED` are not claimed for these PRs.
 
