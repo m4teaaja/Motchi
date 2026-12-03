@@ -95,7 +95,7 @@ TEST_CASE("fixed-geometry-capture") {
     gfx::DrawList dl, half;
     scene(s.text, dl, half);
     UINT index = 0;
-    REQUIRE(s.frame({{&dl, 1.0f}, {&half, 0.5f}}, &index) == Status::Ok);
+    if (!s.frameOrRelease({{&dl, 1.0f}, {&half, 0.5f}}, &index)) return;
     CHECK(s.renderer.timings().drawCalls == 1);
     std::vector<uint8_t> px;
     UINT w = 0, h = 0;

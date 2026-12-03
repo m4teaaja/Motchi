@@ -54,10 +54,19 @@ struct DirectStack {
         return device.create(false, hwnd, args().adapter) && surface.create(device, hwnd, w, h) &&
                renderer.create(device, gfx::TextSystem::kAtlasSize) && text.create();
     }
-    // Waits for the frame-latency object like the overlay, then renders `lists` (with opacities) in one batch.
+    // Renders `lists` (with opacities) in one batch, paced by DXGI by default. Fault/backpressure probes can
+    // supply a signaled test event to bypass compositor admission and target renderer fences.
+    // A caller can supply a waitable override for deterministic timeout coverage. The separate 1 s default
+    // accommodates the WARP lane's 250 ms GPU timing bound. A timeout is backpressure: do not enter beginFrame,
+    // which would turn a missed display deadline into a blocking GPU-fence wait.
     gfx::Renderer::Status frame(const std::vector<std::pair<const gfx::DrawList*, float>>& lists, UINT* renderedIndex = nullptr,
-                                DWORD waitMs = 100) {
-        if (HANDLE w = surface.frameLatencyWaitable()) WaitForSingleObject(w, 100);
+                                DWORD waitMs = 100, HANDLE latencyWaitableOverride = nullptr,
+                                DWORD latencyTimeoutMs = 1000) {
+        const HANDLE latencyWaitable = latencyWaitableOverride ? latencyWaitableOverride : surface.frameLatencyWaitable();
+        if (!latencyWaitable) return gfx::Renderer::Status::Error;
+        const DWORD wait = WaitForSingleObject(latencyWaitable, latencyTimeoutMs);
+        if (wait == WAIT_TIMEOUT) return gfx::Renderer::Status::Busy;
+        if (wait != WAIT_OBJECT_0) return gfx::Renderer::Status::Error;
         CompositionWindow::pump();
         gfx::Renderer::Status s = renderer.beginFrame(device, waitMs, nullptr);
         if (s != gfx::Renderer::Status::Ok) return s;
@@ -75,6 +84,14 @@ struct DirectStack {
         s = renderer.endFrame(device, surface, written, Vec2{}, text.atlas(), 0.82f, uploaded);
         if (uploaded) text.markAtlasUploaded();
         return s;
+    }
+    bool frameOrRelease(const std::vector<std::pair<const gfx::DrawList*, float>>& lists,
+                        UINT* renderedIndex = nullptr, DWORD waitMs = 100) {
+        const gfx::Renderer::Status status = frame(lists, renderedIndex, waitMs);
+        if (status == gfx::Renderer::Status::Ok) return true;
+        CHECK(status == gfx::Renderer::Status::Ok);
+        CHECK(release());
+        return false;
     }
     // Copies back buffer `index` (BGRA8, premultiplied) into `pixels` (width * height * 4 bytes).
     bool readback(UINT index, std::vector<uint8_t>& pixels, UINT& width, UINT& height) {
