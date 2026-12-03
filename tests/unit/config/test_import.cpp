@@ -77,6 +77,29 @@ TEST_CASE("import: a user copy becomes a new preset; the original and the live c
     CHECK(!contains(readAll(t.root() / "presets" / (out.presetName + ".json")), "\"gui\""));
 }
 
+TEST_CASE("import: a cancelled destination preflight never replaces an existing preset") {
+    TempDir t("cancel-destination");
+    const fs::path copy = t.path() / "copy.json";
+    writeAll(copy, kLegacyCopy);
+    auto fault = std::make_shared<FaultFs>();
+    auto store = std::make_unique<ConfigStore>(rootOf(t.root()), nullptr, nullptr, fault, fast());
+
+    const ImportOutcome first = store->importNow(copy);
+    CHECK(first.result == ImportResult::Imported);
+    const fs::path destination = t.root() / "presets" / (first.presetName + ".json");
+    const std::string sentinel = "existing destination bytes must survive cancelled inspection";
+    writeAll(destination, sentinel);
+    const int replacesBefore = fault->count("replace ");
+    const int writesBefore = fault->count("writeNew ");
+    fault->add({Op::Read, 0, 1, config::IoCode::Cancelled, Mode::Fail, "Imported-"});
+
+    const ImportOutcome cancelled = store->importNow(copy);
+    CHECK(cancelled.result == ImportResult::Unreadable);
+    CHECK(readAll(destination) == sentinel);
+    CHECK(fault->count("replace ") == replacesBefore);
+    CHECK(fault->count("writeNew ") == writesBefore);
+}
+
 TEST_CASE("import: identical content is detected, not duplicated") {
     TempDir t("i2");
     const fs::path copy = t.path() / "copy.json";

@@ -11,9 +11,17 @@ add_test(NAME integration_host.hw.composition
     COMMAND visual_host_desktop "${MOTCHI_TEST_DIR}/evidence/host" "${CMAKE_BINARY_DIR}" --smoke)
 set_tests_properties(integration_host.hw.composition PROPERTIES TIMEOUT 35 RUN_SERIAL TRUE
     LABELS "host;integration;gpu-hw;desktop")
-add_test(NAME integration_host.hw.blocked-worker
+add_test(NAME integration_host.runtime-stop-without-supervisor
+    COMMAND visual_host_desktop "${MOTCHI_TEST_DIR}/evidence/host" "${CMAKE_BINARY_DIR}" --no-supervisor-stop)
+set_tests_properties(integration_host.runtime-stop-without-supervisor PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE
+    LABELS "host;integration;gpu-hw;desktop")
+add_test(NAME integration_host.hw.runtime-cancel-or-timeout-recovery
     COMMAND visual_host_desktop "${MOTCHI_TEST_DIR}/evidence/host" "${CMAKE_BINARY_DIR}" --oplock)
-set_tests_properties(integration_host.hw.blocked-worker PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE
+set_tests_properties(integration_host.hw.runtime-cancel-or-timeout-recovery PROPERTIES TIMEOUT 25 RUN_SERIAL TRUE
+    LABELS "host;integration;gpu-hw;desktop")
+add_test(NAME integration_host.runtime-callback-quarantine-recovery
+    COMMAND visual_host_desktop "${MOTCHI_TEST_DIR}/evidence/host" "${CMAKE_BINARY_DIR}" --callback-quarantine)
+set_tests_properties(integration_host.runtime-callback-quarantine-recovery PROPERTIES TIMEOUT 35 RUN_SERIAL TRUE
     LABELS "host;integration;gpu-hw;desktop")
 add_test(NAME visual_host_desktop.hw.pixel-parity
     COMMAND visual_host_desktop "${MOTCHI_TEST_DIR}/evidence/host" "${CMAKE_BINARY_DIR}")

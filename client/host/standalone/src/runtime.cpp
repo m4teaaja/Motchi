@@ -154,14 +154,19 @@ struct motchi_rt_instance final : overlay::ContentProvider {
         lock.unlock();
 
         // Admission and UI callbacks have drained. Finish accepted persistence
-        // before requesting GPU retirement. pollStop owns the 5 second deadline
-        // and retains this whole instance while an I/O operation remains stuck.
+        // before requesting GPU retirement. Keep retries on the supervisor so
+        // Runtime V1 dispatch polling never performs persistence I/O or waits.
         if (mailbox) mailbox->close();
         if (worker) {
-            while (!worker->stop(250)) {
-                // Each attempt is bounded. Keep ownership and retry until drained.
+            while (worker->stopWithOutcome(250) == app::PersistenceWorker::StopOutcome::TimedOut) {
+                // The worker has closed admission and requested cancellation. Keep
+                // the instance and its callback backing alive until it actually exits.
             }
         }
+        finishPersistenceAndRetire(reason);
+    }
+
+    void finishPersistenceAndRetire(uint32_t reason) noexcept {
         if (settings && checkpoint.pending()) {
             bool saved = false;
             try {
@@ -173,6 +178,8 @@ struct motchi_rt_instance final : overlay::ContentProvider {
                 saved ? MOTCHI_RT_OK : MOTCHI_RT_E_IO, "final settings checkpoint");
         }
         (void)renderer->requestStop(reason);
+        std::lock_guard lock(gate);
+        retirementRequested = true;
     }
 
     motchi_rt_status stop(uint32_t reason) noexcept {
@@ -182,17 +189,26 @@ struct motchi_rt_instance final : overlay::ContentProvider {
             if (stopReason) return MOTCHI_RT_OK;
             if (reason < MOTCHI_RT_STOP_HOST_SHUTDOWN || reason > MOTCHI_RT_STOP_FAILURE)
                 return MOTCHI_RT_E_INVALID_ARGUMENT;
+            stopWithoutSupervisor = !supervisor.valid();
+            // This signal has no callbacks. Invalidate before publishing
+            // stopReason, while the gate prevents poll/destroy from retiring
+            // the renderer underneath this caller.
+            renderer->invalidate();
             stopReason = reason;
             stopAt = core::Clock::nanoseconds();
             state = MOTCHI_RT_STATE_STOPPING;
             inbox.cancel();
             lease = false;
             release.endEpoch();
-            stopWithoutSupervisor = !supervisor.valid();
             wake.notify_all();
         }
-        renderer->invalidate();
-        if (stopWithoutSupervisor) (void)renderer->requestStop(reason);
+        if (stopWithoutSupervisor) {
+            // requestStop can invoke diagnostics. Keep it outside gate and
+            // leave the retirement fence closed until it has returned.
+            (void)renderer->requestStop(reason);
+            std::lock_guard lock(gate);
+            retirementRequested = true;
+        }
         return MOTCHI_RT_OK;
     }
 
@@ -206,7 +222,7 @@ struct motchi_rt_instance final : overlay::ContentProvider {
             elapsed = (core::Clock::nanoseconds() - stopAt) / 1'000'000;
             motchi_rt_stop_status gpu{};
             gpu.struct_size = sizeof(gpu);
-            if (supervisor.exited() && renderer->pollStop(&gpu) == MOTCHI_RT_OK) {
+            if (supervisor.exited() && retirementRequested && renderer->pollStop(&gpu) == MOTCHI_RT_OK) {
                 state = MOTCHI_RT_STATE_STOPPED;
                 result = MOTCHI_RT_OK;
             } else if (elapsed >= MOTCHI_RT_STOP_QUIESCENCE_TIMEOUT_MS) {
@@ -606,6 +622,7 @@ struct motchi_rt_instance final : overlay::ContentProvider {
     bool renderActive = false;
     bool fault = false;
     bool uiAdmitting = false;
+    bool retirementRequested = false;
     host::InputPairs pairs;
     host::CaptureRelease release;
     host::InputBuffer inbox;
