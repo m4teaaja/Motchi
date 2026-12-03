@@ -1,5 +1,21 @@
 # S02 standalone WinEvent lifecycle correction
 
+## Test callback-state lifetime correction · 2026-12-03
+
+Baseline `cdf6407a7033b9a624bb0f47cea39f93a16d3bd1`; test-only commit `db278bfd049d5205a4adc7523c77ea0213a4a00f`; finding from independent review `f53d3709a501b216ec63829853cd60d743ddd380` ([report](https://github.com/m4teaaja/Motchi/blob/f53d3709a501b216ec63829853cd60d743ddd380/docs/handoffs/S02-LIFECYCLE-FINAL-REVIEW.md)).
+
+The two atomics captured by the render-thread test callbacks now precede `Fixture` in local declaration order. On any assertion failure, stack unwinding destroys the Fixture first; its destructor requests stop and joins the render thread before the callback state is released. No product code or behavior changed.
+
+| Classification | Check / result |
+| --- | --- |
+| **PASS** | Locked Debug configure/build: MSVC 19.44.35230.0, Windows SDK 10.0.26100.0, CMake 3.31.6-msvc6, Ninja 1.12.1, Go 1.27.4. Toolchain identity SHA-256 `ab7df4944727dfb79d13ff926d8382c99ce1fc85bf88c9447af1200785684593`. |
+| **PASS** | Focused lifecycle/WARP CTest — 9/9. |
+| **PASS** | WARP WinEvent lifecycle repeat — 3 cases, 10/10 each (30/30 total). |
+| **PASS** | Final Debug `integration_overlay.exe` SHA-256 `5c248f4eafcef0867dbcc430ab1e63d1c1586241f45d9b3ce237b2410895ccfe`; `git diff --check`; pinned Gitleaks scan of `tests/integration/gfx/test_overlay.cpp`. |
+| **NOT_RUN** | Full non-hardware suite and hosted CI; `codex/**` remains outside configured push filters. |
+
+Implementation status **COMPLETE**; scoped tests **PASS**; independent review **NEEDS_REVIEW** on the exact new head.
+
 ## Correction after independent re-review · 2026-12-03
 
 Baseline `7407943f6ef6c4637950675158b188d31dd7a29b`; implementation commit `300134458d21cd2b9ce97b67852a4236a99ceb30`; review findings `0bec88f2d205576a7e96998b30b2faed054c191a` ([review report](https://github.com/m4teaaja/Motchi/blob/0bec88f2d205576a7e96998b30b2faed054c191a/docs/handoffs/S02-LIFECYCLE-CORRECTION-REVIEW.md)).
