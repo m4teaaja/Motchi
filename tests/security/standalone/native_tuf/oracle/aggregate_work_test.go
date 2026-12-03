@@ -6,11 +6,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ type aggregateKey struct {
 	key    *metadata.Key
 	id     string
 	signer signature.Signer
+	private ed25519.PrivateKey
 }
 
 type aggregateKeyring map[string][]aggregateKey
@@ -53,7 +56,7 @@ func aggregateKeys(t *testing.T, count int) []aggregateKey {
 		if err != nil {
 			t.Fatal(err)
 		}
-		keys[i] = aggregateKey{key: key, id: id, signer: signer}
+		keys[i] = aggregateKey{key: key, id: id, signer: signer, private: private}
 	}
 	return keys
 }
@@ -81,7 +84,48 @@ func encodeAggregate[M metadata.Roles](t *testing.T, doc *metadata.Metadata[M], 
 	return raw
 }
 
-func aggregateRoot(t *testing.T, keys aggregateKeyring, rootKeys, signers []aggregateKey, version int64) []byte {
+func invalidateAggregateSignatures(t *testing.T, raw []byte, keys ...aggregateKey) []byte {
+	t.Helper()
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	var signatures []struct {
+		KeyID string `json:"keyid"`
+		Sig   string `json:"sig"`
+	}
+	if err := json.Unmarshal(envelope["signatures"], &signatures); err != nil {
+		t.Fatal(err)
+	}
+	wrong := make(map[string]string, len(keys))
+	for _, key := range keys {
+		wrong[key.id] = hex.EncodeToString(ed25519.Sign(key.private,
+			[]byte("deliberately wrong TUF signed message")))
+	}
+	changed := 0
+	for i := range signatures {
+		if sig, ok := wrong[signatures[i].KeyID]; ok {
+			signatures[i].Sig = sig
+			changed++
+		}
+	}
+	if changed != len(keys) {
+		t.Fatalf("invalidated %d signatures, want %d", changed, len(keys))
+	}
+	encoded, err := json.Marshal(signatures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope["signatures"] = encoded
+	result, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func aggregateRoot(t *testing.T, keys aggregateKeyring, rootKeys, signers []aggregateKey, version int64,
+	invalidSigners ...aggregateKey) []byte {
 	t.Helper()
 	root := metadata.Root(aggregateNow.Add(48 * time.Hour))
 	root.Signed.Version = version
@@ -97,7 +141,11 @@ func aggregateRoot(t *testing.T, keys aggregateKeyring, rootKeys, signers []aggr
 		}
 		root.Signed.Roles[role].Threshold = aggregateThreshold
 	}
-	return encodeAggregate(t, root, signers...)
+	raw := encodeAggregate(t, root, signers...)
+	if len(invalidSigners) != 0 {
+		raw = invalidateAggregateSignatures(t, raw, invalidSigners...)
+	}
+	return raw
 }
 
 func aggregateLink(raw []byte, version int64) *metadata.MetaFiles {
@@ -132,6 +180,9 @@ type aggregateResult struct {
 	Error              string                          `json:"error"`
 	Phase              string                          `json:"phase"`
 	Activated          bool                            `json:"activated"`
+	RequestBytesParsed      int                        `json:"requestBytesParsed"`
+	MetadataBytesParsed     int                        `json:"metadataBytesParsed"`
+	CanonicalBytesProduced int                         `json:"canonicalBytesProduced"`
 	SignatureChecks    int                             `json:"signatureChecks"`
 	SignedBytesChecked int                             `json:"signedBytesChecked"`
 	ChecksByPhase      map[string]int                  `json:"checksByPhase"`
@@ -372,4 +423,100 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 		badChannelResult.Error != "signature" || badChannelResult.Activated || badChannelResult.SignatureChecks != 21 {
 		t.Fatalf("native below-threshold dev result = %+v; want channel/signature rejection after 21 checks", badChannelResult)
 	}
+}
+
+func TestAggregateLateThresholdWork(t *testing.T) {
+	exe := os.Getenv("MOTCHI_NATIVE_TUF_AGGREGATE_EXE")
+	if exe == "" {
+		t.Skip("native aggregate work check NOT_RUN; executable not supplied")
+	}
+	if !filepath.IsAbs(exe) {
+		t.Fatal("MOTCHI_NATIVE_TUF_AGGREGATE_EXE must be an absolute path")
+	}
+	if info, err := os.Stat(exe); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("native aggregate executable is unavailable: %v", err)
+	}
+
+	keys1 := aggregateKeyringFor(t)
+	root1 := aggregateRoot(t, keys1, keys1["root"], keys1["root"], 1, keys1["root"][0])
+	keys2 := aggregateKeyringFor(t)
+	root2Keys := keys2["root"]
+	keys2["root"] = root2Keys
+	root2Signers := append(append([]aggregateKey{}, keys1["root"]...), root2Keys...)
+	root2 := aggregateRoot(t, keys2, root2Keys, root2Signers, 2,
+		keys1["root"][0], root2Keys[0])
+	keys3 := aggregateKeyringFor(t)
+	root3Keys := keys3["root"]
+	keys3["root"] = root3Keys
+	root3Signers := append(append([]aggregateKey{}, root2Keys...), root3Keys...)
+	root3 := aggregateRoot(t, keys3, root3Keys, root3Signers, 3,
+		root2Keys[0], root3Keys[0])
+	identity1 := aggregateIdentity(1, root1)
+	identity2, err := tuf.VerifyRotation(identity1, root1, root2)
+	if err != nil {
+		t.Fatalf("first late-threshold rotation rejected by Go oracle: %v", err)
+	}
+	identity3, err := tuf.VerifyRotation(identity2, root2, root3)
+	if err != nil {
+		t.Fatalf("second late-threshold rotation rejected by Go oracle: %v", err)
+	}
+	bundle, name, assignmentIdentity := aggregateBundle(t, keys3, root3, nil)
+	host := policy.Host{Environment: policy.Test, Channel: policy.Dev,
+		Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 2}
+	goVerified, err := tuf.VerifyApplicable(identity3, bundle, host, name, aggregateNow)
+	if err != nil || goVerified.Applicability.AssignmentTarget != assignmentIdentity {
+		t.Fatalf("Go oracle rejected late-threshold graph or changed assignment identity: %v", err)
+	}
+	request := aggregateRequest{Enrolled: identity1, Rotations: []aggregateRotation{
+		{RootBefore: root1, Bundle: struct {
+			Root []byte `json:"Root"`
+		}{Root: root2}},
+		{RootBefore: root2, Bundle: struct {
+			Root []byte `json:"Root"`
+		}{Root: root3}},
+	}, Final: aggregateFinal{Bundle: bundle, Host: host, Requested: name, Now: aggregateNow}}
+	first := runAggregateNative(t, exe, request)
+	second := runAggregateNative(t, exe, request)
+	if !first.Accepted || first.Stage != "accepted" || first.Error != "" || first.Phase != "accepted" || first.Activated ||
+		first.Target != goVerified.Identity || first.Assignment != goVerified.Applicability.AssignmentTarget {
+		t.Fatalf("late-threshold aggregate result = %+v; want Go-parity acceptance without activation", first)
+	}
+	if first.SignatureChecks <= 22 || first.SignedBytesChecked <= 58504 {
+		t.Fatalf("late-threshold work = %d checks/%d signed bytes; want more than early 22/58504 baseline",
+			first.SignatureChecks, first.SignedBytesChecked)
+	}
+	if first.RequestBytesParsed <= 0 || first.MetadataBytesParsed <= 0 || first.CanonicalBytesProduced <= 0 {
+		t.Fatalf("late-threshold byte work counters are incomplete: %+v", first)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("same request produced nondeterministic aggregate work: first=%+v second=%+v", first, second)
+	}
+	t.Logf("PASS late-threshold workload: two consecutive 2-of-3 root rotations and seven-role final graph; request=%d metadata=%d canonical=%d bytes, signatures=%d/%d signed bytes; activated=false",
+		first.RequestBytesParsed, first.MetadataBytesParsed, first.CanonicalBytesProduced,
+		first.SignatureChecks, first.SignedBytesChecked)
+
+	// The first root in rotation two verifies at the late threshold, then the
+	// next root has only one valid signature and fails after reaching its last
+	// available signature.
+	failedRoot := aggregateRoot(t, keys3, root3Keys,
+		append(append([]aggregateKey{}, root2Keys...), root3Keys[:2]...), 3,
+		root2Keys[0], root3Keys[0])
+	_, goFailure := tuf.VerifyRotation(identity2, root2, failedRoot)
+	assertGoSignatureFailure(t, goFailure, "rotation")
+	failedRequest := request
+	failedRequest.Rotations = []aggregateRotation{
+		request.Rotations[0],
+		{RootBefore: root2, Bundle: struct {
+			Root []byte `json:"Root"`
+		}{Root: failedRoot}},
+	}
+	failed := runAggregateNative(t, exe, failedRequest)
+	if failed.Accepted || failed.Stage != "rotation" || failed.Phase != "rotation" ||
+		failed.Error != "signature" || failed.Activated || failed.SignatureChecks <= 6 ||
+		failed.MetadataBytesParsed <= 0 || failed.CanonicalBytesProduced <= 0 {
+		t.Fatalf("late-threshold failure result = %+v; want final rotation signature rejection with accumulated work", failed)
+	}
+	t.Logf("PASS late-threshold failure: two rotation phases accumulated %d checks/%d signed bytes, %d metadata bytes, %d canonical bytes; activated=false",
+		failed.SignatureChecks, failed.SignedBytesChecked,
+		failed.MetadataBytesParsed, failed.CanonicalBytesProduced)
 }

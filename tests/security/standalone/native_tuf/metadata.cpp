@@ -193,10 +193,14 @@ void appendCanonical(const Json& value, std::string& out) {
     if (out.size() > kMaxCanonicalBytes) reject("metadata", "metadata");
 }
 
+thread_local SignatureWork* activeSignatureWork{};
+
+void recordCanonicalBytes(std::size_t count);
+
 std::string canonical(const Json& value) {
     std::string out;
-    out.reserve(std::min<std::size_t>(value.dump().size(), kMaxCanonicalBytes));
     appendCanonical(value, out);
+    recordCanonicalBytes(out.size());
     return out;
 }
 
@@ -751,6 +755,7 @@ void validateSpecVersion(const Json& signedPart, std::string_view phase) {
 
 Document parseDocument(Bytes bytes, std::size_t maximum, std::string_view expectedType,
                        std::string_view phase, Budget& budget) {
+    if (activeSignatureWork != nullptr) activeSignatureWork->metadataBytesParsed += bytes.size();
     const std::string_view raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     Json envelope = parseStrict(raw, maximum, phase, budget);
     const Json& signedPart = envelope.at("signed");
@@ -822,7 +827,9 @@ struct RoleWork {
     std::size_t signedBytesChecked{};
 };
 
-thread_local SignatureWork* activeSignatureWork{};
+void recordCanonicalBytes(std::size_t count) {
+    if (activeSignatureWork != nullptr) activeSignatureWork->canonicalBytesProduced += count;
+}
 
 class ScopedSignatureWork final {
 public:
@@ -1508,7 +1515,7 @@ VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolle
     }
 }
 
-Json measureAggregateWork(const Json& input) {
+Json measureAggregateWork(const Json& input, std::size_t requestBytesParsed) {
     SignatureWork work;
     MetadataIdentity enrolled;
     std::string stage = "rotation";
@@ -1528,7 +1535,10 @@ Json measureAggregateWork(const Json& input) {
         for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
         return Json{{"accepted", true}, {"stage", "accepted"}, {"error", ""},
             {"phase", "accepted"},
-            {"activated", false}, {"signatureChecks", work.signatureChecks},
+            {"activated", false}, {"requestBytesParsed", requestBytesParsed},
+            {"metadataBytesParsed", work.metadataBytesParsed},
+            {"canonicalBytesProduced", work.canonicalBytesProduced},
+            {"signatureChecks", work.signatureChecks},
             {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase},
             {"target", verified.goJson.at("identity")},
             {"assignment", verified.goJson.at("applicability").at("AssignmentTarget")}};
@@ -1537,14 +1547,20 @@ Json measureAggregateWork(const Json& input) {
         for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
         return Json{{"accepted", false}, {"stage", stage}, {"error", error.category()},
             {"phase", error.phase()},
-            {"activated", false}, {"signatureChecks", work.signatureChecks},
+            {"activated", false}, {"requestBytesParsed", requestBytesParsed},
+            {"metadataBytesParsed", work.metadataBytesParsed},
+            {"canonicalBytesProduced", work.canonicalBytesProduced},
+            {"signatureChecks", work.signatureChecks},
             {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase}};
     } catch (const std::exception&) {
         Json byPhase = Json::object();
         for (const auto& [phase, count] : work.checksByPhase) byPhase[phase] = count;
         return Json{{"accepted", false}, {"stage", stage}, {"error", "metadata"},
             {"phase", stage},
-            {"activated", false}, {"signatureChecks", work.signatureChecks},
+            {"activated", false}, {"requestBytesParsed", requestBytesParsed},
+            {"metadataBytesParsed", work.metadataBytesParsed},
+            {"canonicalBytesProduced", work.canonicalBytesProduced},
+            {"signatureChecks", work.signatureChecks},
             {"signedBytesChecked", work.signedBytesChecked}, {"checksByPhase", byPhase}};
     }
 }

@@ -216,8 +216,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::string_view(argv[1]) == "--aggregate-work") {
-            const Json input = Json::parse(readBounded(std::cin, "aggregate workload input"));
-            std::cout << motchi::native_tuf::measureAggregateWork(input).dump() << '\n';
+            const std::string raw = readBounded(std::cin, "aggregate workload input");
+            const Json input = Json::parse(raw);
+            std::cout << motchi::native_tuf::measureAggregateWork(input, raw.size()).dump() << '\n';
             return 0;
         }
         motchi::native_tuf::verifyParserBounds();
