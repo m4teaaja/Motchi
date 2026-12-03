@@ -218,7 +218,9 @@ struct StopEvidence {
     }
 };
 
-int verifyOplockStop(HWND window, const std::filesystem::path& root, const std::string& encoded) {
+int verifyOplockStop(HWND window, const std::filesystem::path& root, const std::string& encoded,
+                     bool& cancelledEarly) {
+    cancelledEarly = false;
     std::filesystem::create_directories(root);
     const auto config = root / L"config.json";
     std::ofstream(config) << "{\"version\":1}";
@@ -324,8 +326,7 @@ int verifyOplockStop(HWND window, const std::filesystem::path& root, const std::
     status.struct_size = sizeof(status);
     if (api.poll_stop(next, &status) != MOTCHI_RT_OK || api.destroy(next) != MOTCHI_RT_OK) std::abort();
     if (observed.late.load() || observed.callbacks.load() != callbackCount) return 1;
-    std::printf("PASS oplock stop outcome=%s; ownership retained through STOPPED and destroy\n",
-                stoppedEarly ? "cancelled-early" : "quarantined-then-recovered");
+    cancelledEarly = stoppedEarly;
     return 0;
 }
 
@@ -441,7 +442,6 @@ int verifyCallbackQuarantine(HWND window, const std::string& encoded) {
             observed.completed.load(), observed.callbacks.load());
         return 1;
     }
-    std::puts("PASS blocked readiness callback quarantined, then completed before destroy");
     return 0;
 }
 
@@ -808,17 +808,23 @@ int wmain(int argc, wchar_t** argv) {
         const int result = verifyCallbackQuarantine(target, *encoded);
         DestroyWindow(target);
         const bool cleaned = cleanupScratchRoot(root);
-        return cleaned ? result : 1;
+        if (!cleaned) return 1;
+        if (!result) std::puts("PASS blocked readiness callback quarantined, then completed before destroy");
+        return result;
     }
     if (oplock) {
         const HWND target = CreateWindowExW(0, kClass, L"Motchi runtime stop fixture", WS_POPUP,
             0, 0, kWidth, kHeight, nullptr, nullptr, module, nullptr);
         if (!target) return 3;
-        const int result = verifyOplockStop(target, root, *encoded);
+        bool cancelledEarly = false;
+        const int result = verifyOplockStop(target, root, *encoded, cancelledEarly);
         DestroyWindow(target);
         const bool cleaned = cleanupScratchRoot(root);
         if (!cleaned) return 1;
-        if (!result) std::puts("PASS concrete filesystem-blocked stop, retained ownership and eventual destruction");
+        if (!result) {
+            std::printf("PASS oplock stop outcome=%s; ownership retained through STOPPED and destroy\n",
+                        cancelledEarly ? "cancelled-early" : "quarantined-then-recovered");
+        }
         return result;
     }
     if (!smoke && !seedCaptureSettings(root)) {
