@@ -19,6 +19,7 @@ import (
 
 	policy "github.com/m4teaaja/Motchi/release/policy"
 	"github.com/m4teaaja/Motchi/release/policy/tuf"
+	"github.com/secure-systems-lab/go-securesystemslib/cjson"
 	"github.com/sigstore/sigstore/pkg/signature"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
@@ -195,8 +196,9 @@ func aggregateIdentity(version int64, raw []byte) policy.MetadataIdentity {
 }
 
 func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
-	devSigners []aggregateKey) (tuf.Bundle, string, policy.AssignmentTargetIdentity) {
+	devSigners []aggregateKey, lateThreshold ...bool) (tuf.Bundle, string, policy.AssignmentTargetIdentity) {
 	t.Helper()
+	late := len(lateThreshold) != 0 && lateThreshold[0]
 	const version int64 = 1
 	expires := aggregateNow.Add(time.Hour)
 	bundle := tuf.Bundle{Root: root}
@@ -261,24 +263,35 @@ func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
 			channel.Signed.Targets["dev/"+name] = entry
 			channel.Signed.Targets[assignmentPath] = assignmentEntry
 		}
-		// Reach each 2-of-3 threshold only after visiting its final key ID.
-		signers := roleKeys[1:]
+		signers := roleKeys
 		if roleName == "dev" && devSigners != nil {
 			signers = devSigners
 		}
 		channelRaw := encodeAggregate(t, channel, signers...)
+		if late && roleName == "dev" {
+			channelRaw = invalidateAggregateSignatures(t, channelRaw, roleKeys[0])
+		}
 		snapshot.Signed.Meta[roleName+".json"] = aggregateLink(channelRaw, version)
 		if roleName == "dev" {
 			bundle.Channel = channelRaw
 		}
 	}
-	bundle.Targets = encodeAggregate(t, top, keys["targets"][1:]...)
+	bundle.Targets = encodeAggregate(t, top, keys["targets"]...)
+	if late {
+		bundle.Targets = invalidateAggregateSignatures(t, bundle.Targets, keys["targets"][0])
+	}
 	snapshot.Signed.Meta["targets.json"] = aggregateLink(bundle.Targets, version)
-	bundle.Snapshot = encodeAggregate(t, snapshot, keys["snapshot"][1:]...)
+	bundle.Snapshot = encodeAggregate(t, snapshot, keys["snapshot"]...)
+	if late {
+		bundle.Snapshot = invalidateAggregateSignatures(t, bundle.Snapshot, keys["snapshot"][0])
+	}
 	timestamp := metadata.Timestamp(expires)
 	timestamp.Signed.Version = version
 	timestamp.Signed.Meta["snapshot.json"] = aggregateLink(bundle.Snapshot, version)
-	bundle.Timestamp = encodeAggregate(t, timestamp, keys["timestamp"][1:]...)
+	bundle.Timestamp = encodeAggregate(t, timestamp, keys["timestamp"]...)
+	if late {
+		bundle.Timestamp = invalidateAggregateSignatures(t, bundle.Timestamp, keys["timestamp"][0])
+	}
 	return bundle, name, assignmentIdentity
 }
 
@@ -307,6 +320,25 @@ func runAggregateNative(t *testing.T, exe string, input aggregateRequest) aggreg
 		t.Fatal(err)
 	}
 	return result
+}
+
+func canonicalSignedBytes(t *testing.T, raw []byte) int {
+	t.Helper()
+	var envelope struct {
+		Signed json.RawMessage `json:"signed"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	var signed any
+	if err := json.Unmarshal(envelope.Signed, &signed); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := cjson.EncodeCanonical(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(canonical)
 }
 
 func assertGoSignatureFailure(t *testing.T, err error, phase string) {
@@ -461,7 +493,7 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second late-threshold rotation rejected by Go oracle: %v", err)
 	}
-	bundle, name, assignmentIdentity := aggregateBundle(t, keys3, root3, nil)
+	bundle, name, assignmentIdentity := aggregateBundle(t, keys3, root3, nil, true)
 	host := policy.Host{Environment: policy.Test, Channel: policy.Dev,
 		Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 2}
 	goVerified, err := tuf.VerifyApplicable(identity3, bundle, host, name, aggregateNow)
@@ -486,13 +518,13 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 		first.Target != goVerified.Identity || first.Assignment != goVerified.Applicability.AssignmentTarget {
 		t.Fatalf("late-threshold aggregate result = %+v; want Go-parity acceptance without activation", first)
 	}
-	wantAcceptedPhases := map[string]int{"rotation": 18, "root": 3, "timestamp": 2,
-		"snapshot": 2, "targets": 2, "channel": 2}
+	wantAcceptedPhases := map[string]int{"rotation": 18, "root": 3, "timestamp": 3,
+		"snapshot": 3, "targets": 3, "channel": 3}
 	wantAcceptedMetadataBytes := 2*len(root2) + 2*len(root3) + len(root1) +
 		len(bundle.Timestamp) + len(bundle.Snapshot) + len(bundle.Targets) + len(bundle.Channel)
-	if first.SignatureChecks != 29 || first.SignatureChecks != sumPhaseChecks(wantAcceptedPhases) ||
+	if first.SignatureChecks != 33 || first.SignatureChecks != sumPhaseChecks(wantAcceptedPhases) ||
 		!reflect.DeepEqual(first.ChecksByPhase, wantAcceptedPhases) {
-		t.Fatalf("late-threshold checks = %d by phase %#v; want 29 total and %#v",
+		t.Fatalf("late-threshold checks = %d by phase %#v; want 33 total and %#v",
 			first.SignatureChecks, first.ChecksByPhase, wantAcceptedPhases)
 	}
 	if first.RequestBytesParsed != len(requestRaw) || first.MetadataBytesParsed != wantAcceptedMetadataBytes ||
@@ -500,6 +532,14 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 		t.Fatalf("late-threshold byte work = request %d/%d, metadata %d/%d, canonical %d",
 			first.RequestBytesParsed, len(requestRaw), first.MetadataBytesParsed,
 			wantAcceptedMetadataBytes, first.CanonicalBytesProduced)
+	}
+	wantAcceptedSignedBytes := 3*canonicalSignedBytes(t, root1) + 9*canonicalSignedBytes(t, root2) +
+		9*canonicalSignedBytes(t, root3) + 3*(canonicalSignedBytes(t, bundle.Timestamp)+
+		canonicalSignedBytes(t, bundle.Snapshot)+canonicalSignedBytes(t, bundle.Targets)+
+		canonicalSignedBytes(t, bundle.Channel))
+	if first.SignedBytesChecked != wantAcceptedSignedBytes {
+		t.Fatalf("late-threshold signed bytes = %d; want %d from canonical role payloads",
+			first.SignedBytesChecked, wantAcceptedSignedBytes)
 	}
 	if !reflect.DeepEqual(first, second) {
 		t.Fatalf("same request produced nondeterministic aggregate work: first=%+v second=%+v", first, second)
@@ -528,9 +568,12 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := runAggregateNative(t, exe, failedRequest)
+	wantFailedSignedBytes := 3*canonicalSignedBytes(t, root1) + 9*canonicalSignedBytes(t, root2) +
+		5*canonicalSignedBytes(t, failedRoot)
 	if failed.Accepted || failed.Stage != "rotation" || failed.Phase != "rotation" ||
 		failed.Error != "signature" || failed.Activated || failed.SignatureChecks != 17 ||
 		!reflect.DeepEqual(failed.ChecksByPhase, map[string]int{"rotation": 17}) ||
+		failed.SignedBytesChecked != wantFailedSignedBytes ||
 		failed.RequestBytesParsed != len(failedRequestRaw) ||
 		failed.MetadataBytesParsed != len(root1)+2*len(root2)+len(failedRoot) ||
 		failed.CanonicalBytesProduced <= 0 {
