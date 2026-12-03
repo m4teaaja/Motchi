@@ -829,6 +829,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (!smoke && !seedCaptureSettings(root)) {
         std::puts("FAIL could not seed reduced-motion capture settings");
+        (void)cleanupScratchRoot(root);
         return 1;
     }
     int result = exercise(module, *encoded, baseline, Scenario::InitClose);
