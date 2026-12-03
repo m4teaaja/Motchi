@@ -6,7 +6,7 @@
 
 **Source baseline:** `46222ebccc9bdc3f11c37aa6d6e6ca0c0f26768d` (`codex/s00-helper-pe-hardening`).
 
-**Run source:** branch `codex/s09-aggregate-work-qualification`; exact source commit is recorded in the handoff after commit.
+**Implementation source:** `1525327f1673bec88d12049adc493e4318a2261d` on `codex/s09-aggregate-work-qualification`.
 
 ## Fixture and result
 
