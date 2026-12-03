@@ -1,7 +1,7 @@
 # MOT-008 GuardV2 integration regression follow-up
 
 **Baseline:** `04bcebd3cfd08ab3d08eb07b64426d8c780edddd`
-**Branch:** `codex/mot-008-guardv2-lock-testfix`
+**Branch:** `codex/mot-008-guardv2-lock`
 **Scope:** Test harness only. No production code, contract, policy, budget or shared plan was changed.
 
 ## Change
@@ -16,13 +16,13 @@ Source provenance: an independently authored correction to the existing Motchi i
 |---|---|---|
 | **PASS** | Callback-error and callback-panic GuardV2 exits release the shared PostgreSQL session lock; a subsequent exclusive UpdateV2 progresses without test-induced admission closure. | The durable integration case ran against PostgreSQL 17.12. It probed lock release through a separate admin pool and verified both exclusive-update callbacks committed. |
 | **NOT_RUN** | Deterministically queue GuardV2 behind an UpdateV2 whose protected checkpoint advance fails, then prove no stale callback/authorization. | Existing exported seams do not expose a deterministic signal that a GuardV2 waiter is queued behind the Go admission mutex. A start-channel or delay would not establish queue order and would introduce timing dependence; adding a production hook is outside this test-only scope. No synthetic failure case was claimed. |
-| **PASS** | Exact durable PostgreSQL integration run with Go 1.27.4 and PostgreSQL 17.12. | `go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$' -v .` passed. The test itself reports its unrelated service-process subcheck **NOT_RUN** because `MOTCHI_SVC_TEST_EXE` was unset. |
+| **PASS** | Exact durable PostgreSQL integration run, including `svc serve` startup/health/shutdown and post-shutdown recovery, with Go 1.27.4 and PostgreSQL 17.12. | From `tests/integration/service`, `go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$' -v .` passed with `MOTCHI_SVC_TEST_EXE` set to the freshly built service executable. The integration test created disposable PostgreSQL clusters and test configuration, observed readiness, clean shutdown and durable recovery. |
 | **PASS** | `git diff --check` | Exit code 0. |
 
-The Go executable SHA-256 was `8328D44E29AAFB5779E4424C639FA18CBD0A437CF71FAA0B0F1CCC7B2C6FB98C`; PostgreSQL `postgres.exe` SHA-256 was `009400781DBC21E147EDAAFFC0798D1815AA7DCC5ED58E3992BD7E5DC0893A1E`. PostgreSQL reported version 17.12 and Go reported `go1.27.4 windows/amd64`.
+The Go executable SHA-256 was `8328D44E29AAFB5779E4424C639FA18CBD0A437CF71FAA0B0F1CCC7B2C6FB98C`; PostgreSQL `postgres.exe` SHA-256 was `009400781DBC21E147EDAAFFC0798D1815AA7DCC5ED58E3992BD7E5DC0893A1E`; service executable SHA-256 was `DDF7E68BCA5D00A6B7944B1DEF51F791D67BD16BBF10D8F7C1BB10DD8BB2FD95`. The retained ignored test transcript `out/mot008-pg-subprocess.log` has SHA-256 `2D9E1FFF1E6B2D7663E442637915B6C272158FFE789F5BC172B99A89E8C34662`. PostgreSQL reported version 17.12 and Go reported `go1.27.4 windows/amd64`.
 
 ## Limitations and recovery
 
-The test's existing subprocess service startup/health/shutdown subcheck was **NOT_RUN** because `MOTCHI_SVC_TEST_EXE` was not supplied. The deterministic protected-checkpoint failure race remains **NOT_RUN**, not PASS. No persistent database or external state was modified; PostgreSQL test clusters were temporary. Rollback by reverting the focused test/handoff commit.
+The deterministic protected-checkpoint failure race remains **NOT_RUN**, not PASS; current exported seams do not provide deterministic waiter-queue observation. No persistent database or external state was modified; PostgreSQL test clusters and service settings were temporary. Rollback by reverting the focused test/handoff commit and this evidence update.
 
 **Next action:** independent review of the test-only diff. A deterministic checkpoint failure race requires a test seam or synchronization observable beyond the existing exported interface; submit that as a separately reviewed proposal if still required.
