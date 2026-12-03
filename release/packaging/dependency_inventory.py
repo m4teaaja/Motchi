@@ -98,7 +98,7 @@ def go_dependencies(root: Path, module_dir: str) -> list[dict[str, str]]:
         if f"{name} {version}" not in sum_lines:
             raise InventoryError(f"missing go.sum checksum for {name} {version} in {sum_rel}")
         entries.append({"name": name, "version": version, "source": "go.mod/go.sum",
-                        "checksum_evidence": "go.sum", "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS"})
+                        "checksum_evidence": "go.sum", "license": "SEE_GO_LICENSE_NOTICES_MANIFEST"})
     return entries
 
 
@@ -171,13 +171,24 @@ def build_inventory(root: Path) -> dict:
                "license": {"name": "ISC", "text_sha256": sodium_license.group(1) if sodium_license else "NOT_RECORDED"}},
               {"name": "nlohmann/json", "version": "3.12.0", "scope": "test-only native TUF fixture",
                "source_evidence": json_hashes, "license": "NOT_RECORDED_IN_TRACKED_NATIVE_FIXTURE_MANIFEST"}]
+    go_license_path = root / "release/packaging/go-license-notices.json"
+    go_license_notices = []
+    if go_license_path.is_file():
+        go_license_notices = json.loads(go_license_path.read_text(encoding="utf-8"))
+        for module in go_license_notices.get("modules", []):
+            for notice in module.get("license_files", []):
+                notice_path = require_file(root, notice["destination"])
+                if sha256(notice_path) != notice["sha256"]:
+                    raise InventoryError(f"copied license digest mismatch: {notice['destination']}")
     return {"schema": 1, "purpose": "preparatory dependency evidence inventory; not SPDX or release acceptance",
             "status": "PASS_WITH_GAPS", "go_modules": modules,
             "toolchain_lock": {"path": lock_rel, "sha256": sha256(lock_path), "tools": tools},
             "github_actions": [{"name": name, **details} for name, details in sorted(actions.items())],
             "github_actions_source_sha256": sha256(actions_path),
             "native_test_inputs": native, "tracked_notice_evidence": notices,
-            "gaps": ["third-party license texts are not inventoried for Go modules/toolchain tools",
+            "go_license_notices": go_license_notices,
+            "gaps": ["license texts are not inventoried for pinned toolchain tools",
+                     "20 of 21 copied Go license/notice files contain no explicit SPDX identifier; no identifier is inferred",
                      "hosted runner images are not pinned in the toolchain lock"]}
 
 

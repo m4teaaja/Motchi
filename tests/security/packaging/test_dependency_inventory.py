@@ -1,9 +1,11 @@
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from release.packaging.dependency_inventory import InventoryError, build_inventory
+from release.packaging.collect_go_licenses import collect, module_zip_hash
 
 
 class DependencyInventoryTests(unittest.TestCase):
@@ -71,6 +73,53 @@ class DependencyInventoryTests(unittest.TestCase):
                 dependency = build_inventory(root)["go_modules"][0]["dependencies"][0]
                 self.assertEqual(dependency["provenance_status"], "BLOCKED_LOCAL_TARGET_UNRESOLVED")
                 self.assertEqual(dependency["license"], "UNKNOWN")
+
+    def test_copies_license_only_after_archive_hash_matches_go_sum(self):
+        temp, root = self.fixture()
+        with temp:
+            module_name, version = "example.org/lib", "v1.2.3"
+            cache = root / "module-cache"
+            archive_path = cache / "cache/download/example.org/lib/@v/v1.2.3.zip"
+            archive_path.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("example.org/lib@v1.2.3/LICENSE", b"SPDX-License-Identifier: MIT\nLicense text\n")
+                archive.writestr("example.org/lib@v1.2.3/NOTICE", b"Notice text without an identifier\n")
+            with zipfile.ZipFile(archive_path) as archive:
+                checksum = module_zip_hash(archive)
+            (root / "module/go.sum").write_text(f"{module_name} {version} {checksum}\n", encoding="utf-8")
+            manifest = collect(root, cache)
+            record = manifest["modules"][0]
+            self.assertEqual(record["status"], "PASS_VERIFIED_LICENSE_COPIED")
+            identifiers = {Path(item["original_path"]).name: item["spdx_license_declaration"]
+                           for item in record["license_files"]}
+            self.assertEqual(identifiers, {"LICENSE": "MIT", "NOTICE": None})
+            copied = root / next(item["destination"] for item in record["license_files"]
+                                 if Path(item["original_path"]).name == "LICENSE")
+            self.assertEqual(copied.read_bytes(), b"SPDX-License-Identifier: MIT\nLicense text\n")
+            (root / "release/packaging").mkdir(parents=True, exist_ok=True)
+            (root / "release/packaging/go-license-notices.json").write_text(
+                json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(build_inventory(root)["go_license_notices"]["verified_module_count"], 1)
+
+    def test_archive_hash_mismatch_never_copies_license(self):
+        temp, root = self.fixture()
+        with temp:
+            cache = root / "module-cache"
+            archive_path = cache / "cache/download/example.org/lib/@v/v1.2.3.zip"
+            archive_path.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("example.org/lib@v1.2.3/LICENSE", b"License text\n")
+            manifest = collect(root, cache)
+            record = manifest["modules"][0]
+            self.assertEqual(record["reason"], "local module archive hash does not match go.sum")
+            self.assertEqual(record["license_files"], [])
+
+    def test_missing_local_archive_is_blocked_without_fetch(self):
+        temp, root = self.fixture()
+        with temp:
+            manifest = collect(root, root / "empty-cache")
+            self.assertEqual(manifest["blocked_module_count"], 1)
+            self.assertEqual(manifest["modules"][0]["reason"], "local module archive not found")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,345 @@
+{
+  "blocked_module_count": 0,
+  "module_count": 19,
+  "modules": [
+    {
+      "go_sum_module_hash": "h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/filippo.io/edwards25519@v1.2.0/LICENSE",
+          "original_path": "filippo.io/edwards25519@v1.2.0/LICENSE",
+          "sha256": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/filippo.io/edwards25519/@v/v1.2.0.zip",
+      "module": "filippo.io/edwards25519",
+      "module_cache_archive_hash": "h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v1.2.0"
+    },
+    {
+      "go_sum_module_hash": "h1:RZuuSYhTvlDvtsK+NkutoCZ//C0X2ebLK8X8l3ULs84=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/google/go-containerregistry@v0.22.1/LICENSE",
+          "original_path": "github.com/google/go-containerregistry@v0.22.1/LICENSE",
+          "sha256": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/google/go-containerregistry/@v/v0.22.1.zip",
+      "module": "github.com/google/go-containerregistry",
+      "module_cache_archive_hash": "h1:RZuuSYhTvlDvtsK+NkutoCZ//C0X2ebLK8X8l3ULs84=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.22.1"
+    },
+    {
+      "go_sum_module_hash": "h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=",
+      "go_sum_source": "service/go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/jackc/pgpassfile@v1.0.0/LICENSE",
+          "original_path": "github.com/jackc/pgpassfile@v1.0.0/LICENSE",
+          "sha256": "adb1663fda031df8f4344aa68f299fd87d80353e31339406742ded21dae65702",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/jackc/pgpassfile/@v/v1.0.0.zip",
+      "module": "github.com/jackc/pgpassfile",
+      "module_cache_archive_hash": "h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v1.0.0"
+    },
+    {
+      "go_sum_module_hash": "h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=",
+      "go_sum_source": "service/go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/jackc/pgservicefile@v0.0.0-20240606120523-5a60cdf6a761/LICENSE",
+          "original_path": "github.com/jackc/pgservicefile@v0.0.0-20240606120523-5a60cdf6a761/LICENSE",
+          "sha256": "fc505773403fe869ed64cc2235cdd13988a427bb7e3a7e7004a3f4b27420f8fc",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/jackc/pgservicefile/@v/v0.0.0-20240606120523-5a60cdf6a761.zip",
+      "module": "github.com/jackc/pgservicefile",
+      "module_cache_archive_hash": "h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.0.0-20240606120523-5a60cdf6a761"
+    },
+    {
+      "go_sum_module_hash": "h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=",
+      "go_sum_source": "service/go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/jackc/pgx/v5@v5.13.0/LICENSE",
+          "original_path": "github.com/jackc/pgx/v5@v5.13.0/LICENSE",
+          "sha256": "467f95e074fe23079a5623ed652619682692041b8551da27e3c2ddb9659a1507",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/jackc/pgx/v5/@v/v5.13.0.zip",
+      "module": "github.com/jackc/pgx/v5",
+      "module_cache_archive_hash": "h1:Hl08k64maU0nrRyVUEbwCnK6/gT0EhMrtAqBHz9/gA4=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v5.13.0"
+    },
+    {
+      "go_sum_module_hash": "h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=",
+      "go_sum_source": "service/go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/jackc/puddle/v2@v2.2.3/LICENSE",
+          "original_path": "github.com/jackc/puddle/v2@v2.2.3/LICENSE",
+          "sha256": "2d50e98a4900b4d6457a38d39c1432fdc156fc2f7b365f2e33ec9344acbb0057",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/jackc/puddle/v2/@v/v2.2.3.zip",
+      "module": "github.com/jackc/puddle/v2",
+      "module_cache_archive_hash": "h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v2.2.3"
+    },
+    {
+      "go_sum_module_hash": "h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/opencontainers/go-digest@v1.0.0/LICENSE",
+          "original_path": "github.com/opencontainers/go-digest@v1.0.0/LICENSE",
+          "sha256": "aceb55133c41c50c2e170c5918e301fe74f592d0f28724bf2f7a7bfdcff1fc5f",
+          "spdx_license_declaration": null
+        },
+        {
+          "destination": "release/packaging/licenses/github.com/opencontainers/go-digest@v1.0.0/LICENSE.docs",
+          "original_path": "github.com/opencontainers/go-digest@v1.0.0/LICENSE.docs",
+          "sha256": "a1d1adec3ba691ef6e377a78bbe9e9e2501f2f4a1723d08857da1ac6564e4fed",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/opencontainers/go-digest/@v/v1.0.0.zip",
+      "module": "github.com/opencontainers/go-digest",
+      "module_cache_archive_hash": "h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v1.0.0"
+    },
+    {
+      "go_sum_module_hash": "h1:ayahDPjfSIqKegyt5YVGEvQ7SAi72GHXTy+b2YjUd5w=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/secure-systems-lab/go-securesystemslib@v0.11.1/LICENSE",
+          "original_path": "github.com/secure-systems-lab/go-securesystemslib@v0.11.1/LICENSE",
+          "sha256": "cb64503e4772676abf9c5f67398c14426f7b1346a4d7aa851ad64ff49fbf41e4",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/secure-systems-lab/go-securesystemslib/@v/v0.11.1.zip",
+      "module": "github.com/secure-systems-lab/go-securesystemslib",
+      "module_cache_archive_hash": "h1:ayahDPjfSIqKegyt5YVGEvQ7SAi72GHXTy+b2YjUd5w=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.11.1"
+    },
+    {
+      "go_sum_module_hash": "h1:RSWWUY8QrVTxbYH00jY/jg2e7YnjzrpwP+PeHTMll0E=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/sigstore/protobuf-specs@v0.5.2/LICENSE",
+          "original_path": "github.com/sigstore/protobuf-specs@v0.5.2/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/sigstore/protobuf-specs/@v/v0.5.2.zip",
+      "module": "github.com/sigstore/protobuf-specs",
+      "module_cache_archive_hash": "h1:RSWWUY8QrVTxbYH00jY/jg2e7YnjzrpwP+PeHTMll0E=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.5.2"
+    },
+    {
+      "go_sum_module_hash": "h1:gPjEXTOfVNDFQgkEjyLUo+DDh6EA+iklLp1t5slnuGs=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/sigstore/sigstore@v1.11.3/LICENSE",
+          "original_path": "github.com/sigstore/sigstore@v1.11.3/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/sigstore/sigstore/@v/v1.11.3.zip",
+      "module": "github.com/sigstore/sigstore",
+      "module_cache_archive_hash": "h1:gPjEXTOfVNDFQgkEjyLUo+DDh6EA+iklLp1t5slnuGs=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v1.11.3"
+    },
+    {
+      "go_sum_module_hash": "h1:HgItE9Zix8C4W5s9yHLqX7IcEvnfFcbfDPEcqt7ylH4=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/theupdateframework/go-tuf/v2@v2.6.0/LICENSE",
+          "original_path": "github.com/theupdateframework/go-tuf/v2@v2.6.0/LICENSE",
+          "sha256": "e0122c8780558ada7b4ce0e1aa8596b3d95fda640cef42fca283991bf20306cf",
+          "spdx_license_declaration": null
+        },
+        {
+          "destination": "release/packaging/licenses/github.com/theupdateframework/go-tuf/v2@v2.6.0/NOTICE",
+          "original_path": "github.com/theupdateframework/go-tuf/v2@v2.6.0/NOTICE",
+          "sha256": "86ce5e2bb72f603a8849e085524022bdac6668df4f0baca507033610237365f3",
+          "spdx_license_declaration": "Apache-2.0"
+        }
+      ],
+      "local_archive": "cache/download/github.com/theupdateframework/go-tuf/v2/@v/v2.6.0.zip",
+      "module": "github.com/theupdateframework/go-tuf/v2",
+      "module_cache_archive_hash": "h1:HgItE9Zix8C4W5s9yHLqX7IcEvnfFcbfDPEcqt7ylH4=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v2.6.0"
+    },
+    {
+      "go_sum_module_hash": "h1:ilQV1hzziu+LLM3zUTJ0trRztfwgjqKnBWNtSRkbmwM=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/github.com/youmark/pkcs8@v0.0.0-20240726163527-a2c0da244d78/LICENSE",
+          "original_path": "github.com/youmark/pkcs8@v0.0.0-20240726163527-a2c0da244d78/LICENSE",
+          "sha256": "6d13d89b6c33df37f92553cc95cec278d8770ddc78c9de84620cc16dfb48cef6",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/github.com/youmark/pkcs8/@v/v0.0.0-20240726163527-a2c0da244d78.zip",
+      "module": "github.com/youmark/pkcs8",
+      "module_cache_archive_hash": "h1:ilQV1hzziu+LLM3zUTJ0trRztfwgjqKnBWNtSRkbmwM=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.0.0-20240726163527-a2c0da244d78"
+    },
+    {
+      "go_sum_module_hash": "h1:+KWHjbgOaAQ66dh/YlkZKHlz9ZUlq61AFirAR9ntP8M=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/golang.org/x/crypto@v0.55.0/LICENSE",
+          "original_path": "golang.org/x/crypto@v0.55.0/LICENSE",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/golang.org/x/crypto/@v/v0.55.0.zip",
+      "module": "golang.org/x/crypto",
+      "module_cache_archive_hash": "h1:+KWHjbgOaAQ66dh/YlkZKHlz9ZUlq61AFirAR9ntP8M=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.55.0"
+    },
+    {
+      "go_sum_module_hash": "h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=",
+      "go_sum_source": "service/go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/golang.org/x/sync@v0.22.0/LICENSE",
+          "original_path": "golang.org/x/sync@v0.22.0/LICENSE",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/golang.org/x/sync/@v/v0.22.0.zip",
+      "module": "golang.org/x/sync",
+      "module_cache_archive_hash": "h1:SZjpbeLmrCk4xhRSZFNZW5gFUeCeFgjekvI/+gfScek=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.22.0"
+    },
+    {
+      "go_sum_module_hash": "h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/golang.org/x/sys@v0.47.0/LICENSE",
+          "original_path": "golang.org/x/sys@v0.47.0/LICENSE",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/golang.org/x/sys/@v/v0.47.0.zip",
+      "module": "golang.org/x/sys",
+      "module_cache_archive_hash": "h1:o7XGOvZQCADBQQ4Y7VNq2dRWQR7JmOUW8Kxx4ZsNgWs=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.47.0"
+    },
+    {
+      "go_sum_module_hash": "h1:NwWyBmoJCbfTHpxrWoZ9C6/VxOf7ic219I8xZZFdrf0=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/golang.org/x/term@v0.45.0/LICENSE",
+          "original_path": "golang.org/x/term@v0.45.0/LICENSE",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/golang.org/x/term/@v/v0.45.0.zip",
+      "module": "golang.org/x/term",
+      "module_cache_archive_hash": "h1:NwWyBmoJCbfTHpxrWoZ9C6/VxOf7ic219I8xZZFdrf0=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.45.0"
+    },
+    {
+      "go_sum_module_hash": "h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=",
+      "go_sum_source": "service/go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/golang.org/x/text@v0.41.0/LICENSE",
+          "original_path": "golang.org/x/text@v0.41.0/LICENSE",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/golang.org/x/text/@v/v0.41.0.zip",
+      "module": "golang.org/x/text",
+      "module_cache_archive_hash": "h1:vz/seA0lnX87Othu2f/0L24RcgrXD9/YFTSuGjj3rH8=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.41.0"
+    },
+    {
+      "go_sum_module_hash": "h1:4namukbyF7JY83aWHQwi9J5ugNTnDReLJ9ZcpqOpRB4=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/google.golang.org/genproto/googleapis/api@v0.0.0-20260727163830-6c54dddc4772/LICENSE",
+          "original_path": "google.golang.org/genproto/googleapis/api@v0.0.0-20260727163830-6c54dddc4772/LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/google.golang.org/genproto/googleapis/api/@v/v0.0.0-20260727163830-6c54dddc4772.zip",
+      "module": "google.golang.org/genproto/googleapis/api",
+      "module_cache_archive_hash": "h1:4namukbyF7JY83aWHQwi9J5ugNTnDReLJ9ZcpqOpRB4=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v0.0.0-20260727163830-6c54dddc4772"
+    },
+    {
+      "go_sum_module_hash": "h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=",
+      "go_sum_source": "go.sum",
+      "license_files": [
+        {
+          "destination": "release/packaging/licenses/google.golang.org/protobuf@v1.36.12/LICENSE",
+          "original_path": "google.golang.org/protobuf@v1.36.12/LICENSE",
+          "sha256": "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20",
+          "spdx_license_declaration": null
+        }
+      ],
+      "local_archive": "cache/download/google.golang.org/protobuf/@v/v1.36.12.zip",
+      "module": "google.golang.org/protobuf",
+      "module_cache_archive_hash": "h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=",
+      "status": "PASS_VERIFIED_LICENSE_COPIED",
+      "version": "v1.36.12"
+    }
+  ],
+  "purpose": "offline license notices copied from Go module archives verified against tracked go.sum",
+  "schema": 1,
+  "status": "PASS",
+  "verified_module_count": 19
+}
