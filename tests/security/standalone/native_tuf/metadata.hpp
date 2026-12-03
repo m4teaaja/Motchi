@@ -40,6 +40,8 @@ struct RootRotation {
 struct SignatureWork final {
     std::size_t signatureChecks{};
     std::size_t signedBytesChecked{};
+    std::size_t metadataBytesParsed{};
+    std::size_t canonicalBytesProduced{};
     std::map<std::string, std::size_t> checksByPhase;
 };
 
@@ -70,7 +72,7 @@ RootRotation rotateMetadata(const Json& input, const MetadataIdentity& enrolled,
                             SignatureWork* work = nullptr);
 VerifiedTarget verifyMetadata(const Json& input, const MetadataIdentity& enrolled,
                               EffectiveTime effectiveTime, SignatureWork* work = nullptr);
-Json measureAggregateWork(const Json& input);
+Json measureAggregateWork(const Json& input, std::size_t requestBytesParsed);
 void verifyBytes(std::string_view repoPath, std::span<const unsigned char> payload,
                 const VerifiedTarget& verified);
 void verifyParserBounds();
