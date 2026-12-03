@@ -13,7 +13,7 @@ Reviewed exact remote candidate `db23270095fe8899a4bcf0b0f751010041942c8d` on `c
 ## Checks
 
 - `py -3.15 -B -m unittest discover -s tests/security/packaging -p 'test_*.py' -v` — **PASS**, 8/8.
-- Ran the collector twice against `C:\Users\mateaaja\go\pkg\mod`; both manifests matched the tracked manifest at SHA-256 `20ca208e2ab2ab6015586357f4fbbaeaf279fe40c7c403f3cf8eb27b48aa9fbb`.
+- Ran the collector twice against `$GOMODCACHE`; both manifests matched the tracked manifest at SHA-256 `20ca208e2ab2ab6015586357f4fbbaeaf279fe40c7c403f3cf8eb27b48aa9fbb`.
 - Regenerated the preliminary inventory twice; both matched the tracked JSON at SHA-256 `b51c2363ba09a7d04f81e9f8bc1820550dd1c17083617a782b54972a33780b7d`.
 - `git diff --check fb61291d4b8d51a94578ea87d3e8cb7b992fb871 db23270095fe8899a4bcf0b0f751010041942c8d` — **PASS**. No module or toolchain lock change appears in the candidate diff.
 - Hosted CI — **NOT_RUN**. Q12 and P7 — **NOT_RUN**.

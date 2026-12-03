@@ -20,7 +20,7 @@ The cumulative candidate starts at the assigned S11 Go-license-notices baseline.
 
 S11's offline inventory and license manifest tie module notices to exact local module archive paths, `go.sum` h1 hashes, source member names and destination SHA-256 values. Nineteen unique pinned module/version archives matched; 21 notice files were copied; one notice declares SPDX `Apache-2.0`, while the other 20 remain without inferred SPDX identifiers. Toolchain license text and hosted runner image pinning remain gaps. The evidence is preliminary and not an SPDX/SBOM or legal conclusion.
 
-Portable-path review must distinguish repository-relative evidence paths from the reviewer's local Go module-cache path. No local cache path is used to locate candidate inputs; the reviewed procedure reads an explicitly supplied cache, and the checked-in manifest provides provenance for the resulting files. The absolute cache path recorded in the historical review report identifies that review environment and is not a portable build dependency.
+Portable-path review found workstation-specific module-cache paths in the source S11 handoff and Go license-review record. They are normalized to `$GOMODCACHE`; the reviewed procedure reads an explicitly supplied cache, and the checked-in manifest provides provenance for the resulting files. The placeholder is not a build dependency.
 
 ## CI and remaining gates
 
