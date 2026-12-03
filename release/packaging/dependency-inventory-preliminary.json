@@ -1,0 +1,850 @@
+{
+  "gaps": [
+    "third-party license texts are not inventoried for Go modules/toolchain tools",
+    "hosted runner images are not pinned in the toolchain lock",
+    "test-only native nlohmann/json archive has no tracked digest pin",
+    "native libsodium digest is supplied from external local evidence, not a tracked manifest"
+  ],
+  "go_modules": [
+    {
+      "dependencies": [
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "filippo.io/edwards25519",
+          "source": "go.mod/go.sum",
+          "version": "v1.2.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/google/go-containerregistry",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/opencontainers/go-digest",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/secure-systems-lab/go-securesystemslib",
+          "source": "go.mod/go.sum",
+          "version": "v0.11.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/protobuf-specs",
+          "source": "go.mod/go.sum",
+          "version": "v0.5.2"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/sigstore",
+          "source": "go.mod/go.sum",
+          "version": "v1.11.3"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/theupdateframework/go-tuf/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.6.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/youmark/pkcs8",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240726163527-a2c0da244d78"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/crypto",
+          "source": "go.mod/go.sum",
+          "version": "v0.55.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sys",
+          "source": "go.mod/go.sum",
+          "version": "v0.47.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/term",
+          "source": "go.mod/go.sum",
+          "version": "v0.45.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/genproto/googleapis/api",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20260727163830-6c54dddc4772"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/protobuf",
+          "source": "go.mod/go.sum",
+          "version": "v1.36.12"
+        }
+      ],
+      "directory": ".",
+      "go_mod_sha256": "36bc0b096ada02d682c04b1ae2d3b18280939cda89bd61e1a4f54a850b000424",
+      "go_sum_sha256": "158c09bf60677123735d01d59481a44db1b979fb6e28b9c7e7f12b4c19fa8c4b"
+    },
+    {
+      "dependencies": [
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "filippo.io/edwards25519",
+          "source": "go.mod/go.sum",
+          "version": "v1.2.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/google/go-containerregistry",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgpassfile",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgservicefile",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240606120523-5a60cdf6a761"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgx/v5",
+          "source": "go.mod/go.sum",
+          "version": "v5.13.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/puddle/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.2.3"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/opencontainers/go-digest",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/secure-systems-lab/go-securesystemslib",
+          "source": "go.mod/go.sum",
+          "version": "v0.11.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/protobuf-specs",
+          "source": "go.mod/go.sum",
+          "version": "v0.5.2"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/sigstore",
+          "source": "go.mod/go.sum",
+          "version": "v1.11.3"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/theupdateframework/go-tuf/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.6.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/youmark/pkcs8",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240726163527-a2c0da244d78"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/crypto",
+          "source": "go.mod/go.sum",
+          "version": "v0.55.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sync",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sys",
+          "source": "go.mod/go.sum",
+          "version": "v0.47.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/term",
+          "source": "go.mod/go.sum",
+          "version": "v0.45.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/text",
+          "source": "go.mod/go.sum",
+          "version": "v0.41.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/genproto/googleapis/api",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20260727163830-6c54dddc4772"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/protobuf",
+          "source": "go.mod/go.sum",
+          "version": "v1.36.12"
+        }
+      ],
+      "directory": "service",
+      "go_mod_sha256": "28d0e6b057622ca6c8de4e82ba457b8171ca316e53578dc9cf3720ced205d1ab",
+      "go_sum_sha256": "0aab3f28208a4a1d299d51721db62ad6a7cddf060ecc5714ceed4713b66c4781"
+    },
+    {
+      "dependencies": [
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "filippo.io/edwards25519",
+          "source": "go.mod/go.sum",
+          "version": "v1.2.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/google/go-containerregistry",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgpassfile",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgservicefile",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240606120523-5a60cdf6a761"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgx/v5",
+          "source": "go.mod/go.sum",
+          "version": "v5.13.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/puddle/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.2.3"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi/service",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/opencontainers/go-digest",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/secure-systems-lab/go-securesystemslib",
+          "source": "go.mod/go.sum",
+          "version": "v0.11.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/protobuf-specs",
+          "source": "go.mod/go.sum",
+          "version": "v0.5.2"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/sigstore",
+          "source": "go.mod/go.sum",
+          "version": "v1.11.3"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/theupdateframework/go-tuf/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.6.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/youmark/pkcs8",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240726163527-a2c0da244d78"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/crypto",
+          "source": "go.mod/go.sum",
+          "version": "v0.55.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sync",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sys",
+          "source": "go.mod/go.sum",
+          "version": "v0.47.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/term",
+          "source": "go.mod/go.sum",
+          "version": "v0.45.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/text",
+          "source": "go.mod/go.sum",
+          "version": "v0.41.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/genproto/googleapis/api",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20260727163830-6c54dddc4772"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/protobuf",
+          "source": "go.mod/go.sum",
+          "version": "v1.36.12"
+        }
+      ],
+      "directory": "tests/integration/service",
+      "go_mod_sha256": "4f9fe0c6d556fc659b7653870d485f95602ba68c5968a2c0a8249d4eba1b8fa2",
+      "go_sum_sha256": "0aab3f28208a4a1d299d51721db62ad6a7cddf060ecc5714ceed4713b66c4781"
+    },
+    {
+      "dependencies": [
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "filippo.io/edwards25519",
+          "source": "go.mod/go.sum",
+          "version": "v1.2.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/google/go-containerregistry",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgpassfile",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgservicefile",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240606120523-5a60cdf6a761"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgx/v5",
+          "source": "go.mod/go.sum",
+          "version": "v5.13.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/puddle/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.2.3"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi/service",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/opencontainers/go-digest",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/secure-systems-lab/go-securesystemslib",
+          "source": "go.mod/go.sum",
+          "version": "v0.11.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/protobuf-specs",
+          "source": "go.mod/go.sum",
+          "version": "v0.5.2"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/sigstore",
+          "source": "go.mod/go.sum",
+          "version": "v1.11.3"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/theupdateframework/go-tuf/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.6.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/youmark/pkcs8",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240726163527-a2c0da244d78"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/crypto",
+          "source": "go.mod/go.sum",
+          "version": "v0.55.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sync",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sys",
+          "source": "go.mod/go.sum",
+          "version": "v0.47.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/term",
+          "source": "go.mod/go.sum",
+          "version": "v0.45.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/text",
+          "source": "go.mod/go.sum",
+          "version": "v0.41.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/genproto/googleapis/api",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20260727163830-6c54dddc4772"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/protobuf",
+          "source": "go.mod/go.sum",
+          "version": "v1.36.12"
+        }
+      ],
+      "directory": "tests/integration/slice",
+      "go_mod_sha256": "8684dfeae6f43ba896563f72598a6f607324abd984ccab34e7438b7509b2fec2",
+      "go_sum_sha256": "0aab3f28208a4a1d299d51721db62ad6a7cddf060ecc5714ceed4713b66c4781"
+    },
+    {
+      "dependencies": [
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "filippo.io/edwards25519",
+          "source": "go.mod/go.sum",
+          "version": "v1.2.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/google/go-containerregistry",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgpassfile",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgservicefile",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240606120523-5a60cdf6a761"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/pgx/v5",
+          "source": "go.mod/go.sum",
+          "version": "v5.13.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/jackc/puddle/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.2.3"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "first-party workspace source",
+          "license": "PRODUCT_LICENSE",
+          "name": "github.com/m4teaaja/Motchi/service",
+          "source": "local replace directive in go.mod",
+          "version": "v0.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/opencontainers/go-digest",
+          "source": "go.mod/go.sum",
+          "version": "v1.0.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/secure-systems-lab/go-securesystemslib",
+          "source": "go.mod/go.sum",
+          "version": "v0.11.1"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/protobuf-specs",
+          "source": "go.mod/go.sum",
+          "version": "v0.5.2"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/sigstore/sigstore",
+          "source": "go.mod/go.sum",
+          "version": "v1.11.3"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/theupdateframework/go-tuf/v2",
+          "source": "go.mod/go.sum",
+          "version": "v2.6.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "github.com/youmark/pkcs8",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20240726163527-a2c0da244d78"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/crypto",
+          "source": "go.mod/go.sum",
+          "version": "v0.55.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sync",
+          "source": "go.mod/go.sum",
+          "version": "v0.22.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/sys",
+          "source": "go.mod/go.sum",
+          "version": "v0.47.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/term",
+          "source": "go.mod/go.sum",
+          "version": "v0.45.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "golang.org/x/text",
+          "source": "go.mod/go.sum",
+          "version": "v0.41.0"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/genproto/googleapis/api",
+          "source": "go.mod/go.sum",
+          "version": "v0.0.0-20260727163830-6c54dddc4772"
+        },
+        {
+          "checksum_evidence": "go.sum",
+          "license": "NOT_RECORDED_IN_TRACKED_MODULE_MANIFESTS",
+          "name": "google.golang.org/protobuf",
+          "source": "go.mod/go.sum",
+          "version": "v1.36.12"
+        }
+      ],
+      "directory": "tests/security/service",
+      "go_mod_sha256": "778f58aded1f090bb690e026a77f7fd5c252cc9404b996cccb599bc586964f5b",
+      "go_sum_sha256": "0aab3f28208a4a1d299d51721db62ad6a7cddf060ecc5714ceed4713b66c4781"
+    }
+  ],
+  "native_test_inputs": [
+    {
+      "digest": "provided by caller and checked at configure time",
+      "license": "NOT_RECORDED_IN_TRACKED_NATIVE_FIXTURE_MANIFEST",
+      "name": "libsodium",
+      "scope": "test-only native TUF fixture",
+      "source_evidence": "tests/security/standalone/native_tuf/CMakeLists.txt",
+      "version": "1.0.22"
+    },
+    {
+      "digest": "NOT_PINNED_BY_TRACKED_FETCHCONTENT_HASH",
+      "license": "NOT_RECORDED_IN_TRACKED_NATIVE_FIXTURE_MANIFEST",
+      "name": "nlohmann/json",
+      "scope": "test-only native TUF fixture",
+      "source_evidence": "FetchContent URL in tests/security/standalone/native_tuf/CMakeLists.txt",
+      "version": "3.12.0"
+    }
+  ],
+  "purpose": "preparatory dependency evidence inventory; not SPDX or release acceptance",
+  "schema": 1,
+  "status": "PASS_WITH_GAPS",
+  "toolchain_lock": {
+    "path": "build/toolchains/toolchain-lock.json",
+    "sha256": "052996f00b40a2b81dc0e7b47e3875f92566a59dc251a7309a81c9ae274dbad1",
+    "tools": [
+      {
+        "digest_evidence_present": true,
+        "license": "NOT_RECORDED_IN_TRACKED_TOOLCHAIN_LOCK",
+        "name": "cmake",
+        "source_evidence": {
+          "cmake_exe_sha256": "6fe2e6431b45cf32b9b2f3e50a8efae046a2366eb34d0fb36da027cf56102aec",
+          "source": "Visual Studio Build Tools bundled CMake",
+          "version": "3.31.6-msvc6"
+        },
+        "version": "3.31.6-msvc6"
+      },
+      {
+        "digest_evidence_present": true,
+        "license": "NOT_RECORDED_IN_TRACKED_TOOLCHAIN_LOCK",
+        "name": "gitleaks",
+        "source_evidence": {
+          "archives": {
+            "linux-amd64": {
+              "file": "gitleaks_8.30.1_linux_x64.tar.gz",
+              "sha256": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+              "source": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+            },
+            "windows-amd64": {
+              "file": "gitleaks_8.30.1_windows_x64.zip",
+              "sha256": "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e",
+              "source": "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip"
+            }
+          },
+          "checksums_file_sha256": "061476c21adaf5441516f96f185c1a4706a83cd6329b9b38762271b3d4a52fae",
+          "source": "https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1 (gitleaks_8.30.1_checksums.txt)",
+          "version": "8.30.1"
+        },
+        "version": "8.30.1"
+      },
+      {
+        "digest_evidence_present": true,
+        "license": "NOT_RECORDED_IN_TRACKED_TOOLCHAIN_LOCK",
+        "name": "go",
+        "source_evidence": {
+          "archives": {
+            "linux-amd64": {
+              "file": "go1.27.4.linux-amd64.tar.gz",
+              "sha256": "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840",
+              "source": "https://go.dev/dl/go1.27.4.linux-amd64.tar.gz"
+            },
+            "windows-amd64": {
+              "file": "go1.27.4.windows-amd64.zip",
+              "sha256": "178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e",
+              "source": "https://go.dev/dl/go1.27.4.windows-amd64.zip"
+            }
+          },
+          "go_exe_windows_sha256": "8328d44e29aafb5779e4424c639fa18cbd0a437cf71faa0b0f1ccc7b2c6fb98c",
+          "source": "https://go.dev/dl/?mode=json&include=all",
+          "version": "go1.27.4"
+        },
+        "version": "go1.27.4"
+      },
+      {
+        "digest_evidence_present": true,
+        "license": "NOT_RECORDED_IN_TRACKED_TOOLCHAIN_LOCK",
+        "name": "msvc",
+        "source_evidence": {
+          "cl_file_version": "19.44.35230.0",
+          "cl_x64_sha256": "e87e78b3ef6580b75aebda843f8a22e874612d9f766344046551399f898eb226",
+          "compiler_version": "19.44.35230.0",
+          "installation_version": "17.14.37906.3",
+          "link_file_version": "14.44.35230.0",
+          "link_x64_sha256": "49a5df25c3182a22684375b1d62a025016deffccea247894fe5ca2c85610c6a6",
+          "product": "Visual Studio Build Tools 2022",
+          "source": "Microsoft Visual Studio installer (vswhere installationVersion)",
+          "toolset": "14.44.35207"
+        },
+        "version": "19.44.35230.0"
+      },
+      {
+        "digest_evidence_present": true,
+        "license": "NOT_RECORDED_IN_TRACKED_TOOLCHAIN_LOCK",
+        "name": "ninja",
+        "source_evidence": {
+          "ninja_exe_sha256": "ff29bcb5f547174bae6b73c84278cce9b674e8ebc2f3c3926ab21030b33f34b8",
+          "source": "Visual Studio Build Tools bundled Ninja",
+          "version": "1.12.1"
+        },
+        "version": "1.12.1"
+      },
+      {
+        "digest_evidence_present": true,
+        "license": "NOT_RECORDED_IN_TRACKED_TOOLCHAIN_LOCK",
+        "name": "windows_sdk",
+        "source_evidence": {
+          "dxc_file_version": "1.9.2602.17",
+          "dxc_x64_sha256": "073a5d88b2643622905677ef463d1ca3d4dcc7ae4a8295431d36377a57e599d8",
+          "fxc_file_version": "10.0.26100.9457",
+          "fxc_x64_sha256": "3c1d8f3aa0d1c970732f14d61d3a4b5dfa8ca4b7c81d567643f39f6cef412010",
+          "source": "Windows SDK installed with Visual Studio Build Tools",
+          "version": "10.0.26100.0"
+        },
+        "version": "10.0.26100.0"
+      }
+    ]
+  },
+  "tracked_notice_evidence": [
+    {
+      "path": "build/toolchains/NOTICE-A.md",
+      "scope": "notice_or_product_license",
+      "sha256": "e8db81f6b8b3581258bf532bc4b7f6a389462afb146438983a6173718a12de37"
+    }
+  ]
+}
