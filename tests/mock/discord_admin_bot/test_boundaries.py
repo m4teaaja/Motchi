@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import io
 import unittest
-from contextlib import redirect_stdout
 from dataclasses import dataclass
 
 
@@ -31,6 +29,30 @@ class FakeBackend:
         return self.decisions.pop(0)
 
 
+@dataclass(frozen=True)
+class SensitiveFixture:
+    """Synthetic values for the test only; not a product data model."""
+
+    raw_hwid: str
+    token: str
+    support_transcript: str
+    outcome: str
+
+
+@dataclass
+class FakeLogger:
+    entries: list[str]
+
+    def operation_result(self, record: SensitiveFixture) -> None:
+        # This test-local projection selects only the generic outcome field.
+        self.entries.append(f"Protected operation {record.outcome}.")
+
+
+def private_projection(record: SensitiveFixture) -> str:
+    """Select a generic outcome from a test-only sensitive record."""
+    return f"Protected operation {record.outcome}."
+
+
 def protected_operation(
     interaction: Interaction,
     backend: FakeBackend,
@@ -55,14 +77,6 @@ def protected_operation(
         backend.mutations += 1
     interaction.reply = "Completed."
     return "completed"
-
-
-def safe_projection_and_log() -> tuple[str, str]:
-    """Mock a generic safe status; sensitive values are never inputs to it."""
-    projection = "Protected operation completed."
-    log = "Protected operation completed."
-    print(log)
-    return projection, log
 
 
 class BoundaryTests(unittest.TestCase):
@@ -109,11 +123,27 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(backend.mutations, 0)
 
     def test_mock_projection_and_log_omit_sensitive_sentinels(self) -> None:
-        sentinels = ("HWID-SENTINEL", "TOKEN-SENTINEL", "TRANSCRIPT-SENTINEL")
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            projection, log = safe_projection_and_log()
-        for text in (projection, log, stdout.getvalue()):
+        sensitive = SensitiveFixture(
+            raw_hwid="HWID-SENTINEL",
+            token="TOKEN-SENTINEL",
+            support_transcript="TRANSCRIPT-SENTINEL",
+            outcome="completed",
+        )
+        interaction = Interaction(ephemeral=True)
+        logger = FakeLogger(entries=[])
+
+        interaction.reply = private_projection(sensitive)
+        logger.operation_result(sensitive)
+
+        self.assertTrue(interaction.ephemeral)
+        self.assertEqual(interaction.reply, "Protected operation completed.")
+        self.assertEqual(logger.entries, ["Protected operation completed."])
+        sentinels = (
+            sensitive.raw_hwid,
+            sensitive.token,
+            sensitive.support_transcript,
+        )
+        for text in (interaction.reply, *logger.entries):
             for sentinel in sentinels:
                 self.assertNotIn(sentinel, text)
 
