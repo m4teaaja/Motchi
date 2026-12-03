@@ -257,9 +257,25 @@ int verifyOplockStop(HWND window, const std::filesystem::path& root, const std::
     const bool timedOut = reachedTerminal && terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT &&
                           status.state == MOTCHI_RT_STATE_QUARANTINED;
     motchi_rt_instance* competing = nullptr;
-    const bool retained = (stoppedEarly || timedOut) && IsWindow(window) &&
-        !motchi_rt_unload_permitted(1, 1) && api.create(&create, &competing) == MOTCHI_RT_E_BUSY &&
-        (stoppedEarly || api.destroy(observed.instance) == MOTCHI_RT_E_WRONG_STATE);
+    bool competingBusy = false;
+    const bool ownedWhileLive = (stoppedEarly || timedOut) && IsWindow(window) &&
+                                !motchi_rt_unload_permitted(1, 1);
+    if (ownedWhileLive) {
+        const auto competingStatus = api.create(&create, &competing);
+        if (competingStatus == MOTCHI_RT_OK) {
+            std::fputs("FAIL competing runtime created while the stopped instance remained owned\n", stderr);
+            std::abort();
+        }
+        competingBusy = competingStatus == MOTCHI_RT_E_BUSY;
+    }
+    if (timedOut) {
+        const auto destroyWhileQuarantined = api.destroy(observed.instance);
+        if (destroyWhileQuarantined != MOTCHI_RT_E_WRONG_STATE) {
+            std::fputs("FAIL destroy was not rejected for the quarantined instance\n", stderr);
+            std::abort();
+        }
+    }
+    const bool retained = ownedWhileLive && competingBusy;
     if (readEntered) file.reset();  // Closing the oplock handle acknowledges the break and releases the read.
     else cancelLock();
     const bool recovered = stoppedEarly || until(Clock::nanoseconds() + 7'000'000'000ull, [&] {
@@ -345,22 +361,44 @@ int verifyCallbackQuarantine(HWND window, const std::string& encoded) {
         return api.poll_stop(instance, &status);
     };
     motchi_rt_status terminal = MOTCHI_RT_PENDING;
-    const bool quarantined = callbackEntered && requested == MOTCHI_RT_OK &&
+    const bool gotPollResult = callbackEntered && requested == MOTCHI_RT_OK &&
         until(Clock::nanoseconds() + 6'000'000'000ull, [&] {
             terminal = poll();
-            return terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT;
-        }) && status.state == MOTCHI_RT_STATE_QUARANTINED && !observed.completed.load();
+            return terminal != MOTCHI_RT_PENDING || status.state != MOTCHI_RT_STATE_STOPPING;
+        });
+    if (gotPollResult && terminal == MOTCHI_RT_OK) {
+        std::fputs("FAIL Runtime reported STOPPED while readiness callback was still blocked\n", stderr);
+        std::abort();
+    }
+    const motchi_rt_status preReleaseStatus = terminal;
+    const bool quarantined = gotPollResult && terminal == MOTCHI_RT_E_QUIESCENCE_TIMEOUT &&
+        status.state == MOTCHI_RT_STATE_QUARANTINED && !observed.completed.load();
     motchi_rt_instance* competing = nullptr;
-    const bool retained = quarantined && IsWindow(window) && !motchi_rt_unload_permitted(1, 1) &&
-        api.create(&create, &competing) == MOTCHI_RT_E_BUSY &&
-        api.destroy(instance) == MOTCHI_RT_E_WRONG_STATE;
+    bool retained = false;
+    if (quarantined && IsWindow(window) && !motchi_rt_unload_permitted(1, 1)) {
+        const auto competingStatus = api.create(&create, &competing);
+        if (competingStatus == MOTCHI_RT_OK) {
+            std::fputs("FAIL competing runtime created while callback remained quarantined\n", stderr);
+            std::abort();
+        }
+        const auto destroyWhileQuarantined = api.destroy(instance);
+        if (destroyWhileQuarantined != MOTCHI_RT_E_WRONG_STATE) {
+            std::fputs("FAIL destroy was not rejected while readiness callback was in flight\n", stderr);
+            std::abort();
+        }
+        retained = competingStatus == MOTCHI_RT_E_BUSY;
+    }
 
     SetEvent(release.get());
     const bool stopped = until(Clock::nanoseconds() + 7'000'000'000ull, [&] {
         terminal = poll();
         return terminal == MOTCHI_RT_OK;
     }) && status.state == MOTCHI_RT_STATE_STOPPED;
-    if (!stopped || api.destroy(instance) != MOTCHI_RT_OK) {
+    if (!stopped || !observed.completed.load()) {
+        std::puts("FAIL callback did not complete before Runtime reported STOPPED");
+        std::abort();
+    }
+    if (api.destroy(instance) != MOTCHI_RT_OK) {
         std::puts("FAIL callback quarantine did not quiesce before destroying callback backing");
         std::abort();
     }
@@ -368,9 +406,10 @@ int verifyCallbackQuarantine(HWND window, const std::string& encoded) {
     if (!callbackEntered || !retained || !observed.releaseObserved.load() ||
         !observed.completed.load() || observed.late.load() ||
         observed.callbacks.load() != 1) {
-        std::printf("FAIL callback quarantine entered=%d retained=%d released=%d completed=%d callbacks=%u\n",
-            callbackEntered, retained, observed.releaseObserved.load(), observed.completed.load(),
-            observed.callbacks.load());
+        std::printf("FAIL callback quarantine entered=%d pre_release_status=%d quarantined=%d retained=%d "
+                    "released=%d completed=%d callbacks=%u\n",
+            callbackEntered, preReleaseStatus, quarantined, retained, observed.releaseObserved.load(),
+            observed.completed.load(), observed.callbacks.load());
         return 1;
     }
     std::puts("PASS blocked readiness callback quarantined, then completed before destroy");
@@ -728,6 +767,8 @@ int wmain(int argc, wchar_t** argv) {
         if (!target) return 3;
         const bool passed = verifyStopWithoutSupervisor(target, *encoded);
         DestroyWindow(target);
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
         if (passed) std::puts("PASS Runtime V1 create-stop-poll-destroy without initialize");
         return passed ? 0 : 1;
     }
@@ -737,6 +778,8 @@ int wmain(int argc, wchar_t** argv) {
         if (!target) return 3;
         const int result = verifyCallbackQuarantine(target, *encoded);
         DestroyWindow(target);
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
         return result;
     }
     if (oplock) {

@@ -569,20 +569,20 @@ void reviewWorkerStopOutcome() {
         CHECK(WaitForSingleObject(unblockEvent, 4000) == WAIT_OBJECT_0);
         CHECK(*callbackBacking == 17);
     }));
+    callbackBacking.reset();
     CHECK(WaitForSingleObject(entered.get(), 4000) == WAIT_OBJECT_0);
 
     CHECK(worker->stopWithOutcome(10) == motchi::app::PersistenceWorker::StopOutcome::TimedOut);
     CHECK(worker->cancellationRequested());
     CHECK(!worker->accepting());
-    CHECK(!callbackLifetime.expired());  // The caller must retain callback backing while the worker is active.
+    CHECK(!callbackLifetime.expired());  // The accepted worker job retains its callback backing while active.
 
     SetEvent(unblock.get());
     CHECK(worker->stopWithOutcome(4000) == motchi::app::PersistenceWorker::StopOutcome::Stopped);
     CHECK(worker->stopWithOutcome(10) == motchi::app::PersistenceWorker::StopOutcome::Stopped);
     CHECK(worker->executed() == 1);
-    callbackBacking.reset();
+    CHECK(callbackLifetime.expired());  // Stopped includes joining the thread and releasing its completed job.
     worker.reset();
-    CHECK(callbackLifetime.expired());
 }
 }  // namespace
 

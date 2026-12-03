@@ -189,17 +189,22 @@ struct motchi_rt_instance final : overlay::ContentProvider {
             if (stopReason) return MOTCHI_RT_OK;
             if (reason < MOTCHI_RT_STOP_HOST_SHUTDOWN || reason > MOTCHI_RT_STOP_FAILURE)
                 return MOTCHI_RT_E_INVALID_ARGUMENT;
+            stopWithoutSupervisor = !supervisor.valid();
+            // This signal has no callbacks. Invalidate before publishing
+            // stopReason, while the gate prevents poll/destroy from retiring
+            // the renderer underneath this caller.
+            renderer->invalidate();
             stopReason = reason;
             stopAt = core::Clock::nanoseconds();
             state = MOTCHI_RT_STATE_STOPPING;
             inbox.cancel();
             lease = false;
             release.endEpoch();
-            stopWithoutSupervisor = !supervisor.valid();
             wake.notify_all();
         }
-        renderer->invalidate();
         if (stopWithoutSupervisor) {
+            // requestStop can invoke diagnostics. Keep it outside gate and
+            // leave the retirement fence closed until it has returned.
             (void)renderer->requestStop(reason);
             std::lock_guard lock(gate);
             retirementRequested = true;
