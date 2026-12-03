@@ -190,6 +190,47 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("token lookup did not reconcile with the SQL index: %v", err)
 	}
+	assertV2SharedLockReleased := func(label string) {
+		t.Helper()
+		var acquired bool
+		// primaryDB is a separate pool from the service's runtime connection,
+		// so this probes the shared session lock from another PostgreSQL session.
+		if err := primaryDB.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, int64(774118206)).Scan(&acquired); err != nil {
+			t.Fatalf("%s: probe exclusive V2 lock: %v", label, err)
+		}
+		if !acquired {
+			t.Fatalf("%s: GuardV2 left its shared session lock held", label)
+		}
+	}
+	assertExclusiveV2UpdateProgresses := func(label string) {
+		t.Helper()
+		visited := false
+		updateErr := store.UpdateV2(ctx, func(svc.V2Transaction) error {
+			visited = true
+			return nil
+		})
+		if !visited || updateErr != nil {
+			t.Fatalf("%s: exclusive V2 update did not reach and commit its callback: visited=%t err=%v", label, visited, updateErr)
+		}
+	}
+	guardErr := errors.New("injected GuardV2 callback error")
+	if err := store.GuardV2(ctx, accessDigest, func(*svc.V2Account, time.Time) error { return guardErr }); !errors.Is(err, guardErr) {
+		t.Fatalf("GuardV2 did not preserve callback error: %v", err)
+	}
+	assertV2SharedLockReleased("callback error")
+	assertExclusiveV2UpdateProgresses("callback error")
+	func() {
+		defer func() {
+			recovered, ok := recover().(error)
+			if !ok || !errors.Is(recovered, guardErr) {
+				t.Fatalf("GuardV2 did not propagate callback panic: %v", recovered)
+			}
+		}()
+		_ = store.GuardV2(ctx, accessDigest, func(*svc.V2Account, time.Time) error { panic(guardErr) })
+		t.Fatal("GuardV2 callback panic was swallowed")
+	}()
+	assertV2SharedLockReleased("callback panic")
+	assertExclusiveV2UpdateProgresses("callback panic")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close durable service before restart")
 	}
