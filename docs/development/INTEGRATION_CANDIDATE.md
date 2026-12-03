@@ -4,7 +4,7 @@
 
 This is the current campaign source of truth. It supersedes the older 54ac baseline snapshot below and the live-status claims in [AUTONOMOUS_DEVELOPMENT_STATUS.md](AUTONOMOUS_DEVELOPMENT_STATUS.md), which remains historical through 2026-11-30. Phase assumptions and acceptance gates in [PLAN.md](../../PLAN.md), owner decisions, ADRs and the test strategy remain unchanged.
 
-**Combined development candidate:** `codex/integration-development-candidate` at `32aeb10c6aa3cf511507818be4959530cbd9efb2`, pushed to its topic branch for exact-SHA CI. It combines draft PRs #1, #2, #3, #4, #5 and #7. It also merges `origin/main` at `2371bd5e580bc34a10edc034de39a656cf02f1cf` through merge commit `1c5143d`; this preserves the owner’s Stage 0 closed-Beta risk decision in `README.md`. The candidate is not merged to `main`, accepted or a release candidate. Since the previous candidate CI at `ccb612796f5d4b4b165ef05c68f703ddbb31b5cd`, only status documentation has changed; no product or test source changed.
+**Combined development implementation candidate:** code tree `ccb612796f5d4b4b165ef05c68f703ddbb31b5cd` on topic branch `codex/integration-development-candidate`, pushed for exact-SHA CI. The branch now also contains documentation-only follow-ups for updated PR evidence; no product or test source changed after that code tree. It combines draft PRs #1, #2, #3, #4, #5 and #7. It also merges `origin/main` at `2371bd5e580bc34a10edc034de39a656cf02f1cf` through merge commit `1c5143d`; this preserves the owner’s Stage 0 closed-Beta risk decision in `README.md`. The candidate is not merged to `main`, accepted or a release candidate.
 
 ### PR selection and dependencies
 
@@ -20,7 +20,7 @@ All seven PRs remain open drafts against `feature/S00-overnight-checkpoint` at `
 | [#6](https://github.com/m4teaaja/Motchi/pull/6) | Standalone S03 alternative | `79a0d6d65f1a166a995df76ed8f1ce3cd7d50a8c` | Run #70, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Source is included once through PR #7; do not integrate this PR separately when selecting #7. |
 | [#7](https://github.com/m4teaaja/Motchi/pull/7) | Combined S03 + S04 lifecycle | `f5236633c6202569d38aae05c780261d5f23a7dd` | Run #71, **FAIL** at the Windows PE hardening CTest and `ci-gate`; other reported jobs passed. | Combined-candidate S04 host lifecycle tests on WARP and hardware: 2/2 **PASS**. |
 
-### Combined-candidate verification · exact code head `ccb612796f5d4b4b165ef05c68f703ddbb31b5cd`; docs-only candidate head `32aeb10c6aa3cf511507818be4959530cbd9efb2`
+### Combined-candidate verification · exact implementation code head `ccb612796f5d4b4b165ef05c68f703ddbb31b5cd`; later changes are documentation-only
 
 | Classification | Evidence at candidate `ccb612796f5d4b4b165ef05c68f703ddbb31b5cd` |
 | --- | --- |
