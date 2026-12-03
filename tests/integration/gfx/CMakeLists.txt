@@ -46,7 +46,8 @@ endfunction()
 motchi_add_gpu_test(integration_gfx_renderer
     SOURCES test_gfx_renderer.cpp
     LIBS motchi_runtime_overlay
-    CASES adapter-on-target-monitor one-batch-timestamps-no-waits-no-allocations dirty-atlas-rows
+    CASES adapter-on-target-monitor frame-latency-timeout-does-not-submit
+          one-batch-timestamps-no-waits-no-allocations dirty-atlas-rows
           busy-slots-under-gpu-stall resize-after-idle device-removal)
 
 motchi_add_gpu_test(integration_overlay
