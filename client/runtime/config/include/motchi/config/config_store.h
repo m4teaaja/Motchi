@@ -32,6 +32,7 @@ enum class LoadResult {
     Missing,              // nothing saved yet
     Corrupt,              // unreadable and no usable backup: defaults (a broken file is kept)
     Unavailable,          // the root could not be opened (not a private directory, I/O error): defaults, no writes
+    Cancelled,            // a config read was cancelled; no config was applied or repaired and no write was attempted
 };
 
 // Why the store refuses or failed to write. Valid for the most recent operation that wrote or tried to.

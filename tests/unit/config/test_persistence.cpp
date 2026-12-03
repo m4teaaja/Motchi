@@ -133,53 +133,111 @@ TEST_CASE("worker: a stuck job makes stop report failure, and the worker stays v
 }
 
 #ifdef _WIN32
+namespace {
+
+struct PipeHandles {
+    HANDLE server = INVALID_HANDLE_VALUE;
+    HANDLE client = INVALID_HANDLE_VALUE;
+    ~PipeHandles() {
+        if (client != INVALID_HANDLE_VALUE) CloseHandle(client);
+        if (server != INVALID_HANDLE_VALUE) CloseHandle(server);
+    }
+};
+
+PersistenceWorker::StopOutcome stopAndQuiesce(const std::shared_ptr<PersistenceWorker>& worker) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    PersistenceWorker::StopOutcome result = PersistenceWorker::StopOutcome::TimedOut;
+    do {
+        result = worker->stopWithOutcome(100);
+        if (result == PersistenceWorker::StopOutcome::Stopped) return result;
+    } while (std::chrono::steady_clock::now() < deadline);
+    return result;
+}
+
+// Preserve the worker, its captured state, and its handles until process exit if the test cannot
+// establish quiescence. This is a test-process quarantine, never a production teardown path.
+void quarantineUntilProcessExit(std::shared_ptr<PersistenceWorker> worker) {
+    (void)new std::shared_ptr<PersistenceWorker>(std::move(worker));
+}
+
+}  // namespace
+
 TEST_CASE("worker: Windows cancels a pending synchronous pipe read without terminating the worker") {
     const std::wstring name = L"\\\\.\\pipe\\motchi-cancel-read-" + std::to_wstring(GetCurrentProcessId());
-    HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr);
-    CHECK(server != INVALID_HANDLE_VALUE);
-    HANDLE client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    CHECK(client != INVALID_HANDLE_VALUE);
-    CHECK(ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    auto pipe = std::make_shared<PipeHandles>();
+    pipe->server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr);
+    CHECK(pipe->server != INVALID_HANDLE_VALUE);
+    if (pipe->server == INVALID_HANDLE_VALUE) return;
+    pipe->client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(pipe->client != INVALID_HANDLE_VALUE);
+    if (pipe->client == INVALID_HANDLE_VALUE) return;
+    const BOOL readConnected = ConnectNamedPipe(pipe->server, nullptr);
+    const DWORD readConnectError = readConnected ? ERROR_SUCCESS : GetLastError();
+    CHECK(readConnected || readConnectError == ERROR_PIPE_CONNECTED);
+    if (!readConnected && readConnectError != ERROR_PIPE_CONNECTED) return;
     auto worker = PersistenceWorker::start();
-    std::atomic<DWORD> error{ERROR_SUCCESS};
-    Gate entered;
-    CHECK(worker->submit([&] {
+    CHECK(worker != nullptr);
+    if (!worker) return;
+    auto error = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+    auto entered = std::make_shared<Gate>();
+    CHECK(worker->submit([pipe, error, entered] {
         char byte = 0;
         DWORD read = 0;
-        entered.open();
-        if (!ReadFile(server, &byte, 1, &read, nullptr)) error = GetLastError();
+        entered->open();
+        if (!ReadFile(pipe->server, &byte, 1, &read, nullptr)) *error = GetLastError();
     }));
-    entered.wait();
+    if (!entered->waitFor(std::chrono::seconds(2))) {
+        CHECK(false);
+        if (stopAndQuiesce(worker) != PersistenceWorker::StopOutcome::Stopped) quarantineUntilProcessExit(std::move(worker));
+        return;
+    }
     CHECK(worker->stopWithOutcome(100) == PersistenceWorker::StopOutcome::TimedOut);
     CHECK(worker->cancellationRequested());
-    CHECK(worker->stopWithOutcome(5000) == PersistenceWorker::StopOutcome::Stopped);
-    CHECK(error == ERROR_OPERATION_ABORTED);
-    CloseHandle(client);
-    CloseHandle(server);
+    if (stopAndQuiesce(worker) != PersistenceWorker::StopOutcome::Stopped) {
+        CHECK(false);
+        quarantineUntilProcessExit(std::move(worker));
+        return;
+    }
+    CHECK(*error == ERROR_OPERATION_ABORTED);
 }
 
 TEST_CASE("worker: Windows cancels a blocked synchronous pipe write and repeated stop stays safe") {
     const std::wstring name = L"\\\\.\\pipe\\motchi-cancel-write-" + std::to_wstring(GetCurrentProcessId());
-    HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr);
-    CHECK(server != INVALID_HANDLE_VALUE);
-    HANDLE client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    CHECK(client != INVALID_HANDLE_VALUE);
-    CHECK(ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    auto pipe = std::make_shared<PipeHandles>();
+    pipe->server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 0, 0, 0, nullptr);
+    CHECK(pipe->server != INVALID_HANDLE_VALUE);
+    if (pipe->server == INVALID_HANDLE_VALUE) return;
+    pipe->client = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(pipe->client != INVALID_HANDLE_VALUE);
+    if (pipe->client == INVALID_HANDLE_VALUE) return;
+    const BOOL writeConnected = ConnectNamedPipe(pipe->server, nullptr);
+    const DWORD writeConnectError = writeConnected ? ERROR_SUCCESS : GetLastError();
+    CHECK(writeConnected || writeConnectError == ERROR_PIPE_CONNECTED);
+    if (!writeConnected && writeConnectError != ERROR_PIPE_CONNECTED) return;
     auto worker = PersistenceWorker::start();
-    std::atomic<DWORD> error{ERROR_SUCCESS};
-    Gate entered;
-    CHECK(worker->submit([&] {
+    CHECK(worker != nullptr);
+    if (!worker) return;
+    auto error = std::make_shared<std::atomic<DWORD>>(ERROR_SUCCESS);
+    auto entered = std::make_shared<Gate>();
+    CHECK(worker->submit([pipe, error, entered] {
         std::string bytes(16u * 1024u * 1024u, 'x');
         DWORD written = 0;
-        entered.open();
-        if (!WriteFile(client, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr)) error = GetLastError();
+        entered->open();
+        if (!WriteFile(pipe->client, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr))
+            *error = GetLastError();
     }));
-    entered.wait();
+    if (!entered->waitFor(std::chrono::seconds(2))) {
+        CHECK(false);
+        if (stopAndQuiesce(worker) != PersistenceWorker::StopOutcome::Stopped) quarantineUntilProcessExit(std::move(worker));
+        return;
+    }
     CHECK(worker->stopWithOutcome(100) == PersistenceWorker::StopOutcome::TimedOut);
-    CHECK(worker->stopWithOutcome(5000) == PersistenceWorker::StopOutcome::Stopped);
-    CHECK(error == ERROR_OPERATION_ABORTED);
-    CloseHandle(client);
-    CloseHandle(server);
+    if (stopAndQuiesce(worker) != PersistenceWorker::StopOutcome::Stopped) {
+        CHECK(false);
+        quarantineUntilProcessExit(std::move(worker));
+        return;
+    }
+    CHECK(*error == ERROR_OPERATION_ABORTED);
 }
 #endif
 

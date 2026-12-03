@@ -114,6 +114,7 @@ bool PersistenceWorker::stop(uint32_t timeoutMs) {
 }
 
 PersistenceWorker::StopOutcome PersistenceWorker::stopWithOutcome(uint32_t timeoutMs) {
+    std::lock_guard stopOwner(stopMutex_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     bool drained = false;
     {
