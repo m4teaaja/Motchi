@@ -179,7 +179,6 @@ struct motchi_rt_instance final : overlay::ContentProvider {
         }
         (void)renderer->requestStop(reason);
         std::lock_guard lock(gate);
-        persistencePending = false;
         retirementRequested = true;
     }
 
