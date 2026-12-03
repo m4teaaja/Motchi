@@ -40,6 +40,30 @@ TEST_CASE("adapter-on-target-monitor") {
     CHECK(d.waitIdle(1000) == gfx::WaitResult::Completed);  // nothing submitted yet: trivially complete
 }
 
+TEST_CASE("frame-latency-timeout-does-not-submit") {
+    requireAdapter();
+    CompositionWindow win(320, 200);
+    DirectStack s;
+    REQUIRE(s.create(win.hwnd(), 320, 200));
+    gfx::DrawList scene = fixedScene(s.text);
+    const std::vector<std::pair<const gfx::DrawList*, float>> lists{{&scene, 1.0f}};
+    HANDLE unsignaled = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    REQUIRE(unsignaled != nullptr);
+
+    const gfx::GpuDeviceStats d0 = s.device.stats();
+    const gfx::RendererStats r0 = s.renderer.stats();
+    CHECK(s.frame(lists, nullptr, 100, unsignaled, 0) == Status::Busy);
+    CloseHandle(unsignaled);
+
+    const gfx::GpuDeviceStats d1 = s.device.stats();
+    const gfx::RendererStats r1 = s.renderer.stats();
+    CHECK(d1.signals == d0.signals);             // no command queue/fence submission
+    CHECK(d1.waits == d0.waits);                 // beginFrame was never entered
+    CHECK(d1.blockingWaits == d0.blockingWaits); // frame-latency timeout did not become a GPU fence wait
+    CHECK(r1.frames == r0.frames);               // no rendered frame was submitted
+    CHECK(s.release());
+}
+
 TEST_CASE("one-batch-timestamps-no-waits-no-allocations") {
     requireAdapter();
     CompositionWindow win(320, 200);
@@ -66,10 +90,7 @@ TEST_CASE("one-batch-timestamps-no-waits-no-allocations") {
     const gfx::RendererStats r1 = s.renderer.stats();
     CHECK(a1 == a0);                                    // no C++ heap allocation per frame after warmup
     const uint64_t blockingWaits = d1.blockingWaits - d0.blockingWaits;
-    // WARP is a CPU software adapter. Hosted runners can schedule its work slower than the DWM frame cadence,
-    // so its fence waits are useful diagnostic data but do not qualify the hardware no-wait budget. Keep that
-    // assertion on the hardware lane, where renderer backpressure is part of the target performance contract.
-    if (args().adapter == gfx::AdapterPolicy::Hardware) CHECK(blockingWaits == 0);
+    CHECK(blockingWaits == 0); // after warmup and successful frame-latency pacing, both adapter lanes are no-wait
     CHECK(d1.timeouts == d0.timeouts);
     CHECK(r1.atlasUploads == r0.atlasUploads);          // no new glyphs: no atlas traffic
     CHECK(r1.instanceGrowths == r0.instanceGrowths);    // no buffer growth
