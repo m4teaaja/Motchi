@@ -1,0 +1,14 @@
+{
+  "libsodium": {
+    "version": "1.0.22",
+    "archive": "https://download.libsodium.org/libsodium/releases/libsodium-1.0.22-msvc.zip",
+    "archive_sha256": "3e03a726fac4bc09cb61d8f29d658ef7a5eca0811de59082130414f7ca2e4279",
+    "static_library_sha256": "62815491f5ef88e83a14194358d8e9a6cd01b7f43b646fcb59a647bd12c88621",
+    "license": "ISC"
+  },
+  "nlohmann_json": {
+    "version": "3.12.0",
+    "archive": "https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz",
+    "archive_sha256": "42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa"
+  }
+}
