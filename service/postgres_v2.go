@@ -414,11 +414,13 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 	work := newPostgresV2Tx(ctx, p, tx, state.accepted)
 	var callbackErr error
 	var callbackPanic any
+	callbackReturned := false
 	func() {
 		defer func() { callbackPanic = recover() }()
 		callbackErr = visit(work)
+		callbackReturned = true
 	}()
-	if callbackPanic != nil {
+	if !callbackReturned {
 		_ = tx.Rollback()
 		p.failClosed()
 		func() {
@@ -1232,11 +1234,13 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 	}
 	var callbackErr error
 	var callbackPanic any
+	callbackReturned := false
 	func() {
 		defer func() { callbackPanic = recover() }()
 		callbackErr = visit(ptr, work)
+		callbackReturned = true
 	}()
-	if callbackPanic != nil {
+	if !callbackReturned {
 		_ = tx.Rollback()
 		p.failClosed()
 		func() {
