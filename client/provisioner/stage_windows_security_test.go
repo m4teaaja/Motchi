@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -120,6 +122,72 @@ func TestWindowsStageDirPinDeniesRenameBeforeArtifactOpen(t *testing.T) {
 		t.Fatalf("unpinned directory could not be renamed: %v", err)
 	}
 	_ = os.Rename(dir+".moved", dir)
+}
+
+func TestWindowsStageRootRejectsSubstAliasButAcceptsResolvedPath(t *testing.T) {
+	root := canonicalStageTestRoot(t)
+	requireNTFS(t, root)
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		t.Fatalf("stat canonical staging root: %v", err)
+	}
+
+	var drive string
+	for letter := 'D'; letter <= 'Z'; letter++ {
+		candidate := string(letter) + ":"
+		if _, err := os.Stat(candidate + `\`); errors.Is(err, os.ErrNotExist) {
+			drive = candidate
+			break
+		}
+	}
+	if drive == "" {
+		t.Skip("no unused drive letter available for SUBST alias test")
+	}
+
+	if output, err := exec.Command("subst", drive, filepath.Dir(root)).CombinedOutput(); err != nil {
+		t.Fatalf("create owned SUBST alias: %v (%s)", err, output)
+	}
+	var cleanupMu sync.Mutex
+	mapped := true
+	unmap := func() {
+		cleanupMu.Lock()
+		defer cleanupMu.Unlock()
+		if !mapped {
+			return
+		}
+		if output, err := exec.Command("subst", "/d", drive).CombinedOutput(); err != nil {
+			t.Errorf("remove owned SUBST alias: %v (%s)", err, output)
+			return
+		}
+		if _, err := os.Stat(drive + `\`); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("owned SUBST alias remained after removal: %v", err)
+			return
+		}
+		mapped = false
+	}
+	t.Cleanup(unmap)
+
+	// The alias points into the owned temp parent so both paths name the same
+	// directory without making the staging root itself a volume root.
+	aliasRoot := filepath.Join(drive+`\`, filepath.Base(root))
+	aliasInfo, err := os.Stat(aliasRoot)
+	if err != nil {
+		t.Fatalf("stat SUBST alias: %v", err)
+	}
+	if !os.SameFile(rootInfo, aliasInfo) {
+		t.Fatal("SUBST alias and canonical path do not identify the same directory")
+	}
+	if release, err := pinStageRoot(context.Background(), aliasRoot); err == nil {
+		release()
+		t.Fatal("strict staging pin accepted a SUBST alias path")
+	}
+
+	release, err := pinStageRoot(context.Background(), root)
+	if err != nil {
+		t.Fatalf("strict staging pin rejected the resolved owned path: %v", err)
+	}
+	release()
+	unmap()
 }
 
 func TestWindowsSealedStageFileDeniesReplacementAndWrites(t *testing.T) {
