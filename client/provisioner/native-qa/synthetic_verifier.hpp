@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <cstddef>
 #include <string_view>
 
 namespace motchi::provisioner::qa {
@@ -11,6 +12,7 @@ namespace motchi::provisioner::qa {
 // Motchi trust root. This is not a TUF metadata or release-policy verifier.
 bool verifySyntheticTarget(std::string_view descriptor,
     std::span<const std::uint8_t> payload,
-    const std::array<std::uint8_t, 32>& publicKey) noexcept;
+    const std::array<std::uint8_t, 32>& publicKey,
+    std::size_t* parsedEventCount = nullptr) noexcept;
 
 } // namespace motchi::provisioner::qa

@@ -5,11 +5,15 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import subprocess
 import time
 
+if len(sys.argv) != 3:
+    raise SystemExit("usage: native_qa_fixtures.py <fresh-helper.exe> <fresh-startup.exe>")
+helper = Path(sys.argv[1]).resolve(strict=True)
+startup = Path(sys.argv[2]).resolve(strict=True)
 root = Path(__file__).resolve().parents[3]
-out = root / "out/s06"
 vectors = {v["name"]: bytes.fromhex(v["wire"]) for v in json.loads(
     (root / "contracts/startup/fixtures/pipe-v2/frames.json").read_text())}
 
@@ -24,7 +28,7 @@ def exchange(name, request, expected, success):
     start = clock()
     context = struct.pack("<4sHHQQQII16sI", b"MTSC", 1, 60, start, start + 10000,
                           17, 1, 1, os.urandom(16), 0)
-    with subprocess.Popen([out / "motchi_provisioner.exe"], stdin=subprocess.PIPE,
+    with subprocess.Popen([helper], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
             response, errors = child.communicate(context + vectors["hello"] + request, timeout=5)
@@ -57,7 +61,7 @@ callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
 ui.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
 ui.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 
-with subprocess.Popen([out / "motchi_standalone_startup.exe"]) as host:
+with subprocess.Popen([startup]) as host:
     def close_error(window, unused):
         owner = wintypes.DWORD()
         ui.GetWindowThreadProcessId(window, ctypes.byref(owner))

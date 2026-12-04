@@ -57,17 +57,66 @@ bool run() {
     bool ok = verifySyntheticTarget(json, fixture.payload, fixture.publicKey);
     auto changed = fixture.payload;
     changed.front() ^= 0x01;
-    ok = ok && !verifySyntheticTarget(json, changed, fixture.publicKey);
+    ok &= !verifySyntheticTarget(json, changed, fixture.publicKey);
     auto wrongKey = fixture.publicKey;
     wrongKey[0] ^= 0x80;
-    ok = ok && !verifySyntheticTarget(json, fixture.payload, wrongKey);
+    ok &= !verifySyntheticTarget(json, fixture.payload, wrongKey);
     auto wrongLength = descriptor;
     wrongLength["target"]["length"] = fixture.payload.size() + 1;
-    ok = ok && !verifySyntheticTarget(wrongLength.dump(), fixture.payload, fixture.publicKey);
+    const bool lengthMismatchRejected = !verifySyntheticTarget(wrongLength.dump(), fixture.payload, fixture.publicKey);
+    ok &= lengthMismatchRejected;
     auto wrongSchema = descriptor;
     wrongSchema["schema"] = "other";
-    ok = ok && !verifySyntheticTarget(wrongSchema.dump(), fixture.payload, fixture.publicKey);
-    ok = ok && !verifySyntheticTarget("{", fixture.payload, fixture.publicKey);
+    ok &= !verifySyntheticTarget(wrongSchema.dump(), fixture.payload, fixture.publicKey);
+    const bool malformedJsonRejected = !verifySyntheticTarget("{", fixture.payload, fixture.publicKey);
+    ok &= malformedJsonRejected;
+    std::string duplicateTop = json;
+    duplicateTop.insert(duplicateTop.find("\"schema\":"), "\"schema\":\"other\",");
+    ok &= !verifySyntheticTarget(duplicateTop, fixture.payload, fixture.publicKey);
+    std::string duplicateNested = json;
+    duplicateNested.insert(duplicateNested.find("\"sha256\":"), "\"sha256\":\"bad\",");
+    ok &= !verifySyntheticTarget(duplicateNested, fixture.payload, fixture.publicKey);
+    // Both schema values match. A DOM parser that normalizes duplicate keys would
+    // otherwise accept the original three-member signed descriptor.
+    const std::string duplicateSeparated = "{\"schema\":" + descriptor.at("schema").dump()
+        + ",\"signature\":" + descriptor.at("signature").dump()
+        + ",\"schema\":" + descriptor.at("schema").dump()
+        + ",\"target\":" + descriptor.at("target").dump() + "}";
+    ok &= !verifySyntheticTarget(duplicateSeparated, fixture.payload, fixture.publicKey);
+    const std::string embeddedNul = json + std::string("\0", 1);
+    ok &= !verifySyntheticTarget(embeddedNul, fixture.payload, fixture.publicKey);
+    const std::string oversizedDescriptor(16 * 1024 + 1 - json.size(), ' ');
+    const std::string validButOversizedDescriptor = oversizedDescriptor + json;
+    const bool validOversizedDescriptorRejected = validButOversizedDescriptor.size() > 16 * 1024
+        && Json::accept(validButOversizedDescriptor)
+        && !verifySyntheticTarget(validButOversizedDescriptor, fixture.payload, fixture.publicKey);
+    ok &= validOversizedDescriptorRejected;
+    const std::string deepDescriptor = std::string(8190, '[') + "null" + std::string(8190, ']');
+    std::size_t parsedEvents = 0;
+    const bool deepRejected = !verifySyntheticTarget(deepDescriptor, fixture.payload,
+        fixture.publicKey, &parsedEvents);
+    ok &= deepDescriptor.size() <= 16 * 1024 && deepRejected
+        && parsedEvents > 0 && parsedEvents < 100;
+    auto overLimitLength = descriptor;
+    overLimitLength["target"]["length"] = 64ULL * 1024 * 1024 + 1;
+    const bool declaredPayloadLimitRejected = !verifySyntheticTarget(overLimitLength.dump(), fixture.payload, fixture.publicKey);
+    ok &= declaredPayloadLimitRejected;
+    Fixture oversizedPayloadFixture;
+    oversizedPayloadFixture.publicKey = fixture.publicKey;
+    oversizedPayloadFixture.secretKey = fixture.secretKey;
+    oversizedPayloadFixture.payload.resize(64ULL * 1024 * 1024 + 1);
+    const Json oversizedPayloadDescriptor = oversizedPayloadFixture.descriptor();
+    const bool matchingOversizedPayloadRejected = oversizedPayloadDescriptor.at("target").at("length").get<std::uint64_t>()
+            == oversizedPayloadFixture.payload.size()
+        && oversizedPayloadDescriptor.at("target").at("sha256")
+            != descriptor.at("target").at("sha256")
+        && !verifySyntheticTarget(oversizedPayloadDescriptor.dump(), oversizedPayloadFixture.payload, fixture.publicKey);
+    ok &= matchingOversizedPayloadRejected;
+    if (!lengthMismatchRejected) std::cerr << "length mismatch case was not rejected by verifier\n";
+    if (!malformedJsonRejected) std::cerr << "malformed JSON case was not rejected by parser\n";
+    if (!validOversizedDescriptorRejected) std::cerr << "valid oversized descriptor was not rejected at descriptor cap\n";
+    if (!declaredPayloadLimitRejected) std::cerr << "declared payload size over cap was not rejected\n";
+    if (!matchingOversizedPayloadRejected) std::cerr << "matching oversized payload was not rejected at payload cap\n";
     return ok;
 }
 } // namespace
@@ -77,6 +126,6 @@ int main() {
         std::cerr << "native handoff verifier positive/rejection assertions failed\n";
         return 1;
     }
-    std::cout << "native handoff verifier: 1 positive, 5 rejection assertions passed\n";
+    std::cout << "native handoff verifier: 1 positive, 13 rejection assertions passed\n";
     return 0;
 }
