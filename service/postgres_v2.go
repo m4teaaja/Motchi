@@ -412,7 +412,22 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		return ErrUnavailable
 	}
 	work := newPostgresV2Tx(ctx, p, tx, state.accepted)
-	callbackErr := visit(work)
+	var callbackErr error
+	var callbackPanic any
+	func() {
+		defer func() { callbackPanic = recover() }()
+		callbackErr = visit(work)
+	}()
+	if callbackPanic != nil {
+		_ = tx.Rollback()
+		p.failClosed()
+		func() {
+			defer func() { _ = recover() }()
+			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		}()
+		p.failClosed()
+		panic(callbackPanic)
+	}
 	if callbackErr == nil {
 		callbackErr = ctx.Err()
 	}
@@ -1215,10 +1230,26 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 	if found {
 		ptr = &claim
 	}
-	if err := visit(ptr, work); err != nil {
+	var callbackErr error
+	var callbackPanic any
+	func() {
+		defer func() { callbackPanic = recover() }()
+		callbackErr = visit(ptr, work)
+	}()
+	if callbackPanic != nil {
+		_ = tx.Rollback()
+		p.failClosed()
+		func() {
+			defer func() { _ = recover() }()
+			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		}()
+		p.failClosed()
+		panic(callbackPanic)
+	}
+	if callbackErr != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-		return fmt.Errorf("%w: %w", ErrV2NotCommitted, err)
+		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = tx.Rollback()

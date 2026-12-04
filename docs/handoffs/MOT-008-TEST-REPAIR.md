@@ -44,3 +44,20 @@ go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestor
 **PASS:** the test created isolated disposable primary and checkpoint clusters, exercised durable migration/privilege and GuardV2 lock-release assertions, started `svc serve`, observed health and clean shutdown, then reopened durable state. The test process exited 0 in 7.486 seconds. Fresh service executable SHA-256: `2cd8b7c4095d82b78d740427ab4575f72d0997c03f709f2e1ea9c7f18681851c`. Captured ignored transcript `out/candidate-mot008-pg-subprocess.log` SHA-256: `73324d2889433086638eaa47ff718cd81137fb28a4649792ccfbd5364357ab58`. The harness uses temporary clusters and test configuration; no persistent database or service configuration was modified.
 
 This rerun does not close the deterministic protected-checkpoint queued failure race; it remains **NOT_RUN**. No source, schema, owner decision, or acceptance gate changed.
+
+## Callback panic denial preservation · 2026-12-04
+
+**Baseline:** `9fc47384ea4d795e3b2ea4aa49e28ef1e257ef9b`
+**Branch:** `codex/mot-008-postgres-panic-denial-fix`
+
+`UpdateV2` and `UpdateDiscord` now roll back on a callback panic, close admission before attempting denial preservation, preserve staged denial records in the independent journal, and rethrow the original panic. Preservation errors or panics cannot reopen admission or replace the callback panic. The durable PostgreSQL regression stages a valid denial, panics, recovers the original panic, verifies the exact journal event and closed admission, then restarts and reconciles before exercising the next callback path.
+
+| Classification | Result | Evidence |
+|---|---|---|
+| **IMPLEMENTED / PASS** | Code and deterministic durable regression for `UpdateV2` and `UpdateDiscord` panic-after-denial behavior. | Each panic was rethrown unchanged; the staged audit appeared in the expected journal; later admission was rejected; journal recovery reconciled on restart. |
+| **PASS** | Service tests and vet with pinned Go 1.27.4. | `go test -count=1 ./...` and `go vet ./...` from `service`; Go executable SHA-256 `8328d44e29aafb5779e4424c639fa18cbd0a437cf71faa0b0f1ccc7b2c6fb98c`. |
+| **PASS** | Durable PostgreSQL integration against disposable PostgreSQL 17.12 clusters, including fresh `svc serve` health/shutdown and recovery. | `go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$' -v .` from `tests/integration/service`; `postgres.exe` SHA-256 `009400781dbc21e147edaaffc0798d1815aa7dcc5ed58e3992bd7e5dc0893a1e`; service executable SHA-256 `ff94a500265e8374c99f7737eb7d72427d9e4114a963b5bbc1095ec4bf6216f6`; captured log SHA-256 `2f1e7635202c86460ef005b9b275c486eeb4fad599ae2e29f16be5b62a9d3afa`. The test exited 0 in 7.457 seconds. Evidence files were kept outside the workspace under the local Temp directory. No PostgreSQL test process remained after completion. |
+| **PASS** | Foundation path scan and `git diff --check`. | `go run ./build/ci/foundation/foundationcheck paths -root .`: 945 inputs, 0 violations, 0 reviewed exceptions. `git diff --check`: exit 0. |
+| **NOT_RUN** | Deterministically queue a writer behind a protected-checkpoint failure and prove stale callback/authorization does not run. | Existing exported seams do not expose deterministic mutex queue order; no timing-based assertion or production hook was added. |
+
+**Product acceptance:** not claimed; these scoped code/test results do not advance a product gate. The disposable PostgreSQL test clusters were stopped by fixture cleanup, and a process check found no remaining `postgres.exe` instance. Rollback by reverting the focused service, integration-test, and handoff changes.
