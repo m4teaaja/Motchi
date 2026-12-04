@@ -32,8 +32,8 @@ type enrollmentRequest struct {
 	TrustedRootSource trustedRootSource
 }
 
-// checkEnrollmentBinding is a test-only model of the V1 caller/store boundary.
-// It makes the limits of local marker-based first-use detection explicit.
+// checkEnrollmentBinding is a test-only model example of V1 enrollment binding.
+// It does not prove that a provider or native store enforces these outcomes.
 func checkEnrollmentBinding(marker enrollmentMarker, record *transitionState, request enrollmentRequest) string {
 	if request.Explicit {
 		if marker.Present {
@@ -113,11 +113,6 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 	}{
 		{
 			name:    "no marker or record on ordinary startup is not implicit enrollment",
-			request: enrollmentRequest{Environment: "test"},
-			want:    enrollmentMissing,
-		},
-		{
-			name:    "crash before marker publication leaves no committed enrollment",
 			request: enrollmentRequest{Environment: "test"},
 			want:    enrollmentMissing,
 		},

@@ -428,10 +428,11 @@ func TestReaderRejectsMalformedAndDuplicateJSONAtDecodeStage(t *testing.T) {
 			if err == nil || strictjson.Rule(err) != tc.rule {
 				t.Fatalf("strict reader error=%v want %s", err, tc.rule)
 			}
-			// Contract mapping: every decode/canonical/schema failure is STATE_CORRUPT.
-			wantCategory := "STATE_CORRUPT"
-			if wantCategory != "STATE_CORRUPT" {
-				t.Fatal(wantCategory)
+			// Run the record model on these bytes; this still does not exercise a store.
+			root := transitionIdentity{Version: 1, SHA256: strings.Repeat("a", 64), Length: 1}
+			outcome := runRecordModel(tc.raw, testClockBounds(), recordBinding{environment: "test", currentRoot: root})
+			if outcome == nil || outcome.category != categoryStateCorrupt || outcome.stage != stageDecodeValidate {
+				t.Fatalf("record model outcome = %+v, want %s at %s", outcome, categoryStateCorrupt, stageDecodeValidate)
 			}
 		})
 	}

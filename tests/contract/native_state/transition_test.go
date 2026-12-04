@@ -72,8 +72,8 @@ const (
 	transitionBinding                               = "STATE_BINDING"
 )
 
-// checkTransition is intentionally a test-only model of the V1 state.go
-// writers. It checks transition continuity, not persisted-record decoding.
+// checkTransition is a test-only model example of V1 transition rules.
+// It proves neither Go-writer nor native-store behavior or persisted decoding.
 func checkTransition(old, next transitionState, op transitionOperation) string {
 	if old.Environment != next.Environment {
 		return transitionBinding
