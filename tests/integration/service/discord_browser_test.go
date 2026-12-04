@@ -85,6 +85,7 @@ type browserTest struct {
 	discord                                              *discord
 	flow                                                 *svc.DiscordV2
 	server                                               *svc.Server
+	handler                                              http.Handler
 	transport                                            http.RoundTripper
 	source                                               atomic.Int64
 	tokenCalls, identityCalls, memberCalls, redirectHits atomic.Int32
@@ -306,7 +307,11 @@ func (h *browserTest) request(method, path, body, cookie string, customize ...fu
 		change = customize[0]
 	}
 	r, w := h.req(method, path, body, cookie, change)
-	h.server.QAHandler().ServeHTTP(w, r)
+	handler := h.handler
+	if handler == nil {
+		handler = h.server.QAHandler()
+	}
+	handler.ServeHTTP(w, r)
 	return w
 }
 
@@ -366,7 +371,7 @@ func (h *browserTest) proof(c *testClaim, remember *bool, bad bool) map[string]a
 func (h *browserTest) check(w *httptest.ResponseRecorder, status int) {
 	h.t.Helper()
 	if w.Code != status {
-		h.t.Fatalf("status %d, want %d", w.Code, status)
+		h.t.Fatalf("status %d, want %d (body length %d)", w.Code, status, w.Body.Len())
 	}
 	if id := w.Header().Get("X-Request-ID"); len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("X-Content-Type-Options") != "nosniff" {
 		h.t.Fatal("missing common response headers")

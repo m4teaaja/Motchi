@@ -61,6 +61,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	ca, cert, key := makePGCertificate(t)
 	primary := startPGCluster(t, ctx, binDir, filepath.Join(t.TempDir(), "primary"), ca, cert, key)
 	checkpoint := startPGCluster(t, ctx, binDir, filepath.Join(t.TempDir(), "checkpoint"), ca, cert, key)
+	t.Logf("disposable PostgreSQL data roots: primary=%s checkpoint=%s", primary.data, checkpoint.data)
 	primaryDB := openPGDatabase(t, ctx, primary.endpoint(ca, "postgres", "postgres"))
 	checkpointAdmin := openPGDatabase(t, ctx, checkpoint.endpoint(ca, "postgres", "postgres"))
 	if _, err := checkpointAdmin.ExecContext(ctx, `CREATE ROLE motchi_checkpoint_owner NOLOGIN`); err != nil {
@@ -136,7 +137,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Fatal("an unreconciled durable repository escaped its package seal")
 	}
 	fixtureNow := time.Now().UTC().Truncate(time.Second)
-	dir, pin, _, host, root, _ := makeInventoryFixtureAt(t, fixtureNow)
+	dir, pin, target, host, root, _ := makeInventoryFixtureAt(t, fixtureNow)
 	inputs, loadedHost, loadedRoot, err := svc.LoadPinnedReleaseInventory(dir, pin, "test")
 	if err != nil || loadedHost != host || loadedRoot != root || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil {
 		t.Fatal("durable V2 repository did not initialize against the pinned QA inventory")
@@ -172,9 +173,127 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
 			t.Fatal("durable store did not recover after CLI shutdown")
 		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after CLI shutdown")
+		}
 	} else {
 		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
+
+	t.Run("disabled account protected artifact denial is durably audited", func(t *testing.T) {
+		const disabledAccount, adminAccount = "777777777777777777", "888888888888888888"
+		h := &authTest{browserTest: newBrowserTest(t, false)}
+		if err := h.flow.Close(ctx); err != nil {
+			t.Fatal("close unused in-memory QA flow")
+		}
+		flow, err := svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
+			now := time.Now()
+			return now.UTC(), 0
+		})
+		if err != nil {
+			t.Fatalf("create durable DiscordV2 HTTP flow: %v", err)
+		}
+		h.flow = flow
+		h.server = &svc.Server{DiscordV2: flow, Inventory: inventory,
+			SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{disabledAccount: true, adminAccount: true}},
+			Config:          svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x29)}}
+		h.handler = h.server.Handler()
+
+		claim := h.create(qaStartCode, qaConfirmCode)
+		var flowEpoch string
+		if err := primaryDB.QueryRowContext(ctx, `SELECT epoch FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&flowEpoch); err != nil || flowEpoch == "" {
+			t.Fatal("read the live DiscordV2 service epoch from its persisted HTTP challenge")
+		}
+		userRaw, adminRaw := bytes32(0x73), bytes32(0x74)
+		userToken, adminToken := base64.RawURLEncoding.EncodeToString(userRaw), base64.RawURLEncoding.EncodeToString(adminRaw)
+		userDigest, adminDigest := sha256.Sum256(userRaw), sha256.Sum256(adminRaw)
+		h.discord.members[disabledAccount], h.discord.members[adminAccount] = true, true
+		h.discord.roles[disabledAccount], h.discord.roles[adminAccount] = []string{"3"}, []string{"4"}
+		registered := time.Now().UTC().Truncate(time.Second)
+		if err := store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+			for _, fixture := range []struct {
+				id, deviceID string
+				publicKey    byte
+				digest       [32]byte
+			}{{id: disabledAccount, deviceID: strings.Repeat("7", 32), publicKey: 0x45, digest: userDigest},
+				{id: adminAccount, deviceID: strings.Repeat("8", 32), publicKey: 0x46, digest: adminDigest}} {
+				account, err := tx.Account(fixture.id, true)
+				if err != nil || account == nil {
+					return errors.New("QA account could not be created")
+				}
+				account.AccountEpoch, account.DeviceEpoch = 1, 1
+				account.Device = svc.Device{ID: fixture.deviceID, AccountID: fixture.id, PublicKey: bytes32(fixture.publicKey),
+					HWIDSignal: strings.Repeat("f", 64), RegisteredAt: registered}
+				account.Access[0] = svc.V2Token{Digest: fixture.digest, IssuedAt: registered, ExpiresAt: registered.Add(5 * time.Minute),
+					MonoUntil: time.Hour, Epoch: flowEpoch, AccountEpoch: account.AccountEpoch, DeviceEpoch: account.DeviceEpoch}
+			}
+			return tx.Audit(svc.DiscordAudit{At: registered, Actor: strings.Repeat("a", 32), Subject: strings.Repeat("b", 32),
+				Action: "qa.persistence", Outcome: "allow", Reason: "current-flow-epoch-fixtures"})
+		}); err != nil {
+			t.Fatalf("persist same-epoch enabled QA accounts and bearers: %v", err)
+		}
+
+		allowed := h.protected(http.MethodGet, releasePath(inputs[0]), "", userToken)
+		checkV2Wire(t, allowed, http.StatusOK, "", 0)
+		if !bytes.Equal(allowed.Body.Bytes(), target) {
+			t.Fatal("enabled-account protected fetch did not return the accepted artifact bytes")
+		}
+
+		adminDisablePath := "/v2/admin/accounts/" + disabledAccount + "/disable"
+		checkV2Wire(t, h.protected(http.MethodPost, adminDisablePath, qaReason, adminToken), http.StatusNoContent, "", 0)
+		denied := h.protected(http.MethodGet, releasePath(inputs[0]), "", userToken)
+		checkV2Wire(t, denied, http.StatusUnauthorized, "unauthenticated", 302)
+		requestID := denied.Header().Get("X-Request-ID")
+		responseBody := denied.Body.Bytes()
+		if got, want := string(responseBody), `{"error":"unauthenticated","requestId":"`+requestID+`"}`; got != want {
+			t.Fatalf("disabled-account protected response differs from the frozen 401: status=%d body length=%d", denied.Code, len(responseBody))
+		}
+		if strings.Contains(string(responseBody), inventoryImage) || strings.Contains(string(responseBody), string(target)) {
+			t.Fatal("disabled-account response contained fixture artifact bytes")
+		}
+		contentLengths := denied.Header().Values("Content-Length")
+		if len(contentLengths) > 1 || len(contentLengths) == 1 && contentLengths[0] != fmt.Sprint(len(responseBody)) {
+			t.Fatalf("disabled-account response has invalid Content-Length: %d values for %d body bytes", len(contentLengths), len(responseBody))
+		}
+		for name, values := range denied.Header() {
+			if strings.Contains(name, inventoryImage) || strings.Contains(name, string(target)) {
+				t.Fatal("disabled-account response header name contained fixture artifact bytes")
+			}
+			for _, value := range values {
+				if strings.Contains(value, inventoryImage) || strings.Contains(value, string(target)) {
+					t.Fatal("disabled-account response header value contained fixture artifact bytes")
+				}
+			}
+		}
+
+		rows, err := primaryDB.QueryContext(ctx, `SELECT event_body FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$1`, requestID)
+		if err != nil {
+			t.Fatalf("query durable audit row through administrator connection: %v", err)
+		}
+		defer rows.Close()
+		matches := 0
+		for rows.Next() {
+			var body []byte
+			if err := rows.Scan(&body); err != nil {
+				t.Fatalf("read durable audit event body: %v", err)
+			}
+			var event svc.AuditEvent
+			if err := json.Unmarshal(body, &event); err != nil {
+				t.Fatalf("decode durable audit event body: %v", err)
+			}
+			if event.RequestID != requestID || event.Action != "bearer.authorization" || event.Outcome != "deny" || event.Reason != "invalidated" {
+				t.Fatalf("request %s has unexpected durable denial event: %+v", requestID, event)
+			}
+			matches++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("finish durable audit query: %v", err)
+		}
+		if matches != 1 {
+			t.Fatalf("disabled-account response request ID matched %d durable audit events, want exactly one", matches)
+		}
+	})
 
 	accessDigest := sha256.Sum256([]byte("disposable QA access token"))
 	refreshDigest := sha256.Sum256([]byte("disposable QA refresh token"))
@@ -671,7 +790,23 @@ func startPGCluster(t *testing.T, ctx context.Context, bin, data, ca, cert, key 
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_ = runPGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "-m", "fast", "-w", "stop")
+		if err := runPGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "-m", "fast", "-w", "stop"); err != nil {
+			t.Errorf("stop disposable PostgreSQL cluster: %v", err)
+			return
+		}
+		status, err := runPGToolExitCode(stopCtx, bin, "pg_ctl.exe", "-D", data, "status")
+		if err != nil {
+			t.Errorf("check disposable PostgreSQL status after stop: %v", err)
+			return
+		}
+		switch status {
+		case 0:
+			t.Error("disposable PostgreSQL cluster remained running after stop")
+		case 3:
+			// pg_ctl documents exit status 3 as a stopped server.
+		default:
+			t.Errorf("pg_ctl status returned unexpected exit status %d after stop", status)
+		}
 	})
 	return localPostgres{bin: bin, data: data, port: port, password: password, runtimePassword: randomQAPassword(t)}
 }
@@ -695,17 +830,33 @@ func openPGDatabase(t *testing.T, ctx context.Context, endpoint svc.PostgresEndp
 }
 
 func runPGTool(ctx context.Context, bin, executable string, args ...string) error {
+	status, err := runPGToolExitCode(ctx, bin, executable, args...)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return fmt.Errorf("%s exited with status %d", executable, status)
+	}
+	return nil
+}
+
+func runPGToolExitCode(ctx context.Context, bin, executable string, args ...string) (int, error) {
 	command := exec.CommandContext(ctx, filepath.Join(bin, executable), args...)
 	sink, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
-		return fmt.Errorf("%s output sink unavailable", executable)
+		return -1, fmt.Errorf("%s output sink unavailable", executable)
 	}
 	defer sink.Close()
 	command.Stdout, command.Stderr = sink, sink
-	if err := command.Run(); err != nil {
-		return fmt.Errorf("%s exited unsuccessfully", executable)
+	err = command.Run()
+	if err == nil {
+		return 0, nil
 	}
-	return nil
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, fmt.Errorf("%s failed: %w", executable, err)
 }
 
 func unusedLoopbackPort(t *testing.T) int {

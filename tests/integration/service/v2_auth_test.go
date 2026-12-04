@@ -148,7 +148,9 @@ func (h *authTest) protected(method, path, body, token string) *httptest.Respons
 
 func checkV2Wire(t *testing.T, w *httptest.ResponseRecorder, status int, errorCode string, startup int) {
 	t.Helper()
-	expectStatus(t, w, status)
+	if w.Code != status {
+		t.Fatalf("V2 response status %d, want %d (body length %d)", w.Code, status, w.Body.Len())
+	}
 	id := w.Header().Get("X-Request-ID")
 	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" || w.Header().Get("Cache-Control") != "no-store" ||
 		w.Header().Get("X-Content-Type-Options") != "nosniff" {
@@ -164,7 +166,7 @@ func checkV2Wire(t *testing.T, w *httptest.ResponseRecorder, status int, errorCo
 	www := w.Header().Values("WWW-Authenticate")
 	retry := w.Header().Values("Retry-After")
 	if len(body) != 2 || body["requestId"] != id || errorCode != "" && body["error"] != errorCode {
-		t.Fatalf("closed error differs from golden, got %q", body["error"])
+		t.Fatal("closed error response differs from golden")
 	}
 	if body["error"] == "unauthenticated" {
 		if len(www) != 1 || www[0] != "Bearer" {
@@ -267,7 +269,7 @@ func TestV2CompositionRequiresDurableOrExplicitQAWiring(t *testing.T) {
 				// the QA route envelope is built.
 				expectStatus(t, response, tc.status)
 				if body := dto[map[string]string](t, response); body["error"] != tc.errCode {
-					t.Fatalf("public composition error=%q, want %q", body["error"], tc.errCode)
+					t.Fatal("public composition error code differs from expected classification")
 				}
 				return
 			}
@@ -287,7 +289,7 @@ func TestV2PublicHandlerRequiresDurability(t *testing.T) {
 		r, w := h.req("GET", path, "", "", nil)
 		h.server.Handler().ServeHTTP(w, r)
 		if w.Code != http.StatusServiceUnavailable {
-			t.Fatalf("unauthorized V2 composition reached route dispatch for %s: %d %s", path, w.Code, w.Body.String())
+			t.Fatalf("unauthorized V2 composition reached route dispatch for %s: status=%d body length=%d", path, w.Code, w.Body.Len())
 		}
 	}
 }
@@ -301,7 +303,7 @@ func TestV2ListenerModeFencesLegacyBearerWhenCompositionIsMissing(t *testing.T) 
 	w := httptest.NewRecorder()
 	app.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("V2 listener with failed/nil composition dispatched legacy bearer: status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("V2 listener with failed/nil composition dispatched legacy bearer: status=%d body length=%d", w.Code, w.Body.Len())
 	}
 }
 
@@ -321,7 +323,7 @@ func TestV2ListenerModeFencesLegacyBearerAfterNilQualifiedClockCompositionFailur
 	w := httptest.NewRecorder()
 	app.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("failed V2 composition reached legacy bearer route: status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("failed V2 composition reached legacy bearer route: status=%d body length=%d", w.Code, w.Body.Len())
 	}
 }
 
@@ -340,7 +342,7 @@ func TestV2ListenerModeFencesLegacyBearerWhenCompositionIsUnauthorized(t *testin
 	w := httptest.NewRecorder()
 	app.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("V2 listener with unauthorized non-durable composition dispatched legacy bearer: status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("V2 listener with unauthorized non-durable composition dispatched legacy bearer: status=%d body length=%d", w.Code, w.Body.Len())
 	}
 }
 
