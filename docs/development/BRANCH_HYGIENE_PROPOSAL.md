@@ -28,13 +28,13 @@ The audit worktree was created from the exact candidate SHA on a new local branc
 
 ## Classification key
 
-Each remote branch has exactly one current classification below. These are review labels, not GitHub actions.
+Each remote branch has exactly one classification below, as a time-bounded snapshot of the audit. These are temporary review labels, not GitHub actions or a permanent branch policy. They do not override the binding campaign end state in [Owner Decisions A and C](../OWNER_DECISIONS.md): after final integration and verification establish a healthy `main`, preserve relevant evidence, resolve any necessary unmerged work, and clean up all other project development and test branches so `main` is the only project branch.
 
 - **KEEP** — integration anchor (`main`); retain.
 - **ACTIVE** — an attached worktree exists (clean at audit time), or the branch is otherwise still owned/under review. Attachment is treated as an ownership hold; a clean worktree does not establish that its owner has released it.
 - **SUPERSEDED** — the head is fully represented by a later accepted integration and there is no remaining owner, PR, worktree, or unique evidence dependency.
 - **ARCHIVE** — preserve a branch-only commit or review/evidence trail while its disposition is unresolved.
-- **SAFE_TO_DELETE** — no attached worktree, no open PR, no branch-only commit relative to the verified candidate, and no unique GitHub review-submission evidence found. This only identifies a branch for later owner-approved consideration after candidate integration into main.
+- **DEFERRED** — a possible post-integration deletion candidate only. It is not safe to delete now. Recheck its exact SHA, worktree and local changes, PR state, evidence dependencies, and whether any necessary unmerged work would be lost after final integration.
 
 For the ancestry column, `in candidate (0)` means the remote head is an ancestor of the candidate; `+N` means that many commits exist on the remote branch outside the candidate. A `+N` head must be preserved until its work is explicitly resolved.
 
@@ -65,12 +65,12 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 | `codex/s02-lifecycle-final-review` | `f53d3709a501b216ec63829853cd60d743ddd380` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
 | `codex/s02-lifecycle-independent-review` | `788bfafafc55880a5b309afde51980433337808e` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
 | `codex/s02-lifecycle-lifetime-review` | `f3b604f87995e89c6cedaa81ebebc534cf35669b` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
-| `codex/s05-durable-state-specification` | `4f8b99faec82718c33b1379d9d10657b4df76cc5` | in candidate (0) | — | — | SAFE_TO_DELETE | Its S05 handoff commit is an ancestor of the candidate. No open PR, attached worktree, or GitHub review submission found. Defer any deletion until candidate integration and owner approval. |
+| `codex/s05-durable-state-specification` | `4f8b99faec82718c33b1379d9d10657b4df76cc5` | in candidate (0) | — | — | DEFERRED | Conditional post-main deletion proposal only: after final integration, recheck exact remote SHA, worktree/local changes, PR state, evidence dependencies, and that no necessary unmerged work would be lost. Not safe to delete now. |
 | `codex/s07-discord-admin-bot-design` | `b69e16cb71c382feb4adbcb4ff49d7cbf6a75573` | +1 | attached, clean | — | ACTIVE | Branch-only design/evidence commit and attached worktree. |
 | `codex/s09-aggregate-work-final-review` | `abd44fc0089ade8f4bd310ba4f8f26f56d694b0f` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
 | `codex/s09-aggregate-work-qualification` | `81b71fb77b735c415dff2db66f2569e100b15a2c` | in candidate (0) | attached, clean | — | ACTIVE | Attached worktree; candidate contains this head. |
 | `codex/s09-aggregate-work-review` | `8a52ed8fdd00014ee4f8c8c407c7d1d9023c3008` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
-| `codex/s09-native-parity-review` | `f7e81d7ec1c906c9ce6de830adb08df4ad48e656` | +3 | attached, clean | — | ACTIVE | Three branch-only review/evidence commits; attached worktree. |
+| `codex/s09-native-parity-review` | `f7e81d7ec1c906c9ce6de830adb08df4ad48e656` | +3 | attached, clean | — | ACTIVE | The original test commit `abca181b85ade0d4ea4914f3b19d14286ea772b5` from `feature/s09-native-verifier-parity` is already an ancestor of this active review ref. Preserve its corpus, review/evidence commits, hosted [run 46828428986](https://github.com/m4teaaja/Motchi/actions/runs/46828428986), and [S09 handoff](../handoffs/S09.md#L120) before final branch cleanup. |
 | `codex/s09-native-tuf-compatibility` | `86b7a7c3b3966b35384f2b1685a2910c8cd3bf8f` | in candidate (0) | attached, clean | — | ACTIVE | Attached worktree; candidate contains this head. |
 | `codex/s09-native-tuf-extend` | `d4c8a748b275d0f559522c23bd29d732b8224328` | in candidate (0) | attached, clean | — | ACTIVE | Attached worktree; candidate contains this head. |
 | `codex/s09-native-tuf-feasibility` | `6c10712a78453d591ce30a6fda096c932b74cdfb` | in candidate (0) | attached, clean | — | ACTIVE | Attached worktree; candidate contains this head. |
@@ -101,14 +101,14 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 | `feature/S02-window-event-lifecycle` | `0a1376506ef96a793468d7dd1f2396c05b8705ab` | in candidate (0) | attached, clean | — | ACTIVE | Attached worktree; candidate contains this head. |
 | `feature/SVC-04-proxy-ingress` | `feb7d4466ff4d31cce580e1d5fc7cf55b19c6df7` | +1 | attached, clean | — | ACTIVE | Branch-only commit and attached worktree. |
 | `feature/UI-01-02-clickgui` | `164686e6fb24487de9e7da21fb8ca24bcee130b6` | in candidate (0) | attached, clean | — | ACTIVE | Attached feature worktree; candidate contains this head. |
-| `feature/s09-native-verifier-parity` | `abca181b85ade0d4ea4914f3b19d14286ea772b5` | +1 | — | — | ARCHIVE | Branch-only native verifier test commit; preserve until explicitly reviewed/integrated or retired. |
+| `feature/s09-native-verifier-parity` | `abca181b85ade0d4ea4914f3b19d14286ea772b5` | +1 | — | — | ARCHIVE | Original test commit is already an ancestor of active `codex/s09-native-parity-review` at `f7e81d7ec1c906c9ce6de830adb08df4ad48e656`. Preserve the corpus and hosted [run 46828428986](https://github.com/m4teaaja/Motchi/actions/runs/46828428986), with the disposition and evidence recorded in [S09 handoff](../handoffs/S09.md#L120), before retiring this ref during final cleanup. |
 | `fix/CI-nested-go-modules` | `7727cf0d23de8038a20126be017bc4a1ffcb0921` | in candidate (0) | attached, clean | — | ACTIVE | Attached fix worktree; candidate contains this head. |
-| `fix/S00-ci-gate-negative-probe` | `f0e680a154c101e8ac4877866a3900858e8fae01` | +1 | — | — | ARCHIVE | Branch-only deliberate failing-gate probe (`docs/ci-negative-probe.md`, marked never merge); preserve as evidence. |
+| `fix/S00-ci-gate-negative-probe` | `f0e680a154c101e8ac4877866a3900858e8fae01` | +1 | — | — | ARCHIVE | Deliberate negative probe (`docs/ci-negative-probe.md`, marked never merge). Preserve its expected-red evidence, including [hosted run 46222083602](https://github.com/m4teaaja/Motchi/actions/runs/46222083602) and [the status record](AUTONOMOUS_DEVELOPMENT_STATUS.md#L66), before retiring the branch during final cleanup. Never merge this probe. |
 | `integration/autonomous-dev` | `a61e2831c930b5064d5e77defaa0352e1195d281` | in candidate (0) | attached, clean | — | ACTIVE | Attached integration worktree; candidate contains this head. |
 | `integration/standalone-s09` | `33a76e6429731d3050236afaaaae131c945f7f35` | in candidate (0) | attached, clean | — | ACTIVE | Attached integration worktree; candidate contains this head. |
 | `main` | `2371bd5e580bc34a10edc034de39a656cf02f1cf` | in candidate (0) | attached, clean | — | KEEP | Authoritative integration branch. Never include in cleanup. |
 
-**Counts**: KEEP 1 · ACTIVE 59 · SUPERSEDED 0 · ARCHIVE 2 · SAFE_TO_DELETE 1.
+**Counts at audit time**: KEEP 1 · ACTIVE 59 · SUPERSEDED 0 · ARCHIVE 2 · DEFERRED 1. These labels expire as a cleanup decision after final integration; the target end state is `main` as the sole project branch.
 
 ## PR and review evidence
 
@@ -118,16 +118,17 @@ GitHub issue-comment timelines, inline review comments/threads, and review-submi
 
 ## Proposed disposition and guardrails
 
-No branch cleanup is proposed for execution now. Main remains the integration target and the supplied candidate is not yet integrated. Preserve all seven open PRs, their shared old base, all attached worktrees, and every branch with commits outside the candidate. Keep `feature/s09-native-verifier-parity` and `fix/S00-ci-gate-negative-probe` as ARCHIVE because each has a branch-only commit and no attached worktree; the latter is explicitly a deliberate negative probe. Do not delete or archive them until the relevant owner confirms their evidence is no longer needed.
+No branch cleanup is to be executed now. The supplied candidate is not yet integrated, and all current classifications are temporary audit labels. Preserve all seven open PRs, their shared old base, all attached worktrees, and every branch with commits outside the candidate until final integration review resolves them. Preserve the native verifier corpus and review evidence, including the original `abca181` commit now reachable from `codex/s09-native-parity-review` at `f7e81d7`, the hosted [run 46828428986](https://github.com/m4teaaja/Motchi/actions/runs/46828428986), and [S09 handoff line 120](../handoffs/S09.md#L120). Preserve the negative probe's expected-red result, the hosted [run 46222083602](https://github.com/m4teaaja/Motchi/actions/runs/46222083602), and [status record line 66](AUTONOMOUS_DEVELOPMENT_STATUS.md#L66); never merge the probe. Retire both refs only during the final cleanup after this evidence is preserved in repository documentation.
 
-`codex/s05-durable-state-specification` is the only branch marked SAFE_TO_DELETE, and only for a later owner-approved consideration: its head is already contained by the verified candidate, it has no attached worktree, no open PR, no branch-only commits relative to the candidate, and no GitHub review submission was found. Do not act on this eligibility before the candidate is successfully integrated into `main`; re-run the audit at the then-current main SHA and confirm the ref has not moved.
+`codex/s05-durable-state-specification` is only a conditional post-main deletion proposal. Its head was contained by the audited candidate, with no attached worktree, open PR, branch-only commits relative to that candidate, or GitHub review submission found at audit time. This does not make it safe to delete now. After final integration, verify its exact remote SHA is unchanged, inspect worktree and local changes, recheck open PR and evidence dependencies, and ensure no necessary unmerged work would be lost before cleanup.
 
-## Deferred lifecycle policy (finalize after integration and owner approval)
+## Final cleanup lifecycle (after final integration)
 
-1. After successful, reviewed integration into `main`, take a fresh `ls-remote` snapshot and compare every branch against the new main SHA. This report's candidate-relative eligibility is not itself a post-integration deletion authorization.
-2. Keep `main` and any explicitly designated integration/release branches. Keep branches with open PRs until the owner chooses merge, close, or retarget and preserves the PR's review/CI record.
-3. Keep branches with unique commits, unique review/evidence material, an attached worktree, or unresolved ownership. Ask the named owner to release the worktree and disposition the evidence before reclassification.
-4. For a branch considered for deletion, verify its exact remote SHA is unchanged, every branch commit is reachable from current main, no open PR or review/evidence dependency remains, and no worktree or local changes are owned by it. Record the check and owner approval before a separately authorized deletion operation.
-5. Prefer retaining review/evidence branches as archived references when evidence has durable value. Do not force-update branches, prune unrelated refs, or remove local worktrees as a side effect of remote cleanup.
+1. Complete final integration under Owner Decision A: satisfy applicable acceptance criteria, conduct final integration review and the full relevant test suite, complete documentation and evidence, and have an independent reviewer and green CI approve the exact reviewed SHA. An authorized maintainer merges that SHA into `main` without further owner approval, then verifies that `main` is healthy. This is not authorization for Beta or Stable publication.
+2. At the final healthy `main` SHA, take a fresh remote-ref snapshot and inspect local refs and worktrees. For every project development/test branch, record its exact remote SHA and check worktree attachment and local changes, open PR state, review/evidence dependencies, ownership, and ancestry to current `main`.
+3. Before deleting any branch, preserve its relevant research, results, review, and CI evidence in repository documentation. Resolve or explicitly preserve any necessary unmerged work; verify that no necessary work will be lost. For the negative probe, preserve the expected-red evidence cited above, never merge it, and retire it only in this final cleanup.
+4. Treat the S05 row as a conditional post-main proposal only. Apply the same fresh exact-SHA, worktree/local-change, PR, evidence-dependency, and no-necessary-work-lost checks before deleting that ref.
+5. Once those checks are recorded, clean up all remaining project development and test branches and their obsolete local worktrees in accordance with Owner Decision C and the Git workflow's evidence and local-change safeguards. Preserve protected review and CI records in documentation before refs are removed.
+6. Verify and record the end state: `main` is the only project branch.
 
-The policy requires maintainer/owner approval after final integration and does not change current GitHub protection or release controls.
+This checklist records the required final lifecycle; it does not execute cleanup. Owner Decision C supplies conditional authorization for campaign-end cleanup after final integration and evidence checks. No unresolved conflict remains with the Git workflow's authorization, evidence-preservation, and local-change safeguards. Current classifications are not cleanup authorization, and no ref or worktree is to be deleted by this proposal.
