@@ -621,6 +621,9 @@ func TestRecordNegativeFixtureMutationAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := auditPinnedFixtureNames(mutations, files); err != nil {
+		t.Fatal(err)
+	}
 	for _, file := range files {
 		name := filepath.Base(file)
 		want, ok := mutations[name]
@@ -642,13 +645,42 @@ func TestRecordNegativeFixtureMutationAudit(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-
 	staging, err := os.ReadFile(filepath.Join(fixtures, "invalid", "wrong_environment--binding.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := auditRecordNegativeMutation("wrong_root--binding.json", "root.sha256", strings.Repeat("b", 64), minimalBytes, staging); err == nil {
 		t.Fatal("swapping wrong_root fixture for staging bytes passed its pinned binding-mutation audit")
+	}
+}
+
+func auditPinnedFixtureNames(pinned map[string]struct {
+	path  string
+	value any
+}, files []string) error {
+	seen := make(map[string]bool, len(files))
+	for _, file := range files {
+		name := filepath.Base(file)
+		if _, ok := pinned[name]; !ok {
+			return fmt.Errorf("un-pinned negative fixture %s", name)
+		}
+		seen[name] = true
+	}
+	for name := range pinned {
+		if !seen[name] {
+			return fmt.Errorf("pinned negative fixture %s is missing", name)
+		}
+	}
+	return nil
+}
+
+func TestRecordNegativeFixtureAuditRejectsMissingPinnedFixture(t *testing.T) {
+	pinned := map[string]struct {
+		path  string
+		value any
+	}{"wrong_root--binding.json": {"root.sha256", strings.Repeat("b", 64)}}
+	if err := auditPinnedFixtureNames(pinned, nil); err == nil {
+		t.Fatal("removing wrong_root--binding.json from the corpus passed the pinned-name audit")
 	}
 }
 

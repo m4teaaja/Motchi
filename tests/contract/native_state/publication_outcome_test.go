@@ -140,13 +140,24 @@ func classifyPublicationOutcome(phase publicationPhase, enrollment enrollmentPub
 
 func classifyPublicationCrash(phase publicationPhase, enrollment enrollmentPublication) publicationCrashOutcome {
 	var snapshot string
-	switch enrollment {
-	case enrollmentMarkerPhase:
-		snapshot = "marker absent or complete intended marker; record absent"
-	case enrollmentRecordPhase:
-		snapshot = "complete marker; record absent or complete intended record"
-	default:
-		snapshot = "old or complete intended record"
+	if phase == publicationBoundary {
+		switch enrollment {
+		case enrollmentMarkerPhase:
+			snapshot = "marker absent; record absent"
+		case enrollmentRecordPhase:
+			snapshot = "complete marker; record absent"
+		default:
+			snapshot = "old committed record"
+		}
+	} else {
+		switch enrollment {
+		case enrollmentMarkerPhase:
+			snapshot = "marker absent or complete intended marker; record absent"
+		case enrollmentRecordPhase:
+			snapshot = "complete marker; record absent or complete intended record"
+		default:
+			snapshot = "old or complete intended record"
+		}
 	}
 	if phase != publicationBoundary && phase != publicationAfterReplace {
 		panic("not a modeled crash phase")
@@ -180,8 +191,11 @@ func TestPublicationOutcome(t *testing.T) {
 	for _, enrollment := range []enrollmentPublication{enrollmentNonePhase, enrollmentMarkerPhase, enrollmentRecordPhase} {
 		for _, phase := range []publicationPhase{publicationBoundary, publicationAfterReplace} {
 			got := classifyPublicationCrash(phase, enrollment)
-			if got.returnedResult != "" || !strings.Contains(got.crashSnapshot, "complete") || !strings.Contains(got.nextProcess, "no carried-over offer") {
-				t.Errorf("crash phase %s enrollment %s = %#v, want no result, complete-file snapshot and clean reload", phase, enrollment, got)
+			if got.returnedResult != "" || got.crashSnapshot == "" || !strings.Contains(got.nextProcess, "no carried-over offer") {
+				t.Errorf("crash phase %s enrollment %s = %#v, want no result, committed-file snapshot and clean reload", phase, enrollment, got)
+			}
+			if phase == publicationBoundary && strings.Contains(got.crashSnapshot, "intended") {
+				t.Errorf("boundary-entry crash permits intended committed bytes before replacement invocation: %#v", got)
 			}
 		}
 	}
