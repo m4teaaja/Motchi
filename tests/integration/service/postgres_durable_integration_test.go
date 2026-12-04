@@ -173,6 +173,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
 			t.Fatal("durable store did not recover after CLI shutdown")
 		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after CLI shutdown")
+		}
 	} else {
 		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
