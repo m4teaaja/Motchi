@@ -26,3 +26,21 @@ The Go executable SHA-256 was `8328D44E29AAFB5779E4424C639FA18CBD0A437CF71FAA0B0
 The deterministic protected-checkpoint failure race remains **NOT_RUN**, not PASS; current exported seams do not provide deterministic waiter-queue observation. No persistent database or external state was modified; PostgreSQL test clusters and service settings were temporary. Rollback by reverting the focused test/handoff commit and this evidence update.
 
 **Next action:** independent review of the test-only diff. A deterministic checkpoint failure race requires a test seam or synchronization observable beyond the existing exported interface; submit that as a separately reviewed proposal if still required.
+
+## Combined-candidate re-run · 2026-12-04
+
+**Candidate source:** `3bfe07cfa5dcbf191d1a0c27f2e3abb0c3becc4a` (the service sources are unchanged by later candidate documentation updates).
+
+The previously missed approved QA package was located in the existing `feature-SVC-01-03-service` worktree. Its `postgres.exe` reports PostgreSQL 17.12 and matches the recorded SHA-256 `009400781dbc21e147edaaffc0798d1815aa7dcc5ed58e3992bd7e5dc0893a1e`.
+
+Built the candidate's `service/cmd/svc` with pinned Go 1.27.4 and ran from `tests/integration/service`:
+
+```powershell
+$env:MOTCHI_PG_TEST_BIN = '<verified PostgreSQL 17.12 QA bin directory>'
+$env:MOTCHI_SVC_TEST_EXE = '<candidate out directory>/candidate-motchi-svc.exe'
+go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$' -v .
+```
+
+**PASS:** the test created isolated disposable primary and checkpoint clusters, exercised durable migration/privilege and GuardV2 lock-release assertions, started `svc serve`, observed health and clean shutdown, then reopened durable state. The test process exited 0 in 7.486 seconds. Fresh service executable SHA-256: `2cd8b7c4095d82b78d740427ab4575f72d0997c03f709f2e1ea9c7f18681851c`. Captured ignored transcript `out/candidate-mot008-pg-subprocess.log` SHA-256: `73324d2889433086638eaa47ff718cd81137fb28a4649792ccfbd5364357ab58`. The harness uses temporary clusters and test configuration; no persistent database or service configuration was modified.
+
+This rerun does not close the deterministic protected-checkpoint queued failure race; it remains **NOT_RUN**. No source, schema, owner decision, or acceptance gate changed.
