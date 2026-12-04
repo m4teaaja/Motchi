@@ -944,7 +944,7 @@ func scanStrictJSONWithTokenizer(raw []byte, tokenize func([]byte) error) error 
 	// Validate the original bytes before redaction or Decoder.Token can see
 	// them. Besides preserving malformed input for rejection, this ensures the
 	// mutable redactor only processes syntactically valid JSON.
-	if !json.Valid(raw) {
+	if !json.Valid(raw) || !validJSONSurrogateEscapes(raw) {
 		return errors.New("invalid JSON")
 	}
 	safe := redactSessionTokensForStrictScan(raw)
@@ -1024,13 +1024,58 @@ func scanStrictJSONTokens(raw []byte) error {
 	return nil
 }
 
+// validJSONSurrogateEscapes rejects UTF-16 surrogate escapes that are not a
+// consecutive high/low pair. encoding/json accepts these code units even
+// though the HTTP V2 wire contract requires valid Unicode scalar values.
+// The caller bounds raw before this linear byte-only scan.
+func validJSONSurrogateEscapes(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			// Skip the escaped byte so escaped backslashes do not make a
+			// following literal "uXXXX" look like a Unicode escape.
+			i += 2
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		code, ok := decodeJSONHexQuad(raw[i+2 : i+6])
+		if !ok {
+			return false
+		}
+		switch {
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 > len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return false
+			}
+			low, ok := decodeJSONHexQuad(raw[i+8 : i+12])
+			if !ok || low < 0xDC00 || low > 0xDFFF {
+				return false
+			}
+			i += 12
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return false
+		default:
+			i += 6
+		}
+	}
+	return true
+}
+
 // redactSessionTokensForStrictScan keeps the strict decoder's structural and
 // duplicate-key checks while preventing access/refresh string contents from
 // becoming immutable strings through Decoder.Token. Token bytes are restored
 // only in the original bounded input, which is decoded into mutable RawMessage
 // fields by v2Session.UnmarshalJSON.
 func redactSessionTokensForStrictScan(raw []byte) []byte {
-	if !json.Valid(raw) {
+	if !json.Valid(raw) || !validJSONSurrogateEscapes(raw) {
 		return append([]byte(nil), raw...)
 	}
 	safe := append([]byte(nil), raw...)

@@ -515,6 +515,79 @@ func TestStrictJSONScanRejectsMalformedNestedTokenBeforeTokenization(t *testing.
 	}
 }
 
+func TestStrictJSONRejectsUnpairedSurrogateEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "high", raw: []byte(`{"accessToken":{"secret":"original-secret-value","value":"\uD800"}}`)},
+		{name: "low", raw: []byte(`{"accessToken":{"secret":"original-secret-value","value":"\uDC00"}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !json.Valid(tc.raw) {
+				t.Fatal("surrogate escape fixture is unexpectedly invalid to encoding/json")
+			}
+			safe := redactSessionTokensForStrictScan(tc.raw)
+			defer wipe(safe)
+			if !bytes.Equal(safe, tc.raw) {
+				t.Fatal("redactor rewrote unpaired surrogate input")
+			}
+
+			tokenized := false
+			err := scanStrictJSONWithTokenizer(tc.raw, func([]byte) error {
+				tokenized = true
+				return nil
+			})
+			if err == nil {
+				t.Fatal("strict scan accepted an unpaired surrogate escape")
+			}
+			if tokenized {
+				t.Fatal("JSON tokenization ran for unpaired surrogate input")
+			}
+			if err := scanStrictJSON(tc.raw); err == nil {
+				t.Fatal("strict scan accepted an unpaired surrogate escape")
+			}
+			var decoded struct {
+				Value string `json:"value"`
+			}
+			if err := decodeStrict([]byte(`{"value":"\uD800"}`), &decoded); err == nil {
+				t.Fatal("strict decoder accepted an unpaired surrogate escape")
+			}
+		})
+	}
+}
+
+func TestStrictJSONAcceptsPairedSurrogatesAndPreservesRedactionAndDuplicates(t *testing.T) {
+	raw := []byte(`{"accessToken":{"secret":"original-secret-value"},"value":"\uD83D\uDE00"}`)
+	if !json.Valid(raw) {
+		t.Fatal("valid surrogate pair fixture is unexpectedly invalid JSON")
+	}
+	if err := scanStrictJSON(raw); err != nil {
+		t.Fatalf("strict scan rejected a valid surrogate pair: %v", err)
+	}
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	if bytes.Contains(safe, []byte("original-secret-value")) {
+		t.Fatal("nested token redaction stopped protecting secret bytes")
+	}
+	if !bytes.Contains(safe, []byte(`\uD83D\uDE00`)) {
+		t.Fatal("redactor changed the valid surrogate pair")
+	}
+	var decoded struct {
+		Value string `json:"value"`
+	}
+	if err := decodeStrict([]byte(`{"value":"\uD83D\uDE00"}`), &decoded); err != nil {
+		t.Fatalf("strict decoder rejected a valid surrogate pair: %v", err)
+	}
+	if decoded.Value != "\U0001F600" {
+		t.Fatalf("strict decoder produced %q for valid surrogate pair", decoded.Value)
+	}
+	duplicate := []byte(`{"key":"\uD83D\uDE00","key":1}`)
+	if err := scanStrictJSON(duplicate); err == nil {
+		t.Fatal("strict scan stopped rejecting duplicate keys")
+	}
+}
+
 func TestDigestJSONKeyMalformedInputDoesNotPanic(t *testing.T) {
 	for _, raw := range [][]byte{
 		nil,
