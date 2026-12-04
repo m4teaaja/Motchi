@@ -937,9 +937,23 @@ func checkExactJSONKeys(raw []byte, out any) error {
 }
 
 func scanStrictJSON(raw []byte) error {
+	return scanStrictJSONWithTokenizer(raw, scanStrictJSONTokens)
+}
+
+func scanStrictJSONWithTokenizer(raw []byte, tokenize func([]byte) error) error {
+	// Validate the original bytes before redaction or Decoder.Token can see
+	// them. Besides preserving malformed input for rejection, this ensures the
+	// mutable redactor only processes syntactically valid JSON.
+	if !json.Valid(raw) {
+		return errors.New("invalid JSON")
+	}
 	safe := redactSessionTokensForStrictScan(raw)
 	defer wipe(safe)
-	d := json.NewDecoder(bytes.NewReader(safe))
+	return tokenize(safe)
+}
+
+func scanStrictJSONTokens(raw []byte) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	first, err := d.Token()
 	if err != nil {
@@ -1016,6 +1030,9 @@ func scanStrictJSON(raw []byte) error {
 // only in the original bounded input, which is decoded into mutable RawMessage
 // fields by v2Session.UnmarshalJSON.
 func redactSessionTokensForStrictScan(raw []byte) []byte {
+	if !json.Valid(raw) {
+		return append([]byte(nil), raw...)
+	}
 	safe := append([]byte(nil), raw...)
 	type frame struct {
 		kind            byte
@@ -1152,6 +1169,9 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 // immutable Go string. JSON escape spellings of the same key get the same
 // digest, matching Decoder.Token's key comparison behavior.
 func digestJSONKey(raw []byte) [32]byte {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return sha256.Sum256(raw)
+	}
 	decoded := make([]byte, 0, len(raw))
 	for i := 1; i < len(raw)-1; {
 		if raw[i] != '\\' {
@@ -1161,6 +1181,10 @@ func digestJSONKey(raw []byte) [32]byte {
 			continue
 		}
 		i++
+		if i >= len(raw)-1 {
+			wipe(decoded)
+			return sha256.Sum256(raw)
+		}
 		switch raw[i] {
 		case '"', '\\', '/':
 			decoded = append(decoded, raw[i])
@@ -1181,6 +1205,10 @@ func digestJSONKey(raw []byte) [32]byte {
 			decoded = append(decoded, '\t')
 			i++
 		case 'u':
+			if i+5 > len(raw)-1 {
+				wipe(decoded)
+				return sha256.Sum256(raw)
+			}
 			r, ok := decodeJSONHexQuad(raw[i+1 : i+5])
 			i += 5
 			if !ok {

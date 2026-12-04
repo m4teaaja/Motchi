@@ -484,6 +484,51 @@ func TestStrictJSONScanRedactsSessionTokensBeforeDecoderTokens(t *testing.T) {
 	}
 }
 
+func TestStrictJSONScanRejectsMalformedNestedTokenBeforeTokenization(t *testing.T) {
+	raw := []byte(`{"accessToken":{"secret":"original-secret-value","broken\u12":"x"}}`)
+	if json.Valid(raw) {
+		t.Fatal("malformed unicode escape fixture is unexpectedly valid JSON")
+	}
+
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	if !bytes.Equal(safe, raw) {
+		t.Fatal("redactor rewrote malformed JSON")
+	}
+
+	tokenized := false
+	err := scanStrictJSONWithTokenizer(raw, func(got []byte) error {
+		tokenized = true
+		if bytes.Contains(got, []byte("original-secret-value")) {
+			t.Fatal("original secret reached JSON tokenization")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("strict scan accepted malformed JSON")
+	}
+	if tokenized {
+		t.Fatal("JSON tokenization ran for malformed input")
+	}
+	if err := scanStrictJSON(raw); err == nil {
+		t.Fatal("strict scan accepted malformed JSON")
+	}
+}
+
+func TestDigestJSONKeyMalformedInputDoesNotPanic(t *testing.T) {
+	for _, raw := range [][]byte{
+		nil,
+		[]byte(`"`),
+		[]byte(`"\\`),
+		[]byte(`"\u`),
+		[]byte(`"\u1"`),
+		[]byte(`"\u12"`),
+		[]byte(`"\u123"`),
+	} {
+		_ = digestJSONKey(raw)
+	}
+}
+
 type composedSessionAuthenticator struct {
 	auth *HTTPV2Authenticator
 	data v2Session
