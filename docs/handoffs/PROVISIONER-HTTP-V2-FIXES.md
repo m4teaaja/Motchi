@@ -2,7 +2,7 @@
 
 **Branch:** `codex/provisioner-http-v2-fixes`
 
-**Worktree:** `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-http-v2-fixes`
+**Worktree:** separate worktree `provisioner-http-v2-fixes`
 
 **Base:** `6d79a1d47d811c6cd8698541f0d626070a3e78ec`
 **Implementation commit:** `d4afc42884f9a031db46a5b1141df5abb267c677`

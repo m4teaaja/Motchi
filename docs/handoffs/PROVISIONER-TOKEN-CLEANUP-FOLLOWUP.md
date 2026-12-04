@@ -3,7 +3,7 @@
 | Identity | Value |
 | --- | --- |
 | Branch | `codex/provisioner-token-cleanup-followup` |
-| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-token-cleanup-followup` |
+| Worktree | separate worktree `provisioner-token-cleanup-followup` |
 | Approved base / source candidate | `0e9092cac90eac6172b08e2bc4bb984ad04ffecb` |
 | Implementation source SHA | `a691437ab000b593b6986cf9af6e3dda71f80545` |
 | Handoff parent SHA | `a691437ab000b593b6986cf9af6e3dda71f80545` |
@@ -41,7 +41,7 @@ Rollback the implementation with `git revert a691437ab000b593b6986cf9af6e3dda71f
 | Identity | Value |
 | --- | --- |
 | Branch | `codex/provisioner-wire-scan-rework` |
-| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-wire-scan-rework` |
+| Worktree | separate worktree `provisioner-wire-scan-rework` |
 | Approved base | `76161d219ecb321da17a34408f02f2dc0cd4c434` |
 | Implementation commit | `f949165eae56676ac0a92a78218671a209fb837c` |
 
@@ -69,7 +69,7 @@ These are scoped provisioner unit and static checks. Live service, full integrat
 | Identity | Value |
 | --- | --- |
 | Branch | `codex/provisioner-nested-token-redaction` |
-| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-nested-token-redaction` |
+| Worktree | separate worktree `provisioner-nested-token-redaction` |
 | Approved base | `00c6b9653f34d11ca4859da0c0389ff0fd08f681` |
 | Implementation commit | `3a2d0e71cd7ee7a479d9438bef029dd45b9c3dcd` |
 
@@ -99,7 +99,7 @@ The scan copy replaces nested keys with SHA-256 digests to preserve duplicate-ke
 | Identity | Value |
 | --- | --- |
 | Branch | `codex/provisioner-json-scan-bounds` |
-| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-json-scan-bounds` |
+| Worktree | separate worktree `provisioner-json-scan-bounds` |
 | Approved base | `48ac2ed42c454bc56697dc68c530121921327b0e` |
 | Implementation commit | `aadf44bcd8affc3a99a66bb2eac8cd361275bd72` |
 
