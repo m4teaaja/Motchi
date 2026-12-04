@@ -656,6 +656,17 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if err := primaryDB.QueryRowContext(ctx, `SELECT expires_at FROM public.v2_tokens WHERE account_id=$1 AND kind=1 ORDER BY slot LIMIT 1`, tokenReplaceAccount).Scan(&originalExpiry); err != nil {
 		t.Fatalf("read token expiry before concurrent-change regression: %v", err)
 	}
+	// Sentinel: a sequence advance survives the rollback and proves that this
+	// case reached the DELETE rather than failing on an earlier write.
+	if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.`+tokenDeleteSequence); err != nil {
+		t.Fatal("create content-mismatch DELETE sentinel sequence")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.motchi_test_skip_v2_token_delete() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN PERFORM nextval('public.`+tokenDeleteSequence+`'); RETURN OLD; END $$`); err != nil {
+		t.Fatal("create content-mismatch DELETE sentinel function")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+tokenDeleteTrigger+` BEFORE DELETE ON public.v2_tokens FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_v2_token_delete()`); err != nil {
+		t.Fatal("create content-mismatch DELETE sentinel trigger")
+	}
 	contentMismatchAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: positiveTokenAudit.Actor, Subject: tokenReplaceSubject,
 		Action: tokenReplaceAction, Outcome: "allow", Reason: "changed_delete_content"}
 	var callbackReached, adminUpdateCommitted bool
@@ -685,6 +696,13 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}
 	if !errors.Is(err, svc.ErrV2NotCommitted) {
 		t.Fatalf("same-count token DELETE content change was not rejected: %v", err)
+	}
+	deleteReached = false
+	if err := primaryDB.QueryRowContext(ctx, `SELECT is_called FROM public.`+tokenDeleteSequence).Scan(&deleteReached); err != nil || !deleteReached {
+		t.Fatalf("content-mismatch case did not reach token DELETE: is_called=%t err=%v", deleteReached, err)
+	}
+	if err := dropTokenDeleteTrigger(); err != nil {
+		t.Fatal("drop content-mismatch DELETE sentinel")
 	}
 	if got := queryTokenReplaceAudit("changed_delete_content"); got != 0 {
 		t.Fatalf("content-mismatch token replacement committed its allow audit: count=%d", got)
