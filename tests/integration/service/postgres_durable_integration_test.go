@@ -848,7 +848,7 @@ $$`
 	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1`, claimInsert.ID).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("zero-row claim INSERT unexpectedly created a claim: count=%d err=%v", rows, err)
 	}
-	claimInsertHash := sha256.Sum256([]byte(claimInsert.ID))
+	claimInsertHash := sha256.Sum256([]byte("motchi.v2.internal:" + claimInsert.ID))
 	claimInsertSubject := fmt.Sprintf("%x", claimInsertHash[:16])
 	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.challenge' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='created' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, claimInsertSubject).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("zero-row claim INSERT committed its success audit: count=%d err=%v", rows, err)
@@ -858,6 +858,13 @@ $$`
 	}
 	if err := dropClaimInsertTrigger(); err != nil {
 		t.Fatal("drop zero-row claim INSERT trigger before restart")
+	}
+	// Positive control: the same audit query must find the row of an unsuppressed creation.
+	if err := store.CreateDiscord(ctx, claimInsert, claimInsertNow, 0); err != nil {
+		t.Fatalf("claim INSERT after trigger removal failed: %v", err)
+	}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.challenge' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='created' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, claimInsertSubject).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("claim success audit query does not match a committed creation: count=%d err=%v", rows, err)
 	}
 
 	acceptedBefore := time.Time{}
