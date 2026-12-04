@@ -56,3 +56,7 @@ The user explicitly requested a full remote-branch hygiene audit and concrete cl
 ## Current orchestration handoff state
 
 There is no merge, release, production change, branch deletion, or cleanup in this session. No outstanding worktree changes are to be discarded. Product/document work branches created or updated during this turn (`codex/branch-hygiene-queue`, `codex/mot-001-cfg-cet-evidence`) remain local-only. This transfer file is on a separate local branch `codex/orchestrator-transfer` based on current `origin/main`; it is not a request to merge or push.
+
+## Superseded · 2026-12-04 (later the same day)
+
+The owner withdrew the temporary DEV-BOOTSTRAP priority. Full implementation per PLAN.md and the binding owner decisions applies again. The next action recorded above is not to be started. Current direction: `docs/handoffs/ORCHESTRATOR-PRIORITY-2026-12-04.md` on `codex/s07-browser-bind-audit`.
