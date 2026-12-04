@@ -19,7 +19,19 @@ const maxRecord = 64 * 1024
 
 var digestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-func validate(raw []byte) error {
+type clockBounds struct {
+	earliest int64
+	latest   int64
+}
+
+func testClockBounds() clockBounds {
+	return clockBounds{
+		earliest: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
+		latest:   time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
+	}
+}
+
+func validate(raw []byte, clock clockBounds) error {
 	v, err := strictjson.Parse(raw, maxRecord, 8)
 	if err != nil {
 		return err
@@ -52,6 +64,9 @@ func validate(raw []byte) error {
 	last, err := integer(root["lastTrustedUnixNano"], "lastTrustedUnixNano", 1, 1<<63-1)
 	if err != nil {
 		return err
+	}
+	if last < clock.earliest || last > clock.latest {
+		return invalid("invalid_value", "lastTrustedUnixNano outside configured clock bounds")
 	}
 	rootID, err := metadata(root["root"], "root", 512000)
 	if err != nil {
@@ -89,6 +104,9 @@ func validate(raw []byte) error {
 		}
 		if acceptedAt > last {
 			return invalid("inconsistent_relationship", "accepted time exceeds time floor")
+		}
+		if acceptedAt < clock.earliest || acceptedAt > clock.latest {
+			return invalid("invalid_value", "acceptedAtUnixNano outside configured clock bounds")
 		}
 		targetID, err := target(a["target"])
 		if err != nil {
@@ -214,10 +232,12 @@ func validate(raw []byte) error {
 		if err != nil {
 			return err
 		}
+		const expiryLayout = "2006-01-02T15:04:05Z"
 		if !regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$`).MatchString(exp) {
 			return invalid("invalid_value", "invalid UTC expiry form")
 		}
-		if _, err := time.Parse("2006-01-02T15:04:05Z", exp); err != nil {
+		parsedExpiry, err := time.Parse(expiryLayout, exp)
+		if err != nil || parsedExpiry.Year() < 1 || parsedExpiry.UTC().Format(expiryLayout) != exp {
 			return invalid("invalid_value", "invalid UTC expiry date")
 		}
 	}
@@ -280,7 +300,8 @@ func target(v any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !digestRE.MatchString(d) || !strings.HasPrefix(name, d+".") || !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,95}$`).MatchString(strings.TrimPrefix(name, d+".")) {
+	suffix := strings.TrimPrefix(name, d+".")
+	if !digestRE.MatchString(d) || !strings.HasPrefix(name, d+".") || !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,95}$`).MatchString(suffix) || strings.HasSuffix(suffix, ".") {
 		return nil, invalid("invalid_value", "target identity")
 	}
 	m["length"] = n
@@ -437,7 +458,7 @@ func TestStateV1Corpus(t *testing.T) {
 			}
 			want := strings.SplitN(filepath.Base(name), "--", 2)[0]
 			if side == "invalid" && want == "wrong_root" {
-				if err := validate(raw); err != nil {
+				if err := validate(raw, testClockBounds()); err != nil {
 					t.Errorf("%s: state shape should load before caller binding: %v", name, err)
 					continue
 				}
@@ -457,7 +478,7 @@ func TestStateV1Corpus(t *testing.T) {
 				}
 				continue
 			}
-			if err := validate(raw); side == "valid" && err != nil {
+			if err := validate(raw, testClockBounds()); side == "valid" && err != nil {
 				t.Errorf("%s: %v", name, err)
 			} else if side == "invalid" {
 				if err == nil || strictjson.Rule(err) != want {
@@ -475,7 +496,95 @@ func TestStateV1GeneratedOversize(t *testing.T) {
 	}
 	oversize := append(append([]byte(nil), raw[:len(raw)-1]...), bytes.Repeat([]byte(" "), maxRecord-len(raw)+1)...)
 	oversize = append(oversize, '}')
-	if err := validate(oversize); err == nil || strictjson.Rule(err) != "too_large" {
+	if err := validate(oversize, testClockBounds()); err == nil || strictjson.Rule(err) != "too_large" {
 		t.Fatalf("oversize error = %v", err)
+	}
+}
+
+func TestStateV1ReleasePolicyParityRegressionCases(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "artifact", "fixtures", "standalone-qa-state-v1", "valid", "populated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&state); err != nil {
+		t.Fatal(err)
+	}
+	accepted := state["accepted"].(map[string]any)["dev"].(map[string]any)
+	target := accepted["target"].(map[string]any)
+	base := int64(1795953600000000000)
+
+	makeRecord := func(last, acceptedAt int64, targetName, expiry string) []byte {
+		clone, err := strictjson.Parse(raw, maxRecord, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := clone.(map[string]any)
+		record["lastTrustedUnixNano"] = json.Number(fmt.Sprint(last))
+		acceptedRecord := record["accepted"].(map[string]any)["dev"].(map[string]any)
+		acceptedRecord["acceptedAtUnixNano"] = json.Number(fmt.Sprint(acceptedAt))
+		acceptedRecord["target"].(map[string]any)["name"] = targetName
+		appRecord := record["applicability"].(map[string]any)["dev"].(map[string]any)
+		appRecord["applicabilityExpiresAt"] = expiry
+		appRecord["target"].(map[string]any)["name"] = targetName
+		assignment := appRecord["assignmentTarget"].(map[string]any)
+		assignment["name"] = "dev/" + targetName + ".assignment.json"
+		out, err := canonicalJSON(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	targetName := target["name"].(string)
+	tests := []struct {
+		name       string
+		raw        []byte
+		wantReject bool
+	}{
+		{"target suffix ending in dot", makeRecord(base, base, strings.TrimSuffix(targetName, ".exe")+".exe.", "2026-12-29T12:30:00Z"), true},
+		{"year zero expiry", makeRecord(base, base, targetName, "0000-01-01T00:00:00Z"), true},
+		{"accepted timestamp below clock window", makeRecord(base, 1, targetName, "2026-12-29T12:30:00Z"), true},
+	}
+	for _, value := range []int64{base - 1, base, base + 1, base + 1, base + 2, base + 3} {
+		bounds := clockBounds{earliest: base, latest: base + 2}
+		wantReject := value < bounds.earliest || value > bounds.latest
+		tests = append(tests, struct {
+			name       string
+			raw        []byte
+			wantReject bool
+		}{fmt.Sprintf("lastTrustedUnixNano boundary %d", value), makeRecord(value, value, targetName, "2026-12-29T12:30:00Z"), wantReject})
+		tests = append(tests, struct {
+			name       string
+			raw        []byte
+			wantReject bool
+		}{fmt.Sprintf("acceptedAtUnixNano boundary %d", value), makeRecord(base+2, value, targetName, "2026-12-29T12:30:00Z"), wantReject})
+	}
+	for _, value := range []string{"9223372036854775807", "9223372036854775808"} {
+		raw := makeRecord(9223372036854775807, 9223372036854775807, targetName, "2026-12-29T12:30:00Z")
+		if value == "9223372036854775808" {
+			raw = bytes.ReplaceAll(raw, []byte("9223372036854775807"), []byte(value))
+		}
+		tests = append(tests, struct {
+			name       string
+			raw        []byte
+			wantReject bool
+		}{"lastTrustedUnixNano " + value, raw, true})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bounds := testClockBounds()
+			if strings.Contains(tc.name, "boundary") {
+				bounds = clockBounds{earliest: base, latest: base + 2}
+			}
+			err := validate(tc.raw, bounds)
+			if tc.wantReject && err == nil {
+				t.Fatal("accepted, want rejection")
+			}
+			if !tc.wantReject && err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+		})
 	}
 }

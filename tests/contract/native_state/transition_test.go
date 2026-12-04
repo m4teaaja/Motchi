@@ -339,10 +339,10 @@ func TestStateV1Transitions(t *testing.T) {
 		app.Expires = "2026-12-30T12:30:00Z"
 		candidate.Applicable["dev"] = app
 		newRaw := canonicalTransitionBytes(t, candidate)
-		if err := validate(oldRaw); err != nil {
+		if err := validate(oldRaw, testClockBounds()); err != nil {
 			t.Fatalf("old fixture does not load: %v", err)
 		}
-		if err := validate(newRaw); err != nil {
+		if err := validate(newRaw, testClockBounds()); err != nil {
 			t.Fatalf("new record does not load: %v", err)
 		}
 		if got := checkTransition(old, candidate, transitionAcceptApplicable); got != transitionRollback {
