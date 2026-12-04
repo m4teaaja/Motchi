@@ -8,7 +8,7 @@
 | --- | --- |
 | **PASS · Go fixture oracle** | Pinned Go 1.27.4 generated all 64 named vectors. The new invalid authorized timestamp key rejects at `metadata/metadata`; the prior-root threshold shortfall rejects at `rotation/signature`. Both reject before target request, leave `Verified` nil where metadata is rejected, and preserve the exact oracle state. |
 | **PASS · native differential fixture** | Fresh native comparator matched all 64 complete metadata/state/payload results. The Go-launched test executed the comparator and passed every named subtest, including both new negatives. |
-| **PASS · scoped checks** | Go release-policy/TUF tests and vet, native PE hardening, foundation path scan (945 inputs, zero violations), and `git diff --check`. |
+| **PASS · scoped checks** | Go release-policy/TUF tests and vet, native PE hardening, foundation path scan (946 inputs, zero violations), and `git diff --check`. |
 | **BLOCKED · native provider qualification/cutover** | This bounded fixture increment does not close aggregate work budget, durable trust-state, exact-package Q12, or authorized signer/inventory preflight. ADR-005 continues to select Go. |
 | **NOT_RUN · product acceptance** | No helper launch, durable state, service, game, or release artifact was exercised. |
 
