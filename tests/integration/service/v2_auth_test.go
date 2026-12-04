@@ -149,7 +149,7 @@ func (h *authTest) protected(method, path, body, token string) *httptest.Respons
 func checkV2Wire(t *testing.T, w *httptest.ResponseRecorder, status int, errorCode string, startup int) {
 	t.Helper()
 	if w.Code != status {
-		t.Fatalf("V2 response status %d, want %d: %s", w.Code, status, w.Body.String())
+		t.Fatalf("V2 response status %d, want %d (body length %d)", w.Code, status, w.Body.Len())
 	}
 	id := w.Header().Get("X-Request-ID")
 	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" || w.Header().Get("Cache-Control") != "no-store" ||

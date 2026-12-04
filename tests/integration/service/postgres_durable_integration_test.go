@@ -794,8 +794,18 @@ func startPGCluster(t *testing.T, ctx context.Context, bin, data, ca, cert, key 
 			t.Errorf("stop disposable PostgreSQL cluster: %v", err)
 			return
 		}
-		if err := runPGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "status"); err == nil {
+		status, err := runPGToolExitCode(stopCtx, bin, "pg_ctl.exe", "-D", data, "status")
+		if err != nil {
+			t.Errorf("check disposable PostgreSQL status after stop: %v", err)
+			return
+		}
+		switch status {
+		case 0:
 			t.Error("disposable PostgreSQL cluster remained running after stop")
+		case 3:
+			// pg_ctl documents exit status 3 as a stopped server.
+		default:
+			t.Errorf("pg_ctl status returned unexpected exit status %d after stop", status)
 		}
 	})
 	return localPostgres{bin: bin, data: data, port: port, password: password, runtimePassword: randomQAPassword(t)}
@@ -820,17 +830,33 @@ func openPGDatabase(t *testing.T, ctx context.Context, endpoint svc.PostgresEndp
 }
 
 func runPGTool(ctx context.Context, bin, executable string, args ...string) error {
+	status, err := runPGToolExitCode(ctx, bin, executable, args...)
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		return fmt.Errorf("%s exited with status %d", executable, status)
+	}
+	return nil
+}
+
+func runPGToolExitCode(ctx context.Context, bin, executable string, args ...string) (int, error) {
 	command := exec.CommandContext(ctx, filepath.Join(bin, executable), args...)
 	sink, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
-		return fmt.Errorf("%s output sink unavailable", executable)
+		return -1, fmt.Errorf("%s output sink unavailable", executable)
 	}
 	defer sink.Close()
 	command.Stdout, command.Stderr = sink, sink
-	if err := command.Run(); err != nil {
-		return fmt.Errorf("%s exited unsuccessfully", executable)
+	err = command.Run()
+	if err == nil {
+		return 0, nil
 	}
-	return nil
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return -1, fmt.Errorf("%s failed: %w", executable, err)
 }
 
 func unusedLoopbackPort(t *testing.T) int {
