@@ -295,10 +295,29 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	rotatedShort := rotated
 	rotatedShort.bundle.Root = fixtureRoot(t, keys, rotatedKeys,
 		append(append([]testKey{}, keys["root"][:2]...), rotatedKeys[:1]...), 2)
+	rotatedPriorShort := rotated
+	rotatedPriorShort.bundle.Root = fixtureRoot(t, keys, rotatedKeys,
+		append(append([]testKey{}, keys["root"][:1]...), rotatedKeys[:2]...), 2)
+	invalidAuthorizedKeyRoot := func() []byte {
+		var root metadata.Metadata[metadata.RootType]
+		_, err := root.FromBytes(base.bundle.Root)
+		must(t, err)
+		badKey := &metadata.Key{Type: metadata.KeyTypeEd25519, Scheme: metadata.KeySchemeEd25519,
+			Value: metadata.KeyVal{PublicKey: strings.Repeat("00", 32)}}
+		badID, err := badKey.ID()
+		must(t, err)
+		root.Signed.Keys[badID] = badKey
+		root.Signed.Roles["timestamp"].KeyIDs = []string{badID}
+		return encode(t, &root, keys["root"][:2]...)
+	}()
+	invalidKeyRepo := base
+	invalidKeyRepo.bundle.Root = invalidAuthorizedKeyRoot
+	invalidKeyRepo.root = rootIdentity(1, invalidAuthorizedKeyRoot)
 
 	type parityCase struct {
 		name, stage, failure string
 		repo                 repository
+		enrolled             policy.MetadataIdentity
 		prior                *repository
 		rootBefore           []byte
 		crossChannelFloor    bool
@@ -327,6 +346,8 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		}},
 		{name: "sequential-root-rotation", stage: "accepted", repo: rotated, rootBefore: base.bundle.Root},
 		{name: "root-rotation-successor-threshold-shortfall", stage: "rotation", failure: "signature", repo: rotatedShort, rootBefore: base.bundle.Root},
+		{name: "root-rotation-prior-threshold-shortfall", stage: "rotation", failure: "signature", repo: rotatedPriorShort, rootBefore: base.bundle.Root},
+		{name: "root-authorized-noncanonical-timestamp-key", stage: "metadata", failure: "metadata", repo: invalidKeyRepo, enrolled: invalidKeyRepo.root},
 		{name: "wrong-root-bytes", stage: "metadata", failure: "binding", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Root = append(bytes.Clone(i.Bundle.Root), ' ')
 		}},
@@ -535,7 +556,11 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	vectors := make([]nativeParityVector, 0, len(cases))
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p := newPipeline(t, base.root)
+			enrolled := tc.enrolled
+			if enrolled.Version == 0 {
+				enrolled = base.root
+			}
+			p := newPipeline(t, enrolled)
 			if tc.prior != nil {
 				must(t, p.tryApplicable(*tc.prior))
 			}
@@ -561,6 +586,15 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 			got := nativeParityOracle(t, p, in)
 			if got.Stage != tc.stage || got.Error != tc.failure {
 				t.Fatalf("oracle stage/error = %s/%s; want %s/%s", got.Stage, got.Error, tc.stage, tc.failure)
+			}
+			if tc.failure != "" && !reflect.DeepEqual(got.State, in.State) {
+				t.Fatal("rejected oracle vector activated a target or changed trust state")
+			}
+			if (tc.stage == "rotation" || tc.stage == "metadata") && got.TargetRequests != 0 {
+				t.Fatal("pre-activation rejection requested target bytes")
+			}
+			if tc.stage == "metadata" && got.Verified != nil {
+				t.Fatal("metadata rejection produced a verified target")
 			}
 			wantRequests := 0
 			if tc.stage == "accepted" || tc.stage == "payload" {
