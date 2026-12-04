@@ -1283,6 +1283,14 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		return ErrV2NotCommitted
 	}
 	var next ProtectedCheckpoint = p.protected
+	claimWriteFailure := func() error {
+		rollbackErr := tx.Rollback()
+		preserveErr := p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		if rollbackErr != nil || preserveErr != nil {
+			return ErrUnavailable
+		}
+		return ErrV2NotCommitted
+	}
 	if found {
 		newCode := claim.Code
 		claim.Code = ""
@@ -1294,13 +1302,9 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		start, browser := nullableDigest(claim.Start), nullableDigest(claim.Browser)
 		if res, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
 			claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
-			_ = tx.Rollback()
-			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			return ErrV2NotCommitted
+			return claimWriteFailure()
 		} else if affected, err := res.RowsAffected(); err != nil || affected != 1 {
-			_ = tx.Rollback()
-			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			return ErrV2NotCommitted
+			return claimWriteFailure()
 		}
 	}
 	if len(work.audits) != 0 {
