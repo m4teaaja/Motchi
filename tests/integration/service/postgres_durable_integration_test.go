@@ -575,6 +575,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if err := primaryDB.QueryRowContext(ctx, `SELECT encode(token_digest,'hex') FROM public.v2_tokens WHERE account_id=$1 AND kind=1 ORDER BY slot LIMIT 1`, tokenReplaceAccount).Scan(&oldAccessDigest); err != nil {
 		t.Fatalf("read token digest for scoped delete trigger: %v", err)
 	}
+	const tokenDeleteSequence = "motchi_test_v2_token_delete_reached"
 	const tokenDeleteTrigger = "motchi_test_skip_v2_token_delete"
 	dropTokenDeleteTrigger := func() error {
 		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -582,7 +583,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+tokenDeleteTrigger+` ON public.v2_tokens`); err != nil {
 			return err
 		}
-		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_v2_token_delete()`)
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_v2_token_delete()`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP SEQUENCE IF EXISTS public.`+tokenDeleteSequence)
 		return err
 	}
 	t.Cleanup(func() {
@@ -590,7 +594,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 			t.Errorf("drop scoped token DELETE trigger during cleanup: %v", err)
 		}
 	})
-	if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.motchi_test_skip_v2_token_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF encode(OLD.token_digest,'hex')=TG_ARGV[0] THEN RETURN NULL; END IF; RETURN OLD; END $$`); err != nil {
+	if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.`+tokenDeleteSequence); err != nil {
+		t.Fatal("create token DELETE reached sentinel sequence")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.motchi_test_skip_v2_token_delete() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN IF encode(OLD.token_digest,'hex')=TG_ARGV[0] THEN PERFORM nextval('public.`+tokenDeleteSequence+`'); RETURN NULL; END IF; RETURN OLD; END $$`); err != nil {
 		t.Fatal("create digest-scoped token DELETE trigger function")
 	}
 	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+tokenDeleteTrigger+` BEFORE DELETE ON public.v2_tokens FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_v2_token_delete('`+oldAccessDigest+`')`); err != nil {
@@ -614,6 +621,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if !errors.Is(err, svc.ErrV2NotCommitted) {
 		t.Fatalf("suppressed token DELETE did not use the durable-write failure category: %v", err)
 	}
+	var deleteReached bool
+	if err := primaryDB.QueryRowContext(ctx, `SELECT is_called FROM public.`+tokenDeleteSequence).Scan(&deleteReached); err != nil || !deleteReached {
+		t.Fatalf("token DELETE trigger was not reached: is_called=%t err=%v", deleteReached, err)
+	}
 	if store.Ready(ctx) || !store.AdmissionClosed() {
 		t.Fatal("token DELETE mismatch did not leave admission in the existing closed failure state")
 	}
@@ -635,7 +646,59 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if err := dropTokenDeleteTrigger(); err != nil {
 		t.Fatal("drop token DELETE trigger before restart")
 	}
-	restartStoreWithJournal("token DELETE row-count mismatch")
+	restartStoreWithJournal("token DELETE returned-set mismatch")
+
+	// An admin update on v2_tokens does not conflict with UpdateV2's row locks
+	// (accounts, v2_accounts and devices). It commits before saveAccount issues
+	// DELETE, so this deterministically changes one returned row without changing
+	// the row count or blocking on a lock held by the service transaction.
+	var originalExpiry time.Time
+	if err := primaryDB.QueryRowContext(ctx, `SELECT expires_at FROM public.v2_tokens WHERE account_id=$1 AND kind=1 ORDER BY slot LIMIT 1`, tokenReplaceAccount).Scan(&originalExpiry); err != nil {
+		t.Fatalf("read token expiry before concurrent-change regression: %v", err)
+	}
+	contentMismatchAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: positiveTokenAudit.Actor, Subject: tokenReplaceSubject,
+		Action: tokenReplaceAction, Outcome: "allow", Reason: "changed_delete_content"}
+	var callbackReached, adminUpdateCommitted bool
+	err = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+		account, err := tx.Account(tokenReplaceAccount, false)
+		if err != nil || account == nil {
+			return errors.New("token replacement account could not be loaded")
+		}
+		callbackReached = true
+		result, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_tokens SET expires_at=expires_at+INTERVAL '1 microsecond' WHERE account_id=$1 AND token_digest=decode($2,'hex')`, tokenReplaceAccount, oldAccessDigest)
+		if err != nil {
+			return fmt.Errorf("change token expiry during UpdateV2 callback: %w", err)
+		}
+		updated, err := result.RowsAffected()
+		if err != nil || updated != 1 {
+			return fmt.Errorf("change token expiry updated %d rows: %v", updated, err)
+		}
+		adminUpdateCommitted = true
+		for i := range account.Access {
+			account.Access[i] = svc.V2Token{}
+		}
+		account.Refresh = svc.V2Refresh{}
+		return tx.Audit(contentMismatchAllow)
+	})
+	if !callbackReached || !adminUpdateCommitted {
+		t.Fatalf("content mismatch path did not reach token deletion: callback=%t admin_update=%t err=%v", callbackReached, adminUpdateCommitted, err)
+	}
+	if !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("same-count token DELETE content change was not rejected: %v", err)
+	}
+	if got := queryTokenReplaceAudit("changed_delete_content"); got != 0 {
+		t.Fatalf("content-mismatch token replacement committed its allow audit: count=%d", got)
+	}
+	if got := readTokenRows(); len(got) != len(tokenRowsBefore) || fmt.Sprint(got) == fmt.Sprint(tokenRowsBefore) {
+		t.Fatalf("concurrent expiry change was not retained outside the rolled-back service transaction: before=%v after=%v", tokenRowsBefore, got)
+	}
+	if _, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_tokens SET expires_at=$3 WHERE account_id=$1 AND token_digest=decode($2,'hex')`, tokenReplaceAccount, oldAccessDigest, originalExpiry); err != nil {
+		t.Fatalf("restore token expiry after content-mismatch regression: %v", err)
+	}
+	if got := readTokenRows(); fmt.Sprint(got) != fmt.Sprint(tokenRowsBefore) {
+		t.Fatalf("restore token index after content-mismatch regression: before=%v after=%v", tokenRowsBefore, got)
+	}
+	restartStoreWithJournal("token DELETE content mismatch")
 	assertPanicDenial := func(label string, expected svc.DiscordAudit) {
 		t.Helper()
 		var committed int

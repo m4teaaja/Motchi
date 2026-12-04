@@ -1084,16 +1084,40 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			}
 		}
 	}
-	res, err = t.tx.ExecContext(ctx, `DELETE FROM public.v2_tokens WHERE account_id=$1`, id)
+	rows, err := t.tx.QueryContext(ctx, `DELETE FROM public.v2_tokens WHERE account_id=$1 RETURNING token_digest,kind,slot,expires_at`, id)
 	if err != nil {
 		return err
 	}
-	deleted, err := res.RowsAffected()
-	if err != nil {
+	seen := make(map[string]bool, len(oldTokens))
+	for rows.Next() {
+		var digest []byte
+		var kind, slot int16
+		var expires time.Time
+		if err := rows.Scan(&digest, &kind, &slot, &expires); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if len(digest) != 32 {
+			_ = rows.Close()
+			return fmt.Errorf("token index delete returned a digest with %d bytes, want 32", len(digest))
+		}
+		key := hex.EncodeToString(digest)
+		item, ok := oldTokens[key]
+		if !ok || seen[key] || item.kind != kind || item.slot != slot || !item.expires.Equal(expires.UTC()) {
+			_ = rows.Close()
+			return fmt.Errorf("token index delete returned an unexpected row")
+		}
+		seen[key] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		return err
 	}
-	if deleted != int64(len(oldTokens)) {
-		return fmt.Errorf("token index delete affected %d rows, want %d", deleted, len(oldTokens))
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(seen) != len(oldTokens) {
+		return fmt.Errorf("token index delete returned %d rows, want %d", len(seen), len(oldTokens))
 	}
 	for _, item := range newTokens {
 		res, err := t.tx.ExecContext(ctx, `INSERT INTO public.v2_tokens(token_digest,account_id,kind,slot,expires_at) VALUES($1,$2,$3,$4,$5)`, item.digest[:], id, item.kind, item.slot, item.expires)
