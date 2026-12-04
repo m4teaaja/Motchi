@@ -1292,8 +1292,14 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 			return ErrV2NotCommitted
 		}
 		start, browser := nullableDigest(claim.Start), nullableDigest(claim.Browser)
-		if _, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
+		if res, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
 			claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
+			_ = tx.Rollback()
+			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			return ErrV2NotCommitted
+		} else if affected, err := res.RowsAffected(); err != nil || affected != 1 {
+			_ = tx.Rollback()
+			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 			return ErrV2NotCommitted
 		}
 	}

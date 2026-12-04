@@ -624,6 +624,93 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	discordNilDenial.At = discordNilDenial.At.UTC().Truncate(time.Microsecond)
 	assertPanicDenial("UpdateDiscord panic(nil)", discordNilDenial)
 	restartStoreWithJournal("UpdateDiscord panic(nil)")
+
+	makeDiscordClaim := func(id, state string) svc.DiscordClaim {
+		t.Helper()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		claim := svc.DiscordClaim{Challenge: svc.Challenge{ID: id, State: state, ExpiresAt: now.Add(time.Minute)},
+			Epoch: "qa-update-discord", Phase: svc.DiscordUnbound, MonoUntil: time.Hour}
+		if err := store.CreateDiscord(ctx, claim, now, 0); err != nil {
+			t.Fatalf("create disposable UpdateDiscord claim: %v", err)
+		}
+		return claim
+	}
+	claimWriteFailure := makeDiscordClaim(strings.Repeat("a", 32), "qa-update-write-failure")
+	claimWriteDenial := svc.DiscordAudit{At: time.Now().UTC(), Actor: strings.Repeat("1", 32), Subject: strings.Repeat("2", 32),
+		Action: "qa.claim_update", Outcome: "deny", Reason: "write_failure"}
+	const claimUpdateFailureFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_fail_discord_claim_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.claim_id = TG_ARGV[0] THEN
+		RAISE EXCEPTION 'injected claim UPDATE failure' USING ERRCODE = 'P0001';
+	END IF;
+	RETURN NEW;
+END
+$$`
+	const claimUpdateFailureTrigger = `motchi_test_fail_discord_claim_update`
+	dropClaimUpdateFailureTrigger := func() error {
+		if _, err := primaryDB.ExecContext(context.Background(), `DROP TRIGGER IF EXISTS `+claimUpdateFailureTrigger+` ON public.v2_discord_claims`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(context.Background(), `DROP FUNCTION IF EXISTS public.motchi_test_fail_discord_claim_update()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropClaimUpdateFailureTrigger(); err != nil {
+			t.Errorf("drop claim UPDATE failure trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, claimUpdateFailureFunction); err != nil {
+		t.Fatal("create disposable claim UPDATE failure function")
+	}
+	createClaimUpdateFailureTrigger := `CREATE TRIGGER ` + claimUpdateFailureTrigger + ` BEFORE UPDATE ON public.v2_discord_claims FOR EACH ROW EXECUTE FUNCTION public.motchi_test_fail_discord_claim_update('` + claimWriteFailure.ID + `')`
+	if _, err := primaryDB.ExecContext(ctx, createClaimUpdateFailureTrigger); err != nil {
+		t.Fatal("create claim-scoped UPDATE failure trigger")
+	}
+	if err := store.UpdateDiscord(ctx, svc.DiscordSelector{ID: claimWriteFailure.ID}, func(claim *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+		claim.Phase = svc.DiscordTerminal
+		return tx.Audit(claimWriteDenial)
+	}); !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("claim UPDATE failure did not report proven rollback: %v", err)
+	}
+	claimWriteDenial.At = claimWriteDenial.At.UTC().Truncate(time.Microsecond)
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 1 || got[0].DiscordAudit != claimWriteDenial || got[0].ID == 0 {
+		t.Fatalf("claim UPDATE failure did not preserve its staged denial: entries=%+v err=%v", got, err)
+	}
+	if store.Ready(ctx) {
+		t.Fatal("claim UPDATE failure left durable admission open")
+	}
+	var deniedRows int
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, claimWriteDenial.Action).Scan(&deniedRows); err != nil || deniedRows != 0 {
+		t.Fatalf("rolled-back claim UPDATE wrote the denial to primary audit: count=%d err=%v", deniedRows, err)
+	}
+	if err := dropClaimUpdateFailureTrigger(); err != nil {
+		t.Fatal("drop claim UPDATE failure trigger before restart")
+	}
+	restartStoreWithJournal("UpdateDiscord claim UPDATE failure")
+
+	claimZeroRows := makeDiscordClaim(strings.Repeat("b", 32), "qa-update-zero-rows")
+	if _, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_discord_claims SET payload=convert_to(jsonb_set(convert_from(payload,'UTF8')::jsonb,'{ID}',to_jsonb($2::text))::text,'UTF8') WHERE claim_id=$1`,
+		claimZeroRows.ID, strings.Repeat("c", 32)); err != nil {
+		t.Fatal("stage mismatched payload ID in disposable claim row")
+	}
+	zeroRowsAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: strings.Repeat("3", 32), Subject: strings.Repeat("4", 32),
+		Action: "qa.claim_zero_rows", Outcome: "allow", Reason: "must_rollback"}
+	if err := store.UpdateDiscord(ctx, svc.DiscordSelector{ID: claimZeroRows.ID}, func(claim *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+		claim.Phase = svc.DiscordTerminal
+		return tx.Audit(zeroRowsAllow)
+	}); !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("zero-row claim UPDATE did not fail closed: %v", err)
+	}
+	if store.Ready(ctx) {
+		t.Fatal("zero-row claim UPDATE left durable admission open")
+	}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, zeroRowsAllow.Action).Scan(&deniedRows); err != nil || deniedRows != 0 {
+		t.Fatalf("zero-row claim UPDATE committed its staged allow audit: count=%d err=%v", deniedRows, err)
+	}
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 0 {
+		t.Fatalf("zero-row allow-only transaction unexpectedly journaled events: entries=%+v err=%v", got, err)
+	}
+	restartStoreWithJournal("UpdateDiscord zero-row claim UPDATE")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close durable service before restart")
 	}
