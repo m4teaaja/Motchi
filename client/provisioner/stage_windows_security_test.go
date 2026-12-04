@@ -6,13 +6,163 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"unsafe"
 )
+
+const (
+	dosDeviceRawTargetPath      = 0x00000001
+	dosDeviceRemoveDefinition   = 0x00000002
+	dosDeviceExactMatchOnRemove = 0x00000004
+	dosDeviceBufferSize         = 32768
+)
+
+var (
+	queryDosDeviceProc  = syscall.NewLazyDLL("kernel32.dll").NewProc("QueryDosDeviceW")
+	defineDosDeviceProc = syscall.NewLazyDLL("kernel32.dll").NewProc("DefineDosDeviceW")
+)
+
+func queryDosDeviceTargets(device string) ([]string, error) {
+	name, err := syscall.UTF16PtrFromString(device)
+	if err != nil {
+		return nil, err
+	}
+	buffer := make([]uint16, dosDeviceBufferSize)
+	n, _, callErr := queryDosDeviceProc.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)))
+	if n == 0 {
+		return nil, callErr
+	}
+
+	targets := make([]string, 0, 1)
+	for start := 0; start < int(n); {
+		end := start
+		for end < int(n) && buffer[end] != 0 {
+			end++
+		}
+		if end == start {
+			break
+		}
+		targets = append(targets, syscall.UTF16ToString(buffer[start:end]))
+		start = end + 1
+	}
+	return targets, nil
+}
+
+func defineDosDevice(device, target string) error {
+	name, err := syscall.UTF16PtrFromString(device)
+	if err != nil {
+		return err
+	}
+	path, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	if ok, _, callErr := defineDosDeviceProc.Call(dosDeviceRawTargetPath, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(path))); ok == 0 {
+		return callErr
+	}
+	return nil
+}
+
+func removeDosDeviceExact(device, target string) error {
+	name, err := syscall.UTF16PtrFromString(device)
+	if err != nil {
+		return err
+	}
+	path, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	flags := uintptr(dosDeviceRemoveDefinition | dosDeviceExactMatchOnRemove | dosDeviceRawTargetPath)
+	if ok, _, callErr := defineDosDeviceProc.Call(flags, uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(path))); ok == 0 {
+		return callErr
+	}
+	return nil
+}
+
+func dosDeviceAbsent(err error) bool {
+	return errors.Is(err, syscall.ERROR_FILE_NOT_FOUND)
+}
+
+func hasDosDeviceTarget(target string, targets []string) bool {
+	for _, candidate := range targets {
+		if strings.EqualFold(candidate, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func currentDosDeviceTargetIs(target string, targets []string) bool {
+	return len(targets) > 0 && strings.EqualFold(targets[0], target)
+}
+
+// removeOwnedDosDevice is safe to call again after the drive name is reused:
+// it removes only the target this test created, and the OS exact-match flag
+// closes the race between the namespace query and removal.
+func removeOwnedDosDevice(device, target string, query func(string) ([]string, error), removeExact func(string, string) error) error {
+	targets, err := query(device)
+	if dosDeviceAbsent(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !hasDosDeviceTarget(target, targets) {
+		return nil
+	}
+	if err := removeExact(device, target); err != nil {
+		current, queryErr := query(device)
+		if dosDeviceAbsent(queryErr) || (queryErr == nil && !hasDosDeviceTarget(target, current)) {
+			return nil
+		}
+		if queryErr != nil {
+			return errors.Join(err, queryErr)
+		}
+		return err
+	}
+	current, err := query(device)
+	if dosDeviceAbsent(err) || (err == nil && !hasDosDeviceTarget(target, current)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("owned DOS-device target remained after exact removal")
+}
+
+func TestRemoveOwnedDosDevicePreservesReusedLetter(t *testing.T) {
+	const (
+		device   = "Q:"
+		owned    = `\??\C:\owned\parent`
+		replaced = `\??\C:\replacement`
+	)
+	current := []string{owned}
+	removeCalls := 0
+	query := func(string) ([]string, error) { return append([]string(nil), current...), nil }
+	removeExact := func(_, target string) error {
+		removeCalls++
+		if !hasDosDeviceTarget(target, current) {
+			return syscall.ERROR_FILE_NOT_FOUND
+		}
+		current = nil
+		return nil
+	}
+
+	if err := removeOwnedDosDevice(device, owned, query, removeExact); err != nil {
+		t.Fatalf("remove owned mapping: %v", err)
+	}
+	current = []string{replaced}
+	if err := removeOwnedDosDevice(device, owned, query, removeExact); err != nil {
+		t.Fatalf("repeat cleanup after drive-letter reuse: %v", err)
+	}
+	if removeCalls != 1 || len(current) != 1 || current[0] != replaced {
+		t.Fatalf("replacement mapping was not preserved: remove calls=%d targets=%v", removeCalls, current)
+	}
+}
 
 // requireNTFS skips staging pin tests when the temp directory is not on a
 // fixed NTFS volume: share-enforcing delete denial is an NTFS guarantee, and
@@ -135,35 +285,30 @@ func TestWindowsStageRootRejectsSubstAliasButAcceptsResolvedPath(t *testing.T) {
 	var drive string
 	for letter := 'D'; letter <= 'Z'; letter++ {
 		candidate := string(letter) + ":"
-		if _, err := os.Stat(candidate + `\`); errors.Is(err, os.ErrNotExist) {
+		_, err := queryDosDeviceTargets(candidate)
+		if dosDeviceAbsent(err) {
 			drive = candidate
 			break
+		}
+		if err != nil {
+			t.Fatalf("query DOS-device namespace for %s: %v", candidate, err)
 		}
 	}
 	if drive == "" {
 		t.Skip("no unused drive letter available for SUBST alias test")
 	}
 
-	if output, err := exec.Command("subst", drive, filepath.Dir(root)).CombinedOutput(); err != nil {
-		t.Fatalf("create owned SUBST alias: %v (%s)", err, output)
+	target := `\??\` + filepath.Dir(root)
+	if err := defineDosDevice(drive, target); err != nil {
+		t.Fatalf("create owned DOS-device alias: %v", err)
 	}
 	var cleanupMu sync.Mutex
-	mapped := true
 	unmap := func() {
 		cleanupMu.Lock()
 		defer cleanupMu.Unlock()
-		if !mapped {
-			return
+		if err := removeOwnedDosDevice(drive, target, queryDosDeviceTargets, removeDosDeviceExact); err != nil {
+			t.Errorf("remove owned DOS-device alias: %v", err)
 		}
-		if output, err := exec.Command("subst", "/d", drive).CombinedOutput(); err != nil {
-			t.Errorf("remove owned SUBST alias: %v (%s)", err, output)
-			return
-		}
-		if _, err := os.Stat(drive + `\`); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("owned SUBST alias remained after removal: %v", err)
-			return
-		}
-		mapped = false
 	}
 	t.Cleanup(unmap)
 
@@ -177,10 +322,21 @@ func TestWindowsStageRootRejectsSubstAliasButAcceptsResolvedPath(t *testing.T) {
 	if !os.SameFile(rootInfo, aliasInfo) {
 		t.Fatal("SUBST alias and canonical path do not identify the same directory")
 	}
+	assertOwnedAlias := func() {
+		t.Helper()
+		targets, err := queryDosDeviceTargets(drive)
+		if err != nil || !currentDosDeviceTargetIs(target, targets) {
+			t.Fatalf("owned DOS-device alias changed unexpectedly: targets=%v err=%v", targets, err)
+		}
+	}
+	assertOwnedAlias()
 	if release, err := pinStageRoot(context.Background(), aliasRoot); err == nil {
 		release()
 		t.Fatal("strict staging pin accepted a SUBST alias path")
+	} else if !strings.Contains(err.Error(), "staging directory resolved unexpectedly") {
+		t.Fatalf("SUBST alias rejected for unexpected reason: %v", err)
 	}
+	assertOwnedAlias()
 
 	release, err := pinStageRoot(context.Background(), root)
 	if err != nil {
