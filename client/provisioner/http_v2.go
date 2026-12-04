@@ -571,6 +571,11 @@ func validSessionWireShape(raw []byte, remember bool) bool {
 		return false
 	}
 	var grants []json.RawMessage
+	defer func() {
+		for _, grant := range grants {
+			wipe(grant)
+		}
+	}()
 	grantRaw, ok := fields["entitlements"]
 	if !ok || bytes.Equal(bytes.TrimSpace(grantRaw), []byte("null")) || json.Unmarshal(grantRaw, &grants) != nil {
 		return false
@@ -589,10 +594,20 @@ func nonEmptyJSONString(raw []byte) bool {
 
 func validMeWireShape(raw []byte) bool {
 	var fields map[string]json.RawMessage
+	defer func() {
+		for _, field := range fields {
+			wipe(field)
+		}
+	}()
 	if json.Unmarshal(raw, &fields) != nil {
 		return false
 	}
 	var grants []json.RawMessage
+	defer func() {
+		for _, grant := range grants {
+			wipe(grant)
+		}
+	}()
 	grantRaw, ok := fields["entitlements"]
 	return ok && !bytes.Equal(bytes.TrimSpace(grantRaw), []byte("null")) && json.Unmarshal(grantRaw, &grants) == nil
 }
@@ -1070,7 +1085,7 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 				f := &stack[len(stack)-1]
 				if f.kind == '{' && f.expectKey {
 					var name string
-					f.keySensitive = json.Unmarshal(safe[i:end+1], &name) == nil && (name == "accessToken" || name == "refreshToken")
+					f.keySensitive = json.Unmarshal(safe[i:end+1], &name) == nil && (strings.EqualFold(name, "accessToken") || strings.EqualFold(name, "refreshToken"))
 					f.expectKey = false
 				} else if f.inheritedSecret || f.kind == '{' && f.pendingValue && f.keySensitive {
 					for j := start; j < end; j++ {
@@ -1082,6 +1097,32 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 			}
 			i = end + 1
 		default:
+			if len(stack) != 0 {
+				f := &stack[len(stack)-1]
+				if f.kind == '{' && f.pendingValue && f.keySensitive {
+					end := i
+					for end < len(safe) && safe[end] != ',' && safe[end] != '}' && safe[end] != ']' && safe[end] != ' ' && safe[end] != '\t' && safe[end] != '\r' && safe[end] != '\n' {
+						end++
+					}
+					if end > i && json.Valid(safe[i:end]) {
+						// Preserve valid JSON while ensuring malformed token types,
+						// including numeric values, never reach Decoder.Token intact.
+						if safe[i] == 't' || safe[i] == 'f' {
+							copy(safe[i:end], "null")
+							for j := i + 4; j < end; j++ {
+								safe[j] = ' '
+							}
+						} else if safe[i] != 'n' {
+							safe[i] = '0'
+							for j := i + 1; j < end; j++ {
+								safe[j] = ' '
+							}
+						}
+					}
+					f.pendingValue = false
+					f.keySensitive = false
+				}
+			}
 			i++
 		}
 	}

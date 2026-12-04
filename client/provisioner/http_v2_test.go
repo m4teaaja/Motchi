@@ -386,6 +386,39 @@ func TestStrictJSONScanRedactsSessionTokensBeforeDecoderTokens(t *testing.T) {
 	if bytes.Contains(escapedSafe, []byte(access)) {
 		t.Fatal("token under escaped JSON member name remains in scan copy")
 	}
+	for _, tc := range []struct {
+		name  string
+		raw   []byte
+		value []byte
+	}{
+		{"case variant access", []byte(`{"AccessToken":"` + access + `"}`), []byte(access)},
+		{"case variant refresh", []byte(`{"REFRESHTOKEN":"` + refresh + `"}`), []byte(refresh)},
+		{"escaped case variant", []byte(`{"Refresh\u0054OKEN":"` + refresh + `"}`), []byte(refresh)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			safe := redactSessionTokensForStrictScan(tc.raw)
+			defer wipe(safe)
+			if bytes.Contains(safe, tc.value) {
+				t.Fatal("token remains in scan copy passed to Decoder.Token")
+			}
+			if err := scanStrictJSON(tc.raw); err != nil {
+				t.Fatalf("case-variant token field failed structural scan: %v", err)
+			}
+		})
+	}
+	numeric := []byte(`{"accessToken":123456789012345678901234567890}`)
+	numericSafe := redactSessionTokensForStrictScan(numeric)
+	defer wipe(numericSafe)
+	if bytes.Contains(numericSafe, []byte("123456789012345678901234567890")) {
+		t.Fatal("numeric token bytes remain in scan copy passed to Decoder.Token")
+	}
+	if err := scanStrictJSON(numeric); err != nil {
+		t.Fatalf("numeric token value failed structural scan: %v", err)
+	}
+	var invalidType v2Session
+	if err := decodeStrict(numeric, &invalidType); err == nil {
+		t.Fatal("numeric access token was accepted by the session decoder")
+	}
 	if err := scanStrictJSON(raw); err != nil {
 		t.Fatalf("valid session JSON failed strict scan: %v", err)
 	}
