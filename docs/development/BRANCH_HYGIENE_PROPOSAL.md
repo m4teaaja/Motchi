@@ -8,9 +8,9 @@
 
 ## Scope and source
 
-This is a read-only audit of branch and PR state. No remote branch, local branch, existing worktree, ref, commit, protection rule, or product file was changed. The only planned repository change is this proposal. No fetch or prune was used; the authoritative remote head list came directly from `git ls-remote --heads origin`, and every remote head needed for ancestry analysis was already available locally.
+The audit of existing branch and PR state was read-only. No pre-existing local or remote branch, ref, commit, protection rule, or worktree content was modified. A new local audit branch, worktree, and proposal commit were created; no remote ref changed. The only tracked content change on that branch is this report. No fetch or prune was used; the authoritative remote head list came directly from `git ls-remote --heads origin`, and every remote head needed for ancestry analysis was already available locally.
 
-Reviewed repository guidance: `AGENTS.md`, `PLAN.md`, `docs/architecture/ARCHITECTURE.md`, `docs/OPEN_DECISIONS.md`, `docs/sessions/SESSION_INDEX.md`, `docs/development/GIT_WORKFLOW.md`, `docs/development/GITHUB_SETUP.md`, `docs/development/RELEASE_WORKFLOW.md`, and `docs/research/SOURCE_REPOSITORY_AUDIT.md`. GitHub PR metadata, bodies, and review-submission endpoints were read through the connected GitHub API.
+Reviewed repository guidance: `AGENTS.md`, `PLAN.md`, `docs/architecture/ARCHITECTURE.md`, `docs/OPEN_DECISIONS.md`, `docs/sessions/SESSION_INDEX.md`, `docs/development/GIT_WORKFLOW.md`, `docs/development/GITHUB_SETUP.md`, `docs/development/RELEASE_WORKFLOW.md`, and `docs/research/SOURCE_REPOSITORY_AUDIT.md`. GitHub PR metadata, bodies, merged discussion timelines (issue, inline review, and review submissions), and inline review-thread endpoints were read through the connected GitHub API.
 
 Commands and queries used:
 
@@ -114,7 +114,7 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 
 The GitHub API returned seven open draft PRs (#1–#7) and no closed PRs. All seven currently target `feature/S00-overnight-checkpoint` at `54ac431fd0206ef409ba46a23136ed10fd038de6`, not `main`. Their heads are all ancestors of the supplied candidate, but the PRs remain open and retain their own CI and review context. PR #6's S03 correction is already an ancestor of PR #7's combined S03/S04 head; the PR #7 body explicitly directs maintainers to select the combined PR #7 and not integrate PR #6 separately. Keep both refs until the owner resolves that relationship.
 
-GitHub review-submission lists were empty for PRs #1–#7. PR descriptions contain authored review/evidence summaries (including local review records and exact-run CI caveats); repository handoffs are also cited. Those statements are not the same as a current GitHub approval. This proposal does not infer approval, mergeability, or acceptance from them. The connected API returned no closed PRs, so no closed-PR review evidence was available to associate with other branches.
+GitHub issue-comment timelines, inline review comments/threads, and review-submission lists were empty for PRs #1–#7. PR descriptions contain authored review/evidence summaries (including local review records and exact-run CI caveats); repository handoffs are also cited. Those statements are not the same as a current GitHub approval. This proposal does not infer approval, mergeability, or acceptance from them. The connected API returned no closed PRs, so no closed-PR review evidence was available to associate with other branches.
 
 ## Proposed disposition and guardrails
 
