@@ -1,0 +1,35 @@
+# Provisioner token cleanup follow-up
+
+**Branch:** `codex/provisioner-token-cleanup-followup`  
+**Worktree:** `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-token-cleanup-followup`  
+**Approved base / source candidate:** `0e9092cac90eac6172b08e2bc4bb984ad04ffecb`  
+**Implementation source SHA:** `a691437ab000b593b6986cf9af6e3dda71f80545`  
+**Handoff parent SHA:** `a691437ab000b593b6986cf9af6e3dda71f80545`
+
+## Changes
+
+- `dec64Bytes` rejects the wrong encoded length before allocating, uses strict raw URL base64 decoding, checks canonical re-encoding with a mutable byte buffer, and wipes any failed decode output. Regressions cover an overlong alphabet-only input, wrong length, nonzero unused trailing bits, and a valid round trip.
+- Session refresh-token shape checking now inspects JSON bytes instead of unmarshalling into an immutable Go string. Strict duplicate-key scanning operates on a bounded mutable copy where `accessToken` and `refreshToken` string values are redacted before `json.Decoder.Token` sees them. The redaction detects escaped spellings of the token member names. Exact-key scanning wipes each temporary `json.RawMessage` value.
+- `v2Session.UnmarshalJSON` defers a closure so it wipes the final `RawMessage` slices after unmarshal on success and error. `v2DiscordPoll` defers raw response cleanup on every post-read branch.
+- V2 response caps now receive the expected success status set for each call. Only expected statuses get the success-body cap; every other status gets `maxErrorBytes` before reading. The Discord 202 pending flow and 204 revoke behavior retain their zero-body handling. A regression verifies a 200 response to an endpoint expecting 201 is bounded as an error.
+
+The accepted initial HTTP V2 fixes remain intact: six delivery units with one composed `/v2/me`, current authorization for protected metadata and target requests, request-timeout and parent-cancellation classification, and confirmation-code collision cleanup. No contract, policy, entitlement, auth, retry, timeout, architecture, PLAN, runtime, service, CI, or release setting changed. No source was imported.
+
+## Verification
+
+Pinned Go `go1.27.4 windows/amd64` was used with executable SHA-256 `8328d44e29aafb5779e4424c639fa18cbd0a437cf71faa0b0f1ccc7b2c6fb98c`, `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, and `GOWORK=off`.
+
+- **PASS** — `go test -count=1 ./client/provisioner`
+- **PASS** — `go vet ./client/provisioner`
+- **PASS** — `gofmt` on changed Go files
+- **PASS** — `git diff --check` and staged-diff check
+- **PASS** — Gitleaks 8.30.1 `protect --source . --staged --redact --no-banner`; no leaks found
+- **PASS** — local author and committer identity `m4teaaja <346188538+m4teaaja@users.noreply.github.com>` verified; implementation commit author, committer and message inspected
+
+These are scoped provisioner unit and static checks. Live service, full integration, branch CI, and independent review were not run.
+
+## Limitations and handoff
+
+Go cannot guarantee wiping transient runtime or compiler-created copies. This change avoids the identified immutable copies during response wire-shape validation and strict duplicate-key scanning, and wipes owned mutable buffers. The HTTP client still has to construct an Authorization header string to send a bearer; that outbound transport representation is outside the decoded wire-validation path addressed here. No claim is made that immutable strings or runtime internals can be erased.
+
+Rollback the implementation with `git revert a691437ab000b593b6986cf9af6e3dda71f80545`; revert the handoff commit separately if needed. No push was made and PLAN progress was left untouched. Next action: independent review and applicable branch CI on the final branch HEAD.
