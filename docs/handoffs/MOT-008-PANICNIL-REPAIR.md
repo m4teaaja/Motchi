@@ -17,24 +17,27 @@ The durable test relaunches its test binary with `GODEBUG=panicnil=1`. For both 
 
 ## Validation
 
-Toolchain and QA identities:
+The earlier local validation entries in this handoff are **superseded**. In particular, the previously recorded service test executable was built from a dirty worktree: its embedded VCS metadata identifies baseline `082184515478a21251069b0ce24ffe813d0cbdf0` and `vcs.modified=true`, so it is not evidence for the implementation SHA in this handoff. The earlier transcript does not expose the native integration test's output. Neither is used to support the PASS below, and no hash for that superseded executable is claimed here.
 
-- Locked Go: `go1.27.4 windows/amd64`; `go.exe` SHA-256 `8328d44e29aafb5779e4424c639fa18cbd0a437cf71faa0b0f1ccc7b2c6fb98c`.
-- Service test executable built from this worktree: SHA-256 `ab2aa13ee0d2e6829fa94987ad6ff00d1f51c47e35d4d0e879fe08f8a7af655f`.
-- Disposable PostgreSQL QA engine: PostgreSQL 17.12; `postgres.exe` SHA-256 `009400781dbc21e147edaaffc0798d1815aa7dcc5ed58e3992bd7e5dc0893a1e`.
-- Transcript: `%TEMP%\motchi-mot008-panicnil-validation-20261204.log` (outside the repository), SHA-256 `df6da3a39412dd7c0780867ce2fbe77d24c303562ad03927fd491a8e05dc62e6`.
+**PASS — independent exact-SHA replay by Sol.** The replay used reviewed implementation SHA `8c2bbd7f3a5d8183d86f23d88231213db2832884`. Its fresh service executable reports embedded `vcs.revision=8c2bbd7f3a5d8183d86f23d88231213db2832884` and `vcs.modified=false`; its SHA-256 is `6297dd99fd338faf0a61670a1d21dc95ea3b42063c64146420e5467af29136a3`. The replay environment was Go `go1.27.4 windows/amd64`, PostgreSQL `17.12`, Windows 11 x64, with `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, `GOWORK=off`, and `GOENV=off`.
 
-Environment for Go commands: `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, `GOWORK=off`, and `GOENV=off`.
+Sol ran the exact durable regression from `tests/integration/service` with `MOTCHI_PG_TEST_BIN` pointing to the disposable PostgreSQL 17.12 `bin` directory and `MOTCHI_SVC_TEST_EXE` pointing to the fresh executable:
 
-| Classification | Check | Result and evidence |
+```text
+go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$' -v .
+```
+
+The parent test passed and its verbose output records that the child passed with `GODEBUG=panicnil=1`. The child exercises both `UpdateV2` and `UpdateDiscord`, verifies panic propagation, no primary audit-row commit before recovery, independent denial-journal persistence, closed admission, and restart reconciliation. The replay's sanitized external transcript is `%TEMP%\motchi-mot008-panicnil-sol-validation-8c2bbd7.log`, SHA-256 `b048df1c9a1afffc04f71e26bef4365d80d3182f2a36c9994040c4db9251d375`.
+
+Sol also reports `go test -count=1 ./...` and `go vet ./...` passing in all five modules listed in `build/ci/foundation/go-modules.txt` (`.`, `service`, `tests/integration/service`, `tests/integration/slice`, `tests/security/service`). The external summary is `%TEMP%\motchi-mot008-panicnil-sol-all-modules-8c2bbd7.log`, SHA-256 `4e871c7a9727d52a532794bac330a1239566aa1b98f6122ebfb424dea4e8f74e`. These are Sol's exact-SHA replay records; the superseded local transcript is not their evidence.
+
+| Classification | Check | Result |
 |---|---|---|
-| **PASS** | `go test -count=1 ./...` and `go vet ./...` in every module listed in `build/ci/foundation/go-modules.txt` (`.`, `service`, `tests/integration/service`, `tests/integration/slice`, `tests/security/service`). | Both commands passed in all five modules. Full output is in the external transcript above. |
-| **PASS** | Fresh service CLI build: from `service`, `go build -o "$env:TEMP\motchi-mot008-panicnil-svc.exe" .\cmd\svc`. | Built with locked Go 1.27.4; executable hash recorded above. |
-| **PASS** | From `tests/integration/service`, with `MOTCHI_PG_TEST_BIN` set to the verified PostgreSQL QA `bin` directory and `MOTCHI_SVC_TEST_EXE` set to the fresh service executable: `go test -count=1 -run '^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$' -v .`. | Test passed. It launches its child with `GODEBUG=panicnil=1`; the child exercised both `UpdateV2` and `UpdateDiscord`, checked no SQL commit, journal persistence, closed admission, panic propagation and restart reconciliation. Disposable clusters were fixture-managed. Transcript is external as above. |
-| **PASS** | `git diff --check`. | Exit 0 before commit. |
+| **PASS** | Sol's exact-SHA durable panic(nil) replay and five-module tests/vet above. | Passes are supported by the two sanitized, hash-identified external Sol logs and the clean-VCS fresh executable identity above. |
+| **PASS** | `git diff --check` for this documentation correction. | Exit 0. |
 | **NOT_RUN** | Deterministically queue a writer behind a protected-checkpoint failure and prove it cannot invoke a stale callback. | Existing exported seams do not expose deterministic mutex queue order. No timing assertion or production hook was introduced. |
 
-The QA clusters were created and removed by the durable integration fixture. No persistent database, production environment, service configuration, contract or schema was changed. No product acceptance gate is claimed.
+The QA clusters were fixture-managed. No persistent database, production environment, service configuration, contract or schema was changed. No product acceptance gate is claimed.
 
 ## Recovery and next action
 
