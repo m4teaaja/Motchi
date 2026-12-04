@@ -1,6 +1,7 @@
 package native_tuf_test
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,13 +41,21 @@ type aggregateKeyring map[string][]aggregateKey
 
 func aggregateKeys(t *testing.T, count int) []aggregateKey {
 	t.Helper()
+	return aggregateKeysUsing(t, count, func() (ed25519.PrivateKey, error) {
+		_, private, err := ed25519.GenerateKey(rand.Reader)
+		return private, err
+	})
+}
+
+func aggregateKeysUsing(t *testing.T, count int, nextKey func() (ed25519.PrivateKey, error)) []aggregateKey {
+	t.Helper()
 	keys := make([]aggregateKey, count)
 	for i := range keys {
-		pub, private, err := ed25519.GenerateKey(rand.Reader)
+		private, err := nextKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		key, err := metadata.KeyFromPublicKey(pub)
+		key, err := metadata.KeyFromPublicKey(private.Public())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,15 +73,16 @@ func aggregateKeys(t *testing.T, count int) []aggregateKey {
 }
 
 func aggregateKeyringFor(t *testing.T) aggregateKeyring {
-	return aggregateKeyringForCount(t, 3)
+	t.Helper()
+	return aggregateKeyringUsing(t, 3, aggregateKeys)
 }
 
-func aggregateKeyringForCount(t *testing.T, count int) aggregateKeyring {
+func aggregateKeyringUsing(t *testing.T, count int, keysFor func(*testing.T, int) []aggregateKey) aggregateKeyring {
 	t.Helper()
 	return aggregateKeyring{
-		"root": aggregateKeys(t, count), "timestamp": aggregateKeys(t, count),
-		"snapshot": aggregateKeys(t, count), "targets": aggregateKeys(t, count),
-		"stable": aggregateKeys(t, count), "beta": aggregateKeys(t, count), "dev": aggregateKeys(t, count),
+		"root": keysFor(t, count), "timestamp": keysFor(t, count),
+		"snapshot": keysFor(t, count), "targets": keysFor(t, count),
+		"stable": keysFor(t, count), "beta": keysFor(t, count), "dev": keysFor(t, count),
 	}
 }
 
@@ -309,11 +320,16 @@ func runAggregateNative(t *testing.T, exe string, input aggregateRequest) aggreg
 	if err != nil {
 		t.Fatal(err)
 	}
+	return runAggregateNativeBytes(t, exe, raw)
+}
+
+func runAggregateNativeBytes(t *testing.T, exe string, raw []byte) aggregateResult {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "--aggregate-work")
 	cmd.Dir = t.TempDir()
-	cmd.Stdin = strings.NewReader(string(raw))
+	cmd.Stdin = bytes.NewReader(raw)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("aggregate verifier failed: %v", err)
@@ -600,15 +616,33 @@ func TestAggregateHighAuthorizedKeyWork(t *testing.T) {
 	if !filepath.IsAbs(exe) {
 		t.Fatal("MOTCHI_NATIVE_TUF_AGGREGATE_EXE must be an absolute path")
 	}
+	corpusDir := os.Getenv("MOTCHI_NATIVE_TUF_AGGREGATE_CORPUS_DIR")
+	keysFor := aggregateKeys
+	if corpusDir != "" {
+		if !filepath.IsAbs(corpusDir) {
+			t.Fatal("MOTCHI_NATIVE_TUF_AGGREGATE_CORPUS_DIR must be an absolute path")
+		}
+		// The opt-in replay corpus uses publicly derivable fixture keys. The regular
+		// randomized test is unchanged. Only signed requests are written to disk.
+		keyIndex := 0
+		keysFor = func(t *testing.T, count int) []aggregateKey {
+			t.Helper()
+			return aggregateKeysUsing(t, count, func() (ed25519.PrivateKey, error) {
+				keyIndex++
+				seed := sha256.Sum256([]byte("Motchi disposable aggregate replay fixture v1 key " + strconv.Itoa(keyIndex)))
+				return ed25519.NewKeyFromSeed(seed[:]), nil
+			})
+		}
+	}
 	const keyCount, invalidPrefix = 32, 30
-	keys1 := aggregateKeyringForCount(t, keyCount)
+	keys1 := aggregateKeyringUsing(t, keyCount, keysFor)
 	root1 := aggregateRoot(t, keys1, keys1["root"], keys1["root"], 1, keys1["root"][:invalidPrefix]...)
-	keys2 := aggregateKeyringForCount(t, keyCount)
+	keys2 := aggregateKeyringUsing(t, keyCount, keysFor)
 	root2Keys := keys2["root"]
 	root2Signers := append(append([]aggregateKey{}, keys1["root"]...), root2Keys...)
 	root2Invalid := append(append([]aggregateKey{}, keys1["root"][:invalidPrefix]...), root2Keys[:invalidPrefix]...)
 	root2 := aggregateRoot(t, keys2, root2Keys, root2Signers, 2, root2Invalid...)
-	keys3 := aggregateKeyringForCount(t, keyCount)
+	keys3 := aggregateKeyringUsing(t, keyCount, keysFor)
 	root3Keys := keys3["root"]
 	root3Signers := append(append([]aggregateKey{}, root2Keys...), root3Keys...)
 	root3Invalid := append(append([]aggregateKey{}, root2Keys[:invalidPrefix]...), root3Keys[:invalidPrefix]...)
@@ -641,9 +675,9 @@ func TestAggregateHighAuthorizedKeyWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	got := runAggregateNative(t, exe, request)
+	got := runAggregateNativeBytes(t, exe, requestRaw)
 	wholeCall := time.Since(started)
-	repeated := runAggregateNative(t, exe, request)
+	repeated := runAggregateNativeBytes(t, exe, requestRaw)
 	if !got.Accepted || got.Activated || got.Target != goVerified.Identity || got.Assignment != assignment {
 		t.Fatalf("native high-key result = %+v; want Go-parity acceptance without activation", got)
 	}
@@ -689,9 +723,9 @@ func TestAggregateHighAuthorizedKeyWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	started = time.Now()
-	failed := runAggregateNative(t, exe, failedRequest)
+	failed := runAggregateNativeBytes(t, exe, failedRaw)
 	failedCall := time.Since(started)
-	repeatedFailure := runAggregateNative(t, exe, failedRequest)
+	repeatedFailure := runAggregateNativeBytes(t, exe, failedRaw)
 	wantFailedPhases := map[string]int{"rotation": 192, "root": 32, "timestamp": 32,
 		"snapshot": 32, "targets": 32, "channel": 31}
 	wantFailedMetadataBytes := len(root1) + 2*len(root2) + 2*len(root3) + len(badBundle.Timestamp) +
@@ -717,6 +751,17 @@ func TestAggregateHighAuthorizedKeyWork(t *testing.T) {
 	}
 	t.Logf("PASS high-key late insufficient threshold: request=%d raw-metadata=%d canonical=%d; signatures=%d signed-bytes=%d checks=%#v; whole-call=%s; peak-process-memory=NOT_RUN; activated=false",
 		failed.RequestBytesParsed, failed.MetadataBytesParsed, failed.CanonicalBytesProduced, failed.SignatureChecks, failed.SignedBytesChecked, failed.ChecksByPhase, failedCall)
+	if corpusDir != "" {
+		if err := os.Mkdir(corpusDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for name, raw := range map[string][]byte{"acceptance.json": requestRaw, "channel-rejection.json": failedRaw} {
+			if err := os.WriteFile(filepath.Join(corpusDir, name), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("exported %s: %d bytes sha256=%x", name, len(raw), sha256.Sum256(raw))
+		}
+	}
 }
 
 func sumPhaseChecks(phases map[string]int) int {
