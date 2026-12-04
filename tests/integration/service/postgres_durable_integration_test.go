@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
@@ -20,7 +19,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,57 +177,69 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}
 
 	t.Run("disabled account protected artifact denial is durably audited", func(t *testing.T) {
-		const disabledAccount = "987654321098765432"
-		rawToken := bytes32(0x73)
-		accessToken := base64.RawURLEncoding.EncodeToString(rawToken)
-		accessDigest := sha256.Sum256(rawToken)
-		registered := time.Now().UTC().Truncate(time.Second)
-		if err := store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
-			account, err := tx.Account(disabledAccount, true)
-			if err != nil || account == nil {
-				return errors.New("disabled QA account could not be created")
-			}
-			account.Disabled = true
-			account.AccountEpoch = 1
-			account.DeviceEpoch = 1
-			account.Device = svc.Device{ID: strings.Repeat("e", 32), AccountID: disabledAccount,
-				PublicKey: bytes32(0x45), HWIDSignal: strings.Repeat("f", 64), RegisteredAt: registered}
-			account.Access[0] = svc.V2Token{Digest: accessDigest, IssuedAt: registered, ExpiresAt: registered.Add(5 * time.Minute),
-				MonoUntil: time.Hour, Epoch: "disabled-qa-epoch", AccountEpoch: account.AccountEpoch, DeviceEpoch: account.DeviceEpoch}
-			return tx.Audit(svc.DiscordAudit{At: registered, Actor: strings.Repeat("a", 32), Subject: strings.Repeat("b", 32),
-				Action: "qa.persistence", Outcome: "allow", Reason: "disabled-fixture-seeded"})
-		}); err != nil {
-			t.Fatalf("persist disabled QA account and bearer: %v", err)
+		const disabledAccount, adminAccount = "777777777777777777", "888888888888888888"
+		h := &authTest{browserTest: newBrowserTest(t, false)}
+		if err := h.flow.Close(ctx); err != nil {
+			t.Fatal("close unused in-memory QA flow")
 		}
-
-		rest := &discord{roles: map[string][]string{}, members: map[string]bool{}}
-		noNetwork := tokenTransport(func(*http.Request) (*http.Response, error) {
-			return nil, errors.New("unexpected provider HTTP request in durable denial test")
-		})
-		flow, err := svc.NewDiscordV2(durableFlowConfig(), store.V2Repository(), rest, noNetwork, func() (time.Time, time.Duration) {
+		flow, err := svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
 			now := time.Now()
 			return now.UTC(), 0
 		})
 		if err != nil {
-			t.Fatalf("create durable QA HTTP flow: %v", err)
+			t.Fatalf("create durable DiscordV2 HTTP flow: %v", err)
 		}
-		server := (&svc.Server{DiscordV2: flow, Inventory: inventory, Config: svc.ServerConfig{
-			ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x29),
-		}}).Handler()
-		req := httptest.NewRequest(http.MethodGet, releasePath(inputs[0]), nil)
-		req.Host = "motchi.example"
-		req.TLS = &tls.ConnectionState{}
-		req.RemoteAddr = "192.0.2.1:12345"
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-		denied := httptest.NewRecorder()
-		server.ServeHTTP(denied, req)
-		if denied.Code != http.StatusUnauthorized || denied.Header().Get("WWW-Authenticate") != "Bearer" {
-			t.Fatalf("disabled-account protected target returned status %d and challenge %q", denied.Code, denied.Header().Get("WWW-Authenticate"))
+		h.flow = flow
+		h.server = &svc.Server{DiscordV2: flow, Inventory: inventory,
+			SupportVerifier: &svc.StaticSupportVerifier{Allowed: map[string]bool{disabledAccount: true, adminAccount: true}},
+			Config:          svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x29)}}
+		h.handler = h.server.Handler()
+
+		claim := h.create(qaStartCode, qaConfirmCode)
+		var flowEpoch string
+		if err := primaryDB.QueryRowContext(ctx, `SELECT epoch FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&flowEpoch); err != nil || flowEpoch == "" {
+			t.Fatal("read the live DiscordV2 service epoch from its persisted HTTP challenge")
 		}
+		userRaw, adminRaw := bytes32(0x73), bytes32(0x74)
+		userToken, adminToken := base64.RawURLEncoding.EncodeToString(userRaw), base64.RawURLEncoding.EncodeToString(adminRaw)
+		userDigest, adminDigest := sha256.Sum256(userRaw), sha256.Sum256(adminRaw)
+		h.discord.members[disabledAccount], h.discord.members[adminAccount] = true, true
+		h.discord.roles[disabledAccount], h.discord.roles[adminAccount] = []string{"3"}, []string{"4"}
+		registered := time.Now().UTC().Truncate(time.Second)
+		if err := store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+			for _, fixture := range []struct {
+				id, deviceID string
+				publicKey    byte
+				digest       [32]byte
+			}{{id: disabledAccount, deviceID: strings.Repeat("7", 32), publicKey: 0x45, digest: userDigest},
+				{id: adminAccount, deviceID: strings.Repeat("8", 32), publicKey: 0x46, digest: adminDigest}} {
+				account, err := tx.Account(fixture.id, true)
+				if err != nil || account == nil {
+					return errors.New("QA account could not be created")
+				}
+				account.AccountEpoch, account.DeviceEpoch = 1, 1
+				account.Device = svc.Device{ID: fixture.deviceID, AccountID: fixture.id, PublicKey: bytes32(fixture.publicKey),
+					HWIDSignal: strings.Repeat("f", 64), RegisteredAt: registered}
+				account.Access[0] = svc.V2Token{Digest: fixture.digest, IssuedAt: registered, ExpiresAt: registered.Add(5 * time.Minute),
+					MonoUntil: time.Hour, Epoch: flowEpoch, AccountEpoch: account.AccountEpoch, DeviceEpoch: account.DeviceEpoch}
+			}
+			return tx.Audit(svc.DiscordAudit{At: registered, Actor: strings.Repeat("a", 32), Subject: strings.Repeat("b", 32),
+				Action: "qa.persistence", Outcome: "allow", Reason: "current-flow-epoch-fixtures"})
+		}); err != nil {
+			t.Fatalf("persist same-epoch enabled QA accounts and bearers: %v", err)
+		}
+
+		allowed := h.protected(http.MethodGet, releasePath(inputs[0]), "", userToken)
+		checkV2Wire(t, allowed, http.StatusOK, "", 0)
+		if !bytes.Equal(allowed.Body.Bytes(), target) {
+			t.Fatal("enabled-account protected fetch did not return the accepted artifact bytes")
+		}
+
+		adminDisablePath := "/v2/admin/accounts/" + disabledAccount + "/disable"
+		checkV2Wire(t, h.protected(http.MethodPost, adminDisablePath, qaReason, adminToken), http.StatusNoContent, "", 0)
+		denied := h.protected(http.MethodGet, releasePath(inputs[0]), "", userToken)
+		checkV2Wire(t, denied, http.StatusUnauthorized, "unauthenticated", 302)
 		requestID := denied.Header().Get("X-Request-ID")
-		if len(requestID) != 32 {
-			t.Fatalf("protected denial has invalid request ID %q", requestID)
-		}
 		responseBody := denied.Body.Bytes()
 		if got, want := string(responseBody), `{"error":"unauthenticated","requestId":"`+requestID+`"}`; got != want {
 			t.Fatalf("disabled-account response differs from the frozen protected 401: %q", got)
