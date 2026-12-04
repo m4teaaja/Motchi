@@ -86,7 +86,7 @@ The V1 transition rules now derive `Accept` and `AcceptApplicable` separately fr
 
 ## Amendment 2026-12-04 · S05a rework 3 publication custody
 
-The standalone QA state V1 definition now binds local NTFS directory and record identity across lock, replacement, and reopen; requires the reopened canonical bytes to equal the intended commit exactly; and rechecks trusted clock and effective expiry after reopen before offer or activation. It assigns `STATE_IO` or `STATE_CORRUPT` before replacement, `STATE_DURABILITY_UNCERTAIN` for replacement-reported failure or unproven reopen, and `EXPIRED`/`CLOCK_UNTRUSTED` after an exact reopened commit whose time gate fails. The commit remains authoritative on expiry and must not be rolled back. Enrollment applies the same publication checks independently to marker then record; a published marker is retained if the record is not committed, and the partial enrollment is not retried automatically. The test-only publication outcome function has one case for each specified result, including expiry equality. S05 DS-08/DS-09 wording is aligned to these custody outcomes. No store, frozen schema, release policy, verification policy, or owner authorization is changed. Provider/consumer review and independent acceptance remain pending.
+Publication result, byte-authority and caller-recovery semantics are defined only by the ordered table in [standalone-qa-trust-state-v1.md](../../../contracts/artifact/standalone-qa-trust-state-v1.md#errors-and-publication). This amendment's former outcome summary is superseded by that table; no separate recovery instruction is established here. Provider/consumer review and independent acceptance remain pending.
 
 ## Proposed amendment 2026-12-02 · Strict Ed25519 role policy
 
