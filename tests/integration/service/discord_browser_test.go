@@ -53,6 +53,7 @@ type browserClock struct {
 	mu                 sync.Mutex
 	utc, mono          int
 	samples, regressAt int
+	regressed          bool
 }
 
 func (c *browserClock) now() (time.Time, time.Duration) {
@@ -61,6 +62,7 @@ func (c *browserClock) now() (time.Time, time.Duration) {
 	c.samples++
 	utc := qaUTC.Add(time.Duration(c.utc) * time.Second)
 	if c.regressAt != 0 && c.samples == c.regressAt {
+		c.regressed = true
 		utc = utc.Add(-time.Second)
 	}
 	return utc, time.Duration(c.mono) * time.Second
@@ -80,7 +82,13 @@ func (c *browserClock) set(utc, mono *int) {
 func (c *browserClock) regressOnSample(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.samples, c.regressAt = 0, n
+	c.samples, c.regressAt, c.regressed = 0, n, false
+}
+
+func (c *browserClock) regressionFired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.regressed
 }
 
 type providerAnswer struct{ outcome, account string }
@@ -559,7 +567,7 @@ func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("expired start does not stage an audit", func(t *testing.T) {
+	t.Run("subsecond live start does not stage an audit", func(t *testing.T) {
 		h := newBrowserTest(t, false)
 		claim := h.create(qaStartCode, qaConfirmCode)
 		h.repo.mu.Lock()
@@ -571,7 +579,29 @@ func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
 		h.repo.mu.Lock()
 		defer h.repo.mu.Unlock()
 		if len(h.repo.browserLog) != 0 || h.repo.browser[claim.ID].Phase != svc.DiscordUnbound {
-			t.Fatal("expired browser start mutated or audited an unbound claim")
+			t.Fatal("subsecond live browser start mutated or audited an unbound claim")
+		}
+	})
+
+	t.Run("recognized expired start is denied and audited", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		expired := 121
+		h.clock.set(&expired, &expired)
+		w := h.bind(claim, qaStartCode, http.StatusUnauthorized)
+		if w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" {
+			t.Fatal("expired browser start returned redirect or cookie headers")
+		}
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		claimDigest := sha256.Sum256([]byte(claim.ID))
+		claimIdentity := fmt.Sprintf("%x", claimDigest[:16])
+		if stored.Phase != svc.DiscordTerminal || len(audits) != 1 ||
+			audits[0].Action != "discord.start" || audits[0].Outcome != "deny" || audits[0].Reason != "spent_or_expired" ||
+			audits[0].RequestID != w.Header().Get("X-Request-ID") || audits[0].Actor != claimIdentity || audits[0].Subject != claimIdentity {
+			t.Fatal("recognized expired browser start did not terminate the claim with its existing denial audit")
 		}
 	})
 
@@ -595,33 +625,49 @@ func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
 }
 
 func TestDiscordBrowserStartClockRegressionDoesNotBind(t *testing.T) {
-	for sample := 1; sample <= 2; sample++ {
+	for sample := 1; sample <= 3; sample++ {
 		t.Run(fmt.Sprintf("sample_%d", sample), func(t *testing.T) {
 			h := newBrowserTest(t, false)
 			claim := h.create(qaStartCode, qaConfirmCode)
-			// Bind samples once for liveness and once for the final age/audit time.
+			// Exercise positions that the current binding path samples and the former third sample.
 			h.clock.regressOnSample(sample)
 			w := h.request(http.MethodPost, qaStart, "code="+qaStartCode, "")
-			if w.Code == http.StatusSeeOther {
-				t.Fatal("clock regression returned a browser redirect")
-			}
-			if sample == 2 && w.Code != http.StatusServiceUnavailable {
-				t.Fatalf("failed final time sample status %d, want 503", w.Code)
-			}
-			if w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" {
-				t.Fatal("failed browser time sample returned redirect or cookie headers")
-			}
+			regressionFired := h.clock.regressionFired()
 			h.repo.mu.Lock()
 			bound := h.repo.browser[claim.ID]
 			audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
 			h.repo.mu.Unlock()
-			if bound.Phase == svc.DiscordBound || bound.Browser != ([32]byte{}) {
-				t.Fatal("failed browser time sample committed the binding")
+			if sample <= 2 && !regressionFired {
+				t.Fatal("clock regression was not sampled at an expected binding sample position")
 			}
+			if regressionFired {
+				if w.Code == http.StatusSeeOther {
+					t.Fatal("clock regression returned a browser redirect")
+				}
+				if w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" {
+					t.Fatal("failed browser time sample returned redirect or cookie headers")
+				}
+				if bound.Phase == svc.DiscordBound || bound.Browser != ([32]byte{}) {
+					t.Fatal("failed browser time sample committed the binding")
+				}
+				for _, audit := range audits {
+					if audit.Action == "discord.start" && audit.Outcome == "allow" {
+						t.Fatal("failed browser time sample committed an allow audit")
+					}
+				}
+				return
+			}
+			if w.Code != http.StatusSeeOther {
+				t.Fatalf("unsampled clock regression returned status %d, want 303", w.Code)
+			}
+			allowAudits := 0
 			for _, audit := range audits {
 				if audit.Action == "discord.start" && audit.Outcome == "allow" {
-					t.Fatal("failed browser time sample committed an allow audit")
+					allowAudits++
 				}
+			}
+			if allowAudits != 1 {
+				t.Fatalf("normal browser start recorded %d allow audits, want 1", allowAudits)
 			}
 		})
 	}

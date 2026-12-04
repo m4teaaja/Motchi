@@ -231,7 +231,9 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 			t.Fatal("durable audit failure left the browser claim bound")
 		}
 		var rows int
-		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='bound'`).Scan(&rows); err != nil || rows != 0 {
+		failedClaimHash := sha256.Sum256([]byte(failedClaim.ID))
+		failedClaimSubject := fmt.Sprintf("%x", failedClaimHash[:16])
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='bound' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, failedClaimSubject).Scan(&rows); err != nil || rows != 0 {
 			t.Fatal("failed durable start left a successful binding audit row")
 		}
 		if !store.AdmissionClosed() || store.Ready(ctx) {
@@ -283,19 +285,32 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedAfter); err != nil || !acceptedAfter.Equal(acceptedBefore) {
 			t.Fatal("browser binding advanced the durable accepted-time floor")
 		}
-		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1 AND phase=$2 AND browser_digest IS NOT NULL`, claim.ID, svc.DiscordBound).Scan(&rows); err != nil || rows != 1 {
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 || cookies[0].Name != "__Host-motchi-discord" {
+			t.Fatal("durable browser start did not return its expected binding cookie")
+		}
+		browserRaw, err := base64.RawURLEncoding.DecodeString(cookies[0].Value)
+		if err != nil {
+			t.Fatal("durable browser start returned an invalid binding cookie encoding")
+		}
+		wantBrowserDigest := sha256.Sum256(browserRaw)
+		var storedBrowserDigest []byte
+		if err := primaryDB.QueryRowContext(ctx, `SELECT browser_digest FROM public.v2_discord_claims WHERE claim_id=$1 AND phase=$2`, claim.ID, svc.DiscordBound).Scan(&storedBrowserDigest); err != nil || !bytes.Equal(storedBrowserDigest, wantBrowserDigest[:]) {
 			t.Fatal("durable browser binding was not committed exactly once")
 		}
+		claimHash := sha256.Sum256([]byte(claim.ID))
+		claimSubject := fmt.Sprintf("%x", claimHash[:16])
 		const auditMatch = `convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='bound'`
-		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+auditMatch+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$1`, start.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
+		const auditSubject = `convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+auditMatch+` AND `+auditSubject+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$2`, claimSubject, start.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
 			t.Fatal("durable start audit tuple was not committed exactly once with the response request ID")
 		}
 		replay := h.request(http.MethodPost, qaStart, "code="+successStart, "")
 		checkV2Wire(t, replay, http.StatusUnauthorized, "authentication_failed", 301)
-		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+auditMatch).Scan(&rows); err != nil || rows != 1 {
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+auditMatch+` AND `+auditSubject, claimSubject).Scan(&rows); err != nil || rows != 1 {
 			t.Fatal("browser replay created a second successful start audit")
 		}
-		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='spent_or_expired' AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$1`, replay.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='spent_or_expired' AND `+auditSubject+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$2`, claimSubject, replay.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
 			t.Fatal("durable browser replay did not commit its existing denial audit")
 		}
 	})
