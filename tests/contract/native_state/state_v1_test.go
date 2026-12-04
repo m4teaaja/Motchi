@@ -16,7 +16,6 @@ import (
 )
 
 const maxRecord = 64 * 1024
-const anchorDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 var digestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -57,9 +56,6 @@ func validate(raw []byte) error {
 	rootID, err := metadata(root["root"], "root", 512000)
 	if err != nil {
 		return err
-	}
-	if rootID["sha256"] != anchorDigest {
-		return invalid("wrong_root", "record does not match enrolled fixture root")
 	}
 	accepted, err := object(root["accepted"], "accepted", "")
 	if err != nil {
@@ -439,10 +435,31 @@ func TestStateV1Corpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			want := strings.SplitN(filepath.Base(name), "--", 2)[0]
+			if side == "invalid" && want == "wrong_root" {
+				if err := validate(raw); err != nil {
+					t.Errorf("%s: state shape should load before caller binding: %v", name, err)
+					continue
+				}
+				var state transitionState
+				if err := json.Unmarshal(raw, &state); err != nil {
+					t.Fatal(err)
+				}
+				initial := transitionIdentity{Version: 1, SHA256: strings.Repeat("a", 64), Length: 2829}
+				got := checkEnrollmentBinding(
+					enrollmentMarker{Present: true, Environment: "test", InitialRoot: initial}, &state,
+					enrollmentRequest{Environment: "test", TrustedRootSource: trustedRootSource{
+						InitialRoot: initial, CurrentRoot: initial, Kind: "approved-disposable-anchor", ChainValid: true, InputPresent: true,
+					}},
+				)
+				if got != enrollmentBindingError {
+					t.Errorf("%s: binding result = %s, want %s", name, got, enrollmentBindingError)
+				}
+				continue
+			}
 			if err := validate(raw); side == "valid" && err != nil {
 				t.Errorf("%s: %v", name, err)
 			} else if side == "invalid" {
-				want := strings.SplitN(filepath.Base(name), "--", 2)[0]
 				if err == nil || strictjson.Rule(err) != want {
 					t.Errorf("%s: got %v, want %s", name, err, want)
 				}
