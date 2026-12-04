@@ -23,6 +23,14 @@ func pinStageRoot(ctx context.Context, path string) (func(), error) {
 	return func() {}, nil
 }
 
+func pinStageRootResolved(ctx context.Context, path string) (string, func(), error) {
+	release, err := pinStageRoot(ctx, path)
+	if err != nil {
+		return "", nil, err
+	}
+	return filepath.Clean(path), release, nil
+}
+
 func pinStageDir(path string) (func(), error) {
 	info, err := os.Lstat(path)
 	if err != nil {

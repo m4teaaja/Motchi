@@ -661,9 +661,10 @@ func TestComposedV2ProvisionUsesSixDeliveryUnits(t *testing.T) {
 	}
 	verifier := pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)}
 	host := policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}
+	stageRoot := t.TempDir()
 	c, err := NewFixture(transport, composedSessionAuthenticator{auth: v2, data: v2Session{
 		Access: access, Account: me.Account, Device: me.Device, Grants: append([]Channel(nil), me.Grants...), ExpiresAt: me.ExpiresAt,
-	}}, verifier, host, t.TempDir(), func() time.Time { return now })
+	}}, verifier, host, stageRoot, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,7 +676,7 @@ func TestComposedV2ProvisionUsesSixDeliveryUnits(t *testing.T) {
 	if err != nil {
 		var f *Failure
 		errors.As(err, &f)
-		t.Fatalf("composed V2 provisioning: code=%v units=%d me=%d err=%v", f.Code, deliveryUnits.Load(), meCalls.Load(), err)
+		t.Fatalf("composed V2 provisioning: code=%v units=%d me=%d stageRoot=%q err=%v", f.Code, deliveryUnits.Load(), meCalls.Load(), stageRoot, err)
 	}
 	if err := artifact.Close(); err != nil {
 		t.Fatal(err)

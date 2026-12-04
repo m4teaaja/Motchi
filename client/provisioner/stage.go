@@ -25,7 +25,7 @@ type stagedFile struct {
 }
 
 func createStage(ctx context.Context, root, digest string) (*stagedFile, error) {
-	unpinRoot, err := pinStageRoot(ctx, root)
+	root, unpinRoot, err := pinStageRootResolved(ctx, root)
 	if err != nil {
 		return nil, fmt.Errorf("pin staging root: %w", err)
 	}

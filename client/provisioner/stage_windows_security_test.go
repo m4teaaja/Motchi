@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -60,6 +62,68 @@ func TestUnpinnableAncestorIsRejectedWithoutPathFallback(t *testing.T) {
 	}
 	if len(reached) != 2 {
 		t.Fatalf("continued pathname traversal after failed pin: %v", reached)
+	}
+}
+
+func TestWindowsStageRootResolvesDriveAliasBeforeStaging(t *testing.T) {
+	target := filepath.Join(canonicalStageTestRoot(t), "alias-target")
+	requireNTFS(t, target)
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var drive string
+	for _, letter := range []string{"Z:", "Y:", "X:", "W:", "V:", "U:", "T:", "S:", "R:"} {
+		if _, err := exec.Command("subst", letter, target).CombinedOutput(); err == nil {
+			drive = letter
+			t.Cleanup(func() { _ = exec.Command("subst", drive, "/d").Run() })
+			break
+		}
+	}
+	if drive == "" {
+		t.Skip("no unused drive letter available for SUBST alias regression")
+	}
+	aliasedRoot := filepath.Join(drive+`\`, "stage-root")
+	if err := os.Mkdir(aliasedRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalRoot := filepath.Join(target, "stage-root")
+	if release, err := pinStageRoot(context.Background(), aliasedRoot); err == nil {
+		release()
+		t.Fatal("lexical alias unexpectedly passed the canonical path pin")
+	}
+	resolved, release, err := pinStageRootResolved(context.Background(), aliasedRoot)
+	if err != nil {
+		t.Fatalf("resolve and pin aliased staging root: %v", err)
+	}
+	defer release()
+	if !strings.EqualFold(resolved, canonicalRoot) {
+		t.Fatalf("resolved staging root=%q, want %q", resolved, canonicalRoot)
+	}
+	aliasInfo, err := os.Stat(aliasedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedInfo, err := os.Stat(resolved)
+	if err != nil || !os.SameFile(aliasInfo, resolvedInfo) {
+		t.Fatalf("resolved path did not preserve the aliased directory identity: info=%v err=%v", resolvedInfo, err)
+	}
+	stage, err := createStage(context.Background(), aliasedRoot, strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatalf("create stage under aliased root: %v", err)
+	}
+	defer func() {
+		if err := stage.close(); err != nil {
+			t.Errorf("close stage under aliased root: %v", err)
+		}
+	}()
+	if want := filepath.Join(canonicalRoot, strings.Repeat("a", 64)); !strings.EqualFold(stage.dir, want) {
+		t.Fatalf("staging directory=%q, want canonical path %q", stage.dir, want)
+	}
+	if err := exec.Command("subst", drive, "/d").Run(); err != nil {
+		t.Fatalf("remove drive alias while stage is pinned: %v", err)
+	}
+	if _, err := os.Stat(stage.path); err != nil {
+		t.Fatalf("stage path depended on the removed alias: %v", err)
 	}
 }
 

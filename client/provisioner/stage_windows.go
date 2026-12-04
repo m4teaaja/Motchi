@@ -93,6 +93,135 @@ func pinStageRoot(ctx context.Context, path string) (func(), error) {
 	return pinStageRootUsing(ctx, path, pinStageDir)
 }
 
+// pinStageRootResolved binds an aliased drive or directory name to the
+// canonical local path reported by the pinned directory handle. It keeps the
+// original ancestor guards while it pins the canonical chain, then compares
+// the root file identity before returning a path that remains stable if the
+// alias itself changes.
+func pinStageRootResolved(ctx context.Context, path string) (string, func(), error) {
+	volume := filepath.VolumeName(path)
+	if len(volume) != 2 || volume[1] != ':' || strings.ContainsAny(path[2:], `:/`) {
+		return "", nil, errors.New("staging requires an absolute local drive path")
+	}
+	if err := requireFixedNTFS(volume); err != nil {
+		return "", nil, err
+	}
+	parts := strings.Split(path[3:], `\`)
+	current := volume + `\`
+	var pins []func()
+	unpinOriginal := func() {
+		for i := len(pins) - 1; i >= 0; i-- {
+			pins[i]()
+		}
+	}
+	for i, part := range parts {
+		if err := ctx.Err(); err != nil {
+			unpinOriginal()
+			return "", nil, err
+		}
+		if part == "" || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+			unpinOriginal()
+			return "", nil, errors.New("invalid staging ancestor")
+		}
+		current = filepath.Join(current, part)
+		release, resolved, identity, err := pinStageDirResolved(current)
+		if err != nil {
+			unpinOriginal()
+			return "", nil, fmt.Errorf("ancestor %d of %d: %w", i+1, len(parts), err)
+		}
+		pins = append(pins, release)
+		if i == len(parts)-1 {
+			if !strings.HasPrefix(strings.ToLower(resolved), strings.ToLower(`\\?\`)) {
+				unpinOriginal()
+				return "", nil, errors.New("staging root resolved outside a local drive path")
+			}
+			canonical := strings.TrimPrefix(resolved, `\\?\`)
+			if len(canonical) < 3 || len(filepath.VolumeName(canonical)) != 2 || canonical[1] != ':' || strings.ContainsAny(canonical[2:], `:/`) {
+				unpinOriginal()
+				return "", nil, errors.New("staging root resolved outside a local drive path")
+			}
+			if err := requireFixedNTFS(filepath.VolumeName(canonical)); err != nil {
+				unpinOriginal()
+				return "", nil, err
+			}
+			canonicalRelease, err := pinStageRoot(ctx, canonical)
+			if err != nil {
+				unpinOriginal()
+				return "", nil, fmt.Errorf("pin canonical staging root: %w", err)
+			}
+			rootRelease, canonicalPath, canonicalIdentity, err := pinStageDirResolved(canonical)
+			if err != nil || !strings.EqualFold(canonicalPath, resolved) || canonicalIdentity != identity {
+				canonicalRelease()
+				if rootRelease != nil {
+					rootRelease()
+				}
+				unpinOriginal()
+				if err != nil {
+					return "", nil, fmt.Errorf("recheck canonical staging root: %w", err)
+				}
+				return "", nil, errors.New("staging root identity changed while resolving alias")
+			}
+			return canonical, func() {
+				rootRelease()
+				canonicalRelease()
+				unpinOriginal()
+			}, nil
+		}
+	}
+	unpinOriginal()
+	return "", nil, errors.New("invalid staging root")
+}
+
+func requireFixedNTFS(volume string) error {
+	name, err := syscall.UTF16PtrFromString(volume + `\`)
+	if err != nil {
+		return err
+	}
+	kind, _, _ := driveType.Call(uintptr(unsafe.Pointer(name)))
+	var filesystem [32]uint16
+	ok, _, _ := volumeInfo.Call(uintptr(unsafe.Pointer(name)), 0, 0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&filesystem[0])), uintptr(len(filesystem)))
+	if kind != 3 || ok == 0 || syscall.UTF16ToString(filesystem[:]) != "NTFS" {
+		return errors.New("staging requires a fixed NTFS volume")
+	}
+	return nil
+}
+
+type stageDirectoryIdentity struct {
+	volume, indexHigh, indexLow uint32
+}
+
+// pinStageDirResolved opens a no-reparse directory with read sharing and no
+// delete sharing. FILE_LIST_DIRECTORY is the share-enforcing read right; a
+// metadata-only handle would not stop a parent from being renamed while the
+// helper believes it is pinned. The returned final path and identity let the
+// root boundary normalize an alias without weakening the guard.
+func pinStageDirResolved(path string) (func(), string, stageDirectoryIdentity, error) {
+	name, err := syscall.UTF16PtrFromString(`\\?\` + path)
+	if err != nil {
+		return nil, "", stageDirectoryIdentity{}, err
+	}
+	h, err := syscall.CreateFile(name, listDirectory|readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
+		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
+	if err != nil {
+		return nil, "", stageDirectoryIdentity{}, err
+	}
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(h, &info); err != nil ||
+		info.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|reparsePoint) != syscall.FILE_ATTRIBUTE_DIRECTORY {
+		_ = syscall.CloseHandle(h)
+		return nil, "", stageDirectoryIdentity{}, errors.New("invalid staging directory identity")
+	}
+	var resolved [32768]uint16
+	n, _, _ := finalPath.Call(uintptr(h), uintptr(unsafe.Pointer(&resolved[0])), uintptr(len(resolved)), 0)
+	if n == 0 || n >= uintptr(len(resolved)) {
+		_ = syscall.CloseHandle(h)
+		return nil, "", stageDirectoryIdentity{}, errors.New("staging directory resolved unexpectedly")
+	}
+	return func() { _ = syscall.CloseHandle(h) }, syscall.UTF16ToString(resolved[:n]),
+		stageDirectoryIdentity{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow}, nil
+}
+
 func pinStageRootUsing(ctx context.Context, path string, pinDirectory func(string) (func(), error)) (func(), error) {
 	volume := filepath.VolumeName(path)
 	if len(volume) != 2 || volume[1] != ':' || strings.ContainsAny(path[2:], `:/`) {
@@ -105,16 +234,8 @@ func pinStageRootUsing(ctx context.Context, path string, pinDirectory func(strin
 		}
 	}
 	current := volume + `\`
-	name, err := syscall.UTF16PtrFromString(current)
-	if err != nil {
+	if err := requireFixedNTFS(volume); err != nil {
 		return nil, err
-	}
-	kind, _, _ := driveType.Call(uintptr(unsafe.Pointer(name)))
-	var filesystem [32]uint16
-	ok, _, _ := volumeInfo.Call(uintptr(unsafe.Pointer(name)), 0, 0, 0, 0, 0,
-		uintptr(unsafe.Pointer(&filesystem[0])), uintptr(len(filesystem)))
-	if kind != 3 || ok == 0 || syscall.UTF16ToString(filesystem[:]) != "NTFS" {
-		return nil, errors.New("staging requires a fixed NTFS volume")
 	}
 	parts := strings.Split(path[3:], `\`)
 	for i, part := range parts {
@@ -138,39 +259,15 @@ func pinStageRootUsing(ctx context.Context, path string, pinDirectory func(strin
 }
 
 func pinStageDir(path string) (func(), error) {
-	name, err := syscall.UTF16PtrFromString(`\\?\` + path)
+	release, resolved, _, err := pinStageDirResolved(path)
 	if err != nil {
 		return nil, err
 	}
-	// A directory handle opened for listing with read sharing but no delete
-	// sharing enforces delete sharing: any rename or delete of the directory
-	// requests DELETE access and fails with a sharing violation while this
-	// handle is held. FILE_LIST_DIRECTORY is the share-enforcing read right for
-	// a directory; FILE_READ_ATTRIBUTES alone is metadata-only and does not
-	// participate in delete-share enforcement, so an ancestor could be moved
-	// while the helper believes it is pinned. Requesting
-	// FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES (never DELETE) keeps the guard
-	// openable under ordinary user ACLs, so the host can acquire an equivalent
-	// guard without DELETE permission on ancestors. An access-denied ancestor
-	// is rejected, never bypassed, so staging fails closed.
-	h, err := syscall.CreateFile(name, listDirectory|readAttributes, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE,
-		nil, syscall.OPEN_EXISTING, backupSemantics|openReparsePoint, 0)
-	if err != nil {
-		return nil, err
-	}
-	var info syscall.ByHandleFileInformation
-	if err := syscall.GetFileInformationByHandle(h, &info); err != nil ||
-		info.FileAttributes&(syscall.FILE_ATTRIBUTE_DIRECTORY|reparsePoint) != syscall.FILE_ATTRIBUTE_DIRECTORY {
-		_ = syscall.CloseHandle(h)
-		return nil, errors.New("invalid staging directory identity")
-	}
-	var resolved [32768]uint16
-	n, _, _ := finalPath.Call(uintptr(h), uintptr(unsafe.Pointer(&resolved[0])), uintptr(len(resolved)), 0)
-	if n == 0 || n >= uintptr(len(resolved)) || !strings.EqualFold(syscall.UTF16ToString(resolved[:n]), `\\?\`+path) {
-		_ = syscall.CloseHandle(h)
+	if !strings.EqualFold(resolved, `\\?\`+path) {
+		release()
 		return nil, errors.New("staging directory resolved unexpectedly")
 	}
-	return func() { _ = syscall.CloseHandle(h) }, nil
+	return release, nil
 }
 
 func makeStageDir(path string) error {
