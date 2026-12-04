@@ -494,10 +494,18 @@ func TestStateV1GeneratedOversize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oversize := append(append([]byte(nil), raw[:len(raw)-1]...), bytes.Repeat([]byte(" "), maxRecord-len(raw)+1)...)
-	oversize = append(oversize, '}')
-	if err := validate(oversize, testClockBounds()); err == nil || strictjson.Rule(err) != "too_large" {
-		t.Fatalf("oversize error = %v", err)
+	for _, tc := range []struct {
+		size int
+		rule string
+	}{{65536, "noncanonical"}, {65537, "too_large"}} {
+		padded := append(append([]byte(nil), raw[:len(raw)-1]...), bytes.Repeat([]byte(" "), tc.size-len(raw))...)
+		padded = append(padded, '}')
+		if len(padded) != tc.size {
+			t.Fatalf("generated size %d, want %d", len(padded), tc.size)
+		}
+		if err := validate(padded, testClockBounds()); err == nil || strictjson.Rule(err) != tc.rule {
+			t.Errorf("%d-byte record error = %v, want %s", tc.size, err, tc.rule)
+		}
 	}
 }
 

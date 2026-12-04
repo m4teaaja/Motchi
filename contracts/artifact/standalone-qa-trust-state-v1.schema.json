@@ -11,11 +11,11 @@
     "root": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 512000 } } }], "description": "Exact independently enrolled TUF root identity." },
     "lastTrustedUnixNano": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807, "description": "The verifier must also apply its configured inclusive ClockPolicy bounds; those values are parameters, not constants in this schema." },
     "accepted": {
-      "type": "object", "maxProperties": 3, "propertyNames": { "enum": ["stable", "beta", "dev"] },
+      "type": "object", "propertyNames": { "enum": ["stable", "beta", "dev"] },
       "additionalProperties": { "$ref": "#/$defs/accepted" }
     },
     "applicability": {
-      "type": "object", "maxProperties": 3, "propertyNames": { "enum": ["stable", "beta", "dev"] },
+      "type": "object", "propertyNames": { "enum": ["stable", "beta", "dev"] },
       "additionalProperties": { "$ref": "#/$defs/applicability" }
     }
   },
@@ -37,15 +37,15 @@
         "root": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 512000 } } }] },
         "timestamp": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 16384 } } }] },
         "snapshot": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 2000000 } } }] },
-        "targets": { "$ref": "#/$defs/metadataIdentity", "maximum": 5000000 },
-        "channel": { "$ref": "#/$defs/metadataIdentity", "maximum": 5000000 }
+        "targets": { "$ref": "#/$defs/metadataIdentity" },
+        "channel": { "$ref": "#/$defs/metadataIdentity" }
       }
     },
     "targetIdentity": {
       "type": "object", "additionalProperties": false,
       "required": ["name", "sha256", "length"],
       "properties": {
-        "name": { "type": "string", "maxLength": 165, "pattern": "^[0-9a-f]{64}\\.(?:[a-z0-9]|[a-z0-9][a-z0-9.-]{0,94}[a-z0-9])$" },
+        "name": { "type": "string", "pattern": "^[0-9a-f]{64}\\.(?:[a-z0-9]|[a-z0-9][a-z0-9.-]{0,94}[a-z0-9])$" },
         "sha256": { "$ref": "#/$defs/digest" },
         "length": { "type": "integer", "minimum": 1, "maximum": 134217728 }
       }
@@ -54,7 +54,7 @@
       "type": "object", "additionalProperties": false,
       "required": ["name", "sha256", "length"],
       "properties": {
-        "name": { "type": "string", "maxLength": 256, "pattern": "^(stable|beta|dev)/[0-9a-f]{64}\\.(?:[a-z0-9]|[a-z0-9][a-z0-9.-]{0,94}[a-z0-9])\\.assignment\\.json$" },
+        "name": { "type": "string", "pattern": "^(stable|beta|dev)/[0-9a-f]{64}\\.(?:[a-z0-9]|[a-z0-9][a-z0-9.-]{0,94}[a-z0-9])\\.assignment\\.json$" },
         "sha256": { "$ref": "#/$defs/digest" },
         "length": { "type": "integer", "minimum": 1, "maximum": 8192 }
       }
@@ -78,7 +78,7 @@
         "target": { "$ref": "#/$defs/targetIdentity" },
         "promotionOrdinal": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "channelRole": { "$ref": "#/$defs/metadataIdentity" },
-        "applicabilityExpiresAt": { "type": "string", "format": "date-time", "pattern": "^(?!0000)[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", "description": "Must parse as a real calendar date and round-trip exactly using Go layout 2006-01-02T15:04:05Z; year 0000 is invalid." }
+        "applicabilityExpiresAt": { "type": "string", "format": "date-time", "pattern": "^(?:000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", "description": "Must parse as a real calendar date and round-trip exactly using Go layout 2006-01-02T15:04:05Z; year 0000 is invalid." }
       }
     }
   }
