@@ -1,10 +1,12 @@
 # Provisioner token cleanup follow-up
 
-**Branch:** `codex/provisioner-token-cleanup-followup`  
-**Worktree:** `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-token-cleanup-followup`  
-**Approved base / source candidate:** `0e9092cac90eac6172b08e2bc4bb984ad04ffecb`  
-**Implementation source SHA:** `a691437ab000b593b6986cf9af6e3dda71f80545`  
-**Handoff parent SHA:** `a691437ab000b593b6986cf9af6e3dda71f80545`
+| Identity | Value |
+| --- | --- |
+| Branch | `codex/provisioner-token-cleanup-followup` |
+| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-token-cleanup-followup` |
+| Approved base / source candidate | `0e9092cac90eac6172b08e2bc4bb984ad04ffecb` |
+| Implementation source SHA | `a691437ab000b593b6986cf9af6e3dda71f80545` |
+| Handoff parent SHA | `a691437ab000b593b6986cf9af6e3dda71f80545` |
 
 ## Changes
 
