@@ -661,9 +661,13 @@ func TestComposedV2ProvisionUsesSixDeliveryUnits(t *testing.T) {
 	}
 	verifier := pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)}
 	host := policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve isolated staging root: %v", err)
+	}
 	c, err := NewFixture(transport, composedSessionAuthenticator{auth: v2, data: v2Session{
 		Access: access, Account: me.Account, Device: me.Device, Grants: append([]Channel(nil), me.Grants...), ExpiresAt: me.ExpiresAt,
-	}}, verifier, host, t.TempDir(), func() time.Time { return now })
+	}}, verifier, host, root, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,8 +678,12 @@ func TestComposedV2ProvisionUsesSixDeliveryUnits(t *testing.T) {
 	artifact, err := c.ProvisionV2(ctx, 2, Stable, target, NewEvents())
 	if err != nil {
 		var f *Failure
-		errors.As(err, &f)
-		t.Fatalf("composed V2 provisioning: code=%v units=%d me=%d err=%v", f.Code, deliveryUnits.Load(), meCalls.Load(), err)
+		if errors.As(err, &f) {
+			t.Fatalf("composed V2 provisioning: stage=%d code=%d units=%d me=%d root=%q cause=%v err=%v",
+				f.Stage, f.Code, deliveryUnits.Load(), meCalls.Load(), root, f.Unwrap(), err)
+		}
+		t.Fatalf("composed V2 provisioning: stage/code unavailable units=%d me=%d root=%q err=%v",
+			deliveryUnits.Load(), meCalls.Load(), root, err)
 	}
 	if err := artifact.Close(); err != nil {
 		t.Fatal(err)
