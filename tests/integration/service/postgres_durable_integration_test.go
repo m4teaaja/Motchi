@@ -231,6 +231,78 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}()
 	assertV2SharedLockReleased("callback panic")
 	assertExclusiveV2UpdateProgresses("callback panic")
+	restartStoreWithJournal := func(label string) {
+		t.Helper()
+		if err := journal.Close(); err != nil {
+			t.Fatalf("%s: close journal before recovery", label)
+		}
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatalf("%s: reopen denial journal", label)
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatalf("%s: restart did not reconcile the staged denial", label)
+		}
+	}
+	assertPanicDenial := func(label string, expected svc.DiscordAudit) {
+		t.Helper()
+		entries, err := journal.EntriesContext(ctx)
+		if err != nil || len(entries) != 1 || entries[0].DiscordAudit != expected || entries[0].ID == 0 {
+			t.Fatalf("%s: panic denial was not durably preserved in the expected journal: entries=%+v err=%v", label, entries, err)
+		}
+		if store.Ready(ctx) {
+			t.Fatalf("%s: callback panic left admission open", label)
+		}
+		visited := false
+		if err := store.UpdateV2(ctx, func(svc.V2Transaction) error { visited = true; return nil }); !errors.Is(err, svc.ErrUnavailable) || visited {
+			t.Fatalf("%s: closed admission accepted a later request: visited=%t err=%v", label, visited, err)
+		}
+	}
+	panicDenial := func(action, reason string) svc.DiscordAudit {
+		return svc.DiscordAudit{At: time.Now().UTC(), Actor: strings.Repeat("1", 32), Subject: strings.Repeat("2", 32),
+			Action: action, Outcome: "deny", Reason: reason}
+	}
+	updatePanic := errors.New("injected UpdateV2 callback panic")
+	updateDenial := panicDenial("qa.panic_update", "callback_panic")
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != updatePanic {
+				t.Fatalf("UpdateV2 did not propagate the original callback panic: %v", recovered)
+			}
+		}()
+		_ = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+			if err := tx.Audit(updateDenial); err != nil {
+				return err
+			}
+			panic(updatePanic)
+		})
+		t.Fatal("UpdateV2 callback panic was swallowed")
+	}()
+	updateDenial.At = updateDenial.At.UTC().Truncate(time.Microsecond)
+	assertPanicDenial("UpdateV2 panic", updateDenial)
+	restartStoreWithJournal("UpdateV2 panic")
+
+	discordPanic := errors.New("injected UpdateDiscord callback panic")
+	discordDenial := panicDenial("qa.panic_discord", "callback_panic")
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != discordPanic {
+				t.Fatalf("UpdateDiscord did not propagate the original callback panic: %v", recovered)
+			}
+		}()
+		_ = store.UpdateDiscord(ctx, svc.DiscordSelector{ID: "missing-panic-claim"}, func(_ *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+			if err := tx.Audit(discordDenial); err != nil {
+				return err
+			}
+			panic(discordPanic)
+		})
+		t.Fatal("UpdateDiscord callback panic was swallowed")
+	}()
+	discordDenial.At = discordDenial.At.UTC().Truncate(time.Microsecond)
+	assertPanicDenial("UpdateDiscord panic", discordDenial)
+	restartStoreWithJournal("UpdateDiscord panic")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close durable service before restart")
 	}
