@@ -265,9 +265,12 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 			var sampleErr error
 			callbackTime, sampleErr = f.timeSample()
 			if sampleErr != nil {
-				return sampleErr
+				// A failed qualified sample makes this callback non-live. Keep
+				// processing it through the existing terminal denial transaction.
+				live = false
+			} else {
+				live = f.liveAt(c, callbackTime)
 			}
-			live = f.liveAt(c, callbackTime)
 		} else {
 			live = f.live(c)
 		}

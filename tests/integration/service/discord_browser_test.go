@@ -732,39 +732,52 @@ func TestDiscordBrowserCallbackStagesAudit(t *testing.T) {
 			t.Fatal("callback replay changed staged code or altered its existing denial audit")
 		}
 	})
-	t.Run("sample failure does not mutate or allow", func(t *testing.T) {
+	t.Run("sample failure terminates with existing denial", func(t *testing.T) {
 		h := newBrowserTest(t, false)
 		claim := h.create(qaStartCode, qaConfirmCode)
 		h.bind(claim, qaStartCode, http.StatusSeeOther)
 		h.clock.regressOnSample(1)
 		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
-		h.check(w, http.StatusServiceUnavailable)
-		h.repo.mu.Lock()
-		stored := h.repo.browser[claim.ID]
-		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
-		h.repo.mu.Unlock()
-		if !h.clock.regressionFired() || stored.Phase != svc.DiscordBound || stored.Code != "" || len(audits) != 1 {
-			t.Fatal("failed callback time sample mutated the claim or staged an allow")
-		}
-	})
-	t.Run("expiry boundary terminates and preserves denial without staging", func(t *testing.T) {
-		h := newBrowserTest(t, false)
-		claim := h.create(qaStartCode, qaConfirmCode)
-		h.bind(claim, qaStartCode, http.StatusSeeOther)
-		expired := 120
-		h.clock.set(&expired, &expired)
-		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
 		h.check(w, http.StatusSeeOther)
+		if w.Header().Get("Location") != qaCallback {
+			t.Fatal("failed callback time sample did not strip the query")
+		}
 		h.repo.mu.Lock()
 		stored := h.repo.browser[claim.ID]
 		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
 		h.repo.mu.Unlock()
-		if stored.Phase != svc.DiscordTerminal || stored.Code != "" || stored.Identity != (svc.DiscordIdentity{}) || stored.Browser != ([32]byte{}) || len(audits) != 2 ||
-			audits[1].Action != golden.ReplayDenial.Action || audits[1].Outcome != golden.ReplayDenial.Outcome ||
-			audits[1].Reason != golden.ReplayDenial.Reason || audits[1].RequestID != w.Header().Get("X-Request-ID") {
-			t.Fatal("expired callback boundary did not terminate and erase the claim with exactly one correlated denial")
+		if !h.clock.regressionFired() || stored.Phase != svc.DiscordTerminal || stored.Code != "" || stored.Browser != ([32]byte{}) ||
+			stored.Confirm != ([32]byte{}) || len(audits) != 2 || audits[1].Action != golden.ReplayDenial.Action ||
+			audits[1].Outcome != golden.ReplayDenial.Outcome || audits[1].Reason != golden.ReplayDenial.Reason ||
+			audits[1].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatal("failed callback time sample did not terminate with exactly one correlated existing denial")
 		}
 	})
+	for _, cutoff := range []struct {
+		name      string
+		utc, mono int
+	}{
+		{name: "UTC cutoff", utc: 120, mono: 119},
+		{name: "monotonic cutoff", utc: 119, mono: 120},
+	} {
+		t.Run("expiry boundary "+cutoff.name, func(t *testing.T) {
+			h := newBrowserTest(t, false)
+			claim := h.create(qaStartCode, qaConfirmCode)
+			h.bind(claim, qaStartCode, http.StatusSeeOther)
+			h.clock.set(&cutoff.utc, &cutoff.mono)
+			w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+			h.check(w, http.StatusSeeOther)
+			h.repo.mu.Lock()
+			stored := h.repo.browser[claim.ID]
+			audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+			h.repo.mu.Unlock()
+			if stored.Phase != svc.DiscordTerminal || stored.Code != "" || stored.Identity != (svc.DiscordIdentity{}) || stored.Browser != ([32]byte{}) || len(audits) != 2 ||
+				audits[1].Action != golden.ReplayDenial.Action || audits[1].Outcome != golden.ReplayDenial.Outcome ||
+				audits[1].Reason != golden.ReplayDenial.Reason || audits[1].RequestID != w.Header().Get("X-Request-ID") {
+				t.Fatalf("%s did not independently expire, terminate and audit the claim", cutoff.name)
+			}
+		})
+	}
 	t.Run("audit failure rolls back staged code and phase", func(t *testing.T) {
 		h := newBrowserTest(t, false)
 		claim := h.create(qaStartCode, qaConfirmCode)

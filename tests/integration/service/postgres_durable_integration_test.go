@@ -342,7 +342,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.callback_audit_attempt_seq`); err != nil {
 			t.Fatal("create callback audit attempt sentinel")
 		}
-		if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.reject_callback_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF convert_from(NEW.event_body,'UTF8')::jsonb->>'Action'='discord.callback' AND convert_from(NEW.event_body,'UTF8')::jsonb->>'Subject'='`+failedCallbackSubject+`' THEN PERFORM nextval('public.callback_audit_attempt_seq'); RAISE EXCEPTION 'injected callback audit failure'; END IF; RETURN NEW; END $$`); err != nil {
+		if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.reject_callback_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN IF convert_from(NEW.event_body,'UTF8')::jsonb->>'Action'='discord.callback' AND convert_from(NEW.event_body,'UTF8')::jsonb->>'Subject'='`+failedCallbackSubject+`' THEN PERFORM nextval('public.callback_audit_attempt_seq'); RAISE EXCEPTION 'injected callback audit failure'; END IF; RETURN NEW; END $$`); err != nil {
 			t.Fatal("create callback audit failure trigger function")
 		}
 		if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER reject_callback_audit BEFORE INSERT ON public.v2_audit_events FOR EACH ROW EXECUTE FUNCTION public.reject_callback_audit()`); err != nil {
@@ -371,9 +371,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if failedCallback.Header().Get("Location") != "" || bytes.Contains(failedCallback.Body.Bytes(), []byte(failedCallbackCode)) {
 			t.Fatal("failed durable callback exposed a redirect or its OAuth code")
 		}
+		var callbackSequenceCalled bool
 		var callbackAttempts int64
-		if err := primaryDB.QueryRowContext(ctx, `SELECT last_value FROM public.callback_audit_attempt_seq`).Scan(&callbackAttempts); err != nil || callbackAttempts != 1 {
-			t.Fatal("forced failure did not reach the callback audit insert")
+		if err := primaryDB.QueryRowContext(ctx, `SELECT is_called,last_value FROM public.callback_audit_attempt_seq`).Scan(&callbackSequenceCalled, &callbackAttempts); err != nil || !callbackSequenceCalled || callbackAttempts != 1 {
+			t.Fatalf("forced failure did not reach the callback audit insert: is_called=%t last_value=%d err=%v", callbackSequenceCalled, callbackAttempts, err)
 		}
 		var failedPhase int
 		var failedPayload []byte
