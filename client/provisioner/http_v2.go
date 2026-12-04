@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1084,8 +1085,24 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 			if len(stack) != 0 {
 				f := &stack[len(stack)-1]
 				if f.kind == '{' && f.expectKey {
-					var name string
-					f.keySensitive = json.Unmarshal(safe[i:end+1], &name) == nil && (strings.EqualFold(name, "accessToken") || strings.EqualFold(name, "refreshToken"))
+					if f.inheritedSecret {
+						// Replace nested keys with a one-way digest. This keeps equal
+						// keys equal for duplicate detection and distinct keys distinct,
+						// without exposing their original text to Decoder.Token.
+						digest := digestJSONKey(safe[i : end+1])
+						var encoded [sha256.Size * 2]byte
+						hex.Encode(encoded[:], digest[:])
+						masked := make([]byte, 0, len(safe)+len(encoded)-(end-start-1))
+						masked = append(masked, safe[:start]...)
+						masked = append(masked, encoded[:]...)
+						masked = append(masked, safe[end:]...)
+						wipe(safe)
+						safe = masked
+						end = start + len(encoded)
+					} else {
+						var name string
+						f.keySensitive = json.Unmarshal(safe[i:end+1], &name) == nil && (strings.EqualFold(name, "accessToken") || strings.EqualFold(name, "refreshToken"))
+					}
 					f.expectKey = false
 				} else if f.inheritedSecret || f.kind == '{' && f.pendingValue && f.keySensitive {
 					for j := start; j < end; j++ {
@@ -1099,14 +1116,14 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 		default:
 			if len(stack) != 0 {
 				f := &stack[len(stack)-1]
-				if f.kind == '{' && f.pendingValue && f.keySensitive {
+				if f.inheritedSecret || f.kind == '{' && f.pendingValue && f.keySensitive {
 					end := i
 					for end < len(safe) && safe[end] != ',' && safe[end] != '}' && safe[end] != ']' && safe[end] != ' ' && safe[end] != '\t' && safe[end] != '\r' && safe[end] != '\n' {
 						end++
 					}
 					if end > i && json.Valid(safe[i:end]) {
 						// Preserve valid JSON while ensuring malformed token types,
-						// including numeric values, never reach Decoder.Token intact.
+						// including nested numeric values, never reach Decoder.Token intact.
 						if safe[i] == 't' || safe[i] == 'f' {
 							copy(safe[i:end], "null")
 							for j := i + 4; j < end; j++ {
@@ -1119,8 +1136,10 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 							}
 						}
 					}
-					f.pendingValue = false
-					f.keySensitive = false
+					if f.kind == '{' {
+						f.pendingValue = false
+						f.keySensitive = false
+					}
 				}
 			}
 			i++
@@ -1128,6 +1147,91 @@ func redactSessionTokensForStrictScan(raw []byte) []byte {
 	}
 	return safe
 }
+
+// digestJSONKey computes a duplicate-check key without constructing an
+// immutable Go string. JSON escape spellings of the same key get the same
+// digest, matching Decoder.Token's key comparison behavior.
+func digestJSONKey(raw []byte) [32]byte {
+	decoded := make([]byte, 0, len(raw))
+	for i := 1; i < len(raw)-1; {
+		if raw[i] != '\\' {
+			_, size := utf8.DecodeRune(raw[i : len(raw)-1])
+			decoded = append(decoded, raw[i:i+size]...)
+			i += size
+			continue
+		}
+		i++
+		switch raw[i] {
+		case '"', '\\', '/':
+			decoded = append(decoded, raw[i])
+			i++
+		case 'b':
+			decoded = append(decoded, '\b')
+			i++
+		case 'f':
+			decoded = append(decoded, '\f')
+			i++
+		case 'n':
+			decoded = append(decoded, '\n')
+			i++
+		case 'r':
+			decoded = append(decoded, '\r')
+			i++
+		case 't':
+			decoded = append(decoded, '\t')
+			i++
+		case 'u':
+			r, ok := decodeJSONHexQuad(raw[i+1 : i+5])
+			i += 5
+			if !ok {
+				wipe(decoded)
+				return sha256.Sum256(raw)
+			}
+			if 0xD800 <= r && r <= 0xDBFF && i+6 < len(raw) && raw[i] == '\\' && raw[i+1] == 'u' {
+				low, lowOK := decodeJSONHexQuad(raw[i+2 : i+6])
+				if lowOK && 0xDC00 <= low && low <= 0xDFFF {
+					r = 0x10000 + ((r - 0xD800) << 10) + (low - 0xDC00)
+					i += 6
+				} else {
+					r = utf8.RuneError
+				}
+			} else if 0xD800 <= r && r <= 0xDFFF {
+				r = utf8.RuneError
+			}
+			var encoded [utf8.UTFMax]byte
+			n := utf8.EncodeRune(encoded[:], r)
+			decoded = append(decoded, encoded[:n]...)
+		default:
+			wipe(decoded)
+			return sha256.Sum256(raw)
+		}
+	}
+	digest := sha256.Sum256(decoded)
+	wipe(decoded)
+	return digest
+}
+
+func decodeJSONHexQuad(raw []byte) (rune, bool) {
+	if len(raw) < 4 {
+		return 0, false
+	}
+	var value rune
+	for _, b := range raw[:4] {
+		value <<= 4
+		switch {
+		case '0' <= b && b <= '9':
+			value += rune(b - '0')
+		case 'a' <= b && b <= 'f':
+			value += rune(b-'a') + 10
+		case 'A' <= b && b <= 'F':
+			value += rune(b-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
 func validRetryAfterValue(h http.Header, minValue, maxValue int) bool {
 	v := h.Values("Retry-After")
 	if len(v) != 1 {

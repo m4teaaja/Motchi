@@ -419,6 +419,60 @@ func TestStrictJSONScanRedactsSessionTokensBeforeDecoderTokens(t *testing.T) {
 	if err := decodeStrict(numeric, &invalidType); err == nil {
 		t.Fatal("numeric access token was accepted by the session decoder")
 	}
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		secrets [][]byte
+	}{
+		{
+			name: "nested object key and string value",
+			raw:  []byte(`{"accessToken":{"secretObjectKey_01":"secretNestedValue_02","anotherSecretKey_04":"anotherSecretValue_05"}}`),
+			secrets: [][]byte{
+				[]byte("secretObjectKey_01"),
+				[]byte("secretNestedValue_02"),
+				[]byte("anotherSecretKey_04"),
+				[]byte("anotherSecretValue_05"),
+			},
+		},
+		{
+			name: "nested numeric object value",
+			raw:  []byte(`{"refreshToken":{"value":987654321098765432109876543210}}`),
+			secrets: [][]byte{
+				[]byte("987654321098765432109876543210"),
+			},
+		},
+		{
+			name: "nested numeric array element",
+			raw:  []byte(`{"accessToken":[{"value":"nestedArrayString_03"},123456789012345678901234567890]}`),
+			secrets: [][]byte{
+				[]byte("nestedArrayString_03"),
+				[]byte("123456789012345678901234567890"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			safe := redactSessionTokensForStrictScan(tc.raw)
+			defer wipe(safe)
+			for _, secret := range tc.secrets {
+				if bytes.Contains(safe, secret) {
+					t.Fatalf("secret %q remains in nested token scan copy", secret)
+				}
+			}
+			if err := scanStrictJSON(tc.raw); err != nil {
+				t.Fatalf("nested token value failed structural scan: %v", err)
+			}
+			var invalidType v2Session
+			if err := decodeStrict(tc.raw, &invalidType); err == nil {
+				t.Fatal("non-string nested token value was accepted by the session decoder")
+			}
+		})
+	}
+	if err := scanStrictJSON([]byte(`{"accessToken":{"duplicate":"first","duplicate":"second"}}`)); err == nil {
+		t.Fatal("duplicate keys inside a malformed token object were accepted")
+	}
+	if err := scanStrictJSON([]byte(`{"accessToken":{"duplicate":"first","d\u0075plicate":"second"}}`)); err == nil {
+		t.Fatal("escaped duplicate keys inside a malformed token object were accepted")
+	}
 	if err := scanStrictJSON(raw); err != nil {
 		t.Fatalf("valid session JSON failed strict scan: %v", err)
 	}
