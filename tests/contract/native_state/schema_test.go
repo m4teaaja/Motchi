@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -226,7 +227,11 @@ func exactBigInt(n json.Number) (*big.Int, bool) {
 	i, ok := new(big.Int).SetString(n.String(), 10)
 	return i, ok
 }
-func schemaEqual(a, b any) bool { return fmt.Sprint(a) == fmt.Sprint(b) }
+
+// schemaEqual compares JSON values without coercing types: "1" is not 1.
+func schemaEqual(a, b any) bool {
+	return reflect.TypeOf(a) == reflect.TypeOf(b) && fmt.Sprint(a) == fmt.Sprint(b)
+}
 
 func TestStateSchemaCorpusAndMutationSensitivity(t *testing.T) {
 	s := schemaFile(t)

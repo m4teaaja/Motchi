@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motchi.invalid/contracts/standalone-qa-trust-state-v1.enrollment.schema.json",
+  "title": "Motchi standalone QA enrollment marker V1",
+  "description": "Exact one-time enrollment marker — canonical UTF-8 bytes are enforced by the decoder.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "environment", "initialRoot"],
+  "properties": {
+    "schema": { "const": 1 },
+    "environment": { "const": "test" },
+    "initialRoot": { "$ref": "#/$defs/rootIdentity" }
+  },
+  "$defs": {
+    "rootIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "sha256", "length"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "length": { "type": "integer", "minimum": 1, "maximum": 512000 }
+      }
+    }
+  }
+}

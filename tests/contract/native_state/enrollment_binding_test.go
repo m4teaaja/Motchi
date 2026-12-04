@@ -98,6 +98,8 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 	marker := enrollmentMarker{Present: true, Environment: "test", InitialRoot: initialRoot}
 	rotatedState := state
 	rotatedState.Root = rotatedRoot
+	wrongEnvironmentState := state
+	wrongEnvironmentState.Environment = "local"
 	if got := checkTransition(state, rotatedState, transitionRotateRoot); got != "" {
 		t.Fatalf("root rotation setup rejected: %s", got)
 	}
@@ -162,7 +164,7 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 			want: enrollmentMissing,
 		},
 		{
-			name:   "marker and record present bind initial root",
+			name:   "marker binds anchor and record binds current root",
 			marker: marker, record: &state,
 			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource}, want: enrollmentReady,
 		},
@@ -233,8 +235,34 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 			want:    enrollmentBindingError,
 		},
 		{
+			name:   "marker environment mismatch fails binding",
+			marker: enrollmentMarker{Present: true, Environment: "local", InitialRoot: initialRoot}, record: &state,
+			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource},
+			want:    enrollmentBindingError,
+		},
+		{
+			name:   "record environment mismatch fails binding",
+			marker: marker, record: &wrongEnvironmentState,
+			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource},
+			want:    enrollmentBindingError,
+		},
+		{
 			name:    "marker initial root mismatch fails binding",
 			marker:  enrollmentMarker{Present: true, Environment: "test", InitialRoot: transitionIdentity{Version: 1, SHA256: digest('c'), Length: 2829}},
+			record:  &state,
+			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource},
+			want:    enrollmentBindingError,
+		},
+		{
+			name:    "marker initial root version mismatch fails binding",
+			marker:  enrollmentMarker{Present: true, Environment: "test", InitialRoot: transitionIdentity{Version: 2, SHA256: initialRoot.SHA256, Length: initialRoot.Length}},
+			record:  &state,
+			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource},
+			want:    enrollmentBindingError,
+		},
+		{
+			name:    "marker initial root length mismatch fails binding",
+			marker:  enrollmentMarker{Present: true, Environment: "test", InitialRoot: transitionIdentity{Version: initialRoot.Version, SHA256: initialRoot.SHA256, Length: initialRoot.Length + 1}},
 			record:  &state,
 			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource},
 			want:    enrollmentBindingError,
