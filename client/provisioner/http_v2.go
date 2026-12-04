@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -192,8 +193,10 @@ func (s *v2Session) UnmarshalJSON(raw []byte) error {
 		Grants    []Channel       `json:"entitlements"`
 		ExpiresAt string          `json:"expiresAt"`
 	}
-	defer wipe(wire.Access)
-	defer wipe(wire.Refresh)
+	defer func() {
+		wipe(wire.Access)
+		wipe(wire.Refresh)
+	}()
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return err
 	}
@@ -424,16 +427,15 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 		return false, 0, failure(StageAuthenticate, CodeInternal, nil)
 	}
 	defer wipe(raw)
-	status, headers, data, err := a.rawV2(ctx, http.MethodPost, "/v2/sessions/discord", nil, raw)
+	status, headers, data, err := a.rawV2(ctx, http.MethodPost, "/v2/sessions/discord", nil, raw, []int{http.StatusAccepted, http.StatusCreated})
 	if err != nil {
 		return false, 0, err
 	}
+	defer wipe(data)
 	if status == 202 {
 		if len(data) != 0 || len(headers.Values("Content-Type")) != 0 || len(headers.Values("Location")) != 0 || !validRetryAfterValue(headers, 10, 10) {
-			wipe(data)
 			return false, 0, failure(StageAuthenticate, CodeProtocolViolation, nil)
 		}
-		wipe(data)
 		return true, 10 * time.Second, nil
 	}
 	if status != 201 {
@@ -441,10 +443,8 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 	}
 	now, clockErr := a.expiryNow()
 	if !hasMediaHeaders(headers, "application/json") || decodeStrict(data, out) != nil || !validSessionWireShape(data, remember) || clockErr != nil || !validV2Session(*out, now, remember) {
-		wipe(data)
 		return false, 0, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
-	wipe(data)
 	return false, 0, nil
 }
 
@@ -572,24 +572,43 @@ func validSessionWireShape(raw []byte, remember bool) bool {
 		return false
 	}
 	var grants []json.RawMessage
+	defer func() {
+		for _, grant := range grants {
+			wipe(grant)
+		}
+	}()
 	grantRaw, ok := fields["entitlements"]
 	if !ok || bytes.Equal(bytes.TrimSpace(grantRaw), []byte("null")) || json.Unmarshal(grantRaw, &grants) != nil {
 		return false
 	}
 	refreshRaw, hasRefresh := fields["refreshToken"]
 	if remember {
-		var refresh string
-		return hasRefresh && !bytes.Equal(bytes.TrimSpace(refreshRaw), []byte("null")) && json.Unmarshal(refreshRaw, &refresh) == nil && refresh != ""
+		return hasRefresh && nonEmptyJSONString(refreshRaw)
 	}
 	return !hasRefresh
 }
 
+func nonEmptyJSONString(raw []byte) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"'
+}
+
 func validMeWireShape(raw []byte) bool {
 	var fields map[string]json.RawMessage
+	defer func() {
+		for _, field := range fields {
+			wipe(field)
+		}
+	}()
 	if json.Unmarshal(raw, &fields) != nil {
 		return false
 	}
 	var grants []json.RawMessage
+	defer func() {
+		for _, grant := range grants {
+			wipe(grant)
+		}
+	}()
 	grantRaw, ok := fields["entitlements"]
 	return ok && !bytes.Equal(bytes.TrimSpace(grantRaw), []byte("null")) && json.Unmarshal(grantRaw, &grants) == nil
 }
@@ -709,15 +728,24 @@ func dec64(s string, n int) ([]byte, error) {
 }
 
 func dec64Bytes(s []byte, n int) ([]byte, error) {
-	if !v2B64.Match(s) {
+	if n < 0 || len(s) != base64.RawURLEncoding.EncodedLen(n) || !v2B64.Match(s) {
 		return nil, errors.New("invalid token encoding")
 	}
 	out := make([]byte, n)
-	decoded, err := base64.RawURLEncoding.Decode(out, s)
-	if err != nil || decoded != n {
-		wipe(out)
+	ok := false
+	defer func() {
+		if !ok {
+			wipe(out)
+		}
+	}()
+	decoded, err := base64.RawURLEncoding.Strict().Decode(out, s)
+	encoded := make([]byte, len(s))
+	defer wipe(encoded)
+	base64.RawURLEncoding.Encode(encoded, out)
+	if err != nil || decoded != n || !bytes.Equal(encoded, s) {
 		return nil, errors.New("invalid token encoding")
 	}
+	ok = true
 	return out, nil
 }
 
@@ -757,7 +785,7 @@ func (a *HTTPV2Authenticator) proof(key DeviceKey, pub ed25519.PublicKey, operat
 	return sig, nil
 }
 
-func (a *HTTPV2Authenticator) rawV2(ctx context.Context, method, path string, token Session, body []byte) (int, http.Header, []byte, error) {
+func (a *HTTPV2Authenticator) rawV2(ctx context.Context, method, path string, token Session, body []byte, expected []int) (int, http.Header, []byte, error) {
 	var status int
 	var headers http.Header
 	var data []byte
@@ -770,11 +798,18 @@ func (a *HTTPV2Authenticator) rawV2(ctx context.Context, method, path string, to
 			return failure(StageAuthenticate, CodeProtocolViolation, nil)
 		}
 		status, headers = resp.StatusCode, resp.Header.Clone()
-		limit := int64(4096)
-		if status != 200 && status != 201 && status != 202 && status != 204 {
-			limit = maxErrorBytes
+		isExpected := false
+		for _, code := range expected {
+			if status == code {
+				isExpected = true
+				break
+			}
 		}
-		if status == 202 || status == 204 {
+		limit := int64(maxErrorBytes)
+		if isExpected {
+			limit = 4096
+		}
+		if isExpected && (status == 202 || status == 204) {
 			limit = 0
 		}
 		var e error
@@ -798,7 +833,7 @@ func (a *HTTPV2Authenticator) v2Request(ctx context.Context, method, path string
 		}
 		defer wipe(raw)
 	}
-	status, h, data, err := a.rawV2(ctx, method, path, token, raw)
+	status, h, data, err := a.rawV2(ctx, method, path, token, raw, []int{want})
 	if err != nil {
 		return err
 	}
@@ -886,7 +921,9 @@ func checkExactJSONKeys(raw []byte, out any) error {
 			return errors.New("unknown or case-variant JSON member")
 		}
 		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
+		err = dec.Decode(&value)
+		wipe(value)
+		if err != nil {
 			return err
 		}
 	}
@@ -900,6 +937,22 @@ func checkExactJSONKeys(raw []byte, out any) error {
 }
 
 func scanStrictJSON(raw []byte) error {
+	return scanStrictJSONWithTokenizer(raw, scanStrictJSONTokens)
+}
+
+func scanStrictJSONWithTokenizer(raw []byte, tokenize func([]byte) error) error {
+	// Validate the original bytes before redaction or Decoder.Token can see
+	// them. Besides preserving malformed input for rejection, this ensures the
+	// mutable redactor only processes syntactically valid JSON.
+	if !json.Valid(raw) || !validJSONSurrogateEscapes(raw) {
+		return errors.New("invalid JSON")
+	}
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	return tokenize(safe)
+}
+
+func scanStrictJSONTokens(raw []byte) error {
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	first, err := d.Token()
@@ -970,6 +1023,288 @@ func scanStrictJSON(raw []byte) error {
 	}
 	return nil
 }
+
+// validJSONSurrogateEscapes rejects UTF-16 surrogate escapes that are not a
+// consecutive high/low pair. encoding/json accepts these code units even
+// though the HTTP V2 wire contract requires valid Unicode scalar values.
+// The caller bounds raw before this linear byte-only scan.
+func validJSONSurrogateEscapes(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		if raw[i] != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			// Skip the escaped byte so escaped backslashes do not make a
+			// following literal "uXXXX" look like a Unicode escape.
+			i += 2
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		code, ok := decodeJSONHexQuad(raw[i+2 : i+6])
+		if !ok {
+			return false
+		}
+		switch {
+		case code >= 0xD800 && code <= 0xDBFF:
+			if i+12 > len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
+				return false
+			}
+			low, ok := decodeJSONHexQuad(raw[i+8 : i+12])
+			if !ok || low < 0xDC00 || low > 0xDFFF {
+				return false
+			}
+			i += 12
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return false
+		default:
+			i += 6
+		}
+	}
+	return true
+}
+
+// redactSessionTokensForStrictScan keeps the strict decoder's structural and
+// duplicate-key checks while preventing access/refresh string contents from
+// becoming immutable strings through Decoder.Token. Token bytes are restored
+// only in the original bounded input, which is decoded into mutable RawMessage
+// fields by v2Session.UnmarshalJSON.
+func redactSessionTokensForStrictScan(raw []byte) []byte {
+	if !json.Valid(raw) || !validJSONSurrogateEscapes(raw) {
+		return append([]byte(nil), raw...)
+	}
+	safe := append([]byte(nil), raw...)
+	type frame struct {
+		kind            byte
+		expectKey       bool
+		keySensitive    bool
+		pendingValue    bool
+		inheritedSecret bool
+	}
+	stack := make([]frame, 0, 12)
+	for i := 0; i < len(safe); {
+		b := safe[i]
+		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+			i++
+			continue
+		}
+		switch b {
+		case '{', '[':
+			inherited := false
+			if len(stack) != 0 {
+				parent := &stack[len(stack)-1]
+				inherited = parent.inheritedSecret || parent.kind == '{' && parent.pendingValue && parent.keySensitive
+				if parent.kind == '{' {
+					parent.pendingValue = false
+					parent.keySensitive = false
+				}
+			}
+			f := frame{kind: b, inheritedSecret: inherited}
+			if b == '{' {
+				f.expectKey = true
+			}
+			stack = append(stack, f)
+			i++
+		case '}', ']':
+			if len(stack) != 0 {
+				stack = stack[:len(stack)-1]
+			}
+			i++
+		case ':':
+			if len(stack) != 0 && stack[len(stack)-1].kind == '{' {
+				stack[len(stack)-1].pendingValue = true
+			}
+			i++
+		case ',':
+			if len(stack) != 0 && stack[len(stack)-1].kind == '{' {
+				f := &stack[len(stack)-1]
+				f.expectKey = true
+				f.pendingValue = false
+				f.keySensitive = false
+			}
+			i++
+		case '"':
+			start := i + 1
+			end := start
+			for end < len(safe) {
+				if safe[end] == '\\' {
+					end += 2
+					continue
+				}
+				if safe[end] == '"' {
+					break
+				}
+				end++
+			}
+			if end >= len(safe) {
+				return safe
+			}
+			if len(stack) != 0 {
+				f := &stack[len(stack)-1]
+				if f.kind == '{' && f.expectKey {
+					if f.inheritedSecret {
+						// Replace nested keys with a one-way digest. This keeps equal
+						// keys equal for duplicate detection and distinct keys distinct,
+						// without exposing their original text to Decoder.Token.
+						digest := digestJSONKey(safe[i : end+1])
+						var encoded [sha256.Size * 2]byte
+						hex.Encode(encoded[:], digest[:])
+						masked := make([]byte, 0, len(safe)+len(encoded)-(end-start-1))
+						masked = append(masked, safe[:start]...)
+						masked = append(masked, encoded[:]...)
+						masked = append(masked, safe[end:]...)
+						wipe(safe)
+						safe = masked
+						end = start + len(encoded)
+					} else {
+						var name string
+						f.keySensitive = json.Unmarshal(safe[i:end+1], &name) == nil && (strings.EqualFold(name, "accessToken") || strings.EqualFold(name, "refreshToken"))
+					}
+					f.expectKey = false
+				} else if f.inheritedSecret || f.kind == '{' && f.pendingValue && f.keySensitive {
+					for j := start; j < end; j++ {
+						safe[j] = 'x'
+					}
+					f.pendingValue = false
+					f.keySensitive = false
+				}
+			}
+			i = end + 1
+		default:
+			if len(stack) != 0 {
+				f := &stack[len(stack)-1]
+				if f.inheritedSecret || f.kind == '{' && f.pendingValue && f.keySensitive {
+					end := i
+					for end < len(safe) && safe[end] != ',' && safe[end] != '}' && safe[end] != ']' && safe[end] != ' ' && safe[end] != '\t' && safe[end] != '\r' && safe[end] != '\n' {
+						end++
+					}
+					if end > i && json.Valid(safe[i:end]) {
+						// Preserve valid JSON while ensuring malformed token types,
+						// including nested numeric values, never reach Decoder.Token intact.
+						if safe[i] == 't' || safe[i] == 'f' {
+							copy(safe[i:end], "null")
+							for j := i + 4; j < end; j++ {
+								safe[j] = ' '
+							}
+						} else if safe[i] != 'n' {
+							safe[i] = '0'
+							for j := i + 1; j < end; j++ {
+								safe[j] = ' '
+							}
+						}
+					}
+					if f.kind == '{' {
+						f.pendingValue = false
+						f.keySensitive = false
+					}
+				}
+			}
+			i++
+		}
+	}
+	return safe
+}
+
+// digestJSONKey computes a duplicate-check key without constructing an
+// immutable Go string. JSON escape spellings of the same key get the same
+// digest, matching Decoder.Token's key comparison behavior.
+func digestJSONKey(raw []byte) [32]byte {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return sha256.Sum256(raw)
+	}
+	decoded := make([]byte, 0, len(raw))
+	for i := 1; i < len(raw)-1; {
+		if raw[i] != '\\' {
+			_, size := utf8.DecodeRune(raw[i : len(raw)-1])
+			decoded = append(decoded, raw[i:i+size]...)
+			i += size
+			continue
+		}
+		i++
+		if i >= len(raw)-1 {
+			wipe(decoded)
+			return sha256.Sum256(raw)
+		}
+		switch raw[i] {
+		case '"', '\\', '/':
+			decoded = append(decoded, raw[i])
+			i++
+		case 'b':
+			decoded = append(decoded, '\b')
+			i++
+		case 'f':
+			decoded = append(decoded, '\f')
+			i++
+		case 'n':
+			decoded = append(decoded, '\n')
+			i++
+		case 'r':
+			decoded = append(decoded, '\r')
+			i++
+		case 't':
+			decoded = append(decoded, '\t')
+			i++
+		case 'u':
+			if i+5 > len(raw)-1 {
+				wipe(decoded)
+				return sha256.Sum256(raw)
+			}
+			r, ok := decodeJSONHexQuad(raw[i+1 : i+5])
+			i += 5
+			if !ok {
+				wipe(decoded)
+				return sha256.Sum256(raw)
+			}
+			if 0xD800 <= r && r <= 0xDBFF && i+6 < len(raw) && raw[i] == '\\' && raw[i+1] == 'u' {
+				low, lowOK := decodeJSONHexQuad(raw[i+2 : i+6])
+				if lowOK && 0xDC00 <= low && low <= 0xDFFF {
+					r = 0x10000 + ((r - 0xD800) << 10) + (low - 0xDC00)
+					i += 6
+				} else {
+					r = utf8.RuneError
+				}
+			} else if 0xD800 <= r && r <= 0xDFFF {
+				r = utf8.RuneError
+			}
+			var encoded [utf8.UTFMax]byte
+			n := utf8.EncodeRune(encoded[:], r)
+			decoded = append(decoded, encoded[:n]...)
+		default:
+			wipe(decoded)
+			return sha256.Sum256(raw)
+		}
+	}
+	digest := sha256.Sum256(decoded)
+	wipe(decoded)
+	return digest
+}
+
+func decodeJSONHexQuad(raw []byte) (rune, bool) {
+	if len(raw) < 4 {
+		return 0, false
+	}
+	var value rune
+	for _, b := range raw[:4] {
+		value <<= 4
+		switch {
+		case '0' <= b && b <= '9':
+			value += rune(b - '0')
+		case 'a' <= b && b <= 'f':
+			value += rune(b-'a') + 10
+		case 'A' <= b && b <= 'F':
+			value += rune(b-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
 func validRetryAfterValue(h http.Header, minValue, maxValue int) bool {
 	v := h.Values("Retry-After")
 	if len(v) != 1 {

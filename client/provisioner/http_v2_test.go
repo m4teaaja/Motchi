@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -328,6 +329,279 @@ func TestMutableSessionTokenWireDecode(t *testing.T) {
 	}
 }
 
+func TestDec64BytesRequiresExactCanonicalInputLength(t *testing.T) {
+	valid := bytes.Repeat([]byte{7}, 32)
+	encoded := []byte(enc64(valid))
+	got, err := dec64Bytes(encoded, len(valid))
+	if err != nil || !bytes.Equal(got, valid) {
+		t.Fatalf("canonical token round trip failed: got=%x err=%v", got, err)
+	}
+	wipe(got)
+
+	badTail := append([]byte(nil), encoded...)
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIndex := -1
+	for i := 0; i < len(alphabet); i++ {
+		if alphabet[i] == badTail[len(badTail)-1] {
+			lastIndex = i
+			break
+		}
+	}
+	if lastIndex < 0 {
+		t.Fatal("fixture ended with a non-base64url character")
+	}
+	badTail[len(badTail)-1] = alphabet[(lastIndex&^3)|1]
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"overlong alphabet-only", bytes.Repeat([]byte{'A'}, len(encoded)+4096)},
+		{"wrong length", encoded[:len(encoded)-1]},
+		{"nonzero unused trailing bits", badTail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if decoded, err := dec64Bytes(tc.data, 32); err == nil {
+				wipe(decoded)
+				t.Fatal("noncanonical token encoding was accepted")
+			}
+		})
+	}
+	if n := base64.RawURLEncoding.EncodedLen(32); n != len(encoded) {
+		t.Fatalf("unexpected fixture length %d, want %d", len(encoded), n)
+	}
+}
+
+func TestStrictJSONScanRedactsSessionTokensBeforeDecoderTokens(t *testing.T) {
+	access := "JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc"
+	refresh := "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"
+	raw := []byte(`{"accessToken":"` + access + `","refreshToken":"` + refresh + `","account":"123"}`)
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	if bytes.Contains(safe, []byte(access)) || bytes.Contains(safe, []byte(refresh)) {
+		t.Fatal("token strings remain in the byte copy passed to Decoder.Token")
+	}
+	escapedKey := []byte(`{"access\u0054oken":"` + access + `"}`)
+	escapedSafe := redactSessionTokensForStrictScan(escapedKey)
+	defer wipe(escapedSafe)
+	if bytes.Contains(escapedSafe, []byte(access)) {
+		t.Fatal("token under escaped JSON member name remains in scan copy")
+	}
+	for _, tc := range []struct {
+		name  string
+		raw   []byte
+		value []byte
+	}{
+		{"case variant access", []byte(`{"AccessToken":"` + access + `"}`), []byte(access)},
+		{"case variant refresh", []byte(`{"REFRESHTOKEN":"` + refresh + `"}`), []byte(refresh)},
+		{"escaped case variant", []byte(`{"Refresh\u0054OKEN":"` + refresh + `"}`), []byte(refresh)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			safe := redactSessionTokensForStrictScan(tc.raw)
+			defer wipe(safe)
+			if bytes.Contains(safe, tc.value) {
+				t.Fatal("token remains in scan copy passed to Decoder.Token")
+			}
+			if err := scanStrictJSON(tc.raw); err != nil {
+				t.Fatalf("case-variant token field failed structural scan: %v", err)
+			}
+		})
+	}
+	numeric := []byte(`{"accessToken":123456789012345678901234567890}`)
+	numericSafe := redactSessionTokensForStrictScan(numeric)
+	defer wipe(numericSafe)
+	if bytes.Contains(numericSafe, []byte("123456789012345678901234567890")) {
+		t.Fatal("numeric token bytes remain in scan copy passed to Decoder.Token")
+	}
+	if err := scanStrictJSON(numeric); err != nil {
+		t.Fatalf("numeric token value failed structural scan: %v", err)
+	}
+	var invalidType v2Session
+	if err := decodeStrict(numeric, &invalidType); err == nil {
+		t.Fatal("numeric access token was accepted by the session decoder")
+	}
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		secrets [][]byte
+	}{
+		{
+			name: "nested object key and string value",
+			raw:  []byte(`{"accessToken":{"secretObjectKey_01":"secretNestedValue_02","anotherSecretKey_04":"anotherSecretValue_05"}}`),
+			secrets: [][]byte{
+				[]byte("secretObjectKey_01"),
+				[]byte("secretNestedValue_02"),
+				[]byte("anotherSecretKey_04"),
+				[]byte("anotherSecretValue_05"),
+			},
+		},
+		{
+			name: "nested numeric object value",
+			raw:  []byte(`{"refreshToken":{"value":987654321098765432109876543210}}`),
+			secrets: [][]byte{
+				[]byte("987654321098765432109876543210"),
+			},
+		},
+		{
+			name: "nested numeric array element",
+			raw:  []byte(`{"accessToken":[{"value":"nestedArrayString_03"},123456789012345678901234567890]}`),
+			secrets: [][]byte{
+				[]byte("nestedArrayString_03"),
+				[]byte("123456789012345678901234567890"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			safe := redactSessionTokensForStrictScan(tc.raw)
+			defer wipe(safe)
+			for _, secret := range tc.secrets {
+				if bytes.Contains(safe, secret) {
+					t.Fatalf("secret %q remains in nested token scan copy", secret)
+				}
+			}
+			if err := scanStrictJSON(tc.raw); err != nil {
+				t.Fatalf("nested token value failed structural scan: %v", err)
+			}
+			var invalidType v2Session
+			if err := decodeStrict(tc.raw, &invalidType); err == nil {
+				t.Fatal("non-string nested token value was accepted by the session decoder")
+			}
+		})
+	}
+	if err := scanStrictJSON([]byte(`{"accessToken":{"duplicate":"first","duplicate":"second"}}`)); err == nil {
+		t.Fatal("duplicate keys inside a malformed token object were accepted")
+	}
+	if err := scanStrictJSON([]byte(`{"accessToken":{"duplicate":"first","d\u0075plicate":"second"}}`)); err == nil {
+		t.Fatal("escaped duplicate keys inside a malformed token object were accepted")
+	}
+	if err := scanStrictJSON(raw); err != nil {
+		t.Fatalf("valid session JSON failed strict scan: %v", err)
+	}
+	if !validSessionWireShape([]byte(`{"entitlements":[],"refreshToken":"`+refresh+`"}`), true) {
+		t.Fatal("valid refresh token shape was rejected")
+	}
+	if validSessionWireShape([]byte(`{"entitlements":[],"refreshToken":""}`), true) {
+		t.Fatal("empty refresh token shape was accepted")
+	}
+}
+
+func TestStrictJSONScanRejectsMalformedNestedTokenBeforeTokenization(t *testing.T) {
+	raw := []byte(`{"accessToken":{"secret":"original-secret-value","broken\u12":"x"}}`)
+	if json.Valid(raw) {
+		t.Fatal("malformed unicode escape fixture is unexpectedly valid JSON")
+	}
+
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	if !bytes.Equal(safe, raw) {
+		t.Fatal("redactor rewrote malformed JSON")
+	}
+
+	tokenized := false
+	err := scanStrictJSONWithTokenizer(raw, func(got []byte) error {
+		tokenized = true
+		if bytes.Contains(got, []byte("original-secret-value")) {
+			t.Fatal("original secret reached JSON tokenization")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatal("strict scan accepted malformed JSON")
+	}
+	if tokenized {
+		t.Fatal("JSON tokenization ran for malformed input")
+	}
+	if err := scanStrictJSON(raw); err == nil {
+		t.Fatal("strict scan accepted malformed JSON")
+	}
+}
+
+func TestStrictJSONRejectsUnpairedSurrogateEscapes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "high", raw: []byte(`{"accessToken":{"secret":"original-secret-value","value":"\uD800"}}`)},
+		{name: "low", raw: []byte(`{"accessToken":{"secret":"original-secret-value","value":"\uDC00"}}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !json.Valid(tc.raw) {
+				t.Fatal("surrogate escape fixture is unexpectedly invalid to encoding/json")
+			}
+			safe := redactSessionTokensForStrictScan(tc.raw)
+			defer wipe(safe)
+			if !bytes.Equal(safe, tc.raw) {
+				t.Fatal("redactor rewrote unpaired surrogate input")
+			}
+
+			tokenized := false
+			err := scanStrictJSONWithTokenizer(tc.raw, func([]byte) error {
+				tokenized = true
+				return nil
+			})
+			if err == nil {
+				t.Fatal("strict scan accepted an unpaired surrogate escape")
+			}
+			if tokenized {
+				t.Fatal("JSON tokenization ran for unpaired surrogate input")
+			}
+			if err := scanStrictJSON(tc.raw); err == nil {
+				t.Fatal("strict scan accepted an unpaired surrogate escape")
+			}
+			var decoded struct {
+				Value string `json:"value"`
+			}
+			if err := decodeStrict([]byte(`{"value":"\uD800"}`), &decoded); err == nil {
+				t.Fatal("strict decoder accepted an unpaired surrogate escape")
+			}
+		})
+	}
+}
+
+func TestStrictJSONAcceptsPairedSurrogatesAndPreservesRedactionAndDuplicates(t *testing.T) {
+	raw := []byte(`{"accessToken":{"secret":"original-secret-value"},"value":"\uD83D\uDE00"}`)
+	if !json.Valid(raw) {
+		t.Fatal("valid surrogate pair fixture is unexpectedly invalid JSON")
+	}
+	if err := scanStrictJSON(raw); err != nil {
+		t.Fatalf("strict scan rejected a valid surrogate pair: %v", err)
+	}
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	if bytes.Contains(safe, []byte("original-secret-value")) {
+		t.Fatal("nested token redaction stopped protecting secret bytes")
+	}
+	if !bytes.Contains(safe, []byte(`\uD83D\uDE00`)) {
+		t.Fatal("redactor changed the valid surrogate pair")
+	}
+	var decoded struct {
+		Value string `json:"value"`
+	}
+	if err := decodeStrict([]byte(`{"value":"\uD83D\uDE00"}`), &decoded); err != nil {
+		t.Fatalf("strict decoder rejected a valid surrogate pair: %v", err)
+	}
+	if decoded.Value != "\U0001F600" {
+		t.Fatalf("strict decoder produced %q for valid surrogate pair", decoded.Value)
+	}
+	duplicate := []byte(`{"key":"\uD83D\uDE00","key":1}`)
+	if err := scanStrictJSON(duplicate); err == nil {
+		t.Fatal("strict scan stopped rejecting duplicate keys")
+	}
+}
+
+func TestDigestJSONKeyMalformedInputDoesNotPanic(t *testing.T) {
+	for _, raw := range [][]byte{
+		nil,
+		[]byte(`"`),
+		[]byte(`"\\`),
+		[]byte(`"\u`),
+		[]byte(`"\u1"`),
+		[]byte(`"\u12"`),
+		[]byte(`"\u123"`),
+	} {
+		_ = digestJSONKey(raw)
+	}
+}
+
 type composedSessionAuthenticator struct {
 	auth *HTTPV2Authenticator
 	data v2Session
@@ -443,7 +717,7 @@ func TestRawV2ErrorBodyIsBoundedBeforeRead(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, Body: body, ContentLength: length}, nil
 			})}}
 			auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: client}}
-			_, _, _, err := auth.rawV2(context.Background(), http.MethodGet, "/v2/me", nil, nil)
+			_, _, _, err := auth.rawV2(context.Background(), http.MethodGet, "/v2/me", nil, nil, []int{http.StatusOK})
 			var f *Failure
 			if !errors.As(err, &f) || f.Code != CodeResponseTooLarge {
 				if f != nil {
@@ -459,6 +733,24 @@ func TestRawV2ErrorBodyIsBoundedBeforeRead(t *testing.T) {
 				t.Fatalf("error body read %d bytes, want %d", body.read, wantRead)
 			}
 		})
+	}
+}
+
+func TestUnexpectedSuccessStatusUsesErrorResponseLimit(t *testing.T) {
+	body := &countingBody{reader: bytes.NewReader(bytes.Repeat([]byte{'x'}, maxErrorBytes+1))}
+	u, _ := url.Parse("https://qa.example")
+	h := http.Header{"X-Request-Id": {"0123456789abcdef0123456789abcdef"}, "Cache-Control": {"no-store"}, "X-Content-Type-Options": {"nosniff"}}
+	client := &HTTPClient{origin: u, client: &http.Client{Timeout: time.Second, Transport: v2TestRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: body, ContentLength: -1}, nil
+	})}}
+	auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: client}}
+	_, _, _, err := auth.rawV2(context.Background(), http.MethodPost, "/v2/device/challenges", nil, nil, []int{http.StatusCreated})
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeResponseTooLarge {
+		t.Fatalf("unexpected success status was not bounded as an error: %v", err)
+	}
+	if body.read != maxErrorBytes+1 {
+		t.Fatalf("unexpected success status read %d bytes, want %d", body.read, maxErrorBytes+1)
 	}
 }
 

@@ -296,7 +296,7 @@ func (c *HTTPClient) Revoke(ctx context.Context, token Session) error {
 		if !validV2AccessToken(token) {
 			return failure(StageAuthenticate, CodeInvalidInput, nil)
 		}
-		status, h, data, err := (&HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: c, Now: c.now}}).rawV2(ctx, http.MethodDelete, "/v2/sessions/current", token, nil)
+		status, h, data, err := (&HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: c, Now: c.now}}).rawV2(ctx, http.MethodDelete, "/v2/sessions/current", token, nil, []int{http.StatusNoContent})
 		defer wipe(data)
 		if err != nil {
 			return err
