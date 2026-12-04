@@ -2,6 +2,7 @@ package provisioner
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,10 +36,43 @@ type HTTPConfig struct {
 }
 
 type HTTPClient struct {
-	origin *url.URL
-	client *http.Client
-	now    func() time.Time
-	useV2  bool
+	origin       *url.URL
+	client       *http.Client
+	now          func() time.Time
+	useV2        bool
+	grantsMu     sync.Mutex
+	grantsDigest [32]byte
+	grants       []Channel
+	grantsReady  bool
+}
+
+func (c *HTTPClient) rememberCurrentGrants(token []byte, grants []Channel) {
+	c.grantsMu.Lock()
+	defer c.grantsMu.Unlock()
+	c.grantsDigest = sha256.Sum256(token)
+	c.grants = append(c.grants[:0], grants...)
+	c.grantsReady = true
+}
+
+func (c *HTTPClient) takeCurrentGrants(token []byte) ([]Channel, bool) {
+	c.grantsMu.Lock()
+	defer c.grantsMu.Unlock()
+	if !c.grantsReady || c.grantsDigest != sha256.Sum256(token) {
+		return nil, false
+	}
+	grants := append([]Channel(nil), c.grants...)
+	c.grantsDigest = [32]byte{}
+	c.grants = nil
+	c.grantsReady = false
+	return grants, true
+}
+
+func (c *HTTPClient) clearCurrentGrants() {
+	c.grantsMu.Lock()
+	c.grantsDigest = [32]byte{}
+	c.grants = nil
+	c.grantsReady = false
+	c.grantsMu.Unlock()
 }
 
 func NewHTTPClient(cfg HTTPConfig) (*HTTPClient, error) {
@@ -140,6 +175,9 @@ func (c *HTTPClient) exchange(ctx context.Context, method, path string, token Se
 			return classify(StageAuthenticate, reqCtx.Err())
 		}
 		return err
+	}
+	if reqCtx.Err() != nil {
+		return classify(StageAuthenticate, reqCtx.Err())
 	}
 	return nil
 }

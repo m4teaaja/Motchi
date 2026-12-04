@@ -102,6 +102,9 @@ func (c *HTTPClient) currentEntitlements(ctx context.Context, token Session) ([]
 		if !validV2AccessToken(token) {
 			return nil, failure(StageAuthenticate, CodeInvalidInput, nil)
 		}
+		if grants, ok := c.takeCurrentGrants(token); ok {
+			return grants, nil
+		}
 		var out v2Me
 		if err := (&HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: c, Now: c.now}}).v2Request(ctx, http.MethodGet, "/v2/me", token, nil, 200, &out, false); err != nil {
 			return nil, err
@@ -288,6 +291,7 @@ func (c *HTTPClient) Download(ctx context.Context, token Session, target string,
 }
 
 func (c *HTTPClient) Revoke(ctx context.Context, token Session) error {
+	c.clearCurrentGrants()
 	if c.useV2 {
 		if !validV2AccessToken(token) {
 			return failure(StageAuthenticate, CodeInvalidInput, nil)

@@ -286,7 +286,7 @@ func TestHTTPV2StrictJSONRejectsCaseVariantFields(t *testing.T) {
 func TestValidV2SessionHonorsRememberFlag(t *testing.T) {
 	now := time.Now().UTC()
 	base := v2Session{
-		Access:    "JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc",
+		Access:    []byte("JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc"),
 		Account:   "123456789012345678",
 		Device:    "acacacacacacacacacacacacacacacac",
 		Grants:    []Channel{Stable},
@@ -296,7 +296,7 @@ func TestValidV2SessionHonorsRememberFlag(t *testing.T) {
 		t.Fatal("interactive session without refresh rejected")
 	}
 	withRefresh := base
-	withRefresh.Refresh = "KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg"
+	withRefresh.Refresh = []byte("KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCg")
 	if validV2Session(withRefresh, now, false) {
 		t.Fatal("interactive accepted an unexpected refresh token")
 	}
@@ -306,6 +306,243 @@ func TestValidV2SessionHonorsRememberFlag(t *testing.T) {
 	if validV2Session(base, now, true) {
 		t.Fatal("remembered session missing refresh accepted")
 	}
+}
+
+func TestMutableSessionTokenWireDecode(t *testing.T) {
+	now := time.Now().UTC()
+	encoded := enc64(bytes.Repeat([]byte{7}, 32))
+	raw, _ := json.Marshal(struct {
+		Access    string    `json:"accessToken"`
+		Refresh   string    `json:"refreshToken"`
+		Account   string    `json:"account"`
+		Device    string    `json:"device"`
+		Grants    []Channel `json:"entitlements"`
+		ExpiresAt string    `json:"expiresAt"`
+	}{encoded, encoded, "123", "acacacacacacacacacacacacacacacac", []Channel{Stable}, now.Add(time.Hour).Format("2006-01-02T15:04:05Z")})
+	var got v2Session
+	if err := decodeStrict(raw, &got); err != nil {
+		t.Fatalf("decode mutable session: %v", err)
+	}
+	if !bytes.Equal(got.Access, []byte(encoded)) || !validV2Session(got, now, true) {
+		t.Fatal("mutable session token fields did not decode as expected")
+	}
+}
+
+type composedSessionAuthenticator struct {
+	auth *HTTPV2Authenticator
+	data v2Session
+}
+
+func (a composedSessionAuthenticator) Authenticate(ctx context.Context, _ DeviceCredential) (Session, []Channel, error) {
+	return a.auth.acceptSession(ctx, a.data, false, false, nil)
+}
+func (a composedSessionAuthenticator) AuthenticationCommitFailed(ctx context.Context) error {
+	return a.auth.AuthenticationCommitFailed(ctx)
+}
+
+func TestComposedV2ProvisionUsesSixDeliveryUnits(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	payload := []byte("owned fixture runtime")
+	target := policy.Digest(payload) + ".runtime.exe"
+	access := []byte(enc64(bytes.Repeat([]byte{7}, 32)))
+	me := v2Me{Account: "123", Device: "acacacacacacacacacacacacacacacac", Grants: []Channel{Stable}, ExpiresAt: now.Add(time.Hour).Format("2006-01-02T15:04:05Z")}
+	u, _ := url.Parse("https://qa.example")
+	transport := &HTTPClient{origin: u, now: func() time.Time { return now }, client: &http.Client{Timeout: time.Second}}
+	var deliveryUnits atomic.Int32
+	var meCalls atomic.Int32
+	transport.client.Transport = v2TestRoundTrip(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v2/me":
+			meCalls.Add(1)
+			deliveryUnits.Add(1)
+			return v2TestResponse(http.StatusOK, me)
+		case "/v1/releases/metadata/timestamp.json":
+			deliveryUnits.Add(1)
+			return v2FixtureMetadataResponse(`{"signed":{"meta":{"snapshot.json":{"version":1}}}}`)
+		case "/v1/releases/metadata/1.snapshot.json":
+			deliveryUnits.Add(1)
+			return v2FixtureMetadataResponse(`{"signed":{"meta":{"targets.json":{"version":1},"stable.json":{"version":1}}}}`)
+		case "/v1/releases/metadata/1.targets.json", "/v1/releases/metadata/1.stable.json":
+			deliveryUnits.Add(1)
+			return v2FixtureMetadataResponse(`{"signed":{"targets":{}}}`)
+		case "/v1/releases/targets/" + target:
+			deliveryUnits.Add(1)
+			h := http.Header{}
+			h.Set("X-Request-ID", "0123456789abcdef0123456789abcdef")
+			h.Set("Cache-Control", "no-store")
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("Content-Type", "application/octet-stream")
+			return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(bytes.NewReader(payload)), ContentLength: int64(len(payload))}, nil
+		case "/v2/sessions/current":
+			return v2TestResponse(http.StatusNoContent, nil)
+		default:
+			return nil, errors.New("unexpected composed V2 request")
+		}
+	})
+	key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+	v2, err := NewHTTPV2Authenticator(HTTPV2AuthConfig{HTTP: transport, Issuer: "qa.issuer", Audience: "qa.audience",
+		KeyStore: fixedKeyStore{memoryKey{key}}, Remembered: errRemembered{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier := pipeTestVerifier{target: target, bytes: payload, expiry: now.Add(time.Hour)}
+	host := policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}
+	c, err := NewFixture(transport, composedSessionAuthenticator{auth: v2, data: v2Session{
+		Access: access, Account: me.Account, Device: me.Device, Grants: append([]Channel(nil), me.Grants...), ExpiresAt: me.ExpiresAt,
+	}}, verifier, host, t.TempDir(), func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if grants, err := c.Authenticate(ctx, 1, DeviceCredential{2, 0}, NewEvents()); err != nil || len(grants) != 1 || grants[0] != Stable {
+		t.Fatalf("V2 authentication did not preserve current local grants: grants=%v err=%v", grants, err)
+	}
+	artifact, err := c.ProvisionV2(ctx, 2, Stable, target, NewEvents())
+	if err != nil {
+		var f *Failure
+		errors.As(err, &f)
+		t.Fatalf("composed V2 provisioning: code=%v units=%d me=%d err=%v", f.Code, deliveryUnits.Load(), meCalls.Load(), err)
+	}
+	if err := artifact.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := meCalls.Load(); got != 1 {
+		t.Fatalf("composed V2 flow requested /v2/me %d times, want one", got)
+	}
+	if got := deliveryUnits.Load(); got != 6 {
+		t.Fatalf("composed V2 flow used %d delivery units, want six", got)
+	}
+}
+
+type countingBody struct {
+	reader *bytes.Reader
+	read   int
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	b.read += n
+	return n, err
+}
+func (*countingBody) Close() error { return nil }
+
+func TestRawV2ErrorBodyIsBoundedBeforeRead(t *testing.T) {
+	for _, knownLength := range []bool{true, false} {
+		t.Run(map[bool]string{true: "content-length", false: "unknown-length"}[knownLength], func(t *testing.T) {
+			body := &countingBody{reader: bytes.NewReader(bytes.Repeat([]byte{'x'}, maxErrorBytes+1))}
+			u, _ := url.Parse("https://qa.example")
+			h := http.Header{}
+			h.Set("X-Request-ID", "0123456789abcdef0123456789abcdef")
+			h.Set("Cache-Control", "no-store")
+			h.Set("X-Content-Type-Options", "nosniff")
+			length := int64(-1)
+			if knownLength {
+				length = maxErrorBytes + 1
+			}
+			client := &HTTPClient{origin: u, client: &http.Client{Timeout: time.Second, Transport: v2TestRoundTrip(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, Body: body, ContentLength: length}, nil
+			})}}
+			auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: client}}
+			_, _, _, err := auth.rawV2(context.Background(), http.MethodGet, "/v2/me", nil, nil)
+			var f *Failure
+			if !errors.As(err, &f) || f.Code != CodeResponseTooLarge {
+				if f != nil {
+					t.Fatalf("expected bounded error response, got code=%d err=%v", f.Code, err)
+				}
+				t.Fatalf("expected bounded error response, got %v", err)
+			}
+			wantRead := 0
+			if !knownLength {
+				wantRead = maxErrorBytes + 1
+			}
+			if body.read != wantRead {
+				t.Fatalf("error body read %d bytes, want %d", body.read, wantRead)
+			}
+		})
+	}
+}
+
+type deadlineBody struct{ ctx context.Context }
+
+func (b deadlineBody) Read([]byte) (int, error) { <-b.ctx.Done(); return 0, io.EOF }
+func (deadlineBody) Close() error               { return nil }
+
+func TestHTTPExchangeRejectsSuccessAfterRequestDeadline(t *testing.T) {
+	u, _ := url.Parse("https://qa.example")
+	client := &HTTPClient{origin: u}
+	client.client = &http.Client{Timeout: 10 * time.Millisecond, Transport: v2TestRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: deadlineBody{ctx: r.Context()}, ContentLength: -1}, nil
+	})}
+	err := client.exchange(context.Background(), http.MethodGet, "/test", nil, nil, func(r *http.Response) error {
+		data, err := readBody(r, maxJSONBytes)
+		wipe(data)
+		return err
+	})
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeTimeout {
+		t.Fatalf("deadline crossed by successful consume was accepted: %v", err)
+	}
+}
+
+type cancelBody struct{ cancel context.CancelFunc }
+
+func (b cancelBody) Read([]byte) (int, error) { b.cancel(); return 0, io.EOF }
+func (cancelBody) Close() error               { return nil }
+
+func TestHTTPExchangePreservesParentCancellationAfterSuccessfulConsume(t *testing.T) {
+	u, _ := url.Parse("https://qa.example")
+	client := &HTTPClient{origin: u}
+	client.client = &http.Client{Timeout: time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	client.client.Transport = v2TestRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: cancelBody{cancel: cancel}, ContentLength: -1}, nil
+	})
+	err := client.exchange(ctx, http.MethodGet, "/test", nil, nil, func(r *http.Response) error {
+		data, err := readBody(r, maxJSONBytes)
+		wipe(data)
+		return err
+	})
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeCancelled {
+		t.Fatalf("parent cancellation after successful consume was lost: %v", err)
+	}
+}
+
+func TestInvalidSessionWipesMutableTokenBuffers(t *testing.T) {
+	access := []byte("not-an-encoded-access-token")
+	refresh := []byte("not-an-encoded-refresh-token")
+	u, _ := url.Parse("https://qa.example")
+	auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: &HTTPClient{origin: u}, Now: time.Now}}
+	_, _, err := auth.acceptSession(context.Background(), v2Session{Access: access, Refresh: refresh}, true, false, nil)
+	if err == nil {
+		t.Fatal("invalid session was accepted")
+	}
+	if !bytes.Equal(access, make([]byte, len(access))) || !bytes.Equal(refresh, make([]byte, len(refresh))) {
+		t.Fatal("invalid session retained mutable token bytes")
+	}
+}
+
+func TestDistinctBrowserConfirmationRetriesCodeCollision(t *testing.T) {
+	random := bytes.NewReader(append(bytes.Repeat([]byte{0}, 24), bytes.Repeat([]byte{1}, 12)...))
+	start := bytes.Repeat([]byte{'0'}, 12)
+	confirm, err := distinctBrowserConfirmation(random, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wipe(confirm)
+	if bytes.Equal(start, confirm) || !bytes.Equal(confirm, bytes.Repeat([]byte{'1'}, 12)) {
+		t.Fatalf("collision replacement did not produce the next code: %q", confirm)
+	}
+}
+
+func v2FixtureMetadataResponse(body string) (*http.Response, error) {
+	h := http.Header{}
+	h.Set("X-Request-ID", "0123456789abcdef0123456789abcdef")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Type", "application/json")
+	b := []byte(body)
+	return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(bytes.NewReader(b)), ContentLength: int64(len(b))}, nil
 }
 
 func TestV2SuccessWireShapeRequiresEntitlementArrayAndExactRefreshPresence(t *testing.T) {

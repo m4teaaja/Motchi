@@ -170,13 +170,56 @@ type v2Challenge struct {
 	ExpiresAt string `json:"expiresAt"`
 }
 type v2Session struct {
-	Access    string    `json:"accessToken"`
-	Refresh   string    `json:"refreshToken"`
+	Access    []byte    `json:"accessToken"`
+	Refresh   []byte    `json:"refreshToken"`
 	Account   string    `json:"account"`
 	Device    string    `json:"device"`
 	Grants    []Channel `json:"entitlements"`
 	ExpiresAt string    `json:"expiresAt"`
 }
+
+// UnmarshalJSON keeps bearer material mutable so callers can erase it. The
+// success wire-shape validator rejects escapes before any token is accepted.
+func (s *v2Session) UnmarshalJSON(raw []byte) error {
+	wipe(s.Access)
+	wipe(s.Refresh)
+	*s = v2Session{}
+	var wire struct {
+		Access    json.RawMessage `json:"accessToken"`
+		Refresh   json.RawMessage `json:"refreshToken"`
+		Account   string          `json:"account"`
+		Device    string          `json:"device"`
+		Grants    []Channel       `json:"entitlements"`
+		ExpiresAt string          `json:"expiresAt"`
+	}
+	defer wipe(wire.Access)
+	defer wipe(wire.Refresh)
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	access, err := mutableJSONString(wire.Access)
+	if err != nil {
+		return err
+	}
+	var refresh []byte
+	if len(wire.Refresh) != 0 && !bytes.Equal(wire.Refresh, []byte("null")) {
+		refresh, err = mutableJSONString(wire.Refresh)
+		if err != nil {
+			wipe(access)
+			return err
+		}
+	}
+	*s = v2Session{Access: access, Refresh: refresh, Account: wire.Account, Device: wire.Device, Grants: wire.Grants, ExpiresAt: wire.ExpiresAt}
+	return nil
+}
+
+func mutableJSONString(raw []byte) ([]byte, error) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' || bytes.IndexByte(raw[1:len(raw)-1], '\\') >= 0 {
+		return nil, errors.New("invalid token encoding")
+	}
+	return append([]byte(nil), raw[1:len(raw)-1]...), nil
+}
+
 type v2Me struct {
 	Account   string    `json:"account"`
 	Device    string    `json:"device"`
@@ -199,18 +242,11 @@ func (a *HTTPV2Authenticator) interactive(ctx context.Context, key DeviceKey, pu
 		return nil, nil, failure(StageAuthenticate, CodeInternal, nil)
 	}
 	defer wipe(startCode)
-	confirmCode, err := randomBrowserCode(a.cfg.Random)
+	confirmCode, err := distinctBrowserConfirmation(a.cfg.Random, startCode)
 	if err != nil {
 		return nil, nil, failure(StageAuthenticate, CodeInternal, nil)
 	}
-	defer wipe(confirmCode)
-	for bytes.Equal(startCode, confirmCode) {
-		wipe(confirmCode)
-		confirmCode, err = randomBrowserCode(a.cfg.Random)
-		if err != nil {
-			return nil, nil, failure(StageAuthenticate, CodeInternal, nil)
-		}
-	}
+	defer func() { wipe(confirmCode) }()
 	hwid, err := a.cfg.HWID(ctx)
 	if err != nil || len(hwid) == 0 || len(hwid) > 256 {
 		wipe(hwid)
@@ -266,6 +302,7 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 	}
 	body := map[string]string{"refreshToken": enc64(predecessor), "challengeId": challenge.ID, "state": challenge.State, "deviceProof": enc64(proof)}
 	var out v2Session
+	defer func() { wipe(out.Access); wipe(out.Refresh) }()
 	err = a.v2Request(ctx, http.MethodPost, "/v2/sessions/refresh", nil, body, 200, &out, true)
 	if err != nil {
 		var f *Failure
@@ -356,6 +393,7 @@ func (a *HTTPV2Authenticator) pollDiscord(parent context.Context, key DeviceKey,
 			return nil, nil, failure(StageAuthenticate, CodeTimeout, nil)
 		}
 		var out v2Session
+		defer func() { wipe(out.Access); wipe(out.Refresh) }()
 		pending, wait, err := a.v2DiscordPoll(ctx, body, remember, &out)
 		if err != nil {
 			return nil, nil, err
@@ -413,19 +451,16 @@ func (a *HTTPV2Authenticator) v2DiscordPoll(ctx context.Context, body map[string
 func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, requireRefresh, rotated bool, predecessor []byte) (Session, []Channel, error) {
 	now, clockErr := a.expiryNow()
 	if clockErr != nil || !validV2Session(out, now, requireRefresh) {
-		wipe([]byte(out.Access))
-		wipe([]byte(out.Refresh))
+		wipe(out.Access)
+		wipe(out.Refresh)
 		return nil, nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
 	}
-	access, err := dec64(out.Access, 32)
-	if err != nil {
-		return nil, nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
-	}
-	accessText := []byte(out.Access)
-	wipe(access)
-	access = accessText
-	if out.Refresh != "" {
-		token, e := dec64(out.Refresh, 32)
+	defer wipe(out.Access)
+	defer wipe(out.Refresh)
+	access := append([]byte(nil), out.Access...)
+	wipe(out.Access)
+	if len(out.Refresh) != 0 {
+		token, e := dec64Bytes(out.Refresh, 32)
 		if e != nil {
 			wipe(access)
 			return nil, nil, failure(StageAuthenticate, CodeProtocolViolation, nil)
@@ -476,6 +511,7 @@ func (a *HTTPV2Authenticator) acceptSession(ctx context.Context, out v2Session, 
 		}
 		return nil, nil, withSessionEstablished(err)
 	}
+	a.cfg.HTTP.rememberCurrentGrants(access, grants)
 	return Session(access), grants, nil
 }
 
@@ -514,20 +550,24 @@ func (a *HTTPV2Authenticator) meGrants(ctx context.Context, access []byte) ([]Ch
 }
 
 func validV2Session(s v2Session, now time.Time, refresh bool) bool {
-	if !validEncoded(s.Access, 32) || !validDiscordAccount(s.Account) || !validDeviceID(s.Device) || s.Grants == nil || !validChannels(s.Grants) || !validV2Time(s.ExpiresAt, now) || refresh && !validEncoded(s.Refresh, 32) {
+	if !validEncodedBytes(s.Access, 32) || !validDiscordAccount(s.Account) || !validDeviceID(s.Device) || s.Grants == nil || !validChannels(s.Grants) || !validV2Time(s.ExpiresAt, now) || refresh && !validEncodedBytes(s.Refresh, 32) {
 		return false
 	}
 	if refresh {
-		return validEncoded(s.Refresh, 32)
+		return validEncodedBytes(s.Refresh, 32)
 	}
-	return s.Refresh == ""
+	return len(s.Refresh) == 0
 }
 
-// The v2 structs intentionally use slices and strings for convenient semantic
-// checks, but Go decoding otherwise makes absent, null, and zero-value fields
+// Go decoding otherwise makes absent, null, and zero-value fields
 // indistinguishable. Validate the wire shape before accepting success bodies.
 func validSessionWireShape(raw []byte, remember bool) bool {
 	var fields map[string]json.RawMessage
+	defer func() {
+		for _, field := range fields {
+			wipe(field)
+		}
+	}()
 	if json.Unmarshal(raw, &fields) != nil {
 		return false
 	}
@@ -574,7 +614,8 @@ func validV2Time(v string, now time.Time) bool {
 	t, e := time.Parse("2006-01-02T15:04:05Z", v)
 	return e == nil && t.UTC().Format("2006-01-02T15:04:05Z") == v && !now.IsZero() && now.Before(t)
 }
-func validEncoded(v string, n int) bool { b, e := dec64(v, n); wipe(b); return e == nil }
+func validEncoded(v string, n int) bool      { b, e := dec64(v, n); wipe(b); return e == nil }
+func validEncodedBytes(v []byte, n int) bool { b, e := dec64Bytes(v, n); wipe(b); return e == nil }
 func validDiscordAccount(v string) bool {
 	if len(v) < 1 || len(v) > 20 || v[0] == '0' {
 		return false
@@ -621,6 +662,21 @@ func randomBrowserCode(r io.Reader) ([]byte, error) {
 	}
 	return b, nil
 }
+
+func distinctBrowserConfirmation(r io.Reader, start []byte) ([]byte, error) {
+	confirm, err := randomBrowserCode(r)
+	if err != nil {
+		return nil, err
+	}
+	for bytes.Equal(start, confirm) {
+		wipe(confirm)
+		confirm, err = randomBrowserCode(r)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return confirm, nil
+}
 func readUniformIndex(r io.Reader, n int) (int, error) {
 	var one [1]byte
 	limit := 256 - (256 % n)
@@ -650,6 +706,19 @@ func dec64(s string, n int) ([]byte, error) {
 		return nil, errors.New("invalid base64url")
 	}
 	return b, nil
+}
+
+func dec64Bytes(s []byte, n int) ([]byte, error) {
+	if !v2B64.Match(s) {
+		return nil, errors.New("invalid token encoding")
+	}
+	out := make([]byte, n)
+	decoded, err := base64.RawURLEncoding.Decode(out, s)
+	if err != nil || decoded != n {
+		wipe(out)
+		return nil, errors.New("invalid token encoding")
+	}
+	return out, nil
 }
 
 func (a *HTTPV2Authenticator) proof(key DeviceKey, pub ed25519.PublicKey, operation string, c v2Challenge, contextHash [32]byte) ([]byte, error) {
@@ -702,6 +771,9 @@ func (a *HTTPV2Authenticator) rawV2(ctx context.Context, method, path string, to
 		}
 		status, headers = resp.StatusCode, resp.Header.Clone()
 		limit := int64(4096)
+		if status != 200 && status != 201 && status != 202 && status != 204 {
+			limit = maxErrorBytes
+		}
 		if status == 202 || status == 204 {
 			limit = 0
 		}
@@ -709,6 +781,10 @@ func (a *HTTPV2Authenticator) rawV2(ctx context.Context, method, path string, to
 		data, e = readBody(resp, limit)
 		return e
 	})
+	if err != nil {
+		wipe(data)
+		data = nil
+	}
 	return status, headers, data, err
 }
 
