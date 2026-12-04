@@ -93,3 +93,29 @@ These checks cover the provisioner unit package and static analysis only. Live s
 ## Limitations and handoff
 
 The scan copy replaces nested keys with SHA-256 digests to preserve duplicate-key equality without materializing key strings. As with any fixed-size digest, collisions are theoretically possible and could produce a false duplicate-key rejection. Go does not guarantee erasure of transient runtime/compiler copies; the implementation wipes owned mutable buffers but makes no claim that immutable strings or runtime internals can be erased. No push was made and PLAN progress was left untouched for the plan steward. Roll back with `git revert 3a2d0e71cd7ee7a479d9438bef029dd45b9c3dcd`. Next action: independent review and applicable branch CI on the final branch HEAD.
+
+## Malformed JSON scan bounds follow-up
+
+| Identity | Value |
+| --- | --- |
+| Branch | `codex/provisioner-json-scan-bounds` |
+| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-json-scan-bounds` |
+| Approved base | `48ac2ed42c454bc56697dc68c530121921327b0e` |
+| Implementation commit | `aadf44bcd8affc3a99a66bb2eac8cd361275bd72` |
+
+The strict scanner now applies `json.Valid` to the bounded original bytes before redaction or any `json.Decoder.Token` call. Invalid JSON is rejected before tokenization, and the redactor returns a byte-for-byte copy for invalid input. `digestJSONKey` checks quote bounds, trailing escapes, and short `\u` escapes before slicing, so malformed direct inputs do not panic. Valid token redaction, duplicate-key comparison, size limits and nesting checks are unchanged.
+
+The deterministic regression uses a nested token object with a truncated Unicode escape and an original secret value. It verifies invalid input remains unchanged by redaction, strict scanning rejects it, and an instrumented tokenizer is not called. Additional malformed digest inputs cover short keys and truncated escape lengths. No contract or policy change was made; no source repository content was imported.
+
+## Verification
+
+Pinned Go `go1.27.4 windows/amd64` executable SHA-256 matched the lock: `8328d44e29aafb5779e4424c639fa18cbd0a437cf71faa0b0f1ccc7b2c6fb98c`. Commands used `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, and `GOWORK=off`.
+
+- **PASS** — `go fmt ./client/provisioner`
+- **PASS** — `go test -count=1 ./client/provisioner`
+- **PASS** — `go vet ./client/provisioner`
+- **PASS** — `git diff --check`
+- **PASS** — owner author and committer identity verified; implementation commit identity and message inspected
+- **NOT_RUN** — live service, full integration, branch CI, independent review, and Gitleaks
+
+These are scoped provisioner unit and static checks. No push was made and PLAN progress was left untouched for the plan steward. Roll back the implementation with `git revert aadf44bcd8affc3a99a66bb2eac8cd361275bd72`; revert the handoff commit separately if needed. Next action: independent review and applicable branch CI on the final branch HEAD.
