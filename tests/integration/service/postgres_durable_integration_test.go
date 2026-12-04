@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
@@ -19,6 +20,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,7 +138,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Fatal("an unreconciled durable repository escaped its package seal")
 	}
 	fixtureNow := time.Now().UTC().Truncate(time.Second)
-	dir, pin, _, host, root, _ := makeInventoryFixtureAt(t, fixtureNow)
+	dir, pin, target, host, root, _ := makeInventoryFixtureAt(t, fixtureNow)
 	inputs, loadedHost, loadedRoot, err := svc.LoadPinnedReleaseInventory(dir, pin, "test")
 	if err != nil || loadedHost != host || loadedRoot != root || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil {
 		t.Fatal("durable V2 repository did not initialize against the pinned QA inventory")
@@ -175,6 +177,108 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	} else {
 		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
+
+	t.Run("disabled account protected artifact denial is durably audited", func(t *testing.T) {
+		const disabledAccount = "987654321098765432"
+		rawToken := bytes32(0x73)
+		accessToken := base64.RawURLEncoding.EncodeToString(rawToken)
+		accessDigest := sha256.Sum256(rawToken)
+		registered := time.Now().UTC().Truncate(time.Second)
+		if err := store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+			account, err := tx.Account(disabledAccount, true)
+			if err != nil || account == nil {
+				return errors.New("disabled QA account could not be created")
+			}
+			account.Disabled = true
+			account.AccountEpoch = 1
+			account.DeviceEpoch = 1
+			account.Device = svc.Device{ID: strings.Repeat("e", 32), AccountID: disabledAccount,
+				PublicKey: bytes32(0x45), HWIDSignal: strings.Repeat("f", 64), RegisteredAt: registered}
+			account.Access[0] = svc.V2Token{Digest: accessDigest, IssuedAt: registered, ExpiresAt: registered.Add(5 * time.Minute),
+				MonoUntil: time.Hour, Epoch: "disabled-qa-epoch", AccountEpoch: account.AccountEpoch, DeviceEpoch: account.DeviceEpoch}
+			return tx.Audit(svc.DiscordAudit{At: registered, Actor: strings.Repeat("a", 32), Subject: strings.Repeat("b", 32),
+				Action: "qa.persistence", Outcome: "allow", Reason: "disabled-fixture-seeded"})
+		}); err != nil {
+			t.Fatalf("persist disabled QA account and bearer: %v", err)
+		}
+
+		rest := &discord{roles: map[string][]string{}, members: map[string]bool{}}
+		noNetwork := tokenTransport(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("unexpected provider HTTP request in durable denial test")
+		})
+		flow, err := svc.NewDiscordV2(durableFlowConfig(), store.V2Repository(), rest, noNetwork, func() (time.Time, time.Duration) {
+			now := time.Now()
+			return now.UTC(), 0
+		})
+		if err != nil {
+			t.Fatalf("create durable QA HTTP flow: %v", err)
+		}
+		server := (&svc.Server{DiscordV2: flow, Inventory: inventory, Config: svc.ServerConfig{
+			ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x29),
+		}}).Handler()
+		req := httptest.NewRequest(http.MethodGet, releasePath(inputs[0]), nil)
+		req.Host = "motchi.example"
+		req.TLS = &tls.ConnectionState{}
+		req.RemoteAddr = "192.0.2.1:12345"
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		denied := httptest.NewRecorder()
+		server.ServeHTTP(denied, req)
+		if denied.Code != http.StatusUnauthorized || denied.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("disabled-account protected target returned status %d and challenge %q", denied.Code, denied.Header().Get("WWW-Authenticate"))
+		}
+		requestID := denied.Header().Get("X-Request-ID")
+		if len(requestID) != 32 {
+			t.Fatalf("protected denial has invalid request ID %q", requestID)
+		}
+		responseBody := denied.Body.Bytes()
+		if got, want := string(responseBody), `{"error":"unauthenticated","requestId":"`+requestID+`"}`; got != want {
+			t.Fatalf("disabled-account response differs from the frozen protected 401: %q", got)
+		}
+		if strings.Contains(string(responseBody), inventoryImage) || strings.Contains(string(responseBody), string(target)) {
+			t.Fatal("disabled-account response contained fixture artifact bytes")
+		}
+		contentLengths := denied.Header().Values("Content-Length")
+		if len(contentLengths) > 1 || len(contentLengths) == 1 && contentLengths[0] != fmt.Sprint(len(responseBody)) {
+			t.Fatalf("disabled-account response has invalid Content-Length values %q for %d bytes", contentLengths, len(responseBody))
+		}
+		for name, values := range denied.Header() {
+			if strings.Contains(name, inventoryImage) || strings.Contains(name, string(target)) {
+				t.Fatal("disabled-account response header name contained fixture artifact bytes")
+			}
+			for _, value := range values {
+				if strings.Contains(value, inventoryImage) || strings.Contains(value, string(target)) {
+					t.Fatal("disabled-account response header value contained fixture artifact bytes")
+				}
+			}
+		}
+
+		rows, err := primaryDB.QueryContext(ctx, `SELECT event_body FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$1`, requestID)
+		if err != nil {
+			t.Fatalf("query durable audit row through administrator connection: %v", err)
+		}
+		defer rows.Close()
+		matches := 0
+		for rows.Next() {
+			var body []byte
+			if err := rows.Scan(&body); err != nil {
+				t.Fatalf("read durable audit event body: %v", err)
+			}
+			var event svc.AuditEvent
+			if err := json.Unmarshal(body, &event); err != nil {
+				t.Fatalf("decode durable audit event body: %v", err)
+			}
+			if event.RequestID != requestID || event.Action != "bearer.authorization" || event.Outcome != "deny" || event.Reason != "invalidated" {
+				t.Fatalf("request %s has unexpected durable denial event: %+v", requestID, event)
+			}
+			matches++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("finish durable audit query: %v", err)
+		}
+		if matches != 1 {
+			t.Fatalf("disabled-account response request ID matched %d durable audit events, want exactly one", matches)
+		}
+	})
 
 	accessDigest := sha256.Sum256([]byte("disposable QA access token"))
 	refreshDigest := sha256.Sum256([]byte("disposable QA refresh token"))
