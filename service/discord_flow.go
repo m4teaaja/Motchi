@@ -247,12 +247,12 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 		return Challenge{}, err
 	}
 	if f.closed.Load() {
-		f.cleanup(c.ID)
+		f.cleanup(c.ID, "flow_closed")
 		return Challenge{}, ErrUnavailable
 	}
 	// A helper that disappears must not leave a staged code resident indefinitely.
 	claimID := c.ID
-	time.AfterFunc(f.remaining(&claim), func() { f.cleanup(claimID) })
+	time.AfterFunc(f.remaining(&claim), func() { f.cleanup(claimID, "expired") })
 	return c, nil
 }
 
@@ -267,18 +267,49 @@ func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
 	return min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
 }
 
-func (f *DiscordV2) cleanup(id string) {
+func (f *DiscordV2) cleanup(id, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, _ DiscordTransaction) error {
-		if c != nil && c.Epoch == f.epoch {
-			c.Terminate()
+	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
+		if c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+			return nil
 		}
-		return nil
+		now, sampleErr := f.timeSample()
+		at := now.Lower
+		if sampleErr != nil {
+			// Use the last qualified UTC sample; never substitute an unqualified wall clock.
+			f.timeMu.Lock()
+			at = f.lastUTC
+			f.timeMu.Unlock()
+		}
+		audit := f.auditAt(ctx, c, "discord.cleanup", "deny", reason, at)
+		c.Terminate()
+		auditErr := tx.Audit(audit)
+		if auditErr != nil && !packageDurableV2(f.store) {
+			// The in-memory QA adapter is not authoritative. Preserve credential
+			// erasure if its optional audit sink is unavailable; the durable
+			// repository must reject this mutation without its mandatory audit.
+			return nil
+		}
+		return auditErr
 	})
 	if err != nil {
 		// An unconfirmed cleanup fences all claims in this epoch.
 		f.closed.Store(true)
+		if !packageDurableV2(f.store) {
+			// The in-memory QA adapter has no durable guard or authority. Keep
+			// the historical best-effort credential erasure when its audit sink
+			// fails; durable stores never take this path.
+			_ = f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, _ DiscordTransaction) error {
+				if c != nil && c.Epoch == f.epoch && c.Phase != DiscordTerminal {
+					c.Terminate()
+				}
+				return nil
+			})
+		}
+		if discarder, ok := f.store.(interface{ discardDiscordCode(string) }); ok {
+			discarder.discardDiscordCode(id)
+		}
 	}
 }
 
@@ -421,7 +452,7 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 	})
 	if err != nil {
 		if expired {
-			f.cleanup(p.ID)
+			f.cleanup(p.ID, "expired")
 		}
 		return DiscordClaim{}, err
 	}

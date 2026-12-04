@@ -45,10 +45,12 @@ The following other browser-flow claim mutations currently stage neither an audi
 | Poll claim: `DiscordAvailable` → `DiscordExchanging` ([`service/discord_flow.go:399`](../../../service/discord_flow.go#L399)) | `discord.poll` / `allow` / `claimed` |
 | Issuance poll: `DiscordApproved` → `DiscordIssuing` ([`service/discord_flow.go:403`](../../../service/discord_flow.go#L403)) | `discord.poll` / `allow` / `issuing` |
 | Verified provider identity: `DiscordExchanging` → `DiscordAwaitingApproval` ([`service/discord_flow.go:463`](../../../service/discord_flow.go#L463)) | `discord.provider` / `allow` / `identity_verified` |
-| Cleanup termination without audit or accepted-time advance ([`service/discord_flow.go:275`](../../../service/discord_flow.go#L275)) | Proposed cleanup audit tuple and accepted-time handling remain open |
+| Expiry cleanup termination ([`service/discord_flow.go:270`](../../../service/discord_flow.go#L270)) | `discord.cleanup` / `deny` / `expired`; no accepted-time advance |
 | Provider-unavailable termination without audit or accepted-time advance ([`service/discord_flow.go:486-491`](../../../service/discord_flow.go#L486)) | Proposed unavailable audit tuple and accepted-time handling remain open |
 
 The provider-denial path at [`service/discord_flow.go:483-490`](../../../service/discord_flow.go#L483) retains its existing `discord.provider` / `deny` / `provider_denial` event. Issuance completion in [`service/v2_session.go:36-156`](../../../service/v2_session.go#L36) is not in this proposed set: it advances accepted time and stages the existing issuance and device-mutation audit events. The wire contract is unchanged. The system browser receives the browser-start response and must not treat a 503 as proof of rollback. The S06 helper only opens the page and polls a separate endpoint, so its flow is unchanged. S08 startup orchestration can start a fresh challenge on explicit Retry. S09 composition can use the binding outcome and treats a browser 503 as inconclusive about commit. Audit ledger consumers can accept `discord.start` / `allow` / `bound` as a committed binding event, including when the browser received 503. S07 service review is the provider review. Consumer sign-off was **granted** on 2026-12-04 by the independent re-review (Sol) of `a583ade..50c07ef`, for the browser-start contract only. Uncertain-commit and post-commit fault injection remain **NOT_RUN**.
+
+When the challenge expiry timer cleans up a claim from its own flow epoch, it commits `DiscordTerminal` and `discord.cleanup` / `deny` / `expired` atomically. Cleanup does not advance accepted time. It stages nothing and leaves the claim and code cache alone for a missing claim, foreign epoch or already terminal claim. The timer's monotonic deadline establishes that expiry cleanup ran. Cleanup still takes one qualified time sample; if that sample fails, the event timestamp is the flow's last successfully qualified UTC sample, because it is the only qualified time available and the challenge could only have been created after a qualified sample. It never substitutes an unqualified wall-clock value. A committed terminal transition removes the process-local OAuth code. If audit persistence fails, the row is rolled back, denial preservation follows the repository policy, the code is removed from the local cache, and the flow remains fenced until restart. The 3 s injected-clock PostgreSQL regression uses the real `time.AfterFunc` path. The in-memory test repository does not enforce the durable store's staged-audit requirement, so it cannot reproduce this specific rejection.
 
 ## Amendment 2026-12-04 · Durable Discord callback staging
 
@@ -58,4 +60,18 @@ An in-memory pre-commit audit failure leaves the bound claim unchanged and does 
 
 The golden `discord-callback-staging-v1.json` pins the tuple, explicit no accepted-time advance, success, replay, failed-sample denial, expiry boundary, audit rollback and a specification-only uncertain-commit outcome. The uncertain-commit row is not runtime test evidence. S07 provider review and affected S06/S08/S09 consumer review are **PENDING independent review**. No other proposed transition is implemented by this amendment.
 
-The golden `discord-start-binding-v1.json` pins the tuple, no accepted-time advance and success, replay, definite pre-commit failure, uncertain/post-commit failure and under-one-second outcomes. The integration test consumes its tuple. A pre-existing open defect remains: `UpdateDiscord` can lose a staged denial if the claim `UPDATE` fails, and it does not require exactly one affected row. This amendment does not fix that defect.
+The golden `discord-start-binding-v1.json` pins the tuple, no accepted-time advance and success, replay, definite pre-commit failure, uncertain/post-commit failure and under-one-second outcomes. The integration test consumes its tuple. The earlier SVC-07b denial-loss defect is fixed: `UpdateDiscord` requires exactly one affected row and preserves staged denials when the claim write fails.
+
+## Amendment 2026-12-05 · Cleanup audit reasons
+
+The expiry timer continues to stage `discord.cleanup` / `deny` / `expired` only for a changed claim in its own flow epoch. Real expiry detected by polling uses the same tuple. Error-path cleanup is a separate erasure cause and must not be recorded as expiry. It stages these tuples, without advancing accepted time:
+
+| Cleanup caller | Tuple |
+| --- | --- |
+| Flow closed after challenge creation | `discord.cleanup` / `deny` / `flow_closed` |
+| OAuth exchange or verified identity failure | `discord.cleanup` / `deny` / `exchange_failed` |
+| Authentication lane refusal | `discord.cleanup` / `deny` / `lane_refused` |
+| Session/device issuance failure | `discord.cleanup` / `deny` / `issuance_failed` |
+| Existing denial transaction failed to commit | `discord.cleanup` / `deny` / `deny_commit_failed` |
+
+These are reason categories for the caller that initiated erasure. They do not replace the original provider, issuance or denial event when that event committed. If cleanup cannot commit, it discards the process-local OAuth code and fences the flow; it does not bypass the durable changed-claim audit guard or claim that the durable row was erased. A durable failed cleanup preserves its denial in the independent journal and requires normal journal reconciliation before store close/restart. The expiry golden pins the expiry tuple and these caller-specific error tuples. S07 provider review and affected consumers remain pending independent review.

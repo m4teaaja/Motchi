@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "cleanupEvent": {
+    "action": "discord.cleanup",
+    "outcome": "deny",
+    "reason": "expired"
+  },
+  "errorCleanupEvents": [
+    { "caller": "flow_closed", "action": "discord.cleanup", "outcome": "deny", "reason": "flow_closed" },
+    { "caller": "exchange_failure", "action": "discord.cleanup", "outcome": "deny", "reason": "exchange_failed" },
+    { "caller": "lane_refusal", "action": "discord.cleanup", "outcome": "deny", "reason": "lane_refused" },
+    { "caller": "issuance_failure", "action": "discord.cleanup", "outcome": "deny", "reason": "issuance_failed" },
+    { "caller": "failed_deny_commit", "action": "discord.cleanup", "outcome": "deny", "reason": "deny_commit_failed" }
+  ],
+  "acceptedTimeAdvance": false,
+  "failedSampleTimestamp": "last_qualified_utc",
+  "noOpClaims": ["missing", "foreign_epoch", "terminal"],
+  "outcomes": [
+    { "name": "success", "phase": "terminal_committed", "audit": "one_cleanup_event", "flow": "open", "cachedCode": "removed" },
+    { "name": "no_op", "phase": "unchanged", "audit": "no_event", "flow": "open", "cachedCode": "unchanged" },
+    { "name": "audit_failure", "phase": "unchanged", "audit": "denial_preserved_or_fenced", "flow": "fenced_until_restart", "cachedCode": "discarded" }
+  ]
+}

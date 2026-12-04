@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -180,6 +182,198 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	} else {
 		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
+
+	t.Run("expiry cleanup commits once and preserves the flow", func(t *testing.T) {
+		h, flow, claim := newDurableExpiringFlow(t, store.V2Repository())
+		start := h.bind(claim, "56789ABCDEFG", http.StatusSeeOther)
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatal("durable browser start did not set its binding cookie")
+		}
+		callbackCode := "qa-oauth-code-expiry-cleanup"
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, callbackCode, ""), "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, callback, http.StatusSeeOther, "", 0)
+		var acceptedBefore time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedBefore); err != nil {
+			t.Fatal("read accepted-time floor before cleanup")
+		}
+		waitDurableCleanup(t)
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
+			t.Fatalf("expiry cleanup did not commit a terminal claim: phase=%d err=%v", phase, err)
+		}
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", subjectHash[:16])
+		var events int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='expired' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&events); err != nil || events != 1 {
+			t.Fatalf("cleanup audit count=%d, want exactly one: %v", events, err)
+		}
+		var acceptedAfter time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedAfter); err != nil || !acceptedAfter.Equal(acceptedBefore) {
+			t.Fatalf("cleanup advanced accepted time: before=%s after=%s err=%v", acceptedBefore, acceptedAfter, err)
+		}
+		unrelated := h.create("23456789ABCD", "DEFGHJKMNPQR")
+		if unrelated.ID == claim.ID {
+			t.Fatal("unrelated challenge reused the expired claim ID")
+		}
+		if err := flow.Close(ctx); err != nil {
+			t.Fatal("close durable cleanup flow")
+		}
+	})
+
+	t.Run("cleanup sample failure still commits using last qualified time", func(t *testing.T) {
+		h, flow, claim, base := newDurableExpiringFlowWithSampleFailure(t, store.V2Repository(), true)
+		waitDurableCleanup(t)
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
+			t.Fatalf("failed cleanup sample did not commit terminal claim: phase=%d err=%v", phase, err)
+		}
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		var eventAt time.Time
+		var events int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*),min((convert_from(event_body,'UTF8')::jsonb->>'At')::timestamptz) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, fmt.Sprintf("%x", subjectHash[:16])).Scan(&events, &eventAt); err != nil || events != 1 {
+			t.Fatalf("failed-sample cleanup event count=%d, want one: %v", events, err)
+		}
+		wantAt := base.Add(117 * time.Second)
+		if !eventAt.Equal(wantAt) {
+			t.Fatalf("failed-sample denial timestamp=%s, want last qualified UTC %s", eventAt, wantAt)
+		}
+		unrelated := h.request(http.MethodPost, qaChallenge, jsonText(map[string]string{
+			"operation": "discord", "devicePublicKey": b64(claim.key.Public().(ed25519.PublicKey)),
+			"pkceChallenge": sha64(qaVerifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:23456789ABCD"),
+			"browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:DEFGHJKMNPQR"),
+		}), "")
+		checkV2Wire(t, unrelated, http.StatusServiceUnavailable, "not_ready", 602)
+		if err := flow.Close(ctx); err != nil {
+			t.Fatal("close failed-sample cleanup flow")
+		}
+	})
+
+	t.Run("missing foreign-epoch and terminal cleanup are no-ops", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*testing.T, *testClaim)
+		}{
+			{name: "missing", mutate: func(t *testing.T, claim *testClaim) {
+				if _, err := primaryDB.ExecContext(ctx, `DELETE FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID); err != nil {
+					t.Fatal("remove claim before its expiry timer")
+				}
+			}},
+			{name: "foreign epoch", mutate: func(t *testing.T, claim *testClaim) {
+				_, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_discord_claims SET epoch='foreign',payload=jsonb_set(convert_from(payload,'UTF8')::jsonb,'{Epoch}',to_jsonb('foreign'::text))::text::bytea WHERE claim_id=$1`, claim.ID)
+				if err != nil {
+					t.Fatal("change claim epoch before its expiry timer")
+				}
+			}},
+			{name: "terminal", mutate: func(t *testing.T, claim *testClaim) {
+				_, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_discord_claims SET phase=$2::int,payload=jsonb_set(convert_from(payload,'UTF8')::jsonb,'{Phase}',to_jsonb($2::int))::text::bytea WHERE claim_id=$1`, claim.ID, int(svc.DiscordTerminal))
+				if err != nil {
+					t.Fatalf("make claim terminal before its expiry timer: %v", err)
+				}
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, flow, claim := newDurableExpiringFlow(t, store.V2Repository())
+				tc.mutate(t, claim)
+				var beforePhase int
+				var beforePayload []byte
+				if tc.name != "missing" {
+					if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&beforePhase, &beforePayload); err != nil {
+						t.Fatal("read unchanged-row baseline before no-op cleanup")
+					}
+				}
+				waitDurableCleanup(t)
+				subjectHash := sha256.Sum256([]byte(claim.ID))
+				var events int
+				if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, fmt.Sprintf("%x", subjectHash[:16])).Scan(&events); err != nil || events != 0 {
+					t.Fatalf("no-op cleanup audit count=%d, want 0: %v", events, err)
+				}
+				if tc.name == "missing" {
+					var rows int
+					if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&rows); err != nil || rows != 0 {
+						t.Fatalf("missing claim reappeared after cleanup: rows=%d err=%v", rows, err)
+					}
+				} else {
+					var afterPhase int
+					var afterPayload []byte
+					if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&afterPhase, &afterPayload); err != nil || afterPhase != beforePhase || !bytes.Equal(afterPayload, beforePayload) {
+						t.Fatalf("no-op cleanup changed claim row: phase %d -> %d, err=%v", beforePhase, afterPhase, err)
+					}
+				}
+				if tc.name != "missing" {
+					if _, err := primaryDB.ExecContext(ctx, `DELETE FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID); err != nil {
+						t.Fatal("remove no-op test claim after assertions")
+					}
+				}
+				if err := flow.Close(ctx); err != nil {
+					t.Fatal("close no-op cleanup flow")
+				}
+			})
+		}
+	})
+
+	t.Run("cleanup audit failure fences the flow and preserves the claim", func(t *testing.T) {
+		h, _, claim := newDurableExpiringFlow(t, store.V2Repository())
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", subjectHash[:16])
+		if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.cleanup_audit_attempt_seq`); err != nil {
+			t.Fatal("create cleanup audit attempt sentinel")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.reject_cleanup_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN IF convert_from(NEW.event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(NEW.event_body,'UTF8')::jsonb->>'Subject'='`+subject+`' THEN PERFORM nextval('public.cleanup_audit_attempt_seq'); RAISE EXCEPTION 'injected cleanup audit failure'; END IF; RETURN NEW; END $$`); err != nil {
+			t.Fatal("create cleanup audit failure trigger function")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER reject_cleanup_audit BEFORE INSERT ON public.v2_audit_events FOR EACH ROW EXECUTE FUNCTION public.reject_cleanup_audit()`); err != nil {
+			t.Fatal("create cleanup audit failure trigger")
+		}
+		waitDurableCleanup(t)
+		var called bool
+		var attempts int64
+		if err := primaryDB.QueryRowContext(ctx, `SELECT is_called,last_value FROM public.cleanup_audit_attempt_seq`).Scan(&called, &attempts); err != nil || !called || attempts != 1 {
+			t.Fatalf("injected failure did not reach cleanup audit INSERT: is_called=%t last_value=%d err=%v", called, attempts, err)
+		}
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase == int(svc.DiscordTerminal) {
+			t.Fatalf("failed cleanup changed the durable claim: phase=%d err=%v", phase, err)
+		}
+		failedChallenge := h.request(http.MethodPost, qaChallenge, jsonText(map[string]string{
+			"operation": "discord", "devicePublicKey": b64(claim.key.Public().(ed25519.PublicKey)),
+			"pkceChallenge": sha64(qaVerifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:456789ABCDEF"),
+			"browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:FGHJKMNPQRST"),
+		}), "")
+		checkV2Wire(t, failedChallenge, http.StatusServiceUnavailable, "not_ready", 602)
+		var events int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&events); err != nil || events != 0 {
+			t.Fatalf("rolled-back cleanup audit count=%d, want 0 before journal recovery: %v", events, err)
+		}
+		if _, err := primaryDB.ExecContext(ctx, `DROP TRIGGER reject_cleanup_audit ON public.v2_audit_events`); err != nil {
+			t.Fatal("drop cleanup audit failure trigger")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `DROP FUNCTION public.reject_cleanup_audit()`); err != nil {
+			t.Fatal("drop cleanup audit failure function")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `DROP SEQUENCE public.cleanup_audit_attempt_seq`); err != nil {
+			t.Fatal("drop cleanup audit failure sequence")
+		}
+		if err := store.Initialize(ctx); err != nil || !store.Ready(ctx) {
+			t.Fatalf("reconcile cleanup denial journal before store close: %v", err)
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal("close durable store before cleanup audit recovery")
+		}
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatal("reopen denial journal after cleanup audit failure")
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatal("durable store did not recover after cleanup audit failure")
+		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after cleanup audit recovery")
+		}
+	})
 
 	t.Run("durable browser start commits its binding and audit", func(t *testing.T) {
 		// Reuse the bounded loopback Discord/provider fixtures, but bind this
@@ -1647,6 +1841,51 @@ func durableFlowConfig() svc.Config {
 		DiscordRoleDeveloper: "5", DiscordRoleAdmin: "6", PublicURL: "https://motchi.example",
 		DiscordRedirectURI: "https://motchi.example/v2/sessions/discord/callback",
 		ProofIssuer:        "qa.motchi", ProofAudience: "qa.native.client", Environment: "test"}
+}
+
+func newDurableExpiringFlow(t *testing.T, repository svc.V2Repository) (*browserTest, *svc.DiscordV2, *testClaim) {
+	h, flow, claim, _ := newDurableExpiringFlowWithSampleFailure(t, repository, false)
+	return h, flow, claim
+}
+
+func newDurableExpiringFlowWithSampleFailure(t *testing.T, repository svc.V2Repository, failCleanupSample bool) (*browserTest, *svc.DiscordV2, *testClaim, time.Time) {
+	t.Helper()
+	h := newBrowserTest(t, false)
+	if err := h.flow.Close(t.Context()); err != nil {
+		t.Fatal("close unused in-memory QA flow")
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	clockStart := time.Now()
+	var samples atomic.Int32
+	var nearExpiryNanos atomic.Int64
+	clock := func() (time.Time, time.Time, time.Duration, bool) {
+		n := samples.Add(1)
+		elapsed := time.Duration(0)
+		if n == 2 {
+			nearExpiryNanos.Store(time.Since(clockStart).Nanoseconds())
+			elapsed = 117 * time.Second
+		} else if n > 2 {
+			elapsed = 117*time.Second + time.Since(clockStart) - time.Duration(nearExpiryNanos.Load())
+		}
+		now := base.Add(elapsed)
+		return now, now, elapsed, !(failCleanupSample && n > 2)
+	}
+	flow, err := svc.NewDiscordV2WithTime(h.cfg, repository, h.discord, h.transport, clock)
+	if err != nil {
+		t.Fatal("create durable DiscordV2 flow with injected qualified clock")
+	}
+	h.flow = flow
+	h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x2a)}}
+	h.handler = h.server.Handler()
+	claim := h.create("56789ABCDEFG", "HJKMNPQRSTVW")
+	return h, flow, claim, base
+}
+
+func waitDurableCleanup(t *testing.T) {
+	t.Helper()
+	// The injected clock leaves a 3 s timer delay through the real
+	// time.AfterFunc path. Leave room for scheduler and SQL latency.
+	time.Sleep(3200 * time.Millisecond)
 }
 
 func randomQAPassword(t *testing.T) string {

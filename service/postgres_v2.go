@@ -109,6 +109,32 @@ func (p *PostgresV2Store) failClosed() {
 	p.ready.Store(false)
 }
 
+func (p *PostgresV2Store) discardDiscordCode(id string) {
+	if p == nil || id == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.codes, id)
+	p.mu.Unlock()
+}
+
+func commitDiscordCodeCache(codes map[string]string, claim DiscordClaim) {
+	if claim.Code == "" || claim.Phase == DiscordTerminal {
+		delete(codes, claim.ID)
+		return
+	}
+	codes[claim.ID] = claim.Code
+}
+
+func discordClaimChanged(before, after DiscordClaim) bool {
+	if before.Code != after.Code {
+		return true
+	}
+	oldPayload, oldErr := encodeDiscordClaim(before)
+	newPayload, newErr := encodeDiscordClaim(after)
+	return oldErr != nil || newErr != nil || !bytes.Equal(oldPayload, newPayload)
+}
+
 // RequireInventoryPin binds this QA service instance to the exact export
 // digest configured by its operator. The independent checkpoint makes the
 // first accepted digest write-once across service restarts.
@@ -1338,12 +1364,7 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return ErrV2NotCommitted
 	}
-	claimChanged := false
-	if found {
-		oldPayload, oldErr := encodeDiscordClaim(priorClaim)
-		newPayload, newErr := encodeDiscordClaim(claim)
-		claimChanged = oldErr != nil || newErr != nil || !bytes.Equal(oldPayload, newPayload)
-	}
+	claimChanged := found && discordClaimChanged(priorClaim, claim)
 	if (claimChanged || work.hasAccountChanges()) && len(work.audits) == 0 && !work.accepted.After(state.accepted) {
 		_ = tx.Rollback()
 		return ErrV2NotCommitted
@@ -1369,7 +1390,7 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 		return ErrV2NotCommitted
 	}
-	if found {
+	if found && claimChanged {
 		newCode := claim.Code
 		claim.Code = ""
 		payload, err := encodeDiscordClaim(claim)
@@ -1419,12 +1440,8 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 		p.protected = next
 	}
-	if found {
-		if claim.Code == "" || claim.Phase == DiscordTerminal {
-			delete(p.codes, claim.ID)
-		} else {
-			p.codes[claim.ID] = claim.Code
-		}
+	if found && claimChanged {
+		commitDiscordCodeCache(p.codes, claim)
 	}
 	return nil
 }

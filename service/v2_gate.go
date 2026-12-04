@@ -34,6 +34,15 @@ func newDurableV2Composition(repo V2Repository) V2Repository {
 	return &durableV2Composition{V2Repository: repo, seal: packageDurableV2Seal}
 }
 
+func (d *durableV2Composition) discardDiscordCode(id string) {
+	if d == nil || id == "" {
+		return
+	}
+	if discarder, ok := d.V2Repository.(interface{ discardDiscordCode(string) }); ok {
+		discarder.discardDiscordCode(id)
+	}
+}
+
 func packageDurableV2(repo V2Repository) bool {
 	composition, ok := repo.(*durableV2Composition)
 	return ok && composition != nil && composition.seal == packageDurableV2Seal && composition.V2Repository != nil
