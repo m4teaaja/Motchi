@@ -298,21 +298,25 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	rotatedPriorShort := rotated
 	rotatedPriorShort.bundle.Root = fixtureRoot(t, keys, rotatedKeys,
 		append(append([]testKey{}, keys["root"][:1]...), rotatedKeys[:2]...), 2)
-	invalidAuthorizedKeyRoot := func() []byte {
+	noncanonicalYEncoding := "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+	if len(noncanonicalYEncoding) != 64 {
+		t.Fatal("noncanonical Ed25519 public-key encoding must be 32 bytes")
+	}
+	noncanonicalAuthorizedKeyRoot := func() []byte {
 		var root metadata.Metadata[metadata.RootType]
 		_, err := root.FromBytes(base.bundle.Root)
 		must(t, err)
-		badKey := &metadata.Key{Type: metadata.KeyTypeEd25519, Scheme: metadata.KeySchemeEd25519,
-			Value: metadata.KeyVal{PublicKey: strings.Repeat("00", 32)}}
-		badID, err := badKey.ID()
+		noncanonicalKey := &metadata.Key{Type: metadata.KeyTypeEd25519, Scheme: metadata.KeySchemeEd25519,
+			Value: metadata.KeyVal{PublicKey: noncanonicalYEncoding}}
+		noncanonicalKeyID, err := noncanonicalKey.ID()
 		must(t, err)
-		root.Signed.Keys[badID] = badKey
-		root.Signed.Roles["timestamp"].KeyIDs = []string{badID}
+		root.Signed.Keys[noncanonicalKeyID] = noncanonicalKey
+		root.Signed.Roles["timestamp"].KeyIDs = []string{noncanonicalKeyID}
 		return encode(t, &root, keys["root"][:2]...)
 	}()
-	invalidKeyRepo := base
-	invalidKeyRepo.bundle.Root = invalidAuthorizedKeyRoot
-	invalidKeyRepo.root = rootIdentity(1, invalidAuthorizedKeyRoot)
+	noncanonicalKeyRepo := base
+	noncanonicalKeyRepo.bundle.Root = noncanonicalAuthorizedKeyRoot
+	noncanonicalKeyRepo.root = rootIdentity(1, noncanonicalAuthorizedKeyRoot)
 
 	type parityCase struct {
 		name, stage, failure string
@@ -347,7 +351,7 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 		{name: "sequential-root-rotation", stage: "accepted", repo: rotated, rootBefore: base.bundle.Root},
 		{name: "root-rotation-successor-threshold-shortfall", stage: "rotation", failure: "signature", repo: rotatedShort, rootBefore: base.bundle.Root},
 		{name: "root-rotation-prior-threshold-shortfall", stage: "rotation", failure: "signature", repo: rotatedPriorShort, rootBefore: base.bundle.Root},
-		{name: "root-authorized-noncanonical-timestamp-key", stage: "metadata", failure: "metadata", repo: invalidKeyRepo, enrolled: invalidKeyRepo.root},
+		{name: "root-authorized-noncanonical-y-timestamp-key", stage: "metadata", failure: "metadata", repo: noncanonicalKeyRepo, enrolled: noncanonicalKeyRepo.root},
 		{name: "wrong-root-bytes", stage: "metadata", failure: "binding", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Root = append(bytes.Clone(i.Bundle.Root), ' ')
 		}},
@@ -593,8 +597,8 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 			if (tc.stage == "rotation" || tc.stage == "metadata") && got.TargetRequests != 0 {
 				t.Fatal("pre-activation rejection requested target bytes")
 			}
-			if tc.stage == "metadata" && got.Verified != nil {
-				t.Fatal("metadata rejection produced a verified target")
+			if (tc.stage == "rotation" || tc.stage == "metadata") && got.Verified != nil {
+				t.Fatalf("%s rejection produced a verified target", tc.stage)
 			}
 			wantRequests := 0
 			if tc.stage == "accepted" || tc.stage == "payload" {
