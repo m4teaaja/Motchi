@@ -93,7 +93,7 @@ func (f *releaseFixture) inventory(h *authTest, hostEdit func(*policy.Host)) *sv
 
 type record = map[string]any
 
-func releaseRecords(channelVersion int64, name, image string) (record, record, policy.TargetCustom) {
+func releaseRecords(channelVersion, promotion int64, name, image string) (record, record, policy.TargetCustom) {
 	digest := policy.Digest([]byte(image))
 	source := strings.Repeat("a", 40)
 	const tag = "v0.1.0-dev.1"
@@ -110,18 +110,21 @@ func releaseRecords(channelVersion int64, name, image string) (record, record, p
 		"tests":             []record{{"id": "Q01", "scope": "standalone-dev-windows-x64", "result": "PASS", "evidence": "disposable QA fixture", "artifactSha256": digest}, {"id": "Q12", "scope": "standalone-dev-windows-x64", "result": "PASS", "evidence": "disposable QA fixture", "artifactSha256": digest}},
 		"channelAssignment": nil}
 	assignment := record{"schema": 1, "kind": "channel-assignment", "environment": "test", "channel": "dev", "target": record{"name": name, "sha256": digest, "length": len(image)},
-		"promotionOrdinal": 12, "sourceCommit": source, "tag": tag, "approvals": []record{{"role": "automation-dev", "reference": "qa:1"}},
+		"promotionOrdinal": promotion, "sourceCommit": source, "tag": tag, "approvals": []record{{"role": "automation-dev", "reference": "qa:1"}},
 		"signedRole": record{"role": "dev", "version": channelVersion}}
 	custom := policy.TargetCustom{Schema: 1, Environment: policy.Test, Product: "motchi", ArtifactKind: "standalone-runtime-exe", DisplayVersion: "0.1.0-dev.1", Platform: "windows-x64",
-		RuntimeABI: policy.RuntimeABI{Major: 1}, Profiles: []string{"standalone-dev-windows-x64"}, Compatibility: policy.Compatibility{MinOSBuild: 22000}, Channel: policy.Dev, Promotion: 12, SourceCommit: source}
+		RuntimeABI: policy.RuntimeABI{Major: 1}, Profiles: []string{"standalone-dev-windows-x64"}, Compatibility: policy.Compatibility{MinOSBuild: 22000}, Channel: policy.Dev, Promotion: promotion, SourceCommit: source}
 	return assignment, evidence, custom
 }
 
 func (f *releaseFixture) input(version int64, change string) svc.ReleaseInput {
+	return f.inputAtPromotion(version, 1, 12, change)
+}
+
+func (f *releaseFixture) inputAtPromotion(version, channelVersion, promotion int64, change string) svc.ReleaseInput {
 	t := f.t
 	name := policy.Digest([]byte(f.payload)) + "." + inventoryLogical
-	channelVersion := int64(1)
-	a, e, c := releaseRecords(channelVersion, name, f.payload)
+	a, e, c := releaseRecords(channelVersion, promotion, name, f.payload)
 	tag := e["source"].(record)["tag"].(record)
 	target := a["target"].(record)
 	payload := f.payload
@@ -467,6 +470,57 @@ func TestSignedInventoryActivationRollbackPreservesSnapshot(t *testing.T) {
 	}
 	w = h.protected("GET", "/v1/releases/metadata/2.dev.json", "", token)
 	checkV2Wire(t, w, 404, "not_found", 603)
+}
+
+func TestPreviouslyAcceptedArtifactRequiresHigherPromotionOrdinal(t *testing.T) {
+	h := newAuthTest(t)
+	token := h.issueSession(false, "new").AccessToken
+	f := newReleaseFixture(t)
+	i := f.inventory(h, nil)
+	h.server.Inventory = i
+
+	previousBytes := "previously accepted fixture"
+	f.payload = previousBytes
+	previous := f.inputAtPromotion(1, 1, 12, "")
+	releaseMust(t, i.Activate(t.Context(), []svc.ReleaseInput{previous}))
+
+	currentBytes := "newer current fixture"
+	f.payload = currentBytes
+	current := f.inputAtPromotion(2, 2, 13, "")
+	releaseMust(t, i.Activate(t.Context(), []svc.ReleaseInput{current}))
+
+	f.payload = previousBytes
+	lower := f.inputAtPromotion(3, 3, 12, "")
+	if err := i.Activate(t.Context(), []svc.ReleaseInput{lower}); err != svc.ErrUnavailable {
+		t.Fatalf("previous artifact returned at its old ordinal: %v", err)
+	}
+	w := h.protected("GET", releasePath(current), "", token)
+	checkV2Wire(t, w, 200, "", 0)
+	if w.Body.String() != currentBytes {
+		t.Fatal("rejected rollback replaced the active signed snapshot")
+	}
+
+	repromoted := f.inputAtPromotion(4, 4, 14, "")
+	releaseMust(t, i.Activate(t.Context(), []svc.ReleaseInput{repromoted}))
+	w = h.protected("GET", releasePath(repromoted), "", token)
+	checkV2Wire(t, w, 200, "", 0)
+	if w.Body.String() != previousBytes {
+		t.Fatal("higher approved ordinal did not restore the previously accepted artifact")
+	}
+
+	deniedPromotion, approvedPromotion := false, false
+	for _, record := range h.repo.audit.Image().Records {
+		event := record.DiscordAudit
+		if event.Action != "release.activate" {
+			continue
+		}
+		deniedPromotion = deniedPromotion || event.Outcome == "deny"
+		approvedPromotion = approvedPromotion || event.Outcome == "allow" && event.Reason == "signed_promotion" &&
+			event.Release[2].Ordinal == 14 && event.Release[2].TargetSHA256 == policy.Digest([]byte(previousBytes))
+	}
+	if !deniedPromotion || !approvedPromotion {
+		t.Fatal("promotion denial and approved re-promotion were not audited")
+	}
 }
 
 func TestV2AuditsKnownTargetGrantDenialDuringOutage(t *testing.T) {

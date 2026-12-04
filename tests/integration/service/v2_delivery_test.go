@@ -36,6 +36,39 @@ func TestV2DeliveryRechecksBearerExpiryAtResponseStart(t *testing.T) {
 	}
 	checkV2Wire(t, h.protected("GET", releasePath(in), "", s.AccessToken), 401, "unauthenticated", 302)
 }
+
+func TestV2DeliveryRejectsDisabledAccountWithoutArtifactBytes(t *testing.T) {
+	h := newAuthTest(t)
+	user := h.issueSession(false, "new")
+	_, in := newReleaseFixture(t).activate(h, "")
+
+	allowed := h.protected("GET", releasePath(in), "", user.AccessToken)
+	checkV2Wire(t, allowed, 200, "", 0)
+	if allowed.Body.String() != inventoryImage {
+		t.Fatal("authorized delivery did not return the accepted artifact")
+	}
+
+	admin := h.issueSession(false, "admin")
+	checkV2Wire(t, h.protected("POST", qaAdmin+"disable", qaReason, admin.AccessToken), 204, "", 0)
+
+	denied := h.protected("GET", releasePath(in), "", user.AccessToken)
+	checkV2Wire(t, denied, 401, "unauthenticated", 302)
+	if denied.Body.String() == inventoryImage || denied.Header().Get("Content-Length") != "" {
+		t.Fatal("disabled account received artifact bytes or length")
+	}
+
+	found := false
+	for _, record := range h.repo.audit.Image().Records {
+		event := record.DiscordAudit
+		if event.Action == "bearer.authorization" && event.Outcome == "deny" && event.Reason == "invalidated" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("disabled-account delivery denial was not durably audited as an invalidated bearer")
+	}
+}
+
 func TestV2AccessUsesBothClockCutoffs(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
