@@ -45,3 +45,7 @@ The owner approved the lead's proposal in the orchestration session ("Ja, freige
 Not covered: native provider cutover, production trust placement, signer or key custody. Still open for the S00 steward with consumer review: persisted schema, field mapping, error taxonomy and compatibility boundary (S05 item 1). Native durable tests DS-01 to DS-16 stay **NOT_RUN** until implemented.
 
 Next package after SVC-07a is accepted: the S00 steward definition of that schema, then the isolated native store test target. One agent at a time.
+
+## SVC-07a result and publication note · 2026-12-04
+
+SVC-07a is accepted after independent re-review ([S07](S07.md)). The branch is **not pushed**: its ancestry up to `7002b33` carries local absolute paths in `S07.md` that the earlier `codex/svc-03-clean-publication` branch removed. Publish it as a clean branch on top of that publication state; do not push this branch as it is. No history is rewritten.
