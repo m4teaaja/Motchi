@@ -77,6 +77,10 @@ func decodeEnrollmentMarker(raw []byte, schema map[string]any) (map[string]any, 
 
 // checkEnrollmentLoad exercises the byte decoder and ordered caller binding (Δ).
 func checkEnrollmentLoad(markerBytes, recordBytes []byte, requestEnvironment string, source trustedRootSource) enrollmentFailure {
+	return checkEnrollmentOperation(markerBytes, recordBytes, requestEnvironment, source, "", transitionIdentity{})
+}
+
+func checkEnrollmentOperation(markerBytes, recordBytes []byte, requestEnvironment string, source trustedRootSource, operation string, operationRoot transitionIdentity) enrollmentFailure {
 	schema, err := readEnrollmentSchema()
 	if err != nil {
 		return enrollmentFailure{Category: "STATE_CORRUPT", Stage: "SECURE_OPEN_READ_DECODE_VALIDATE"}
@@ -85,10 +89,10 @@ func checkEnrollmentLoad(markerBytes, recordBytes []byte, requestEnvironment str
 	if failure.Category != "" {
 		return failure
 	}
-	return checkEnrollmentLoadDecoded(marker, recordBytes, requestEnvironment, source)
+	return checkEnrollmentLoadDecoded(marker, recordBytes, requestEnvironment, source, operation, operationRoot)
 }
 
-func checkEnrollmentLoadDecoded(marker map[string]any, recordBytes []byte, requestEnvironment string, source trustedRootSource) enrollmentFailure {
+func checkEnrollmentLoadDecoded(marker map[string]any, recordBytes []byte, requestEnvironment string, source trustedRootSource, operation string, operationRoot transitionIdentity) enrollmentFailure {
 	binding := enrollmentFailure{Category: "STATE_BINDING", Stage: "OPERATION_BINDING"}
 	if err := validate(recordBytes, testClockBounds()); err != nil {
 		return enrollmentFailure{Category: "STATE_CORRUPT", Stage: "SECURE_OPEN_READ_DECODE_VALIDATE", Reason: enrollmentReasonSchema}
@@ -104,10 +108,27 @@ func checkEnrollmentLoadDecoded(marker map[string]any, recordBytes []byte, reque
 	if marker["environment"] != requestEnvironment || record.Environment != requestEnvironment {
 		return binding
 	}
-	if !trustedCurrentRootSource(source) || record.Root != source.CurrentRoot {
+	if !trustedCurrentRootSource(source) || !recordRootOperationAllowed(record.Root, source, operation, operationRoot) {
 		return binding
 	}
 	return enrollmentFailure{}
+}
+
+func recordRootOperationAllowed(recordRoot transitionIdentity, source trustedRootSource, operation string, operationRoot transitionIdentity) bool {
+	chain := source.Chain
+	if len(chain) == 0 && source.InitialRoot == source.CurrentRoot {
+		chain = []transitionIdentity{source.InitialRoot}
+	}
+	for i, root := range chain {
+		if root != recordRoot {
+			continue
+		}
+		if i == len(chain)-1 {
+			return true
+		}
+		return operation == "RotateRoot" && operationRoot == chain[i+1]
+	}
+	return false
 }
 
 func identityFromJSON(value map[string]any) transitionIdentity {
@@ -217,7 +238,7 @@ func TestEnrollmentRestartAfterRotationUsesCurrentChainRoot(t *testing.T) {
 		t.Fatalf("rotated record fixture invalid: %v", err)
 	}
 	initial := transitionIdentity{Version: 1, SHA256: strings.Repeat("a", 64), Length: 2829}
-	source := trustedRootSource{InitialRoot: initial, CurrentRoot: rotated, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true}
+	source := trustedRootSource{InitialRoot: initial, CurrentRoot: rotated, Chain: []transitionIdentity{initial, rotated}, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true}
 	if got := checkEnrollmentLoad(marker, rotatedRecord, "test", source); got.Category != "" {
 		t.Fatalf("valid restart after rotation rejected: %+v", got)
 	}
@@ -230,6 +251,29 @@ func TestEnrollmentRestartAfterRotationUsesCurrentChainRoot(t *testing.T) {
 	}
 	if got := checkEnrollmentLoad(marker, wrongRecord, "test", source); got.Category != "STATE_BINDING" || got.Stage != "OPERATION_BINDING" {
 		t.Fatalf("record not equal to chain result = %+v, want STATE_BINDING at OPERATION_BINDING", got)
+	}
+	laggingSource := trustedRootSource{InitialRoot: initial, CurrentRoot: rotated, Chain: []transitionIdentity{initial, rotated}, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true}
+	initialRecord := record
+	if got := checkEnrollmentOperation(marker, initialRecord, "test", laggingSource, "RotateRoot", rotated); got.Category != "" {
+		t.Fatalf("chain-one-ahead restart rejected immediate RotateRoot: %+v", got)
+	}
+	if got := checkEnrollmentLoad(marker, initialRecord, "test", laggingSource); got.Category != "STATE_BINDING" || got.Stage != "OPERATION_BINDING" {
+		t.Fatalf("chain-one-ahead restart allowed ordinary operation: %+v", got)
+	}
+	foreign := initial
+	foreign.Version = 3
+	foreign.Length = 1200
+	foreign.SHA256 = strings.Repeat("c", 64)
+	state["root"] = map[string]any{"version": json.Number("3"), "sha256": foreign.SHA256, "length": json.Number("1200")}
+	foreignRecord, err := canonicalJSON(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(foreignRecord, testClockBounds()); err != nil {
+		t.Fatalf("not-in-chain record is structurally invalid: %v", err)
+	}
+	if got := checkEnrollmentOperation(marker, foreignRecord, "test", laggingSource, "RotateRoot", rotated); got.Category != "STATE_BINDING" || got.Stage != "OPERATION_BINDING" {
+		t.Fatalf("root absent from chain accepted: %+v", got)
 	}
 	corruptRecord := []byte(`{"schema":1}`)
 	wrongAnchor := source

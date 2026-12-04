@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -587,7 +588,7 @@ func jsonDifferencePaths(a, b any, path string) []string {
 		}
 		return changes
 	}
-	if fmt.Sprint(a) != fmt.Sprint(b) {
+	if !reflect.DeepEqual(a, b) {
 		return []string{path}
 	}
 	return nil
@@ -603,53 +604,101 @@ func TestRecordNegativeFixtureMutationAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decode := func(raw []byte) any {
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			return nil
-		}
-		return value
+	mutations := map[string]struct {
+		path  string
+		value any
+	}{
+		"duplicate_key--schema.json":              {"schema", "duplicate-key: schema"},
+		"inconsistent_relationship--ordinal.json": {"applicability.dev.promotionOrdinal", json.Number("8")},
+		"noncanonical--whitespace.json":           {"$whitespace", "one space after accepted"},
+		"unknown_field--schema.json":              {"future", json.Number("0")},
+		"wrong_environment--binding.json":         {"environment", "staging"},
+		"wrong_root--binding.json":                {"root.sha256", strings.Repeat("b", 64)},
+		"wrong_type--environment.json":            {"environment", json.Number("1")},
+		"wrong_version--schema.json":              {"schema", json.Number("2")},
 	}
-	minimal, populated := decode(minimalBytes), decode(populatedBytes)
 	files, err := filepath.Glob(filepath.Join(fixtures, "invalid", "*.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, file := range files {
 		name := filepath.Base(file)
+		want, ok := mutations[name]
+		if !ok {
+			t.Errorf("%s has no pinned mutation path/value", name)
+			continue
+		}
 		raw, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var base any
+		var baseBytes []byte
 		if strings.HasPrefix(name, "inconsistent_relationship") {
-			base = populated
+			baseBytes = populatedBytes
 		} else {
-			base = minimal
+			baseBytes = minimalBytes
 		}
-		fixture := decode(raw)
-		changes := []string(nil)
-		if fixture != nil {
-			changes = jsonDifferencePaths(base, fixture, "")
-		}
-		if name == "duplicate_key--schema.json" {
-			want := bytes.Replace(minimalBytes, []byte(`,"schema":1}`), []byte(`,"schema":1,"schema":1}`), 1)
-			if !bytes.Equal(raw, want) {
-				t.Errorf("%s is not exactly one duplicated key of valid/minimal.json", name)
-			}
-			continue
-		}
-		if name == "noncanonical--whitespace.json" {
-			want := bytes.Replace(minimalBytes, []byte(`"accepted":{},"applicability"`), []byte(`"accepted":{}, "applicability"`), 1)
-			if !bytes.Equal(raw, want) {
-				t.Errorf("%s is not exactly one whitespace mutation of valid/minimal.json", name)
-			}
-			continue
-		}
-		if len(changes) != 1 {
-			t.Errorf("%s differs from its valid baseline in %d semantic paths (%v), want exactly one", name, len(changes), changes)
+		if err := auditRecordNegativeMutation(name, want.path, want.value, baseBytes, raw); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
+
+	staging, err := os.ReadFile(filepath.Join(fixtures, "invalid", "wrong_environment--binding.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auditRecordNegativeMutation("wrong_root--binding.json", "root.sha256", strings.Repeat("b", 64), minimalBytes, staging); err == nil {
+		t.Fatal("swapping wrong_root fixture for staging bytes passed its pinned binding-mutation audit")
+	}
+}
+
+func auditRecordNegativeMutation(name, wantPath string, wantValue any, baselineBytes, raw []byte) error {
+	if name == "duplicate_key--schema.json" {
+		want := bytes.Replace(baselineBytes, []byte(`,"schema":1}`), []byte(`,"schema":1,"schema":1}`), 1)
+		if !bytes.Equal(raw, want) {
+			return fmt.Errorf("changed path/value = %s/%v, want exact duplicate key schema", wantPath, wantValue)
+		}
+		return nil
+	}
+	if name == "noncanonical--whitespace.json" {
+		want := bytes.Replace(baselineBytes, []byte(`"accepted":{},"applicability"`), []byte(`"accepted":{}, "applicability"`), 1)
+		if !bytes.Equal(raw, want) {
+			return fmt.Errorf("changed path/value = %s/%v, want exact single whitespace mutation", wantPath, wantValue)
+		}
+		return nil
+	}
+	baseline, err := strictjson.Parse(baselineBytes, maxRecord, 8)
+	if err != nil {
+		return fmt.Errorf("parse baseline: %w", err)
+	}
+	fixture, err := strictjson.Parse(raw, maxRecord, 8)
+	if err != nil {
+		return fmt.Errorf("parse semantic negative: %w", err)
+	}
+	changes := jsonDifferencePaths(baseline, fixture, "")
+	if len(changes) != 1 || changes[0] != wantPath {
+		return fmt.Errorf("changed paths = %v, want only %s", changes, wantPath)
+	}
+	gotValue, ok := jsonValueAtPath(fixture, wantPath)
+	if !ok || !reflect.DeepEqual(gotValue, wantValue) {
+		return fmt.Errorf("value at %s = %#v (%T), want %#v (%T)", wantPath, gotValue, gotValue, wantValue, wantValue)
+	}
+	return nil
+}
+
+func jsonValueAtPath(value any, path string) (any, bool) {
+	current := value
+	for _, part := range strings.Split(path, ".") {
+		object, ok := current.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		current, ok = object[part]
+		if !ok {
+			return nil, false
+		}
+	}
+	return current, true
 }
 
 func TestStateV1GeneratedOversize(t *testing.T) {

@@ -23,16 +23,23 @@ func TestAcceptanceTransitionsMatchReleasePolicyStore(t *testing.T) {
 	cases := []struct {
 		name              string
 		withApplicability bool
+		initialOrdinal    int64
+		candidateOrdinal  int64
 		operation         transitionOperation
 		wantRollback      bool
 	}{
 		{name: "Accept refreshes accepted-only channel role at same ordinal", operation: transitionAccept},
 		{name: "Accept respects existing applicability floor", withApplicability: true, operation: transitionAccept, wantRollback: true},
+		{name: "Accept advances role at ordinal 11 above lagging applicability floor at ordinal 10", withApplicability: true, initialOrdinal: 10, candidateOrdinal: 11, operation: transitionAccept},
 		{name: "AcceptApplicable requires exact accepted channel role", operation: transitionAcceptApplicable, wantRollback: true},
 		{name: "AcceptApplicable respects existing applicability identity", withApplicability: true, operation: transitionAcceptApplicable, wantRollback: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			initialCustom := custom
+			if tc.initialOrdinal != 0 {
+				initialCustom.Promotion = tc.initialOrdinal
+			}
 			store := releasepolicy.Store{
 				Path:        filepath.Join(t.TempDir(), "trust", "state.json"),
 				Clock:       transitionStoreClock{now},
@@ -43,12 +50,12 @@ func TestAcceptanceTransitionsMatchReleasePolicyStore(t *testing.T) {
 			if err := store.Enroll(ctx, releasepolicy.Test, root); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.Accept(ctx, releasepolicy.Test, baseRoles, target, custom, now.Add(time.Hour)); err != nil {
+			if err := store.Accept(ctx, releasepolicy.Test, baseRoles, target, initialCustom, now.Add(time.Hour)); err != nil {
 				t.Fatal(err)
 			}
 			if tc.withApplicability {
-				if err := store.AcceptApplicable(ctx, releasepolicy.Test, baseRoles, target, custom,
-					transitionStoreApplicability(now, baseRoles.Channel, target, custom), now.Add(20*time.Minute)); err != nil {
+				if err := store.AcceptApplicable(ctx, releasepolicy.Test, baseRoles, target, initialCustom,
+					transitionStoreApplicability(now, baseRoles.Channel, target, initialCustom), now.Add(20*time.Minute)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -60,19 +67,24 @@ func TestAcceptanceTransitionsMatchReleasePolicyStore(t *testing.T) {
 			old := transitionStateFromStore(before)
 			candidateRoles := baseRoles
 			candidateRoles.Channel = transitionStoreIdentity(5, "f")
+			candidateCustom := initialCustom
+			if tc.candidateOrdinal != 0 {
+				candidateCustom.Promotion = tc.candidateOrdinal
+			}
 			candidate := cloneTransitionState(t, old)
 			accepted := candidate.Accepted[string(releasepolicy.Dev)]
 			accepted.Roles.Channel = toTransitionIdentity(candidateRoles.Channel)
+			accepted.Ordinal = candidateCustom.Promotion
 			candidate.Accepted[string(releasepolicy.Dev)] = accepted
 
 			var writeErr error
 			switch tc.operation {
 			case transitionAccept:
-				writeErr = store.Accept(ctx, releasepolicy.Test, candidateRoles, target, custom, now.Add(time.Hour))
+				writeErr = store.Accept(ctx, releasepolicy.Test, candidateRoles, target, candidateCustom, now.Add(time.Hour))
 			case transitionAcceptApplicable:
-				app := transitionStoreApplicability(now, candidateRoles.Channel, target, custom)
-				candidate.Applicable[string(releasepolicy.Dev)] = toTransitionApp(app, candidateRoles.Channel, target, custom)
-				writeErr = store.AcceptApplicable(ctx, releasepolicy.Test, candidateRoles, target, custom, app, now.Add(20*time.Minute))
+				app := transitionStoreApplicability(now, candidateRoles.Channel, target, candidateCustom)
+				candidate.Applicable[string(releasepolicy.Dev)] = toTransitionApp(app, candidateRoles.Channel, target, candidateCustom)
+				writeErr = store.AcceptApplicable(ctx, releasepolicy.Test, candidateRoles, target, candidateCustom, app, now.Add(20*time.Minute))
 			default:
 				t.Fatalf("unsupported operation %q", tc.operation)
 			}

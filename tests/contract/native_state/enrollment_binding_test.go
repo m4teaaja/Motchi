@@ -20,6 +20,7 @@ type enrollmentMarker struct {
 type trustedRootSource struct {
 	InitialRoot  transitionIdentity
 	CurrentRoot  transitionIdentity
+	Chain        []transitionIdentity
 	Kind         string
 	ChainValid   bool
 	InputPresent bool
@@ -29,6 +30,8 @@ type enrollmentRequest struct {
 	Environment       string
 	Explicit          bool
 	FreshStoreKnown   bool
+	Operation         string
+	OperationRoot     transitionIdentity
 	TrustedRootSource trustedRootSource
 }
 
@@ -68,11 +71,30 @@ func checkEnrollmentBinding(marker enrollmentMarker, record *transitionState, re
 	if marker.Environment != "test" || request.Environment != marker.Environment || record.Environment != marker.Environment {
 		return enrollmentBindingError
 	}
-	if marker.InitialRoot != request.TrustedRootSource.InitialRoot || !trustedCurrentRootSource(request.TrustedRootSource) ||
-		record.Root != request.TrustedRootSource.CurrentRoot {
+	if marker.InitialRoot != request.TrustedRootSource.InitialRoot || !trustedCurrentRootSource(request.TrustedRootSource) {
 		return enrollmentBindingError
 	}
-	return enrollmentReady
+	chain := request.TrustedRootSource.Chain
+	if len(chain) == 0 && request.TrustedRootSource.InitialRoot == request.TrustedRootSource.CurrentRoot {
+		chain = []transitionIdentity{request.TrustedRootSource.InitialRoot}
+	}
+	index := -1
+	for i, root := range chain {
+		if root == record.Root {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return enrollmentBindingError
+	}
+	if index == len(chain)-1 {
+		return enrollmentReady
+	}
+	if request.Operation == "RotateRoot" && index+1 < len(chain) && request.OperationRoot == chain[index+1] {
+		return enrollmentReady
+	}
+	return enrollmentBindingError
 }
 
 func trustedSourceStartsAtCurrent(source trustedRootSource) bool {
@@ -86,7 +108,15 @@ func trustedCurrentRootSource(source trustedRootSource) bool {
 	if source.InitialRoot == source.CurrentRoot {
 		return source.Kind == "approved-disposable-anchor"
 	}
-	return source.Kind == "authenticated-rotation-chain"
+	if source.Kind != "authenticated-rotation-chain" || len(source.Chain) < 2 || source.Chain[0] != source.InitialRoot || source.Chain[len(source.Chain)-1] != source.CurrentRoot {
+		return false
+	}
+	for i := 1; i < len(source.Chain); i++ {
+		if source.Chain[i].Version != source.Chain[i-1].Version+1 {
+			return false
+		}
+	}
+	return true
 }
 
 func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
@@ -98,6 +128,9 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 	marker := enrollmentMarker{Present: true, Environment: "test", InitialRoot: initialRoot}
 	rotatedState := state
 	rotatedState.Root = rotatedRoot
+	foreignState := state
+	foreignState.Root = transitionIdentity{Version: 3, SHA256: digest('c'), Length: 1200}
+	rotatedSource := trustedRootSource{InitialRoot: initialRoot, CurrentRoot: rotatedRoot, Chain: []transitionIdentity{initialRoot, rotatedRoot}, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true}
 	wrongEnvironmentState := state
 	wrongEnvironmentState.Environment = "local"
 	if got := checkTransition(state, rotatedState, transitionRotateRoot); got != "" {
@@ -182,7 +215,7 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 			name:   "rotated current root reopens from authenticated chain identity",
 			marker: marker, record: &rotatedState,
 			request: enrollmentRequest{Environment: "test", TrustedRootSource: trustedRootSource{
-				InitialRoot: initialRoot, CurrentRoot: rotatedRoot, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true}},
+				InitialRoot: initialRoot, CurrentRoot: rotatedRoot, Chain: []transitionIdentity{initialRoot, rotatedRoot}, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true}},
 			want: enrollmentReady,
 		},
 		{
@@ -220,7 +253,7 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 			marker: marker,
 			record: &rotatedState,
 			request: enrollmentRequest{Environment: "test", TrustedRootSource: trustedRootSource{
-				InitialRoot: initialRoot, CurrentRoot: rotatedRoot, Kind: "authenticated-rotation-chain", ChainValid: false, InputPresent: true}},
+				InitialRoot: initialRoot, CurrentRoot: rotatedRoot, Chain: []transitionIdentity{initialRoot, rotatedRoot}, Kind: "authenticated-rotation-chain", ChainValid: false, InputPresent: true}},
 			want: enrollmentBindingError,
 		},
 		{
@@ -261,6 +294,26 @@ func TestEnrollmentAndCurrentRootBinding(t *testing.T) {
 			record:  &state,
 			request: enrollmentRequest{Environment: "test", TrustedRootSource: validSource},
 			want:    enrollmentBindingError,
+		},
+		{
+			name:   "restart one root behind authenticated chain permits only immediate RotateRoot",
+			marker: marker, record: &state,
+			request: enrollmentRequest{Environment: "test", Operation: "RotateRoot", OperationRoot: rotatedRoot, TrustedRootSource: rotatedSource},
+			want:    enrollmentReady,
+		},
+		{
+			name:   "restart one root behind authenticated chain rejects ordinary operation",
+			marker: marker, record: &state,
+			request: enrollmentRequest{Environment: "test", TrustedRootSource: rotatedSource},
+			want:    enrollmentBindingError,
+		},
+		{
+			name:   "record root absent from authenticated chain fails binding",
+			marker: marker, record: &foreignState,
+			request: enrollmentRequest{Environment: "test", TrustedRootSource: trustedRootSource{
+				InitialRoot: initialRoot, CurrentRoot: rotatedRoot, Chain: []transitionIdentity{initialRoot, rotatedRoot}, Kind: "authenticated-rotation-chain", ChainValid: true, InputPresent: true,
+			}},
+			want: enrollmentBindingError,
 		},
 	}
 
