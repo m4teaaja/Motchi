@@ -336,13 +336,17 @@ func (f *DiscordV2) bindBrowser(w http.ResponseWriter, ctx context.Context, code
 			}
 			return nil
 		}
-		age = int(f.remaining(c) / time.Second)
+		now, sampleErr := f.timeSample()
+		if sampleErr != nil {
+			return ErrUnavailable
+		}
+		age = int(min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) / time.Second)
 		if age < 1 {
 			return nil
 		}
 		c.Phase, c.Browser = DiscordBound, sha256.Sum256(raw)
 		state, pkce = c.State, base64.RawURLEncoding.EncodeToString(c.PKCE[:])
-		return tx.Audit(f.audit(ctx, c, "discord.start", "allow", "bound"))
+		return tx.Audit(f.auditAt(ctx, c, "discord.start", "allow", "bound", now.Lower))
 	})
 	if err != nil {
 		return ErrUnavailable

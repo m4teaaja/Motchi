@@ -50,14 +50,20 @@ var qaUTC = time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 var renderedClaimToken = regexp.MustCompile(`name="claimToken" value="([A-Za-z0-9_-]{43})"`)
 
 type browserClock struct {
-	mu        sync.Mutex
-	utc, mono int
+	mu                 sync.Mutex
+	utc, mono          int
+	samples, regressAt int
 }
 
 func (c *browserClock) now() (time.Time, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return qaUTC.Add(time.Duration(c.utc) * time.Second), time.Duration(c.mono) * time.Second
+	c.samples++
+	utc := qaUTC.Add(time.Duration(c.utc) * time.Second)
+	if c.regressAt != 0 && c.samples == c.regressAt {
+		utc = utc.Add(-time.Second)
+	}
+	return utc, time.Duration(c.mono) * time.Second
 }
 
 func (c *browserClock) set(utc, mono *int) {
@@ -69,6 +75,12 @@ func (c *browserClock) set(utc, mono *int) {
 	if mono != nil {
 		c.mono = *mono
 	}
+}
+
+func (c *browserClock) regressOnSample(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.samples, c.regressAt = 0, n
 }
 
 type providerAnswer struct{ outcome, account string }
@@ -580,6 +592,39 @@ func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
 			t.Fatal("failed browser audit committed the claim or audit event")
 		}
 	})
+}
+
+func TestDiscordBrowserStartClockRegressionDoesNotBind(t *testing.T) {
+	for sample := 1; sample <= 2; sample++ {
+		t.Run(fmt.Sprintf("sample_%d", sample), func(t *testing.T) {
+			h := newBrowserTest(t, false)
+			claim := h.create(qaStartCode, qaConfirmCode)
+			// Bind samples once for liveness and once for the final age/audit time.
+			h.clock.regressOnSample(sample)
+			w := h.request(http.MethodPost, qaStart, "code="+qaStartCode, "")
+			if w.Code == http.StatusSeeOther {
+				t.Fatal("clock regression returned a browser redirect")
+			}
+			if sample == 2 && w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("failed final time sample status %d, want 503", w.Code)
+			}
+			if w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" {
+				t.Fatal("failed browser time sample returned redirect or cookie headers")
+			}
+			h.repo.mu.Lock()
+			bound := h.repo.browser[claim.ID]
+			audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+			h.repo.mu.Unlock()
+			if bound.Phase == svc.DiscordBound || bound.Browser != ([32]byte{}) {
+				t.Fatal("failed browser time sample committed the binding")
+			}
+			for _, audit := range audits {
+				if audit.Action == "discord.start" && audit.Outcome == "allow" {
+					t.Fatal("failed browser time sample committed an allow audit")
+				}
+			}
+		})
+	}
 }
 
 func replayBrowserLifecycle(t *testing.T, steps []browserStep) {

@@ -299,6 +299,10 @@ func (f *DiscordV2) audit(ctx context.Context, c *DiscordClaim, action, outcome,
 	f.timeMu.Lock()
 	utc := f.lastUTC
 	f.timeMu.Unlock()
+	return f.auditAt(ctx, c, action, outcome, reason, utc)
+}
+
+func (f *DiscordV2) auditAt(ctx context.Context, c *DiscordClaim, action, outcome, reason string, utc time.Time) DiscordAudit {
 	digest := sha256.Sum256([]byte(c.ID))
 	subject := hex.EncodeToString(digest[:16])
 	actor := subject
