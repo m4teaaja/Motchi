@@ -63,3 +63,33 @@ Pinned Go `go1.27.4 windows/amd64` executable SHA-256 matched the lock: `8328d44
 - **PASS** — owner author/committer identity verified; implementation commit identity and message inspected
 
 These are scoped provisioner unit and static checks. Live service, full integration, branch CI, and independent review were not run. No push was made and PLAN progress was left untouched. Next action: independent review and applicable branch CI on this branch's final HEAD.
+
+## Nested token redaction follow-up
+
+| Identity | Value |
+| --- | --- |
+| Branch | `codex/provisioner-nested-token-redaction` |
+| Worktree | `C:\Users\mateaaja\Documents\Motchi-worktrees\provisioner-nested-token-redaction` |
+| Approved base | `00c6b9653f34d11ca4859da0c0389ff0fd08f681` |
+| Implementation commit | `3a2d0e71cd7ee7a479d9438bef029dd45b9c3dcd` |
+
+Closed the nested-value gap in `redactSessionTokensForStrictScan` without changing the HTTP V2 contract or policy. Every nested string value and numeric scalar under an access or refresh token value is neutralized in the mutable scan copy, including array elements. Nested object keys are replaced with a SHA-256 digest of their decoded JSON bytes using a mutable buffer, preserving equality for escaped and unescaped spellings so strict duplicate-key checks continue to work. Object/array delimiters and nesting remain intact. Typed decoding still rejects non-string token values. Tests assert nested secret bytes do not survive, expected malformed token structures still pass structural scanning, nested duplicate keys remain rejected (including escaped aliases), and typed session decoding rejects the wrong token type. Existing direct string, direct numeric, case-variant and escaped token-name coverage remains.
+
+No source repository content was imported. No contract, policy, entitlement, auth, retry, timeout, architecture, PLAN, runtime, service, CI or release settings changed.
+
+## Verification
+
+Pinned Go `go1.27.4 windows/amd64` executable SHA-256 matched the lock: `8328d44e29aafb5779e4424c639fa18cbd0a437cf71faa0b0f1ccc7b2c6fb98c`. Commands used `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, and `GOWORK=off`.
+
+- **PASS** — `go test -count=1 ./client/provisioner`
+- **PASS** — `go vet ./client/provisioner`
+- **PASS** — `gofmt` on changed Go files
+- **PASS** — `git diff --check` and staged-diff check
+- **PASS** — local author and committer identity verified; implementation commit author, committer and message inspected
+- **NOT_RUN** — Gitleaks; staged files were limited to the scoped parser and test files and manually reviewed
+
+These checks cover the provisioner unit package and static analysis only. Live service, full integration, branch CI and independent review were not run.
+
+## Limitations and handoff
+
+The scan copy replaces nested keys with SHA-256 digests to preserve duplicate-key equality without materializing key strings. As with any fixed-size digest, collisions are theoretically possible and could produce a false duplicate-key rejection. Go does not guarantee erasure of transient runtime/compiler copies; the implementation wipes owned mutable buffers but makes no claim that immutable strings or runtime internals can be erased. No push was made and PLAN progress was left untouched for the plan steward. Roll back with `git revert 3a2d0e71cd7ee7a479d9438bef029dd45b9c3dcd`. Next action: independent review and applicable branch CI on the final branch HEAD.
