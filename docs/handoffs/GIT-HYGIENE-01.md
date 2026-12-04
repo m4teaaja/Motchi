@@ -1,7 +1,7 @@
 # GIT-HYGIENE-01 · Queue insertion handoff
 
 **Role**: Documentation-only planning follow-up
-**Branch**: `docs/branch-hygiene-queue`
+**Branch**: `codex/branch-hygiene-queue`
 **Starting SHA**: `72809b130f4a3b23d14af27e862f098415d78742`
 **Queue insertion final SHA**: `72809b130f4a3b23d14af27e862f098415d78742`
 
