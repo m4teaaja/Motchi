@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -55,23 +56,40 @@ func TestV2DeliveryRejectsDisabledAccountWithoutArtifactBytes(t *testing.T) {
 
 	denied := h.protected("GET", releasePath(in), "", user.AccessToken)
 	checkV2Wire(t, denied, 401, "unauthenticated", 302)
-	requestID := denied.Header().Get("X-Request-ID")
-	if got, want := denied.Body.String(), jsonText(map[string]string{"error": "unauthenticated", "requestId": requestID}); got != want {
+	response := denied.Result()
+	defer response.Body.Close()
+	responseBody, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read disabled-account response body: %v", err)
+	}
+	requestID := response.Header.Get("X-Request-ID")
+	if got, want := string(responseBody), jsonText(map[string]string{"error": "unauthenticated", "requestId": requestID}); got != want {
 		t.Fatalf("disabled-account response differs from the frozen protected 401: %q", got)
 	}
-	if contentLength := denied.Header().Get("Content-Length"); contentLength != "" && contentLength != strconv.Itoa(denied.Body.Len()) {
-		t.Fatalf("disabled-account Content-Length %q does not match response body length %d", contentLength, denied.Body.Len())
+	contentLengths := response.Header.Values("Content-Length")
+	if len(contentLengths) > 1 {
+		t.Fatalf("disabled-account response has duplicate Content-Length values: %q", contentLengths)
 	}
-	var rawResponse strings.Builder
-	rawResponse.WriteString(denied.Body.String())
-	for name, values := range denied.Header() {
-		rawResponse.WriteString(name)
-		for _, value := range values {
-			rawResponse.WriteString(value)
+	if len(contentLengths) == 1 {
+		if contentLengths[0] == "" {
+			t.Fatal("disabled-account response has an empty Content-Length value")
+		}
+		if contentLengths[0] != strconv.Itoa(len(responseBody)) {
+			t.Fatalf("disabled-account Content-Length %q does not match response body length %d", contentLengths[0], len(responseBody))
 		}
 	}
-	if strings.Contains(rawResponse.String(), inventoryImage) {
-		t.Fatal("disabled-account raw response contained fixture artifact bytes")
+	if strings.Contains(string(responseBody), inventoryImage) {
+		t.Fatal("disabled-account response body contained fixture artifact bytes")
+	}
+	for name, values := range response.Header {
+		if strings.Contains(name, inventoryImage) {
+			t.Fatal("disabled-account response header name contained fixture artifact bytes")
+		}
+		for _, value := range values {
+			if strings.Contains(value, inventoryImage) {
+				t.Fatal("disabled-account response header value contained fixture artifact bytes")
+			}
+		}
 	}
 
 	matches := 0
