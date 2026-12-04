@@ -1,6 +1,19 @@
 # Integration candidate and current campaign status
 
-## Current combined candidate snapshot · 2026-12-03
+## Current combined candidate snapshot · 2026-12-04
+
+This snapshot supersedes the 2026-12-03 snapshot below. The integrated implementation tree on `codex/integration-development-candidate` is exact code HEAD `1d1bbabb28d4b6d538e452a3f6627b8e1196b164` (followed by this documentation-only reconciliation), built on the previously pushed candidate `022479cbd6b5f12ce97cb815c6cc40ac99fcb79c`. It preserves `origin/main` at `2371bd5e580bc34a10edc034de39a656cf02f1cf` as an ancestor and also contains the existing draft PR work (#1–#5 and #7; #6 remains represented through #7). Two independently reviewed follow-ups are now integrated: S06 native QA hardening at `e7f3a731aa67e58c51b147cf853932ae23b8563c` and MOT-004 high-key counter assertions at `67aa7f7e1549ad5ea46bbaa807c1d084aad69a20`. PR #7 already includes the corrected S03 source from #6; #6 was not merged again.
+
+**Candidate status:** local combined tree **IMPLEMENTED**, not yet pushed or run through exact-HEAD hosted CI. The earlier hosted runs below apply only to their recorded SHAs; they do not qualify this new HEAD. The scoped S06 and MOT-004 local test runs are **PASS** as recorded in their handoffs, but whole-candidate validation on this new HEAD is **NOT_RUN**. The Windows `foundation_pe_hardening` gate remains required and has not been bypassed. No PR is merged, no product acceptance or release status is claimed, and no owner decision or PLAN gate is changed.
+
+| Workstream | Integrated source | Exact scoped evidence | Remaining state |
+| --- | --- | --- | --- |
+| S06 / MOT-001 native QA | `e7f3a731aa67e58c51b147cf853932ae23b8563c` | Default and staged nlohmann smoke runs **PASS**; each ran one positive and 13 rejection CTest assertions, helper/startup/Python fixtures, and PE scan of exactly three images with zero failures. | **BLOCKED** product hardening/qualification: Go remains active helper; native provider cutover, enrolled authentication, full TUF parity and S06 product acceptance are not established. |
+| MOT-004 high-key workload | `67aa7f7e1549ad5ea46bbaa807c1d084aad69a20` | Fresh native comparator plus Go oracle **PASS** for baseline, late-threshold and high-key cases; exact high-key acceptance/rejection work, phase counts, byte totals, deterministic repeats and inactive state are asserted. | **BLOCKED** owner-approved runtime/work budget and provider qualification; peak memory and product acceptance **NOT_RUN**. |
+
+Next verification: review the complete outgoing candidate tree, run applicable exact-tree checks, push only this assigned candidate branch, then record hosted CI against the pushed SHA. Preserve the existing hardening gate and keep protected `main` untouched.
+
+## Historical combined candidate snapshot · 2026-12-03
 
 This is the current campaign source of truth. It supersedes the older 54ac baseline snapshot below and the live-status claims in [AUTONOMOUS_DEVELOPMENT_STATUS.md](AUTONOMOUS_DEVELOPMENT_STATUS.md), which remains historical through 2026-11-30. Phase assumptions and acceptance gates in [PLAN.md](../../PLAN.md), owner decisions, ADRs and the test strategy remain unchanged.
 
