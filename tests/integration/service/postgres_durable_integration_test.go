@@ -61,6 +61,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	ca, cert, key := makePGCertificate(t)
 	primary := startPGCluster(t, ctx, binDir, filepath.Join(t.TempDir(), "primary"), ca, cert, key)
 	checkpoint := startPGCluster(t, ctx, binDir, filepath.Join(t.TempDir(), "checkpoint"), ca, cert, key)
+	t.Logf("disposable PostgreSQL data roots: primary=%s checkpoint=%s", primary.data, checkpoint.data)
 	primaryDB := openPGDatabase(t, ctx, primary.endpoint(ca, "postgres", "postgres"))
 	checkpointAdmin := openPGDatabase(t, ctx, checkpoint.endpoint(ca, "postgres", "postgres"))
 	if _, err := checkpointAdmin.ExecContext(ctx, `CREATE ROLE motchi_checkpoint_owner NOLOGIN`); err != nil {
@@ -785,7 +786,13 @@ func startPGCluster(t *testing.T, ctx context.Context, bin, data, ca, cert, key 
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		_ = runPGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "-m", "fast", "-w", "stop")
+		if err := runPGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "-m", "fast", "-w", "stop"); err != nil {
+			t.Errorf("stop disposable PostgreSQL cluster: %v", err)
+			return
+		}
+		if err := runPGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "status"); err == nil {
+			t.Error("disposable PostgreSQL cluster remained running after stop")
+		}
 	})
 	return localPostgres{bin: bin, data: data, port: port, password: password, runtimePassword: randomQAPassword(t)}
 }
