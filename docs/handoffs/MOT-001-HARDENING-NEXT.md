@@ -1,7 +1,7 @@
 # MOT-001 helper-hardening next step
 
-**Branch:** `codex/mot-001-hardening-next`  
-**Baseline:** `06d28862538a1160db9c280ffe8564a30c9b3ce1`  
+**Branch:** `codex/mot-001-hardening-next`
+**Baseline:** `06d28862538a1160db9c280ffe8564a30c9b3ce1`
 **Scope:** repair the exact-head dependency-check regression reported by CI run #81, then record the bounded helper-hardening disposition. No helper, verifier, contract, policy, trust state, runtime, PLAN, service, or production setting changed.
 
 ## Change
