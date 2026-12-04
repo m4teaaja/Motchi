@@ -16,7 +16,8 @@ All checks ran on Windows with locked Go `1.27.4` (`go.exe` SHA-256 `8328d44e29a
 - **PASS** — `go vet ./...` in every module listed in `build/ci/foundation/go-modules.txt`.
 - **PASS** — `go test -count=1 ./...` in every module listed in `build/ci/foundation/go-modules.txt`.
 - **PASS** — `git diff --check`.
-- **NOT_RUN** — hosted Windows CI rerun on this change; no claim is made about a rerun result.
+- **PASS** — hosted Windows Go job, exact candidate test tree; run [#84](https://github.com/m4teaaja/Motchi/actions/runs/47257625672) on `9fc47384ea4d795e3b2ea4aa49e28ef1e257ef9b`, including the formerly failing composed V2 regression.
+- **FAIL** — same exact run: `windows-native` passed 91/92 CTests; only `foundation_pe_hardening` rejected `motchi_provisioner.exe` for missing genuine CFG instrumentation and CET compatibility. All remaining CI jobs passed; `ci-gate` failed on this required hardening check.
 
 ## Finding and decision
 
@@ -26,6 +27,6 @@ The change is confined to test fixtures and diagnostics. Production `stage.go`, 
 
 ## Review, rollback, and next action
 
-- Review the exact committed diff and run hosted Windows CI on the resulting SHA. If run #83 is reproduced, capture only the owned test root and unwrapped test cause in failure output to verify the hypothesis.
-- Roll back atomically by reverting the feature commit; no schema, contract, or production behavior changes need migration.
-- Push and merge were not performed. The authorized maintainer should integrate after independent review and green checks on the reviewed SHA.
+- Sol returned **REWORK** on the first fixture commit: drive-letter selection could mistake a dangling DOS-device mapping for an unused letter, and `subst /d` cleanup did not bind removal to the test-owned target. Follow-up commit `0ebe5e9105f8de68be0c4b20f153201770780956` replaces that cleanup with QueryDosDeviceW/DefineDosDeviceW identity checks and exact-match removal. Sol independently reviewed the corrected code **PASS**; 40 repeated focused runs had zero skips/failures. The correction remains test-only. Run #84 confirms the composed staging regression and Windows Go job pass, but its package-level logs do not prove that the skippable SUBST subtest executed. Run #83's root/cause remain unconfirmed.
+- Roll back atomically by reverting candidate test commit `c97b51a44918ed7da86105ea63b8964fda05646b`; no schema, contract, or production behavior changes need migration.
+- The feature branch itself was not pushed. The reviewed test commit is present on the pushed combined candidate branch; no PR was merged. The candidate still fails the independent CFG/CET gate.
