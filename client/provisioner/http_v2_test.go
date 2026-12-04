@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -328,6 +329,74 @@ func TestMutableSessionTokenWireDecode(t *testing.T) {
 	}
 }
 
+func TestDec64BytesRequiresExactCanonicalInputLength(t *testing.T) {
+	valid := bytes.Repeat([]byte{7}, 32)
+	encoded := []byte(enc64(valid))
+	got, err := dec64Bytes(encoded, len(valid))
+	if err != nil || !bytes.Equal(got, valid) {
+		t.Fatalf("canonical token round trip failed: got=%x err=%v", got, err)
+	}
+	wipe(got)
+
+	badTail := append([]byte(nil), encoded...)
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	lastIndex := -1
+	for i := 0; i < len(alphabet); i++ {
+		if alphabet[i] == badTail[len(badTail)-1] {
+			lastIndex = i
+			break
+		}
+	}
+	if lastIndex < 0 {
+		t.Fatal("fixture ended with a non-base64url character")
+	}
+	badTail[len(badTail)-1] = alphabet[(lastIndex&^3)|1]
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"overlong alphabet-only", bytes.Repeat([]byte{'A'}, len(encoded)+4096)},
+		{"wrong length", encoded[:len(encoded)-1]},
+		{"nonzero unused trailing bits", badTail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if decoded, err := dec64Bytes(tc.data, 32); err == nil {
+				wipe(decoded)
+				t.Fatal("noncanonical token encoding was accepted")
+			}
+		})
+	}
+	if n := base64.RawURLEncoding.EncodedLen(32); n != len(encoded) {
+		t.Fatalf("unexpected fixture length %d, want %d", len(encoded), n)
+	}
+}
+
+func TestStrictJSONScanRedactsSessionTokensBeforeDecoderTokens(t *testing.T) {
+	access := "JycnJycnJycnJycnJycnJycnJycnJycnJycnJycnJyc"
+	refresh := "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"
+	raw := []byte(`{"accessToken":"` + access + `","refreshToken":"` + refresh + `","account":"123"}`)
+	safe := redactSessionTokensForStrictScan(raw)
+	defer wipe(safe)
+	if bytes.Contains(safe, []byte(access)) || bytes.Contains(safe, []byte(refresh)) {
+		t.Fatal("token strings remain in the byte copy passed to Decoder.Token")
+	}
+	escapedKey := []byte(`{"access\u0054oken":"` + access + `"}`)
+	escapedSafe := redactSessionTokensForStrictScan(escapedKey)
+	defer wipe(escapedSafe)
+	if bytes.Contains(escapedSafe, []byte(access)) {
+		t.Fatal("token under escaped JSON member name remains in scan copy")
+	}
+	if err := scanStrictJSON(raw); err != nil {
+		t.Fatalf("valid session JSON failed strict scan: %v", err)
+	}
+	if !validSessionWireShape([]byte(`{"entitlements":[],"refreshToken":"`+refresh+`"}`), true) {
+		t.Fatal("valid refresh token shape was rejected")
+	}
+	if validSessionWireShape([]byte(`{"entitlements":[],"refreshToken":""}`), true) {
+		t.Fatal("empty refresh token shape was accepted")
+	}
+}
+
 type composedSessionAuthenticator struct {
 	auth *HTTPV2Authenticator
 	data v2Session
@@ -443,7 +512,7 @@ func TestRawV2ErrorBodyIsBoundedBeforeRead(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusInternalServerError, Header: h, Body: body, ContentLength: length}, nil
 			})}}
 			auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: client}}
-			_, _, _, err := auth.rawV2(context.Background(), http.MethodGet, "/v2/me", nil, nil)
+			_, _, _, err := auth.rawV2(context.Background(), http.MethodGet, "/v2/me", nil, nil, []int{http.StatusOK})
 			var f *Failure
 			if !errors.As(err, &f) || f.Code != CodeResponseTooLarge {
 				if f != nil {
@@ -459,6 +528,24 @@ func TestRawV2ErrorBodyIsBoundedBeforeRead(t *testing.T) {
 				t.Fatalf("error body read %d bytes, want %d", body.read, wantRead)
 			}
 		})
+	}
+}
+
+func TestUnexpectedSuccessStatusUsesErrorResponseLimit(t *testing.T) {
+	body := &countingBody{reader: bytes.NewReader(bytes.Repeat([]byte{'x'}, maxErrorBytes+1))}
+	u, _ := url.Parse("https://qa.example")
+	h := http.Header{"X-Request-Id": {"0123456789abcdef0123456789abcdef"}, "Cache-Control": {"no-store"}, "X-Content-Type-Options": {"nosniff"}}
+	client := &HTTPClient{origin: u, client: &http.Client{Timeout: time.Second, Transport: v2TestRoundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: body, ContentLength: -1}, nil
+	})}}
+	auth := &HTTPV2Authenticator{cfg: HTTPV2AuthConfig{HTTP: client}}
+	_, _, _, err := auth.rawV2(context.Background(), http.MethodPost, "/v2/device/challenges", nil, nil, []int{http.StatusCreated})
+	var f *Failure
+	if !errors.As(err, &f) || f.Code != CodeResponseTooLarge {
+		t.Fatalf("unexpected success status was not bounded as an error: %v", err)
+	}
+	if body.read != maxErrorBytes+1 {
+		t.Fatalf("unexpected success status read %d bytes, want %d", body.read, maxErrorBytes+1)
 	}
 }
 
