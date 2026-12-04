@@ -254,7 +254,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		}
 		contentLengths := denied.Header().Values("Content-Length")
 		if len(contentLengths) > 1 || len(contentLengths) == 1 && contentLengths[0] != fmt.Sprint(len(responseBody)) {
-			t.Fatalf("disabled-account response has invalid Content-Length values %q for %d bytes", contentLengths, len(responseBody))
+			t.Fatalf("disabled-account response has invalid Content-Length: %d values for %d body bytes", len(contentLengths), len(responseBody))
 		}
 		for name, values := range denied.Header() {
 			if strings.Contains(name, inventoryImage) || strings.Contains(name, string(target)) {
