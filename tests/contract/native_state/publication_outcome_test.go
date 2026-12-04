@@ -23,6 +23,7 @@ const (
 	publicationClockFailure   publicationPhase = "pre-replace-clock-untrusted"
 	publicationExpiry         publicationPhase = "pre-replace-expired"
 	publicationBoundary       publicationPhase = "boundary-entry"
+	publicationReplaceSuccess publicationPhase = "replacement-reported-success"
 	publicationAfterReplace   publicationPhase = "after-replacement-before-reopen"
 	publicationReplaceFailed  publicationPhase = "replacement-reported-failure"
 	publicationDurabilityFail publicationPhase = "post-replacement-durability-failure"
@@ -113,6 +114,8 @@ func classifyPublicationOutcome(phase publicationPhase, enrollment enrollmentPub
 		return publicationOutcome{"EXPIRED", enrollmentBytes(enrollment, "old"), false, "release transaction; do not replace"}
 	case publicationBoundary:
 		return publicationOutcome{"PUBLISHING", enrollmentBytes(enrollment, "old"), false, "invoke the replacement primitive once; do not claim rollback"}
+	case publicationReplaceSuccess:
+		return publicationOutcome{"PUBLISHING", enrollmentBytes(enrollment, "old or intended"), false, "continue qualified durability and exact-reopen protocol"}
 	case publicationReplaceFailed:
 		return publicationOutcome{"STATE_DURABILITY_UNCERTAIN", enrollmentBytes(enrollment, "old or intended"), false, "reopen once under the same lock for diagnosis, then release and require separately trusted recovery; never offer or retry"}
 	case publicationDurabilityFail:
@@ -175,6 +178,7 @@ func TestPublicationOutcome(t *testing.T) {
 		want       publicationOutcome
 	}{
 		{"pre-replace identity change", publicationIdentityChange, enrollmentNonePhase, publicationOutcome{"STATE_CORRUPT", "record=old", false, "release failed transaction; reload before any separately authorized attempt"}},
+		{"reported replacement success continues publication", publicationReplaceSuccess, enrollmentNonePhase, publicationOutcome{"PUBLISHING", "record=old or intended", false, "continue qualified durability and exact-reopen protocol"}},
 		{"replacement failure is uncertain", publicationReplaceFailed, enrollmentNonePhase, publicationOutcome{"STATE_DURABILITY_UNCERTAIN", "record=old or intended", false, "reopen once under the same lock for diagnosis, then release and require separately trusted recovery; never offer or retry"}},
 		{"post-replacement durability failure is uncertain", publicationDurabilityFail, enrollmentNonePhase, publicationOutcome{"STATE_DURABILITY_UNCERTAIN", "record=old or intended", false, "reopen once under the same lock for diagnosis, then release and require separately trusted recovery; never offer or retry"}},
 		{"exact reopen expiry retains commit", publicationExactExpired, enrollmentNonePhase, publicationOutcome{"EXPIRED", "record=intended", false, "retain commit; release transaction; later reload under current trusted time; do not retry enrollment"}},
@@ -198,5 +202,8 @@ func TestPublicationOutcome(t *testing.T) {
 				t.Errorf("boundary-entry crash permits intended committed bytes before replacement invocation: %#v", got)
 			}
 		}
+	}
+	if got := classifyPublicationOutcome(publicationReplaceFailed, enrollmentNonePhase); got.result == "PUBLISHING" {
+		t.Fatal("reported replacement failure was classified as PUBLISHING")
 	}
 }
