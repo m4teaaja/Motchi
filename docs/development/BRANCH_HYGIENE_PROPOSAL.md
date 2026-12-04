@@ -86,6 +86,7 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 | `codex/s12-standalone-recovery-review` | `8f1dfb3fa0dd78099a2806166b2c83a6f85dac3d` | in candidate (0) | attached, clean | — | ACTIVE | Attached review worktree; candidate contains this head. |
 | `codex/s13-status-reconciliation` | `df5c19856963b223b3c699a819b98e36d67729f1` | +1 | attached, clean | — | ACTIVE | Branch-only reconciliation commit and attached worktree. |
 | `codex/s13a-supported-host-decision` | `5db357425834f9ea9a52ee6a6cf1d6dd0050c31f` | +1 | attached, clean | — | ACTIVE | Branch-only decision-review commit and attached worktree. |
+| `codex/svc-03-committed-header-fix` | `0b4d7aa3a2c26d547f3968e11523f296c9c29417` | +4 | attached, clean | — | ACTIVE | Pushed 2026-12-04 14:58:51 UTC; no open PR. CI [run 47358411368](https://github.com/m4teaaja/Motchi/actions/runs/47358411368): eight jobs passed; `windows-native` failed only `foundation_pe_hardening` because `motchi_provisioner.exe` lacks CFG and CET shadow stack compatibility; packaging graph was skipped. Keep this branch and its worktree. |
 | `docs/native-game-integration-findings` | `e17acd56aa20244b0277b37ed0ed27364dbabf0e` | in candidate (0) | attached, clean | — | ACTIVE | Attached docs worktree; candidate contains this head. |
 | `feature/CONTRACT-runtime-v1-errata` | `a2e6ca993f59643ae441f11791bf82c7f4000a6a` | in candidate (0) | attached, clean | — | ACTIVE | Contract errata worktree attached; candidate contains this head. |
 | `feature/CONTRACT-startup-service-proposal` | `2ceb03b23efc416047b9acddb175916e958b7bc5` | in candidate (0) | attached, clean | — | ACTIVE | Contract proposal worktree attached; candidate contains this head. |
@@ -109,6 +110,14 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 | `main` | `2371bd5e580bc34a10edc034de39a656cf02f1cf` | in candidate (0) | attached, clean | — | KEEP | Authoritative integration branch. Never include in cleanup. |
 
 **Counts at audit time**: KEEP 1 · ACTIVE 59 · SUPERSEDED 0 · ARCHIVE 3 · SAFE_TO_DELETE 0. These labels expire as a cleanup decision after final integration; the target end state is `main` as the sole project branch.
+
+## Post-audit remote delta · 2026-12-04 15:00 UTC
+
+A fresh read-only `git ls-remote --heads origin` snapshot contains 64 branch refs. All 63 refs in the 13:57 UTC audit snapshot remain at their recorded SHAs; the only addition is `codex/svc-03-committed-header-fix` at `0b4d7aa3a2c26d547f3968e11523f296c9c29417`. Its push was verified at 2026-12-04 14:58:51 UTC. The existing worktree at `C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-committed-header-fix` is attached, clean, and at that exact SHA. The branch is four commits ahead of candidate `f3b7d537d178905a30c9c33950a92beb6b33b712`. GitHub reports no open PR for this head.
+
+CI run [47358411368](https://github.com/m4teaaja/Motchi/actions/runs/47358411368) ran against the exact branch SHA. Eight jobs passed. `windows-native` failed at `foundation_pe_hardening` because `motchi_provisioner.exe` lacks Control Flow Guard and CET shadow stack compatibility; the packaging graph step was skipped, and the dependent aggregate gate failed. This records the observed result without changing the branch's classification.
+
+**Current remote classification totals**: KEEP 1 · ACTIVE 60 · SUPERSEDED 0 · ARCHIVE 3 · SAFE_TO_DELETE 0 (64 total). The earlier 13:57 UTC audit totals above remain the historical snapshot. The new ref is ACTIVE; retain the remote branch and its attached worktree. No branch or worktree cleanup is proposed or authorized by this delta.
 
 ## PR and review evidence
 
