@@ -1,4 +1,4 @@
-#include "synthetic_verifier.hpp"
+#include "../../../client/provisioner/native-qa/synthetic_verifier.hpp"
 
 #include <sodium.h>
 #include <nlohmann/json.hpp>
