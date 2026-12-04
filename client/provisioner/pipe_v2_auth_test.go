@@ -86,7 +86,14 @@ func enrolledRotatingPipe(t *testing.T, now time.Time, meFailure func() (*http.R
 				ID: enc64(make([]byte, 16)), Nonce: enc64(make([]byte, 32)), State: enc64(make([]byte, 32)), ExpiresAt: expiry,
 			})
 		case "/v2/sessions/refresh":
-			return v2TestResponse(http.StatusOK, v2Session{
+			return v2TestResponse(http.StatusOK, struct {
+				Access    string    `json:"accessToken"`
+				Refresh   string    `json:"refreshToken"`
+				Account   string    `json:"account"`
+				Device    string    `json:"device"`
+				Grants    []Channel `json:"entitlements"`
+				ExpiresAt string    `json:"expiresAt"`
+			}{
 				Access: access, Refresh: enc64(successor), Account: grants.Account, Device: grants.Device, Grants: grants.Grants, ExpiresAt: expiry,
 			})
 		case "/v2/me", "/v2/sessions/current":
