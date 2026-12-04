@@ -63,11 +63,15 @@ func aggregateKeys(t *testing.T, count int) []aggregateKey {
 }
 
 func aggregateKeyringFor(t *testing.T) aggregateKeyring {
+	return aggregateKeyringForCount(t, 3)
+}
+
+func aggregateKeyringForCount(t *testing.T, count int) aggregateKeyring {
 	t.Helper()
 	return aggregateKeyring{
-		"root": aggregateKeys(t, 3), "timestamp": aggregateKeys(t, 3),
-		"snapshot": aggregateKeys(t, 3), "targets": aggregateKeys(t, 3),
-		"stable": aggregateKeys(t, 3), "beta": aggregateKeys(t, 3), "dev": aggregateKeys(t, 3),
+		"root": aggregateKeys(t, count), "timestamp": aggregateKeys(t, count),
+		"snapshot": aggregateKeys(t, count), "targets": aggregateKeys(t, count),
+		"stable": aggregateKeys(t, count), "beta": aggregateKeys(t, count), "dev": aggregateKeys(t, count),
 	}
 }
 
@@ -196,9 +200,13 @@ func aggregateIdentity(version int64, raw []byte) policy.MetadataIdentity {
 }
 
 func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
-	devSigners []aggregateKey, lateThreshold ...bool) (tuf.Bundle, string, policy.AssignmentTargetIdentity) {
+	devSigners []aggregateKey, lateThreshold ...int) (tuf.Bundle, string, policy.AssignmentTargetIdentity) {
 	t.Helper()
-	late := len(lateThreshold) != 0 && lateThreshold[0]
+	late := len(lateThreshold) != 0 && lateThreshold[0] > 0
+	invalidCount := 1
+	if len(lateThreshold) > 1 {
+		invalidCount = lateThreshold[1]
+	}
 	const version int64 = 1
 	expires := aggregateNow.Add(time.Hour)
 	bundle := tuf.Bundle{Root: root}
@@ -269,7 +277,7 @@ func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
 		}
 		channelRaw := encodeAggregate(t, channel, signers...)
 		if late && roleName == "dev" {
-			channelRaw = invalidateAggregateSignatures(t, channelRaw, roleKeys[0])
+			channelRaw = invalidateAggregateSignatures(t, channelRaw, roleKeys[:invalidCount]...)
 		}
 		snapshot.Signed.Meta[roleName+".json"] = aggregateLink(channelRaw, version)
 		if roleName == "dev" {
@@ -278,19 +286,19 @@ func aggregateBundle(t *testing.T, keys aggregateKeyring, root []byte,
 	}
 	bundle.Targets = encodeAggregate(t, top, keys["targets"]...)
 	if late {
-		bundle.Targets = invalidateAggregateSignatures(t, bundle.Targets, keys["targets"][0])
+		bundle.Targets = invalidateAggregateSignatures(t, bundle.Targets, keys["targets"][:invalidCount]...)
 	}
 	snapshot.Signed.Meta["targets.json"] = aggregateLink(bundle.Targets, version)
 	bundle.Snapshot = encodeAggregate(t, snapshot, keys["snapshot"]...)
 	if late {
-		bundle.Snapshot = invalidateAggregateSignatures(t, bundle.Snapshot, keys["snapshot"][0])
+		bundle.Snapshot = invalidateAggregateSignatures(t, bundle.Snapshot, keys["snapshot"][:invalidCount]...)
 	}
 	timestamp := metadata.Timestamp(expires)
 	timestamp.Signed.Version = version
 	timestamp.Signed.Meta["snapshot.json"] = aggregateLink(bundle.Snapshot, version)
 	bundle.Timestamp = encodeAggregate(t, timestamp, keys["timestamp"]...)
 	if late {
-		bundle.Timestamp = invalidateAggregateSignatures(t, bundle.Timestamp, keys["timestamp"][0])
+		bundle.Timestamp = invalidateAggregateSignatures(t, bundle.Timestamp, keys["timestamp"][:invalidCount]...)
 	}
 	return bundle, name, assignmentIdentity
 }
@@ -493,7 +501,7 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second late-threshold rotation rejected by Go oracle: %v", err)
 	}
-	bundle, name, assignmentIdentity := aggregateBundle(t, keys3, root3, nil, true)
+	bundle, name, assignmentIdentity := aggregateBundle(t, keys3, root3, nil, 1)
 	host := policy.Host{Environment: policy.Test, Channel: policy.Dev,
 		Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 2}
 	goVerified, err := tuf.VerifyApplicable(identity3, bundle, host, name, aggregateNow)
@@ -582,6 +590,133 @@ func TestAggregateLateThresholdWork(t *testing.T) {
 	t.Logf("PASS late-threshold failure: request=%d bytes, two rotations accumulated %d checks/%d signed bytes and %d metadata/%d canonical bytes; activated=false",
 		failed.RequestBytesParsed, failed.SignatureChecks, failed.SignedBytesChecked,
 		failed.MetadataBytesParsed, failed.CanonicalBytesProduced)
+}
+
+func TestAggregateHighAuthorizedKeyWork(t *testing.T) {
+	exe := os.Getenv("MOTCHI_NATIVE_TUF_AGGREGATE_EXE")
+	if exe == "" {
+		t.Skip("native aggregate work check NOT_RUN; executable not supplied")
+	}
+	if !filepath.IsAbs(exe) {
+		t.Fatal("MOTCHI_NATIVE_TUF_AGGREGATE_EXE must be an absolute path")
+	}
+	const keyCount, invalidPrefix = 32, 30
+	keys1 := aggregateKeyringForCount(t, keyCount)
+	root1 := aggregateRoot(t, keys1, keys1["root"], keys1["root"], 1, keys1["root"][:invalidPrefix]...)
+	keys2 := aggregateKeyringForCount(t, keyCount)
+	root2Keys := keys2["root"]
+	root2Signers := append(append([]aggregateKey{}, keys1["root"]...), root2Keys...)
+	root2Invalid := append(append([]aggregateKey{}, keys1["root"][:invalidPrefix]...), root2Keys[:invalidPrefix]...)
+	root2 := aggregateRoot(t, keys2, root2Keys, root2Signers, 2, root2Invalid...)
+	keys3 := aggregateKeyringForCount(t, keyCount)
+	root3Keys := keys3["root"]
+	root3Signers := append(append([]aggregateKey{}, root2Keys...), root3Keys...)
+	root3Invalid := append(append([]aggregateKey{}, root2Keys[:invalidPrefix]...), root3Keys[:invalidPrefix]...)
+	root3 := aggregateRoot(t, keys3, root3Keys, root3Signers, 3, root3Invalid...)
+	identity1 := aggregateIdentity(1, root1)
+	identity2, err := tuf.VerifyRotation(identity1, root1, root2)
+	if err != nil {
+		t.Fatalf("Go rejected first 32-key rotation: %v", err)
+	}
+	identity3, err := tuf.VerifyRotation(identity2, root2, root3)
+	if err != nil {
+		t.Fatalf("Go rejected second 32-key rotation: %v", err)
+	}
+	bundle, name, assignment := aggregateBundle(t, keys3, root3, nil, 1, invalidPrefix)
+	host := policy.Host{Environment: policy.Test, Channel: policy.Dev, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 2}
+	goVerified, err := tuf.VerifyApplicable(identity3, bundle, host, name, aggregateNow)
+	if err != nil || goVerified.Applicability.AssignmentTarget != assignment {
+		t.Fatalf("Go rejected high-key graph or changed assignment: %v", err)
+	}
+	request := aggregateRequest{Enrolled: identity1, Rotations: []aggregateRotation{
+		{RootBefore: root1, Bundle: struct {
+			Root []byte `json:"Root"`
+		}{Root: root2}},
+		{RootBefore: root2, Bundle: struct {
+			Root []byte `json:"Root"`
+		}{Root: root3}},
+	}, Final: aggregateFinal{Bundle: bundle, Host: host, Requested: name, Now: aggregateNow}}
+	requestRaw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	got := runAggregateNative(t, exe, request)
+	wholeCall := time.Since(started)
+	repeated := runAggregateNative(t, exe, request)
+	if !got.Accepted || got.Activated || got.Target != goVerified.Identity || got.Assignment != assignment {
+		t.Fatalf("native high-key result = %+v; want Go-parity acceptance without activation", got)
+	}
+	wantAcceptedPhases := map[string]int{"rotation": 192, "root": 32, "timestamp": 32,
+		"snapshot": 32, "targets": 32, "channel": 32}
+	wantAcceptedMetadataBytes := len(root1) + 2*len(root2) + 2*len(root3) + len(bundle.Timestamp) +
+		len(bundle.Snapshot) + len(bundle.Targets) + len(bundle.Channel)
+	wantAcceptedSignedBytes := 32*canonicalSignedBytes(t, root1) + 96*canonicalSignedBytes(t, root2) +
+		96*canonicalSignedBytes(t, root3) + 32*(canonicalSignedBytes(t, bundle.Timestamp)+
+		canonicalSignedBytes(t, bundle.Snapshot)+canonicalSignedBytes(t, bundle.Targets)+
+		canonicalSignedBytes(t, bundle.Channel))
+	if got.SignatureChecks != 352 || got.SignatureChecks != sumPhaseChecks(wantAcceptedPhases) ||
+		!reflect.DeepEqual(got.ChecksByPhase, wantAcceptedPhases) || got.SignedBytesChecked != wantAcceptedSignedBytes {
+		t.Fatalf("high-key acceptance checks = %d by phase %#v and %d signed bytes; want 352, %#v, and %d",
+			got.SignatureChecks, got.ChecksByPhase, got.SignedBytesChecked, wantAcceptedPhases, wantAcceptedSignedBytes)
+	}
+	if got.RequestBytesParsed != len(requestRaw) || got.MetadataBytesParsed != wantAcceptedMetadataBytes ||
+		got.CanonicalBytesProduced <= 0 {
+		t.Fatalf("high-key acceptance byte work = request %d/%d, metadata %d/%d, canonical %d",
+			got.RequestBytesParsed, len(requestRaw), got.MetadataBytesParsed,
+			wantAcceptedMetadataBytes, got.CanonicalBytesProduced)
+	}
+	if !reflect.DeepEqual(got, repeated) {
+		t.Fatalf("same high-key acceptance request produced nondeterministic result: first=%+v repeated=%+v", got, repeated)
+	}
+	metaHashes := make(map[string]string)
+	for name, raw := range map[string][]byte{"root1": root1, "root2": root2, "root3": root3,
+		"timestamp": bundle.Timestamp, "snapshot": bundle.Snapshot, "targets": bundle.Targets, "channel": bundle.Channel} {
+		digest := sha256.Sum256(raw)
+		metaHashes[name] = hex.EncodeToString(digest[:])
+	}
+	requestDigest := sha256.Sum256(requestRaw)
+	t.Logf("PASS synthetic 32-key-per-role graph: request=%d sha256=%x raw-metadata=%d canonical=%d; signatures=%d signed-bytes=%d checks=%#v; whole-call=%s; metadata sha256=%v; peak-process-memory=NOT_RUN (no process peak sampler in harness); activated=false",
+		got.RequestBytesParsed, requestDigest, got.MetadataBytesParsed, got.CanonicalBytesProduced, got.SignatureChecks, got.SignedBytesChecked, got.ChecksByPhase, wholeCall, metaHashes)
+
+	badBundle, _, _ := aggregateBundle(t, keys3, root3, keys3["dev"][:31], 1, invalidPrefix)
+	_, goFailure := tuf.VerifyApplicable(identity3, badBundle, host, name, aggregateNow)
+	assertGoSignatureFailure(t, goFailure, "channel")
+	failedRequest := request
+	failedRequest.Final.Bundle = badBundle
+	failedRaw, err := json.Marshal(failedRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	started = time.Now()
+	failed := runAggregateNative(t, exe, failedRequest)
+	failedCall := time.Since(started)
+	repeatedFailure := runAggregateNative(t, exe, failedRequest)
+	wantFailedPhases := map[string]int{"rotation": 192, "root": 32, "timestamp": 32,
+		"snapshot": 32, "targets": 32, "channel": 31}
+	wantFailedMetadataBytes := len(root1) + 2*len(root2) + 2*len(root3) + len(badBundle.Timestamp) +
+		len(badBundle.Snapshot) + len(badBundle.Targets) + len(badBundle.Channel)
+	wantFailedSignedBytes := 32*canonicalSignedBytes(t, root1) + 96*canonicalSignedBytes(t, root2) +
+		96*canonicalSignedBytes(t, root3) + 32*(canonicalSignedBytes(t, badBundle.Timestamp)+
+		canonicalSignedBytes(t, badBundle.Snapshot)+canonicalSignedBytes(t, badBundle.Targets)) +
+		31*canonicalSignedBytes(t, badBundle.Channel)
+	if failed.Accepted || failed.Stage != "metadata" || failed.Phase != "channel" || failed.Error != "signature" ||
+		failed.Activated || failed.SignatureChecks != 351 || failed.SignatureChecks != sumPhaseChecks(wantFailedPhases) ||
+		!reflect.DeepEqual(failed.ChecksByPhase, wantFailedPhases) || failed.SignedBytesChecked != wantFailedSignedBytes {
+		t.Fatalf("high-key rejection result = %+v; want channel signature rejection with 351 checks, phases %#v, and %d signed bytes",
+			failed, wantFailedPhases, wantFailedSignedBytes)
+	}
+	if failed.RequestBytesParsed != len(failedRaw) || failed.MetadataBytesParsed != wantFailedMetadataBytes ||
+		failed.CanonicalBytesProduced <= 0 {
+		t.Fatalf("high-key rejection byte work = request %d/%d, metadata %d/%d, canonical %d",
+			failed.RequestBytesParsed, len(failedRaw), failed.MetadataBytesParsed,
+			wantFailedMetadataBytes, failed.CanonicalBytesProduced)
+	}
+	if !reflect.DeepEqual(failed, repeatedFailure) {
+		t.Fatalf("same high-key rejection request produced nondeterministic result: first=%+v repeated=%+v", failed, repeatedFailure)
+	}
+	t.Logf("PASS high-key late insufficient threshold: request=%d raw-metadata=%d canonical=%d; signatures=%d signed-bytes=%d checks=%#v; whole-call=%s; peak-process-memory=NOT_RUN; activated=false",
+		failed.RequestBytesParsed, failed.MetadataBytesParsed, failed.CanonicalBytesProduced, failed.SignatureChecks, failed.SignedBytesChecked, failed.ChecksByPhase, failedCall)
 }
 
 func sumPhaseChecks(phases map[string]int) int {
