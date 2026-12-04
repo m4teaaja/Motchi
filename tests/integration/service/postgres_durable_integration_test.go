@@ -648,10 +648,12 @@ END
 $$`
 	const claimUpdateFailureTrigger = `motchi_test_fail_discord_claim_update`
 	dropClaimUpdateFailureTrigger := func() error {
-		if _, err := primaryDB.ExecContext(context.Background(), `DROP TRIGGER IF EXISTS `+claimUpdateFailureTrigger+` ON public.v2_discord_claims`); err != nil {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+claimUpdateFailureTrigger+` ON public.v2_discord_claims`); err != nil {
 			return err
 		}
-		_, err := primaryDB.ExecContext(context.Background(), `DROP FUNCTION IF EXISTS public.motchi_test_fail_discord_claim_update()`)
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_fail_discord_claim_update()`)
 		return err
 	}
 	t.Cleanup(func() {
@@ -699,10 +701,12 @@ END
 $$`
 	const zeroRowsTrigger = `motchi_test_skip_discord_claim_update`
 	dropZeroRowsTrigger := func() error {
-		if _, err := primaryDB.ExecContext(context.Background(), `DROP TRIGGER IF EXISTS `+zeroRowsTrigger+` ON public.v2_discord_claims`); err != nil {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+zeroRowsTrigger+` ON public.v2_discord_claims`); err != nil {
 			return err
 		}
-		_, err := primaryDB.ExecContext(context.Background(), `DROP FUNCTION IF EXISTS public.motchi_test_skip_discord_claim_update()`)
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_discord_claim_update()`)
 		return err
 	}
 	t.Cleanup(func() {
