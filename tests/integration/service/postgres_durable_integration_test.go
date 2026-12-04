@@ -807,6 +807,122 @@ $$`
 	if err != nil || protected.InventoryPin != pin || protected.Audit.Head.Sequence < 3 || protected.Journal.Generation < 1 {
 		t.Fatal("separate checkpoint did not retain the release pin and recovered audit floor")
 	}
+
+	claimInsertNow := time.Now().UTC().Truncate(time.Microsecond)
+	claimInsert := svc.DiscordClaim{Challenge: svc.Challenge{ID: strings.Repeat("c", 32), State: "qa-insert-zero-rows", ExpiresAt: claimInsertNow.Add(time.Minute)},
+		Epoch: "qa-insert-zero-rows", Phase: svc.DiscordUnbound, MonoUntil: time.Hour}
+	const claimInsertFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_skip_discord_claim_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.claim_id = TG_ARGV[0] THEN
+		RETURN NULL;
+	END IF;
+	RETURN NEW;
+END
+$$`
+	const claimInsertTrigger = `motchi_test_skip_discord_claim_insert`
+	dropClaimInsertTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+claimInsertTrigger+` ON public.v2_discord_claims`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_discord_claim_insert()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropClaimInsertTrigger(); err != nil {
+			t.Errorf("drop zero-row claim INSERT trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, claimInsertFunction); err != nil {
+		t.Fatal("create zero-row claim INSERT function")
+	}
+	createClaimInsertTrigger := `CREATE TRIGGER ` + claimInsertTrigger + ` BEFORE INSERT ON public.v2_discord_claims FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_discord_claim_insert('` + claimInsert.ID + `')`
+	if _, err := primaryDB.ExecContext(ctx, createClaimInsertTrigger); err != nil {
+		t.Fatal("create claim-scoped zero-row INSERT trigger")
+	}
+	if err := store.CreateDiscord(ctx, claimInsert, claimInsertNow, 0); !errors.Is(err, svc.ErrConflict) {
+		t.Fatalf("zero-row claim INSERT did not return the existing conflict category: %v", err)
+	}
+	var rows int
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1`, claimInsert.ID).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("zero-row claim INSERT unexpectedly created a claim: count=%d err=%v", rows, err)
+	}
+	claimInsertHash := sha256.Sum256([]byte(claimInsert.ID))
+	claimInsertSubject := fmt.Sprintf("%x", claimInsertHash[:16])
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.challenge' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='created' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, claimInsertSubject).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("zero-row claim INSERT committed its success audit: count=%d err=%v", rows, err)
+	}
+	if !store.Ready(ctx) {
+		t.Fatal("claim INSERT failure changed its existing admission behavior")
+	}
+	if err := dropClaimInsertTrigger(); err != nil {
+		t.Fatal("drop zero-row claim INSERT trigger before restart")
+	}
+
+	acceptedBefore := time.Time{}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedBefore); err != nil {
+		t.Fatal("read accepted-time floor before zero-row accepted-time UPDATE")
+	}
+	const acceptedUpdateFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_skip_accepted_time_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	RETURN NULL;
+END
+$$`
+	const acceptedUpdateTrigger = `motchi_test_skip_accepted_time_update`
+	dropAcceptedUpdateTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+acceptedUpdateTrigger+` ON public.v2_service_state`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_accepted_time_update()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropAcceptedUpdateTrigger(); err != nil {
+			t.Errorf("drop zero-row accepted-time UPDATE trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, acceptedUpdateFunction); err != nil {
+		t.Fatal("create zero-row accepted-time UPDATE function")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+acceptedUpdateTrigger+` BEFORE UPDATE ON public.v2_service_state FOR EACH ROW WHEN (OLD.singleton IS TRUE) EXECUTE FUNCTION public.motchi_test_skip_accepted_time_update()`); err != nil {
+		t.Fatal("create row-scoped accepted-time UPDATE trigger")
+	}
+	acceptedAt := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
+	acceptedDenial := svc.DiscordAudit{At: acceptedAt, Actor: strings.Repeat("5", 32), Subject: strings.Repeat("6", 32),
+		Action: "qa.accepted_time_zero_rows", Outcome: "deny", Reason: "preserve"}
+	acceptedAllow := svc.DiscordAudit{At: acceptedAt, Actor: strings.Repeat("5", 32), Subject: strings.Repeat("6", 32),
+		Action: "qa.accepted_time_zero_rows_allow", Outcome: "allow", Reason: "must_rollback"}
+	err = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+		if err := tx.AcceptTime(svc.V2Time{Lower: acceptedAt, Upper: acceptedAt, Epoch: "qa-s07c"}); err != nil {
+			return err
+		}
+		if err := tx.Audit(acceptedDenial); err != nil {
+			return err
+		}
+		return tx.Audit(acceptedAllow)
+	})
+	if !errors.Is(err, svc.ErrV2NotCommitted) || store.Ready(ctx) {
+		t.Fatalf("zero-row accepted-time UPDATE did not fail closed: err=%v ready=%t", err, store.Ready(ctx))
+	}
+	acceptedDenial.At = acceptedDenial.At.UTC().Truncate(time.Microsecond)
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 1 || got[0].DiscordAudit != acceptedDenial || got[0].ID == 0 {
+		t.Fatalf("zero-row accepted-time UPDATE did not preserve only its denial: entries=%+v err=%v", got, err)
+	}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedAt); err != nil || !acceptedAt.Equal(acceptedBefore) {
+		t.Fatalf("zero-row accepted-time UPDATE changed the durable floor: before=%s after=%s err=%v", acceptedBefore, acceptedAt, err)
+	}
+	for _, record := range []svc.DiscordAudit{acceptedDenial, acceptedAllow} {
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, record.Action).Scan(&rows); err != nil || rows != 0 {
+			t.Fatalf("zero-row accepted-time UPDATE committed audit %q: count=%d err=%v", record.Action, rows, err)
+		}
+	}
+	if err := dropAcceptedUpdateTrigger(); err != nil {
+		t.Fatal("drop zero-row accepted-time UPDATE trigger before restart")
+	}
+	restartStoreWithJournal("UpdateV2 zero-row accepted-time UPDATE")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close service before simulated restore")
 	}

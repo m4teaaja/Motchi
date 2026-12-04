@@ -25,6 +25,17 @@ const (
 	v2AuditLimit         = 1000
 )
 
+func requireExactlyOneRow(result sql.Result) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("statement affected %d rows, want exactly one", affected)
+	}
+	return nil
+}
+
 // ProtectedCheckpoint is the monotonic state held outside the primary service
 // database. Its store exposes only compare-and-swap operations to the service.
 type ProtectedCheckpoint struct {
@@ -281,13 +292,19 @@ func (p *PostgresV2Store) reconcileJournal(ctx context.Context, image AuditImage
 			if marshalErr != nil {
 				return image, protected, ErrUnavailable
 			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
-				anchor.Sequence+1, event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC().Truncate(time.Microsecond)); err != nil {
+			res, execErr := tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
+				anchor.Sequence+1, event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC().Truncate(time.Microsecond))
+			if execErr != nil {
+				return image, protected, execErr
+			} else if err := requireExactlyOneRow(res); err != nil {
 				return image, protected, err
 			}
 			anchor = AuditAnchor{Sequence: anchor.Sequence + 1, EventID: event.ID, Digest: record.Hash}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:]); err != nil {
+		res, execErr := tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:])
+		if execErr != nil {
+			return image, protected, execErr
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return image, protected, err
 		}
 		if err = tx.Commit(); err != nil {
@@ -464,7 +481,12 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		}
 	}
 	if work.accepted.After(state.accepted) {
-		if _, err = tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted); err != nil {
+		res, execErr := tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted)
+		if execErr != nil {
+			_ = tx.Rollback()
+			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			return ErrV2NotCommitted
+		} else if err := requireExactlyOneRow(res); err != nil {
 			_ = tx.Rollback()
 			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 			return ErrV2NotCommitted
@@ -1000,7 +1022,10 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 	if a.DiscordID != id || a.AccountEpoch == 0 || a.AccountEpoch > math.MaxInt64 || a.DeviceEpoch == 0 || a.DeviceEpoch > math.MaxInt64 || !validPersistedV2Account(a) {
 		return ErrInvalid
 	}
-	if _, err := t.tx.ExecContext(ctx, `UPDATE public.accounts SET disabled=$2,epoch=$3,device_epoch=$4 WHERE discord_id=$1`, id, a.Disabled, a.AccountEpoch, a.DeviceEpoch); err != nil {
+	res, err := t.tx.ExecContext(ctx, `UPDATE public.accounts SET disabled=$2,epoch=$3,device_epoch=$4 WHERE discord_id=$1`, id, a.Disabled, a.AccountEpoch, a.DeviceEpoch)
+	if err != nil {
+		return err
+	} else if err := requireExactlyOneRow(res); err != nil {
 		return err
 	}
 	old := t.original[id]
@@ -1015,9 +1040,11 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			return ErrInvalid
 		}
 		if old == nil || old.Device.ID == "" {
-			_, err := t.tx.ExecContext(ctx, `INSERT INTO public.devices(device_id,account_id,public_key,hwid_signal,hwid_reset_pending,revoked,registered_at) VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7)`,
+			res, err := t.tx.ExecContext(ctx, `INSERT INTO public.devices(device_id,account_id,public_key,hwid_signal,hwid_reset_pending,revoked,registered_at) VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7)`,
 				d.ID, id, d.PublicKey, d.HWIDSignal, d.HWIDResetPending, d.Revoked, d.RegisteredAt.UTC())
 			if err != nil {
+				return err
+			} else if err := requireExactlyOneRow(res); err != nil {
 				return err
 			}
 		} else {
@@ -1028,7 +1055,11 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			if err != nil {
 				return err
 			}
-			if n, _ := res.RowsAffected(); n != 1 {
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
 				return ErrConflict
 			}
 		}
@@ -1038,7 +1069,10 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 	if err != nil {
 		return err
 	}
-	if _, err := t.tx.ExecContext(ctx, `INSERT INTO public.v2_accounts(account_id,state) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET state=EXCLUDED.state,updated_at=statement_timestamp()`, id, body); err != nil {
+	res, err = t.tx.ExecContext(ctx, `INSERT INTO public.v2_accounts(account_id,state) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET state=EXCLUDED.state,updated_at=statement_timestamp()`, id, body)
+	if err != nil {
+		return err
+	} else if err := requireExactlyOneRow(res); err != nil {
 		return err
 	}
 	oldTokens := accountTokens(old)
@@ -1058,7 +1092,11 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
 			return ErrConflict
 		}
 		if _, err := t.tx.ExecContext(ctx, `DELETE FROM public.v2_token_tombstones WHERE token_digest=$1`, item.digest[:]); err != nil {
@@ -1126,14 +1164,20 @@ func appendV2Audit(ctx context.Context, tx *sql.Tx, current AuditCheckpoint, eve
 		if err != nil || len(body) > 4096 {
 			return current, ErrUnavailable
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
-			recordSeq(anchor), event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC()); err != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
+			recordSeq(anchor), event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC())
+		if err != nil {
+			return current, err
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return current, err
 		}
 		anchor = AuditAnchor{Sequence: anchor.Sequence + 1, EventID: event.ID, Digest: record.Hash}
 	}
 	if len(events) != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:]); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:])
+		if err != nil {
+			return current, err
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return current, err
 		}
 	}
@@ -1172,9 +1216,11 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 		return ErrInvalid
 	}
 	start, browser := nullableDigest(claim.Start), nullableDigest(claim.Browser)
-	_, err = tx.ExecContext(ctx, `INSERT INTO public.v2_discord_claims(claim_id,state,epoch,expires_at,phase,start_digest,browser_digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+	res, err := tx.ExecContext(ctx, `INSERT INTO public.v2_discord_claims(claim_id,state,epoch,expires_at,phase,start_digest,browser_digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
 		claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload)
 	if err != nil {
+		return ErrConflict
+	} else if err := requireExactlyOneRow(res); err != nil {
 		return ErrConflict
 	}
 	event := v2InternalAudit(now, "discord.challenge", "allow", "created", claim.ID)
@@ -1303,7 +1349,7 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		if res, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
 			claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
 			return claimWriteFailure()
-		} else if affected, err := res.RowsAffected(); err != nil || affected != 1 {
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return claimWriteFailure()
 		}
 	}
@@ -1316,7 +1362,12 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 	}
 	if work.accepted.After(state.accepted) {
-		if _, err := tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted)
+		if err != nil {
+			_ = tx.Rollback()
+			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			return ErrV2NotCommitted
+		} else if err := requireExactlyOneRow(res); err != nil {
 			_ = tx.Rollback()
 			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 			return ErrV2NotCommitted
