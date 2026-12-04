@@ -34,7 +34,7 @@ Each remote branch has exactly one classification below, as a time-bounded snaps
 - **ACTIVE** — an attached worktree exists (clean at audit time), or the branch is otherwise still owned/under review. Attachment is treated as an ownership hold; a clean worktree does not establish that its owner has released it.
 - **SUPERSEDED** — the head is fully represented by a later accepted integration and there is no remaining owner, PR, worktree, or unique evidence dependency.
 - **ARCHIVE** — preserve a branch-only commit or review/evidence trail while its disposition is unresolved.
-- **DEFERRED** — a possible post-integration deletion candidate only. It is not safe to delete now. Recheck its exact SHA, worktree and local changes, PR state, evidence dependencies, and whether any necessary unmerged work would be lost after final integration.
+- **SAFE_TO_DELETE** — no necessary unmerged work, open PR, attached worktree, or unique review/evidence dependency would be lost. This is a current disposition only after final integration and fresh exact-SHA checks; it is not permission to delete.
 
 For the ancestry column, `in candidate (0)` means the remote head is an ancestor of the candidate; `+N` means that many commits exist on the remote branch outside the candidate. A `+N` head must be preserved until its work is explicitly resolved.
 
@@ -65,7 +65,7 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 | `codex/s02-lifecycle-final-review` | `f53d3709a501b216ec63829853cd60d743ddd380` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
 | `codex/s02-lifecycle-independent-review` | `788bfafafc55880a5b309afde51980433337808e` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
 | `codex/s02-lifecycle-lifetime-review` | `f3b604f87995e89c6cedaa81ebebc534cf35669b` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
-| `codex/s05-durable-state-specification` | `4f8b99faec82718c33b1379d9d10657b4df76cc5` | in candidate (0) | — | — | DEFERRED | Conditional post-main deletion proposal only: after final integration, recheck exact remote SHA, worktree/local changes, PR state, evidence dependencies, and that no necessary unmerged work would be lost. Not safe to delete now. |
+| `codex/s05-durable-state-specification` | `4f8b99faec82718c33b1379d9d10657b4df76cc5` | in candidate (0) | — | — | ARCHIVE | The S05 handoff is in the candidate but not yet in `main`; retain through final integration. It is a post-main cleanup candidate only after fresh SHA, worktree/local changes, PR, evidence, and no-necessary-work-lost checks. |
 | `codex/s07-discord-admin-bot-design` | `b69e16cb71c382feb4adbcb4ff49d7cbf6a75573` | +1 | attached, clean | — | ACTIVE | Branch-only design/evidence commit and attached worktree. |
 | `codex/s09-aggregate-work-final-review` | `abd44fc0089ade8f4bd310ba4f8f26f56d694b0f` | +1 | attached, clean | — | ACTIVE | Branch-only review commit and attached worktree. |
 | `codex/s09-aggregate-work-qualification` | `81b71fb77b735c415dff2db66f2569e100b15a2c` | in candidate (0) | attached, clean | — | ACTIVE | Attached worktree; candidate contains this head. |
@@ -108,7 +108,7 @@ The inventory contains all 63 heads returned by `git ls-remote --heads origin`. 
 | `integration/standalone-s09` | `33a76e6429731d3050236afaaaae131c945f7f35` | in candidate (0) | attached, clean | — | ACTIVE | Attached integration worktree; candidate contains this head. |
 | `main` | `2371bd5e580bc34a10edc034de39a656cf02f1cf` | in candidate (0) | attached, clean | — | KEEP | Authoritative integration branch. Never include in cleanup. |
 
-**Counts at audit time**: KEEP 1 · ACTIVE 59 · SUPERSEDED 0 · ARCHIVE 2 · DEFERRED 1. These labels expire as a cleanup decision after final integration; the target end state is `main` as the sole project branch.
+**Counts at audit time**: KEEP 1 · ACTIVE 59 · SUPERSEDED 0 · ARCHIVE 3 · SAFE_TO_DELETE 0. These labels expire as a cleanup decision after final integration; the target end state is `main` as the sole project branch.
 
 ## PR and review evidence
 
@@ -120,7 +120,7 @@ GitHub issue-comment timelines, inline review comments/threads, and review-submi
 
 No branch cleanup is to be executed now. The supplied candidate is not yet integrated, and all current classifications are temporary audit labels. Preserve all seven open PRs, their shared old base, all attached worktrees, and every branch with commits outside the candidate until final integration review resolves them. Preserve the native verifier corpus and review evidence, including the original `abca181` commit now reachable from `codex/s09-native-parity-review` at `f7e81d7`, the hosted [run 46828428986](https://github.com/m4teaaja/Motchi/actions/runs/46828428986), and [S09 handoff line 120](../handoffs/S09.md#L120). Preserve the negative probe's expected-red result, the hosted [run 46222083602](https://github.com/m4teaaja/Motchi/actions/runs/46222083602), and [status record line 66](AUTONOMOUS_DEVELOPMENT_STATUS.md#L66); never merge the probe. Retire both refs only during the final cleanup after this evidence is preserved in repository documentation.
 
-`codex/s05-durable-state-specification` is only a conditional post-main deletion proposal. Its head was contained by the audited candidate, with no attached worktree, open PR, branch-only commits relative to that candidate, or GitHub review submission found at audit time. This does not make it safe to delete now. After final integration, verify its exact remote SHA is unchanged, inspect worktree and local changes, recheck open PR and evidence dependencies, and ensure no necessary unmerged work would be lost before cleanup.
+`codex/s05-durable-state-specification` is currently classified ARCHIVE because its handoff is not yet in `main`; its head was contained by the audited candidate, and it had no attached worktree, open PR, candidate-exclusive commits, or GitHub review submission at audit time. It is a conditional post-main cleanup candidate only: verify its exact remote SHA, worktree/local changes, PR and evidence dependencies, and that no necessary unmerged work would be lost before final cleanup.
 
 ## Final cleanup lifecycle (after final integration)
 
