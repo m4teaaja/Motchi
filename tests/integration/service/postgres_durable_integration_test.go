@@ -36,6 +36,22 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if binDir == "" {
 		t.Skip("set MOTCHI_PG_TEST_BIN to the verified PostgreSQL 17.12 QA bin directory")
 	}
+	if os.Getenv("MOTCHI_PANICNIL_TEST_CHILD") != "1" {
+		cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore$")
+		cmd.Env = make([]string, 0, len(os.Environ())+2)
+		for _, entry := range os.Environ() {
+			if !strings.HasPrefix(entry, "GODEBUG=") && !strings.HasPrefix(entry, "MOTCHI_PANICNIL_TEST_CHILD=") {
+				cmd.Env = append(cmd.Env, entry)
+			}
+		}
+		cmd.Env = append(cmd.Env, "GODEBUG=panicnil=1", "MOTCHI_PANICNIL_TEST_CHILD=1")
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("durable PostgreSQL regression child failed with GODEBUG=panicnil=1: %v\n%s", err, output)
+		}
+		t.Logf("durable PostgreSQL regression child passed with GODEBUG=panicnil=1:\n%s", output)
+		return
+	}
 	version, err := exec.Command(filepath.Join(binDir, "postgres.exe"), "--version").CombinedOutput()
 	if err != nil || !strings.Contains(string(version), "17.12") {
 		t.Fatal("MOTCHI_PG_TEST_BIN is not the verified PostgreSQL 17.12 engine")
@@ -248,6 +264,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	}
 	assertPanicDenial := func(label string, expected svc.DiscordAudit) {
 		t.Helper()
+		var committed int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, expected.Action).Scan(&committed); err != nil || committed != 0 {
+			t.Fatalf("%s: callback panic committed its staged denial: count=%d err=%v", label, committed, err)
+		}
 		entries, err := journal.EntriesContext(ctx)
 		if err != nil || len(entries) != 1 || entries[0].DiscordAudit != expected || entries[0].ID == 0 {
 			t.Fatalf("%s: panic denial was not durably preserved in the expected journal: entries=%+v err=%v", label, entries, err)
@@ -284,6 +304,30 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	assertPanicDenial("UpdateV2 panic", updateDenial)
 	restartStoreWithJournal("UpdateV2 panic")
 
+	updateNilDenial := panicDenial("qa.panic_nil_update", "callback_panic_nil")
+	updateReturned, updateCaught := false, false
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("UpdateV2 panic(nil) changed its recovered value under panicnil=1: %v", recovered)
+			}
+			updateCaught = true
+		}()
+		_ = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+			if err := tx.Audit(updateNilDenial); err != nil {
+				return err
+			}
+			panic(nil)
+		})
+		updateReturned = true
+	}()
+	if updateReturned || !updateCaught {
+		t.Fatal("UpdateV2 swallowed panic(nil) under GODEBUG=panicnil=1")
+	}
+	updateNilDenial.At = updateNilDenial.At.UTC().Truncate(time.Microsecond)
+	assertPanicDenial("UpdateV2 panic(nil)", updateNilDenial)
+	restartStoreWithJournal("UpdateV2 panic(nil)")
+
 	discordPanic := errors.New("injected UpdateDiscord callback panic")
 	discordDenial := panicDenial("qa.panic_discord", "callback_panic")
 	func() {
@@ -303,6 +347,30 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	discordDenial.At = discordDenial.At.UTC().Truncate(time.Microsecond)
 	assertPanicDenial("UpdateDiscord panic", discordDenial)
 	restartStoreWithJournal("UpdateDiscord panic")
+
+	discordNilDenial := panicDenial("qa.panic_nil_discord", "callback_panic_nil")
+	discordReturned, discordCaught := false, false
+	func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("UpdateDiscord panic(nil) changed its recovered value under panicnil=1: %v", recovered)
+			}
+			discordCaught = true
+		}()
+		_ = store.UpdateDiscord(ctx, svc.DiscordSelector{ID: "missing-panic-nil-claim"}, func(_ *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+			if err := tx.Audit(discordNilDenial); err != nil {
+				return err
+			}
+			panic(nil)
+		})
+		discordReturned = true
+	}()
+	if discordReturned || !discordCaught {
+		t.Fatal("UpdateDiscord swallowed panic(nil) under GODEBUG=panicnil=1")
+	}
+	discordNilDenial.At = discordNilDenial.At.UTC().Truncate(time.Microsecond)
+	assertPanicDenial("UpdateDiscord panic(nil)", discordNilDenial)
+	restartStoreWithJournal("UpdateDiscord panic(nil)")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close durable service before restart")
 	}
