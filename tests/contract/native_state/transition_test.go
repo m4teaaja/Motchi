@@ -118,8 +118,11 @@ func checkTransition(old, next transitionState, op transitionOperation) string {
 		if candidate.Ordinal < oldAccepted.Ordinal || !channelRoleAdvances(candidate.Roles.Channel, oldAccepted.Roles.Channel) {
 			return transitionRollback
 		}
-		if candidate.Ordinal == oldAccepted.Ordinal &&
-			(candidate.Target != oldAccepted.Target || candidate.Roles.Channel != oldAccepted.Roles.Channel) {
+		if candidate.Ordinal == oldAccepted.Ordinal && candidate.Target != oldAccepted.Target {
+			return transitionRollback
+		}
+		if op == transitionAcceptApplicable && candidate.Ordinal == oldAccepted.Ordinal &&
+			candidate.Roles.Channel != oldAccepted.Roles.Channel {
 			return transitionRollback
 		}
 		if candidate.Ordinal > oldAccepted.Ordinal && candidate.Roles.Channel.Version <= oldAccepted.Roles.Channel.Version {
@@ -134,8 +137,10 @@ func checkTransition(old, next transitionState, op transitionOperation) string {
 			continue
 		}
 		app := next.Applicable[channel]
-		if candidate.Ordinal < floor.Ordinal ||
-			(candidate.Ordinal == floor.Ordinal && app != floor) ||
+		sameOrdinalMismatch := candidate.Ordinal == floor.Ordinal &&
+			(op == transitionAccept && (candidate.Target != floor.Target || candidate.Roles.Channel != floor.Channel) ||
+				op == transitionAcceptApplicable && app != floor)
+		if candidate.Ordinal < floor.Ordinal || sameOrdinalMismatch ||
 			(candidate.Ordinal > floor.Ordinal && candidate.Roles.Channel.Version <= floor.Channel.Version) {
 			return transitionRollback
 		}
