@@ -311,6 +311,17 @@ func TestNativeVerifierParityCorpus(t *testing.T) {
 	}
 	cases := []parityCase{
 		{name: "accepted", stage: "accepted", repo: base},
+		{name: "timestamp-expiry-ten-zero-fraction", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
+			// Go parses this spelling to the same instant and canonical signed
+			// bytes as the whole-second form, so retain the original signature.
+			timestampExpiry := now.Add(time.Hour)
+			wholeSecond := []byte(`"` + timestampExpiry.UTC().Format(time.RFC3339) + `"`)
+			fractional := []byte(`"` + timestampExpiry.UTC().Format("2006-01-02T15:04:05") + `.0000000000Z` + `"`)
+			if !bytes.Contains(i.Bundle.Timestamp, wholeSecond) {
+				t.Fatal("timestamp fixture does not contain its whole-second expiry")
+			}
+			i.Bundle.Timestamp = bytes.Replace(i.Bundle.Timestamp, wholeSecond, fractional, 1)
+		}},
 		{name: "reencoded-canonical-json-signature", stage: "accepted", repo: base, mutate: func(i *nativeParityInput) {
 			i.Bundle.Timestamp = reencodeSignedMetadata(t, i.Bundle.Timestamp)
 		}},
