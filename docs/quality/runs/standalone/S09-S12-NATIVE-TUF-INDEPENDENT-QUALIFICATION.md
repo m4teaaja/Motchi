@@ -100,6 +100,28 @@ The strict commit was separately extracted with `git archive --format=tar -o out
 
 The other prioritized paths had no confirmed new defect in the reviewed scope: unsigned values are range-checked before signed conversion (`metadata.cpp:266-275`, `state.cpp:18-27`); known typed fields and Go-style unknown-extension number normalization are separated (`metadata.cpp:410-455`); calendar components and year 0000–9999 use checked dates and `(seconds,nanos)` expiry (`metadata.cpp:312-406`); the state clock uses checked Unix-nanosecond endpoints and regression policy (`state.cpp:294-390`); expiry equality is rejected at chain/applicability (`metadata.cpp:1243,1330,1383`); libsodium admits canonical prime-order public keys and R with canonical S (`metadata.cpp:796-811`); root and delegated layouts prevent duplicate public-key contribution (`metadata.cpp:857-951`); rotation checks old and next thresholds consecutively (`metadata.cpp:1393-1435`); declared metadata and target hashes, assignment identity/ordinal, cross-channel role floors and rejected-state preservation are covered by source review and named cases. These observations support the tested scope, not untested whole-graph adversarial parity or durable state.
 
+## MOT-004 timestamp lexical parity follow-up · 2026-12-04
+
+**Disposition:** **PASS** for the exact historical `.0000000000Z` Go/native regression on source `f8f2be1f60e7748b858fc16cd29483ba3d1c3b58`. The permanent differential case mutates only the timestamp `expires` spelling from its whole-second form to the same instant with ten zero fractional digits, leaving the genuine timestamp signature unchanged. Go 1.27.4 accepts the vector, and a freshly built native comparator returns the exact same complete result and state. Thus the reported lexical mismatch is resolved by the native parser present in this source. This test evidence does not establish broader equivalence or lift any qualification/cutover gate.
+
+**Reproduction environment:** Windows x64, Go 1.27.4 (`GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`, `GOWORK=off`), MSVC 19.44.35230.0/toolset 14.44.35207, Windows SDK 10.0.26100.0, CMake 3.31.6-msvc6, Ninja 1.12.1, libsodium 1.0.22 with pinned static-library SHA-256 `44de7c91780f6a97d362879bf02b72d5b17c76979f45d58ba5168bd89fca65a9`, and the CMake-pinned nlohmann/json 3.12.0 archive. Comparator PE SHA-256: `68f855fcdb2a44ccee6092761067010500c136e81778f1ee4d4fb646e76c9d3`. Generated 61-vector Go oracle corpus SHA-256: `0c3dcb71e206dad04712ef84314766171b82e7b26b71804939aac17599cf1b1c`.
+
+**Exact differential command:**
+
+```powershell
+$root = (git rev-parse --show-toplevel).Trim()
+$tools = Join-Path (Split-Path $root) 'standalone-s09/out'
+$go = Join-Path $tools 's09-helper-tools/go-extract/go/bin/go.exe'
+$out = Join-Path $root 'out/mot004-timestamp'
+$env:GOTOOLCHAIN = 'local'; $env:GOFLAGS = '-mod=readonly'; $env:GOWORK = 'off'
+$env:MOTCHI_NATIVE_VERIFIER_CORPUS = Join-Path $out 'oracle.json'
+$env:MOTCHI_NATIVE_VERIFIER_TEST_EXE = Join-Path $out 'native/native_tuf_profile_test.exe'
+Remove-Item $env:MOTCHI_NATIVE_VERIFIER_CORPUS -ErrorAction SilentlyContinue
+& $go test -count=1 -run '^TestNativeVerifierParityCorpus$' -v ./tests/security/release/tuf
+```
+
+Result: **PASS**, all 61 vectors compared through the freshly built native `--parity-stdin` process, including `timestamp-expiry-ten-zero-fraction`; Go/native verified JSON, error/stage, target request count and trust-state snapshots matched. Additional checks **PASS**: `go test -count=1 ./release/policy/... ./tests/security/release/tuf`, `go vet ./release/policy/... ./tests/security/release/tuf`, and `git diff --check`. Output and ignored build artifacts were retained locally under `out/mot004-timestamp`; they are not committed. Provider qualification and cutover remain **BLOCKED** for the independent gaps listed above; P5 composed acceptance remains **NOT_RUN**.
+
 ## Policy, gates and handoff
 
 The S00 steward and CI review, S05 consumer review, S11 operations review and prior S12 independent review are usable as scoped review evidence. The strict branch adds a positive disposable Dev authoring regression without changing active policy or the two named Go blobs. The proposed ADR-005 strict clause remains review-only. S00 must coordinate the steward-owned contract amendment and updated signature-policy golden fixtures/tests after affected consumers review the **final combined** candidate, including this parity finding and the regression; prior reviews at `0010f308` do not automatically approve a changed effective provider or final merged source. No amendment or frozen contract was edited here.
