@@ -1084,8 +1084,16 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			}
 		}
 	}
-	if _, err := t.tx.ExecContext(ctx, `DELETE FROM public.v2_tokens WHERE account_id=$1`, id); err != nil {
+	res, err = t.tx.ExecContext(ctx, `DELETE FROM public.v2_tokens WHERE account_id=$1`, id)
+	if err != nil {
 		return err
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if deleted != int64(len(oldTokens)) {
+		return fmt.Errorf("token index delete affected %d rows, want %d", deleted, len(oldTokens))
 	}
 	for _, item := range newTokens {
 		res, err := t.tx.ExecContext(ctx, `INSERT INTO public.v2_tokens(token_digest,account_id,kind,slot,expires_at) VALUES($1,$2,$3,$4,$5)`, item.digest[:], id, item.kind, item.slot, item.expires)

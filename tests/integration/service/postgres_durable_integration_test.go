@@ -515,6 +515,127 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 			t.Fatalf("%s: restart did not reconcile the staged denial", label)
 		}
 	}
+	const tokenReplaceAccount = "123456789012345678"
+	tokenReplaceSubjectHash := sha256.Sum256([]byte("motchi.v2.internal:" + tokenReplaceAccount))
+	tokenReplaceSubject := fmt.Sprintf("%x", tokenReplaceSubjectHash[:16])
+	const tokenReplaceAction = "qa.token_replacement"
+	queryTokenReplaceAudit := func(reason string) int {
+		t.Helper()
+		var count int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1 AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'=$2 AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$3`, tokenReplaceAction, reason, tokenReplaceSubject).Scan(&count); err != nil {
+			t.Fatalf("query token replacement audit %q: %v", reason, err)
+		}
+		return count
+	}
+	positiveTokenAudit := svc.DiscordAudit{At: time.Now().UTC(), Actor: fmt.Sprintf("%x", sha256.Sum256([]byte("motchi.v2.internal:"+tokenReplaceAction)))[:32], Subject: tokenReplaceSubject,
+		Action: tokenReplaceAction, Outcome: "allow", Reason: "positive_control"}
+	if err := store.UpdateV2(ctx, func(tx svc.V2Transaction) error { return tx.Audit(positiveTokenAudit) }); err != nil {
+		t.Fatalf("commit token replacement audit positive control: %v", err)
+	}
+	if count := queryTokenReplaceAudit("positive_control"); count != 1 {
+		t.Fatalf("production subject hash audit query matched %d positive controls, want 1", count)
+	}
+
+	var tokenStateBefore []byte
+	if err := primaryDB.QueryRowContext(ctx, `SELECT state FROM public.v2_accounts WHERE account_id=$1`, tokenReplaceAccount).Scan(&tokenStateBefore); err != nil {
+		t.Fatalf("snapshot token account state: %v", err)
+	}
+	var disabledBefore bool
+	var accountEpochBefore, deviceEpochBefore int64
+	if err := primaryDB.QueryRowContext(ctx, `SELECT disabled,epoch,device_epoch FROM public.accounts WHERE discord_id=$1`, tokenReplaceAccount).Scan(&disabledBefore, &accountEpochBefore, &deviceEpochBefore); err != nil {
+		t.Fatalf("snapshot token account row: %v", err)
+	}
+	readTokenRows := func() []string {
+		t.Helper()
+		rows, err := primaryDB.QueryContext(ctx, `SELECT encode(token_digest,'hex'),kind,slot,expires_at FROM public.v2_tokens WHERE account_id=$1 ORDER BY token_digest`, tokenReplaceAccount)
+		if err != nil {
+			t.Fatalf("query token index snapshot: %v", err)
+		}
+		defer rows.Close()
+		var digests []string
+		for rows.Next() {
+			var digest string
+			var kind, slot int16
+			var expires time.Time
+			if err := rows.Scan(&digest, &kind, &slot, &expires); err != nil {
+				t.Fatalf("read token index snapshot: %v", err)
+			}
+			digests = append(digests, fmt.Sprintf("%s:%d:%d:%s", digest, kind, slot, expires.UTC().Format(time.RFC3339Nano)))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("finish token index snapshot: %v", err)
+		}
+		return digests
+	}
+	tokenRowsBefore := readTokenRows()
+	if len(tokenRowsBefore) != 2 {
+		t.Fatalf("token replacement fixture has %d index rows, want access and refresh", len(tokenRowsBefore))
+	}
+	var oldAccessDigest string
+	if err := primaryDB.QueryRowContext(ctx, `SELECT encode(token_digest,'hex') FROM public.v2_tokens WHERE account_id=$1 AND kind=1 ORDER BY slot LIMIT 1`, tokenReplaceAccount).Scan(&oldAccessDigest); err != nil {
+		t.Fatalf("read token digest for scoped delete trigger: %v", err)
+	}
+	const tokenDeleteTrigger = "motchi_test_skip_v2_token_delete"
+	dropTokenDeleteTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+tokenDeleteTrigger+` ON public.v2_tokens`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_v2_token_delete()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropTokenDeleteTrigger(); err != nil {
+			t.Errorf("drop scoped token DELETE trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.motchi_test_skip_v2_token_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF encode(OLD.token_digest,'hex')=TG_ARGV[0] THEN RETURN NULL; END IF; RETURN OLD; END $$`); err != nil {
+		t.Fatal("create digest-scoped token DELETE trigger function")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+tokenDeleteTrigger+` BEFORE DELETE ON public.v2_tokens FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_v2_token_delete('`+oldAccessDigest+`')`); err != nil {
+		t.Fatal("create digest-scoped token DELETE trigger")
+	}
+	tokenReplaceAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: positiveTokenAudit.Actor, Subject: tokenReplaceSubject,
+		Action: tokenReplaceAction, Outcome: "allow", Reason: "trigger_suppressed_delete"}
+	err = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+		account, err := tx.Account(tokenReplaceAccount, false)
+		if err != nil || account == nil {
+			return errors.New("token replacement account could not be loaded")
+		}
+		// Retire every token without a replacement: a same-slot replacement would
+		// already collide with the stale row on the unique slot constraint.
+		for i := range account.Access {
+			account.Access[i] = svc.V2Token{}
+		}
+		account.Refresh = svc.V2Refresh{}
+		return tx.Audit(tokenReplaceAllow)
+	})
+	if !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("suppressed token DELETE did not use the durable-write failure category: %v", err)
+	}
+	if store.Ready(ctx) || !store.AdmissionClosed() {
+		t.Fatal("token DELETE mismatch did not leave admission in the existing closed failure state")
+	}
+	var tokenStateAfter []byte
+	if err := primaryDB.QueryRowContext(ctx, `SELECT state FROM public.v2_accounts WHERE account_id=$1`, tokenReplaceAccount).Scan(&tokenStateAfter); err != nil || !bytes.Equal(tokenStateBefore, tokenStateAfter) {
+		t.Fatalf("failed token replacement changed account state: err=%v", err)
+	}
+	var disabledAfter bool
+	var accountEpochAfter, deviceEpochAfter int64
+	if err := primaryDB.QueryRowContext(ctx, `SELECT disabled,epoch,device_epoch FROM public.accounts WHERE discord_id=$1`, tokenReplaceAccount).Scan(&disabledAfter, &accountEpochAfter, &deviceEpochAfter); err != nil || disabledAfter != disabledBefore || accountEpochAfter != accountEpochBefore || deviceEpochAfter != deviceEpochBefore {
+		t.Fatalf("failed token replacement changed account row: before=(%t,%d,%d) after=(%t,%d,%d) err=%v", disabledBefore, accountEpochBefore, deviceEpochBefore, disabledAfter, accountEpochAfter, deviceEpochAfter, err)
+	}
+	if got := readTokenRows(); fmt.Sprint(got) != fmt.Sprint(tokenRowsBefore) {
+		t.Fatalf("failed token replacement changed token index rows: before=%v after=%v", tokenRowsBefore, got)
+	}
+	if count := queryTokenReplaceAudit("trigger_suppressed_delete"); count != 0 {
+		t.Fatalf("failed token replacement committed its allow audit: count=%d", count)
+	}
+	if err := dropTokenDeleteTrigger(); err != nil {
+		t.Fatal("drop token DELETE trigger before restart")
+	}
+	restartStoreWithJournal("token DELETE row-count mismatch")
 	assertPanicDenial := func(label string, expected svc.DiscordAudit) {
 		t.Helper()
 		var committed int
