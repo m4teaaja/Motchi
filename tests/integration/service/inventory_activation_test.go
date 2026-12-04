@@ -491,8 +491,18 @@ func TestPreviouslyAcceptedArtifactRequiresHigherPromotionOrdinal(t *testing.T) 
 
 	f.payload = previousBytes
 	lower := f.inputAtPromotion(3, 3, 12, "")
+	beforeDeniedPromotion := h.repo.audit.Image()
 	if err := i.Activate(t.Context(), []svc.ReleaseInput{lower}); err != svc.ErrUnavailable {
 		t.Fatalf("previous artifact returned at its old ordinal: %v", err)
+	}
+	afterDeniedPromotion := h.repo.audit.Image()
+	if len(afterDeniedPromotion.Records) != len(beforeDeniedPromotion.Records)+1 {
+		t.Fatalf("old-ordinal rejection appended %d audit events, want exactly one", len(afterDeniedPromotion.Records)-len(beforeDeniedPromotion.Records))
+	}
+	denial := afterDeniedPromotion.Records[len(afterDeniedPromotion.Records)-1].DiscordAudit
+	if denial.Action != "release.activate" || denial.Outcome != "deny" || denial.Reason != "verification_failed" ||
+		len(denial.RequestID) != 32 || strings.Trim(denial.RequestID, "0123456789abcdef") != "" {
+		t.Fatalf("old-ordinal rejection lacks its immediate verification_failed audit event and request ID: %+v", denial)
 	}
 	w := h.protected("GET", releasePath(current), "", token)
 	checkV2Wire(t, w, 200, "", 0)
@@ -508,18 +518,17 @@ func TestPreviouslyAcceptedArtifactRequiresHigherPromotionOrdinal(t *testing.T) 
 		t.Fatal("higher approved ordinal did not restore the previously accepted artifact")
 	}
 
-	deniedPromotion, approvedPromotion := false, false
+	approvedPromotion := false
 	for _, record := range h.repo.audit.Image().Records {
 		event := record.DiscordAudit
 		if event.Action != "release.activate" {
 			continue
 		}
-		deniedPromotion = deniedPromotion || event.Outcome == "deny"
 		approvedPromotion = approvedPromotion || event.Outcome == "allow" && event.Reason == "signed_promotion" &&
 			event.Release[2].Ordinal == 14 && event.Release[2].TargetSHA256 == policy.Digest([]byte(previousBytes))
 	}
-	if !deniedPromotion || !approvedPromotion {
-		t.Fatal("promotion denial and approved re-promotion were not audited")
+	if !approvedPromotion {
+		t.Fatal("higher-ordinal re-promotion was not audited with the accepted artifact bytes")
 	}
 }
 

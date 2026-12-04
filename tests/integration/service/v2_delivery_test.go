@@ -3,6 +3,8 @@ package service_test
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -53,19 +55,37 @@ func TestV2DeliveryRejectsDisabledAccountWithoutArtifactBytes(t *testing.T) {
 
 	denied := h.protected("GET", releasePath(in), "", user.AccessToken)
 	checkV2Wire(t, denied, 401, "unauthenticated", 302)
-	if denied.Body.String() == inventoryImage || denied.Header().Get("Content-Length") != "" {
-		t.Fatal("disabled account received artifact bytes or length")
+	requestID := denied.Header().Get("X-Request-ID")
+	if got, want := denied.Body.String(), jsonText(map[string]string{"error": "unauthenticated", "requestId": requestID}); got != want {
+		t.Fatalf("disabled-account response differs from the frozen protected 401: %q", got)
 	}
-
-	found := false
-	for _, record := range h.repo.audit.Image().Records {
-		event := record.DiscordAudit
-		if event.Action == "bearer.authorization" && event.Outcome == "deny" && event.Reason == "invalidated" {
-			found = true
+	if contentLength := denied.Header().Get("Content-Length"); contentLength != "" && contentLength != strconv.Itoa(denied.Body.Len()) {
+		t.Fatalf("disabled-account Content-Length %q does not match response body length %d", contentLength, denied.Body.Len())
+	}
+	var rawResponse strings.Builder
+	rawResponse.WriteString(denied.Body.String())
+	for name, values := range denied.Header() {
+		rawResponse.WriteString(name)
+		for _, value := range values {
+			rawResponse.WriteString(value)
 		}
 	}
-	if !found {
-		t.Fatal("disabled-account delivery denial was not durably audited as an invalidated bearer")
+	if strings.Contains(rawResponse.String(), inventoryImage) {
+		t.Fatal("disabled-account raw response contained fixture artifact bytes")
+	}
+
+	matches := 0
+	for _, record := range h.repo.audit.Image().Records {
+		event := record.DiscordAudit
+		if event.RequestID == requestID {
+			if event.Action != "bearer.authorization" || event.Outcome != "deny" || event.Reason != "invalidated" {
+				t.Fatalf("request %s has unexpected authorization audit event: %+v", requestID, event)
+			}
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("disabled-account response request ID matched %d in-memory audit events, want exactly one", matches)
 	}
 }
 
