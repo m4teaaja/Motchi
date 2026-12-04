@@ -247,7 +247,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		requestID := denied.Header().Get("X-Request-ID")
 		responseBody := denied.Body.Bytes()
 		if got, want := string(responseBody), `{"error":"unauthenticated","requestId":"`+requestID+`"}`; got != want {
-			t.Fatalf("disabled-account response differs from the frozen protected 401: %q", got)
+			t.Fatalf("disabled-account protected response differs from the frozen 401: status=%d body length=%d", denied.Code, len(responseBody))
 		}
 		if strings.Contains(string(responseBody), inventoryImage) || strings.Contains(string(responseBody), string(target)) {
 			t.Fatal("disabled-account response contained fixture artifact bytes")
