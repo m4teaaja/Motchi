@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://motchi.invalid/contracts/standalone-qa-trust-state-v1.schema.json",
+  "title": "Motchi standalone QA persisted trust state V1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "environment", "root", "lastTrustedUnixNano", "accepted", "applicability"],
+  "properties": {
+    "schema": { "const": 1 },
+    "environment": { "enum": ["local", "test", "staging", "production"] },
+    "root": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 512000 } } }], "description": "Exact independently enrolled TUF root identity." },
+    "lastTrustedUnixNano": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+    "accepted": {
+      "type": "object", "maxProperties": 3, "propertyNames": { "enum": ["stable", "beta", "dev"] },
+      "additionalProperties": { "$ref": "#/$defs/accepted" }
+    },
+    "applicability": {
+      "type": "object", "maxProperties": 3, "propertyNames": { "enum": ["stable", "beta", "dev"] },
+      "additionalProperties": { "$ref": "#/$defs/applicability" }
+    }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "metadataIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "sha256", "length"],
+      "properties": {
+        "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "sha256": { "$ref": "#/$defs/digest" },
+        "length": { "type": "integer", "minimum": 1, "maximum": 5000000 }
+      }
+    },
+    "roleFloors": {
+      "type": "object", "additionalProperties": false,
+      "required": ["root", "timestamp", "snapshot", "targets", "channel"],
+      "properties": {
+        "root": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 512000 } } }] },
+        "timestamp": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 16384 } } }] },
+        "snapshot": { "allOf": [{ "$ref": "#/$defs/metadataIdentity" }, { "properties": { "length": { "maximum": 2000000 } } }] },
+        "targets": { "$ref": "#/$defs/metadataIdentity", "maximum": 5000000 },
+        "channel": { "$ref": "#/$defs/metadataIdentity", "maximum": 5000000 }
+      }
+    },
+    "targetIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "sha256", "length"],
+      "properties": {
+        "name": { "type": "string", "maxLength": 165, "pattern": "^[0-9a-f]{64}\\.[a-z0-9][a-z0-9.-]{0,95}$" },
+        "sha256": { "$ref": "#/$defs/digest" },
+        "length": { "type": "integer", "minimum": 1, "maximum": 134217728 }
+      }
+    },
+    "assignmentIdentity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["name", "sha256", "length"],
+      "properties": {
+        "name": { "type": "string", "maxLength": 256, "pattern": "^(stable|beta|dev)/[0-9a-f]{64}\\.[a-z0-9][a-z0-9.-]{0,95}\\.assignment\\.json$" },
+        "sha256": { "$ref": "#/$defs/digest" },
+        "length": { "type": "integer", "minimum": 1, "maximum": 8192 }
+      }
+    },
+    "accepted": {
+      "type": "object", "additionalProperties": false,
+      "required": ["target", "promotionOrdinal", "channel", "roles", "acceptedAtUnixNano"],
+      "properties": {
+        "target": { "$ref": "#/$defs/targetIdentity" },
+        "promotionOrdinal": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "channel": { "enum": ["stable", "beta", "dev"] },
+        "roles": { "$ref": "#/$defs/roleFloors" },
+        "acceptedAtUnixNano": { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 }
+      }
+    },
+    "applicability": {
+      "type": "object", "additionalProperties": false,
+      "required": ["assignmentTarget", "target", "promotionOrdinal", "channelRole", "applicabilityExpiresAt"],
+      "properties": {
+        "assignmentTarget": { "$ref": "#/$defs/assignmentIdentity" },
+        "target": { "$ref": "#/$defs/targetIdentity" },
+        "promotionOrdinal": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+        "channelRole": { "$ref": "#/$defs/metadataIdentity" },
+        "applicabilityExpiresAt": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" }
+      }
+    }
+  }
+}
