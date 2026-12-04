@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "allowEvent": {
+    "action": "discord.start",
+    "outcome": "allow",
+    "reason": "bound"
+  },
+  "replayDenial": {
+    "action": "discord.start",
+    "outcome": "deny",
+    "reason": "spent_or_expired"
+  },
+  "acceptedTimeAdvance": false,
+  "outcomes": [
+    {
+      "name": "success",
+      "status": 303,
+      "binding": "committed",
+      "audit": "allow_event_committed",
+      "headers": ["Location", "Set-Cookie"],
+      "rollback": "not_applicable"
+    },
+    {
+      "name": "replay_denial",
+      "status": 401,
+      "binding": "unchanged",
+      "audit": "replay_denial_staged",
+      "headers": [],
+      "rollback": "not_applicable"
+    },
+    {
+      "name": "definite_pre_commit_audit_failure",
+      "status": 503,
+      "binding": "not_committed",
+      "audit": "not_committed",
+      "headers": [],
+      "rollback": "proven"
+    },
+    {
+      "name": "uncertain_post_commit_failure",
+      "status": 503,
+      "binding": "may_be_committed",
+      "audit": "may_be_durable",
+      "headers": [],
+      "rollback": "not_attested"
+    },
+    {
+      "name": "under_one_second_live_noop",
+      "status": 401,
+      "binding": "unchanged",
+      "audit": "no_allow_event_staged",
+      "headers": [],
+      "rollback": "not_applicable"
+    }
+  ]
+}

@@ -540,6 +540,10 @@ func TestDiscordBrowserLifecycleGoldens(t *testing.T) {
 }
 
 func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
+	golden := loadBrowserGolden[struct {
+		AllowEvent   struct{ Action, Outcome, Reason string }
+		ReplayDenial struct{ Action, Outcome, Reason string }
+	}](t, "discord-start-binding-v1")
 	t.Run("successful start is audited once and replay is denied", func(t *testing.T) {
 		h := newBrowserTest(t, false)
 		claim := h.create(qaStartCode, qaConfirmCode)
@@ -551,7 +555,7 @@ func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
 		claimDigest := sha256.Sum256([]byte(claim.ID))
 		claimIdentity := fmt.Sprintf("%x", claimDigest[:16])
 		if bound.Phase != svc.DiscordBound || bound.Browser == ([32]byte{}) || len(audits) != 1 ||
-			audits[0].Action != "discord.start" || audits[0].Outcome != "allow" || audits[0].Reason != "bound" ||
+			audits[0].Action != golden.AllowEvent.Action || audits[0].Outcome != golden.AllowEvent.Outcome || audits[0].Reason != golden.AllowEvent.Reason ||
 			audits[0].RequestID != start.Header().Get("X-Request-ID") || audits[0].Actor != claimIdentity || audits[0].Subject != claimIdentity {
 			t.Fatal("successful browser binding was not committed with its request-correlated audit")
 		}
@@ -560,8 +564,8 @@ func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
 		h.repo.mu.Lock()
 		audits = append([]svc.DiscordAudit(nil), h.repo.browserLog...)
 		h.repo.mu.Unlock()
-		if len(audits) != 2 || audits[0].Outcome != "allow" || audits[1].Action != "discord.start" ||
-			audits[1].Outcome != "deny" || audits[1].Reason != "spent_or_expired" ||
+		if len(audits) != 2 || audits[0].Outcome != golden.AllowEvent.Outcome || audits[1].Action != golden.ReplayDenial.Action ||
+			audits[1].Outcome != golden.ReplayDenial.Outcome || audits[1].Reason != golden.ReplayDenial.Reason ||
 			audits[1].RequestID != replay.Header().Get("X-Request-ID") {
 			t.Fatal("browser start replay did not retain the existing denial audit")
 		}
