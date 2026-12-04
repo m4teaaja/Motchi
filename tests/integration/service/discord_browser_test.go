@@ -677,6 +677,117 @@ func TestDiscordBrowserStartClockRegressionDoesNotBind(t *testing.T) {
 	}
 }
 
+func TestDiscordBrowserCallbackStagesAudit(t *testing.T) {
+	golden := loadBrowserGolden[struct {
+		AllowEvent   struct{ Action, Outcome, Reason string }
+		ReplayDenial struct{ Action, Outcome, Reason string }
+	}](t, "discord-callback-staging-v1")
+	t.Run("success stages code and exactly one correlated allow", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		acceptedBefore := h.repo.v2Floor
+		h.repo.mu.Unlock()
+		h.clock.mu.Lock()
+		samplesBefore := h.clock.samples
+		h.clock.mu.Unlock()
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(callback, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		acceptedAfter := h.repo.v2Floor
+		h.repo.mu.Unlock()
+		h.clock.mu.Lock()
+		samplesAfter := h.clock.samples
+		h.clock.mu.Unlock()
+		digest := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", digest[:16])
+		if stored.Phase != svc.DiscordStaged || stored.Code != "oauth-code-never-audited" || len(audits) != 2 {
+			t.Fatal("valid callback did not stage its code and one callback audit")
+		}
+		event := audits[1]
+		if event.Action != golden.AllowEvent.Action || event.Outcome != golden.AllowEvent.Outcome || event.Reason != golden.AllowEvent.Reason ||
+			event.Actor != subject || event.Subject != subject || event.RequestID != callback.Header().Get("X-Request-ID") || !event.At.Equal(qaUTC) ||
+			strings.Contains(fmt.Sprint(event), stored.Code) {
+			t.Fatal("callback allow audit tuple, timestamp or code secrecy differs from the golden")
+		}
+		if !acceptedAfter.Equal(acceptedBefore) {
+			t.Fatal("callback staging advanced accepted time")
+		}
+		if samplesAfter != samplesBefore+1 {
+			t.Fatalf("valid callback took %d qualified time samples, want exactly one", samplesAfter-samplesBefore)
+		}
+		before := len(audits)
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "replayed-code", ""), "", claim.cookie)
+		h.check(w, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		stored = h.repo.browser[claim.ID]
+		audits = append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		if stored.Phase != svc.DiscordStaged || stored.Code != "oauth-code-never-audited" || len(audits) != before+1 ||
+			audits[before].Action != golden.ReplayDenial.Action || audits[before].Outcome != golden.ReplayDenial.Outcome ||
+			audits[before].Reason != golden.ReplayDenial.Reason || audits[before].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatal("callback replay changed staged code or altered its existing denial audit")
+		}
+	})
+	t.Run("sample failure does not mutate or allow", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.clock.regressOnSample(1)
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(w, http.StatusServiceUnavailable)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		if !h.clock.regressionFired() || stored.Phase != svc.DiscordBound || stored.Code != "" || len(audits) != 1 {
+			t.Fatal("failed callback time sample mutated the claim or staged an allow")
+		}
+	})
+	t.Run("expiry boundary terminates and preserves denial without staging", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		expired := 120
+		h.clock.set(&expired, &expired)
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(w, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		if stored.Phase != svc.DiscordTerminal || stored.Code != "" || stored.Identity != (svc.DiscordIdentity{}) || stored.Browser != ([32]byte{}) || len(audits) != 2 ||
+			audits[1].Action != golden.ReplayDenial.Action || audits[1].Outcome != golden.ReplayDenial.Outcome ||
+			audits[1].Reason != golden.ReplayDenial.Reason || audits[1].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatal("expired callback boundary did not terminate and erase the claim with exactly one correlated denial")
+		}
+	})
+	t.Run("audit failure rolls back staged code and phase", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.repo.setAuditUnavailable(t, true)
+		h.clock.mu.Lock()
+		samplesBefore := h.clock.samples
+		h.clock.mu.Unlock()
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(w, http.StatusServiceUnavailable)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		h.clock.mu.Lock()
+		samplesAfter := h.clock.samples
+		h.clock.mu.Unlock()
+		if stored.Phase != svc.DiscordBound || stored.Code != "" || len(audits) != 1 || h.clock.regressionFired() || samplesAfter != samplesBefore+1 {
+			t.Fatal("audit failure after the single valid callback sample retained the code or committed the staged phase")
+		}
+	})
+}
+
 func replayBrowserLifecycle(t *testing.T, steps []browserStep) {
 	h := newBrowserTest(t, true)
 	claims := map[string]*testClaim{}

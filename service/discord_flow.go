@@ -285,13 +285,27 @@ func (f *DiscordV2) cleanup(id string) {
 // Inspect liveness at the serialization point. Expiration erases all retained
 // credentials even when the client is asking only for a static page.
 func (f *DiscordV2) live(c *DiscordClaim) bool {
-	if f.remaining(c) > 0 {
+	if c == nil || f.closed.Load() || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+		if c != nil {
+			c.Terminate()
+		}
+		return false
+	}
+	now, err := f.timeSample()
+	if err == nil && f.liveAt(c, now) {
 		return true
 	}
 	if c != nil {
 		c.Terminate()
 	}
 	return false
+}
+
+func (f *DiscordV2) liveAt(c *DiscordClaim, now V2Time) bool {
+	if c == nil || f.closed.Load() || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+		return false
+	}
+	return min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) > 0
 }
 
 func (f *DiscordV2) audit(ctx context.Context, c *DiscordClaim, action, outcome, reason string) DiscordAudit {

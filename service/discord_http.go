@@ -257,13 +257,31 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 			c = nil
 		}
 		wasActive := c != nil && c.Phase != DiscordTerminal
-		live := f.live(c)
+		var callbackTime V2Time
+		var live bool
+		validCodeCallback := hasQuery && c != nil && c.Phase == DiscordBound && callback.Error == "" &&
+			selector.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], selector.Browser[:])
+		if validCodeCallback {
+			var sampleErr error
+			callbackTime, sampleErr = f.timeSample()
+			if sampleErr != nil {
+				return sampleErr
+			}
+			live = f.liveAt(c, callbackTime)
+		} else {
+			live = f.live(c)
+		}
 		if wasActive {
 			defer func() {
 				if c.Phase == DiscordTerminal {
 					terminalID = c.ID
 				}
 			}()
+		}
+		if validCodeCallback && !live {
+			// Preserve live()'s expiry semantics while reusing the qualified
+			// sample used for the callback decision and audit timestamp.
+			c.Terminate()
 		}
 		bound := !hasQuery || live && selector.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], selector.Browser[:])
 		if live && bound && c.Identity.UserID != "" && c.Identity.UserID != allowedAccount {
@@ -273,7 +291,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 		switch {
 		case hasQuery:
 			status = http.StatusSeeOther
-			return f.stageCallback(ctx, c, tx, live, selector.Browser, callback)
+			return f.stageCallback(ctx, c, tx, live, selector.Browser, callback, callbackTime)
 		case r.Method == http.MethodGet:
 			if live && c.Phase == DiscordAwaitingApproval {
 				i := c.Identity
@@ -363,7 +381,7 @@ func (f *DiscordV2) bindBrowser(w http.ResponseWriter, ctx context.Context, code
 	return nil
 }
 
-func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, live bool, binding [32]byte, in discordCallbackInput) error {
+func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, live bool, binding [32]byte, in discordCallbackInput, now V2Time) error {
 	if c == nil {
 		return nil
 	}
@@ -377,10 +395,9 @@ func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx Disco
 		audit := f.audit(ctx, c, "discord.callback", "deny", "access_denied")
 		c.Terminate()
 		return tx.Audit(audit)
-	} else {
-		c.Phase, c.Code = DiscordStaged, in.Code
 	}
-	return nil
+	c.Phase, c.Code = DiscordStaged, in.Code
+	return tx.Audit(f.auditAt(ctx, c, "discord.callback", "allow", "staged", now.Lower))
 }
 
 func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, in confirmInput) (int, error) {

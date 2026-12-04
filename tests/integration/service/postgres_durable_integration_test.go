@@ -313,6 +313,115 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='spent_or_expired' AND `+auditSubject+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$2`, claimSubject, replay.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
 			t.Fatal("durable browser replay did not commit its existing denial audit")
 		}
+
+		callbackCode := "qa-oauth-code-durable-callback"
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, callbackCode, ""), "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, callback, http.StatusSeeOther, "", 0)
+		if callback.Header().Get("Location") != qaCallback {
+			t.Fatal("successful durable callback did not strip its query")
+		}
+		var callbackAccepted time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&callbackAccepted); err != nil || !callbackAccepted.Equal(acceptedBefore) {
+			t.Fatal("durable callback staging advanced the accepted-time floor")
+		}
+		var callbackPhase int
+		var callbackPayload []byte
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&callbackPhase, &callbackPayload); err != nil || callbackPhase != int(svc.DiscordStaged) || bytes.Contains(callbackPayload, []byte(callbackCode)) {
+			t.Fatal("durable callback did not stage its phase without persisting the OAuth code")
+		}
+		callbackMatch := `convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.callback' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='staged'`
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+callbackMatch+` AND `+auditSubject+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$2`, claimSubject, callback.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("durable callback allow tuple was not committed exactly once with the production subject and request ID")
+		}
+
+		const failedCallbackStart, failedCallbackConfirm = "3456789ABCDE", "FGHJKMNPQRST"
+		failedCallbackClaim := h.create(failedCallbackStart, failedCallbackConfirm)
+		failedCallbackStartResponse := h.bind(failedCallbackClaim, failedCallbackStart, http.StatusSeeOther)
+		failedCallbackSubjectHash := sha256.Sum256([]byte(failedCallbackClaim.ID))
+		failedCallbackSubject := fmt.Sprintf("%x", failedCallbackSubjectHash[:16])
+		if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.callback_audit_attempt_seq`); err != nil {
+			t.Fatal("create callback audit attempt sentinel")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.reject_callback_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF convert_from(NEW.event_body,'UTF8')::jsonb->>'Action'='discord.callback' AND convert_from(NEW.event_body,'UTF8')::jsonb->>'Subject'='`+failedCallbackSubject+`' THEN PERFORM nextval('public.callback_audit_attempt_seq'); RAISE EXCEPTION 'injected callback audit failure'; END IF; RETURN NEW; END $$`); err != nil {
+			t.Fatal("create callback audit failure trigger function")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER reject_callback_audit BEFORE INSERT ON public.v2_audit_events FOR EACH ROW EXECUTE FUNCTION public.reject_callback_audit()`); err != nil {
+			t.Fatal("create callback audit failure trigger")
+		}
+		dropCallbackAuditFailure := func() error {
+			dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS reject_callback_audit ON public.v2_audit_events`); err != nil {
+				return err
+			}
+			if _, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.reject_callback_audit()`); err != nil {
+				return err
+			}
+			_, err := primaryDB.ExecContext(dropCtx, `DROP SEQUENCE IF EXISTS public.callback_audit_attempt_seq`)
+			return err
+		}
+		t.Cleanup(func() {
+			if err := dropCallbackAuditFailure(); err != nil {
+				t.Errorf("drop callback audit failure trigger: %v", err)
+			}
+		})
+		failedCallbackCode := "qa-oauth-code-rollback-callback"
+		failedCallback := h.request(http.MethodGet, callbackTarget(failedCallbackClaim.State, failedCallbackCode, ""), "", failedCallbackStartResponse.Result().Cookies()[0].Name+"="+failedCallbackStartResponse.Result().Cookies()[0].Value)
+		checkV2Wire(t, failedCallback, http.StatusServiceUnavailable, "not_ready", 602)
+		if failedCallback.Header().Get("Location") != "" || bytes.Contains(failedCallback.Body.Bytes(), []byte(failedCallbackCode)) {
+			t.Fatal("failed durable callback exposed a redirect or its OAuth code")
+		}
+		var callbackAttempts int64
+		if err := primaryDB.QueryRowContext(ctx, `SELECT last_value FROM public.callback_audit_attempt_seq`).Scan(&callbackAttempts); err != nil || callbackAttempts != 1 {
+			t.Fatal("forced failure did not reach the callback audit insert")
+		}
+		var failedPhase int
+		var failedPayload []byte
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, failedCallbackClaim.ID).Scan(&failedPhase, &failedPayload); err != nil || failedPhase != int(svc.DiscordBound) || bytes.Contains(failedPayload, []byte(failedCallbackCode)) {
+			t.Fatal("pre-commit callback audit failure did not leave the claim bound without persisting the code")
+		}
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+callbackMatch+` AND `+auditSubject, failedCallbackSubject).Scan(&rows); err != nil || rows != 0 {
+			t.Fatal("pre-commit callback audit failure left a committed allow event")
+		}
+		if !store.AdmissionClosed() || store.Ready(ctx) {
+			t.Fatal("durable callback audit failure did not close store admission")
+		}
+		journalEntries, err := journal.EntriesContext(ctx)
+		if err != nil || len(journalEntries) != 0 {
+			t.Fatalf("allow-only callback audit batch was not excluded from the denial journal: entries=%v err=%v", journalEntries, err)
+		}
+		if err := dropCallbackAuditFailure(); err != nil {
+			t.Fatal("drop callback audit failure trigger")
+		}
+		if err := h.flow.Close(ctx); err == nil {
+			t.Fatal("expected close of the fail-closed durable callback flow to fail")
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal("close fail-closed durable store before callback recovery")
+		}
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatal("reopen denial journal after callback audit failure")
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatal("durable store did not recover after callback audit failure")
+		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after callback audit failure")
+		}
+		flow, err = svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
+			now := time.Now()
+			return now.UTC(), 0
+		})
+		if err != nil {
+			t.Fatal("recreate durable DiscordV2 browser flow after callback audit failure")
+		}
+		h.flow = flow
+		h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x28)}}
+		h.handler = h.server.Handler()
 	})
 
 	t.Run("disabled account protected artifact denial is durably audited", func(t *testing.T) {
