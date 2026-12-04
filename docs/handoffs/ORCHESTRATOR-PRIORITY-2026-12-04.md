@@ -28,3 +28,20 @@ The durable PostgreSQL service answers a valid Discord browser start with `503 n
 ## State
 
 Nothing was merged or pushed by this change. Rollback is a revert of this file's commit.
+
+## Owner approval: native QA trust-state store · 2026-12-04
+
+The owner approved the lead's proposal in the orchestration session ("Ja, freigeben"). It answers [S05](S05.md#approval-boundary-and-open-decisions) item (2) and the owner part of item (3), for standalone QA only.
+
+| Topic | Approved |
+| --- | --- |
+| Location | `%LOCALAPPDATA%\Motchi\qa\trust-state\<environment>` |
+| Filesystem | Local NTFS only. No network or removable volume, no roaming location, no reparse points or links |
+| Access | Current user and SYSTEM only, no inherited entries |
+| Sharing | QA copies share the store, serialized by an OS lock |
+| Enrollment | One explicit first enrollment from a disposable test root. Missing state later fails closed; no silent reset |
+| Limits | No import of Go state. No rollback-resistance claim against an administrator or disk restore |
+
+Not covered: native provider cutover, production trust placement, signer or key custody. Still open for the S00 steward with consumer review: persisted schema, field mapping, error taxonomy and compatibility boundary (S05 item 1). Native durable tests DS-01 to DS-16 stay **NOT_RUN** until implemented.
+
+Next package after SVC-07a is accepted: the S00 steward definition of that schema, then the isolated native store test target. One agent at a time.
