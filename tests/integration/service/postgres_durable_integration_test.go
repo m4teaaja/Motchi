@@ -181,6 +181,125 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
 
+	t.Run("durable browser start commits its binding and audit", func(t *testing.T) {
+		// Reuse the bounded loopback Discord/provider fixtures, but bind this
+		// handler to the already-reconciled disposable PostgreSQL repository.
+		fixture := newBrowserTest(t, false)
+		if err := fixture.flow.Close(ctx); err != nil {
+			t.Fatal("close unused in-memory QA flow")
+		}
+
+		h := fixture
+		flow, err := svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
+			now := time.Now()
+			return now.UTC(), 0
+		})
+		if err != nil {
+			t.Fatal("create durable DiscordV2 browser flow")
+		}
+		h.flow = flow
+		h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x28)}}
+		h.handler = h.server.Handler()
+
+		const failedStart, failedConfirm = "456789ABCDEF", "GHJKMNPQRSTV"
+		failedClaim := h.create(failedStart, failedConfirm)
+		// Revoke only the disposable runtime role's audit insert permission to
+		// exercise the real transaction rollback path without a production hook.
+		if _, err := primaryDB.ExecContext(ctx, `REVOKE INSERT ON public.v2_audit_events FROM motchi_primary_runtime`); err != nil {
+			t.Fatal("disable durable audit insertion for rollback assertion")
+		}
+		privilegeRestored := false
+		restoreAuditInsert := func() error {
+			_, err := primaryDB.ExecContext(context.Background(), `GRANT INSERT ON public.v2_audit_events TO motchi_primary_runtime`)
+			return err
+		}
+		t.Cleanup(func() {
+			if !privilegeRestored {
+				if err := restoreAuditInsert(); err != nil {
+					t.Errorf("restore durable audit insertion privilege during cleanup: %v", err)
+				}
+			}
+		})
+		failed := h.request(http.MethodPost, qaStart, "code="+failedStart, "")
+		checkV2Wire(t, failed, http.StatusServiceUnavailable, "not_ready", 602)
+		if failed.Header().Get("Location") != "" || failed.Header().Get("Set-Cookie") != "" {
+			t.Fatal("failed durable audit returned redirect or cookie headers")
+		}
+		var phase int
+		var hasBrowser bool
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase,browser_digest IS NOT NULL FROM public.v2_discord_claims WHERE claim_id=$1`, failedClaim.ID).Scan(&phase, &hasBrowser); err != nil || phase != int(svc.DiscordUnbound) || hasBrowser {
+			t.Fatal("durable audit failure left the browser claim bound")
+		}
+		var rows int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='bound'`).Scan(&rows); err != nil || rows != 0 {
+			t.Fatal("failed durable start left a successful binding audit row")
+		}
+		if !store.AdmissionClosed() || store.Ready(ctx) {
+			t.Fatal("durable audit failure did not close store admission")
+		}
+		if err := restoreAuditInsert(); err != nil {
+			t.Fatal("restore durable audit insertion privilege")
+		}
+		privilegeRestored = true
+		// A fail-closed store cannot invalidate the flow epoch.
+		if err := h.flow.Close(ctx); err == nil {
+			t.Fatal("expected close of the fail-closed durable flow to fail")
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal("close fail-closed durable store before recovery")
+		}
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatal("reopen denial journal after audit failure")
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatal("durable store did not recover after audit failure")
+		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after audit failure")
+		}
+		flow, err = svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
+			now := time.Now()
+			return now.UTC(), 0
+		})
+		if err != nil {
+			t.Fatal("recreate durable DiscordV2 browser flow after audit failure")
+		}
+		h.flow = flow
+		h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x28)}}
+		h.handler = h.server.Handler()
+
+		const successStart, successConfirm = "23456789ABCD", "DEFGHJKMNPQR"
+		claim := h.create(successStart, successConfirm)
+		var acceptedBefore time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedBefore); err != nil {
+			t.Fatal("read accepted-time floor before browser binding")
+		}
+		start := h.bind(claim, successStart, http.StatusSeeOther)
+		var acceptedAfter time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedAfter); err != nil || !acceptedAfter.Equal(acceptedBefore) {
+			t.Fatal("browser binding advanced the durable accepted-time floor")
+		}
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1 AND phase=$2 AND browser_digest IS NOT NULL`, claim.ID, svc.DiscordBound).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("durable browser binding was not committed exactly once")
+		}
+		const auditMatch = `convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='bound'`
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+auditMatch+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$1`, start.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("durable start audit tuple was not committed exactly once with the response request ID")
+		}
+		replay := h.request(http.MethodPost, qaStart, "code="+successStart, "")
+		checkV2Wire(t, replay, http.StatusUnauthorized, "authentication_failed", 301)
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+auditMatch).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("browser replay created a second successful start audit")
+		}
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='spent_or_expired' AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$1`, replay.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("durable browser replay did not commit its existing denial audit")
+		}
+	})
+
 	t.Run("disabled account protected artifact denial is durably audited", func(t *testing.T) {
 		const disabledAccount, adminAccount = "777777777777777777", "888888888888888888"
 		h := &authTest{browserTest: newBrowserTest(t, false)}

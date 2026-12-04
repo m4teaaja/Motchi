@@ -342,7 +342,7 @@ func (f *DiscordV2) bindBrowser(w http.ResponseWriter, ctx context.Context, code
 		}
 		c.Phase, c.Browser = DiscordBound, sha256.Sum256(raw)
 		state, pkce = c.State, base64.RawURLEncoding.EncodeToString(c.PKCE[:])
-		return nil
+		return tx.Audit(f.audit(ctx, c, "discord.start", "allow", "bound"))
 	})
 	if err != nil {
 		return ErrUnavailable

@@ -519,6 +519,69 @@ func TestDiscordBrowserLifecycleGoldens(t *testing.T) {
 	}
 }
 
+func TestDiscordBrowserStartAuditAndRollback(t *testing.T) {
+	t.Run("successful start is audited once and replay is denied", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		start := h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		bound := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		claimDigest := sha256.Sum256([]byte(claim.ID))
+		claimIdentity := fmt.Sprintf("%x", claimDigest[:16])
+		if bound.Phase != svc.DiscordBound || bound.Browser == ([32]byte{}) || len(audits) != 1 ||
+			audits[0].Action != "discord.start" || audits[0].Outcome != "allow" || audits[0].Reason != "bound" ||
+			audits[0].RequestID != start.Header().Get("X-Request-ID") || audits[0].Actor != claimIdentity || audits[0].Subject != claimIdentity {
+			t.Fatal("successful browser binding was not committed with its request-correlated audit")
+		}
+
+		replay := h.bind(claim, qaStartCode, http.StatusUnauthorized)
+		h.repo.mu.Lock()
+		audits = append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		if len(audits) != 2 || audits[0].Outcome != "allow" || audits[1].Action != "discord.start" ||
+			audits[1].Outcome != "deny" || audits[1].Reason != "spent_or_expired" ||
+			audits[1].RequestID != replay.Header().Get("X-Request-ID") {
+			t.Fatal("browser start replay did not retain the existing denial audit")
+		}
+	})
+
+	t.Run("expired start does not stage an audit", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		stored.MonoUntil = 500 * time.Millisecond
+		h.repo.browser[claim.ID] = stored
+		h.repo.mu.Unlock()
+		h.bind(claim, qaStartCode, http.StatusUnauthorized)
+		h.repo.mu.Lock()
+		defer h.repo.mu.Unlock()
+		if len(h.repo.browserLog) != 0 || h.repo.browser[claim.ID].Phase != svc.DiscordUnbound {
+			t.Fatal("expired browser start mutated or audited an unbound claim")
+		}
+	})
+
+	t.Run("audit commit failure leaves the claim unbound", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.repo.setAuditUnavailable(t, true)
+		w := h.request(http.MethodPost, qaStart, "code="+qaStartCode, "")
+		h.check(w, http.StatusServiceUnavailable)
+		if w.Header().Get("Location") != "" || w.Header().Get("Set-Cookie") != "" {
+			t.Fatal("failed browser audit returned redirect or cookie headers")
+		}
+		h.repo.mu.Lock()
+		bound := h.repo.browser[claim.ID]
+		auditCount := len(h.repo.browserLog)
+		h.repo.mu.Unlock()
+		if bound.Phase != svc.DiscordUnbound || bound.Browser != ([32]byte{}) || auditCount != 0 {
+			t.Fatal("failed browser audit committed the claim or audit event")
+		}
+	})
+}
+
 func replayBrowserLifecycle(t *testing.T, steps []browserStep) {
 	h := newBrowserTest(t, true)
 	claims := map[string]*testClaim{}

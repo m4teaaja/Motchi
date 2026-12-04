@@ -29,3 +29,20 @@ Reserve account/device/trusted-source/shared delivery buckets at 32/32/96/512 pe
 Commit mandatory audit events and mutations atomically, durably capture mandatory denials during outage, and verify independently held checkpoints before reopening on restore. Require exact verified TUF snapshot, delegation version, assignment, target custom, evidence digest/source/tag name (the exact evidence digest authenticates the evidence tag object) and artifact identity/profile joins. Proceed with bounded spool/rehash until independent immutable streaming qualification. Final live session/grant and active snapshot validation remains mandatory in either mode before headers. Prevent object substitution and abort failures after headers.
 
 Live Discord/PostgreSQL composition, trusted ingress, and canonical distribution remain gated. [HTTP V2](../../../contracts/http/HTTP_V2.md)
+
+## Amendment 2026-12-04 · Durable Discord browser start binding
+
+For a successful browser start binding, commit the claim transition to `DiscordBound`, its browser digest, and the mandatory audit event in one durable transaction. The event tuple is `discord.start` / `allow` / `bound`, with actor, subject and request ID constructed by the existing `DiscordV2.audit` path. Do not advance accepted time for this pre-provider transition. The event is staged only after the age check passes and the claim is actually mutated; expired starts remain unaudited. Audit failure must roll back the claim and return the existing unavailable response without redirect or cookie headers. The persistence guard and wire contract remain unchanged.
+
+The following other browser-flow claim mutations currently stage neither an audit event nor accepted-time advance. The tuples are **proposed for steward review only**; they are not implemented by this amendment.
+
+| Mutation and source | Proposed tuple |
+| --- | --- |
+| Valid callback code: `DiscordBound` → `DiscordStaged` ([`service/discord_http.go:377`](../../../service/discord_http.go#L377)) | `discord.callback` / `allow` / `staged` |
+| Local confirmation: `DiscordStaged` → `DiscordAvailable` ([`service/discord_http.go:401`](../../../service/discord_http.go#L401)) | `discord.confirm` / `allow` / `confirmed` |
+| Account approval: `DiscordAwaitingApproval` → `DiscordApproved` ([`service/discord_http.go:417`](../../../service/discord_http.go#L417)) | `discord.confirm` / `allow` / `approved` |
+| Poll claim: `DiscordAvailable` → `DiscordExchanging` ([`service/discord_flow.go:395`](../../../service/discord_flow.go#L395)) | `discord.poll` / `allow` / `claimed` |
+| Issuance poll: `DiscordApproved` → `DiscordIssuing` ([`service/discord_flow.go:399`](../../../service/discord_flow.go#L399)) | `discord.poll` / `allow` / `issuing` |
+| Verified provider identity: `DiscordExchanging` → `DiscordAwaitingApproval` ([`service/discord_flow.go:459`](../../../service/discord_flow.go#L459)) | `discord.provider` / `allow` / `identity_verified` |
+
+The issuance completion in [`service/v2_session.go:60-139`](../../../service/v2_session.go#L60) is not in this proposed set: it advances accepted time and stages the existing issuance and device-mutation audit events. The HTTP contract's current golden corpus covers audit policy outcomes but has no exact audit-tuple fixture mechanism; the approved start tuple is asserted in service integration tests.
