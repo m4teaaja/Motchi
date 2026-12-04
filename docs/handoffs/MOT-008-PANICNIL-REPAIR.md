@@ -6,6 +6,7 @@
 - **Baseline:** `082184515478a21251069b0ce24ffe813d0cbdf0`.
 - **Branch:** `codex/mot-008-panicnil-recovery`.
 - **Changed files:** `service/postgres_v2.go`, `tests/integration/service/postgres_durable_integration_test.go`, and this handoff.
+- **Task-specific lead assignment:** Correct the exact-SHA replay evidence in this MOT-008 handoff; docs-only authority for this filename was granted in the orchestration follow-up on 2026-12-04.
 - **PLAN:** unchanged; progress is for the plan steward to record.
 - **Source provenance:** focused fix to existing Motchi-owned Postgres callback code and its durable integration test. No reference repository or external source was copied.
 
