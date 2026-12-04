@@ -20,15 +20,61 @@ const maxRecord = 64 * 1024
 var digestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type clockBounds struct {
-	earliest int64
-	latest   int64
+	earliest      int64
+	latest        int64
+	maxRegression int64
+}
+
+const (
+	stageRequestValidation = "REQUEST_VALIDATION"
+	stageDecodeValidate    = "SECURE_OPEN_READ_DECODE_VALIDATE"
+	stageOperationBinding  = "OPERATION_BINDING"
+	categoryStateCorrupt   = "STATE_CORRUPT"
+	categoryStateBinding   = "STATE_BINDING"
+	categoryClockUntrusted = "CLOCK_UNTRUSTED"
+)
+
+type modelOutcome struct {
+	category string
+	stage    string
+	reason   string
+	err      error
+}
+
+type recordBinding struct {
+	environment string
+	currentRoot transitionIdentity
 }
 
 func testClockBounds() clockBounds {
 	return clockBounds{
-		earliest: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
-		latest:   time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
+		earliest:      time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
+		latest:        time.Date(2035, 1, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
+		maxRegression: int64(24 * time.Hour),
 	}
+}
+
+func (c clockBounds) valid() bool {
+	return c.earliest >= 1 && c.latest > c.earliest && c.maxRegression >= 0 && c.maxRegression < c.latest-c.earliest
+}
+
+// runRecordModel keeps record decoding and caller binding as distinct stages.
+// The outcome is produced by evaluating the supplied bytes, never by fixture labels.
+func runRecordModel(raw []byte, clock clockBounds, binding recordBinding) *modelOutcome {
+	if !clock.valid() {
+		return &modelOutcome{category: categoryClockUntrusted, stage: stageRequestValidation, reason: "invalid_clock_policy"}
+	}
+	if err := validate(raw, clock); err != nil {
+		return &modelOutcome{category: categoryStateCorrupt, stage: stageDecodeValidate, reason: strictjson.Rule(err), err: err}
+	}
+	var state transitionState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return &modelOutcome{category: categoryStateCorrupt, stage: stageDecodeValidate, reason: "decode", err: err}
+	}
+	if state.Environment != binding.environment || state.Root != binding.currentRoot {
+		return &modelOutcome{category: categoryStateBinding, stage: stageOperationBinding, reason: "caller_binding_mismatch"}
+	}
+	return nil
 }
 
 func validate(raw []byte, clock clockBounds) error {
@@ -57,9 +103,6 @@ func validate(raw []byte, clock clockBounds) error {
 	}
 	if !oneOf(environment, "local", "test", "staging", "production") {
 		return invalid("wrong_environment", "unsupported environment")
-	}
-	if environment != "test" {
-		return invalid("wrong_environment", "fixture store is bound to test")
 	}
 	last, err := integer(root["lastTrustedUnixNano"], "lastTrustedUnixNano", 1, 1<<63-1)
 	if err != nil {
@@ -443,6 +486,8 @@ func writeCanonical(b *bytes.Buffer, v any) error {
 
 func TestStateV1Corpus(t *testing.T) {
 	fixtures := filepath.Join("..", "..", "..", "contracts", "artifact", "fixtures", "standalone-qa-state-v1")
+	validRoot := transitionIdentity{Version: 1, SHA256: strings.Repeat("a", 64), Length: 2829}
+	binding := recordBinding{environment: "test", currentRoot: validRoot}
 	for _, side := range []string{"valid", "invalid"} {
 		files, err := filepath.Glob(filepath.Join(fixtures, side, "*.json"))
 		if err != nil {
@@ -456,35 +501,153 @@ func TestStateV1Corpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := strings.SplitN(filepath.Base(name), "--", 2)[0]
-			if side == "invalid" && want == "wrong_root" {
-				if err := validate(raw, testClockBounds()); err != nil {
-					t.Errorf("%s: state shape should load before caller binding: %v", name, err)
-					continue
-				}
-				var state transitionState
-				if err := json.Unmarshal(raw, &state); err != nil {
-					t.Fatal(err)
-				}
-				initial := transitionIdentity{Version: 1, SHA256: strings.Repeat("a", 64), Length: 2829}
-				got := checkEnrollmentBinding(
-					enrollmentMarker{Present: true, Environment: "test", InitialRoot: initial}, &state,
-					enrollmentRequest{Environment: "test", TrustedRootSource: trustedRootSource{
-						InitialRoot: initial, CurrentRoot: initial, Kind: "approved-disposable-anchor", ChainValid: true, InputPresent: true,
-					}},
-				)
-				if got != enrollmentBindingError {
-					t.Errorf("%s: binding result = %s, want %s", name, got, enrollmentBindingError)
+			got := runRecordModel(raw, testClockBounds(), binding)
+			if side == "valid" {
+				if got != nil {
+					t.Errorf("%s: model outcome = %+v, want accepted", name, got)
 				}
 				continue
 			}
-			if err := validate(raw, testClockBounds()); side == "valid" && err != nil {
-				t.Errorf("%s: %v", name, err)
-			} else if side == "invalid" {
-				if err == nil || strictjson.Rule(err) != want {
-					t.Errorf("%s: got %v, want %s", name, err, want)
-				}
+			wantCategory, wantStage := categoryStateCorrupt, stageDecodeValidate
+			switch strings.SplitN(filepath.Base(name), "--", 2)[0] {
+			case "wrong_environment", "wrong_root":
+				wantCategory, wantStage = categoryStateBinding, stageOperationBinding
 			}
+			if got == nil {
+				t.Errorf("%s: model accepted negative record", name)
+				continue
+			}
+			// Decode failures share one category and stage, so the filename prefix also
+			// names the rule that must reject the record.
+			if wantRule := strings.SplitN(filepath.Base(name), "--", 2)[0]; wantStage == stageDecodeValidate && got.reason != wantRule {
+				t.Errorf("%s: rejected by rule %s, want %s", name, got.reason, wantRule)
+			}
+			if got.category != wantCategory || got.stage != wantStage {
+				t.Errorf("%s: model category/stage = %s/%s (reason %s), want %s/%s", name, got.category, got.stage, got.reason, wantCategory, wantStage)
+			}
+		}
+	}
+}
+
+func TestStateV1BindingAndClockPolicyStages(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("..", "..", "..", "contracts", "artifact", "fixtures", "standalone-qa-state-v1", "valid", "minimal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value, err := strictjson.Parse(base, maxRecord, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := value.(map[string]any)
+	mutated["environment"] = "staging"
+	staging, err := canonicalJSON(mutated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validate(staging, testClockBounds()); err != nil {
+		t.Fatalf("structurally valid staging record failed decode: %v", err)
+	}
+	root := transitionIdentity{Version: 1, SHA256: strings.Repeat("a", 64), Length: 2829}
+	outcome := runRecordModel(staging, testClockBounds(), recordBinding{environment: "test", currentRoot: root})
+	if outcome == nil || outcome.category != categoryStateBinding || outcome.stage != stageOperationBinding {
+		t.Fatalf("valid staging record outcome = %+v, want %s/%s after successful decode", outcome, categoryStateBinding, stageOperationBinding)
+	}
+	invalidPolicy := testClockBounds()
+	invalidPolicy.latest = invalidPolicy.earliest
+	outcome = runRecordModel(base, invalidPolicy, recordBinding{environment: "test", currentRoot: root})
+	if outcome == nil || outcome.category != categoryClockUntrusted || outcome.stage != stageRequestValidation {
+		t.Fatalf("invalid clock policy outcome = %+v, want %s/%s", outcome, categoryClockUntrusted, stageRequestValidation)
+	}
+}
+
+func jsonDifferencePaths(a, b any, path string) []string {
+	left, leftOK := a.(map[string]any)
+	right, rightOK := b.(map[string]any)
+	if leftOK && rightOK {
+		keys := make(map[string]bool, len(left)+len(right))
+		for key := range left {
+			keys[key] = true
+		}
+		for key := range right {
+			keys[key] = true
+		}
+		var changes []string
+		for key := range keys {
+			l, lok := left[key]
+			r, rok := right[key]
+			child := key
+			if path != "" {
+				child = path + "." + key
+			}
+			if !lok || !rok {
+				changes = append(changes, child)
+				continue
+			}
+			changes = append(changes, jsonDifferencePaths(l, r, child)...)
+		}
+		return changes
+	}
+	if fmt.Sprint(a) != fmt.Sprint(b) {
+		return []string{path}
+	}
+	return nil
+}
+
+func TestRecordNegativeFixtureMutationAudit(t *testing.T) {
+	fixtures := filepath.Join("..", "..", "..", "contracts", "artifact", "fixtures", "standalone-qa-state-v1")
+	minimalBytes, err := os.ReadFile(filepath.Join(fixtures, "valid", "minimal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	populatedBytes, err := os.ReadFile(filepath.Join(fixtures, "valid", "populated.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode := func(raw []byte) any {
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil
+		}
+		return value
+	}
+	minimal, populated := decode(minimalBytes), decode(populatedBytes)
+	files, err := filepath.Glob(filepath.Join(fixtures, "invalid", "*.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		name := filepath.Base(file)
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var base any
+		if strings.HasPrefix(name, "inconsistent_relationship") {
+			base = populated
+		} else {
+			base = minimal
+		}
+		fixture := decode(raw)
+		changes := []string(nil)
+		if fixture != nil {
+			changes = jsonDifferencePaths(base, fixture, "")
+		}
+		if name == "duplicate_key--schema.json" {
+			want := bytes.Replace(minimalBytes, []byte(`,"schema":1}`), []byte(`,"schema":1,"schema":1}`), 1)
+			if !bytes.Equal(raw, want) {
+				t.Errorf("%s is not exactly one duplicated key of valid/minimal.json", name)
+			}
+			continue
+		}
+		if name == "noncanonical--whitespace.json" {
+			want := bytes.Replace(minimalBytes, []byte(`"accepted":{},"applicability"`), []byte(`"accepted":{}, "applicability"`), 1)
+			if !bytes.Equal(raw, want) {
+				t.Errorf("%s is not exactly one whitespace mutation of valid/minimal.json", name)
+			}
+			continue
+		}
+		if len(changes) != 1 {
+			t.Errorf("%s differs from its valid baseline in %d semantic paths (%v), want exactly one", name, len(changes), changes)
 		}
 	}
 }
