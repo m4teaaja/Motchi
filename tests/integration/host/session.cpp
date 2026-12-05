@@ -178,6 +178,9 @@ motchi_rt_input_event event(uint16_t kind, uint32_t code = 0, int32_t value = 0)
 struct Window final : motchi::host::WindowPort {
     bool acquireCapture() noexcept override {
         ++acquires;
+        if (acquireInput) {
+            CHECK(session->input(event(acquireKind, acquireCode, acquireValue)) == MOTCHI_RT_DISPOSITION_DROPPED);
+        }
         if (nested) {
             CHECK(session->frame(100, 10) == MOTCHI_RT_E_REENTRANT);
             CHECK(session->surface(facts()) == MOTCHI_RT_E_REENTRANT);
@@ -207,6 +210,10 @@ struct Window final : motchi::host::WindowPort {
     bool nestedBreak = false;
     uint32_t nestedCode = 0xe01d;
     int32_t nestedValue = 0;
+    bool acquireInput = false;
+    uint16_t acquireKind = MOTCHI_RT_INPUT_KEY;
+    uint32_t acquireCode = 0;
+    int32_t acquireValue = 0;
     uint8_t nestedDisposition = MOTCHI_RT_DISPOSITION_CONSUMED;
 };
 
@@ -428,6 +435,25 @@ void pairingSurvivesRestart() {
     test.finish();
 }
 
+// Input dropped during native capture acquisition still schedules CANCEL, which
+// releases the capture on the next pump.
+void droppedAcquireCancels(uint16_t kind, uint32_t code, int32_t value) {
+    Fixture test;
+    test.start();
+    test.ready();
+    test.window.acquireInput = true;
+    test.window.acquireKind = kind;
+    test.window.acquireCode = code;
+    test.window.acquireValue = value;
+    test.capture();
+    test.window.acquireInput = false;
+    const auto cancels = test.runtime.cancels;
+    const auto restores = test.window.restores;
+    test.session.pump();
+    CHECK(test.runtime.cancels == cancels + 1 && test.window.restores == restores + 1);
+    test.finish();
+}
+
 // A fresh make dropped by a re-entrant operation supersedes the stale consumed slot.
 void droppedMakeSupersedes() {
     Fixture test;
@@ -499,6 +525,8 @@ void reviewPairing() {
     CHECK(session.surface(facts()) == MOTCHI_RT_OK);
     test.finish();
     pairingSurvivesRestart();
+    droppedAcquireCancels(MOTCHI_RT_INPUT_KEY, 0x1e, 1);
+    droppedAcquireCancels(MOTCHI_RT_INPUT_WHEEL, 0, 1);
     droppedMakeSupersedes();
     bypassMakeSupersedes();
 }

@@ -217,9 +217,9 @@ uint8_t Session::input(motchi_rt_input_event event) {
             haveDeferredBreaks_ = true;
             return pairs_.route(event, MOTCHI_RT_DISPOSITION_PASS);
         }
-        // A fresh make supersedes its slot with the disposition actually applied.
-        if (event.value == 1) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
         cancelPending_ = true;
+        // A dropped make of a valid key or button supersedes its slot with the disposition applied.
+        if (event.value == 1 && slot != InputPairs::kSlots) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
         return MOTCHI_RT_DISPOSITION_DROPPED;
     }
     ++depth_;
