@@ -131,18 +131,29 @@ func raceWatchGated(t *testing.T, rc *raceConn, until time.Time, label string) {
 func raceAwaitDeadlineClose(t *testing.T, rc *raceConn, cancelAt time.Time) time.Time {
 	t.Helper()
 	limit := cancelAt.Add(raceCloseLimit)
+	timedOut := false
 	for {
+		// A result already delivered wins over an expired timer: the caller
+		// judges the reader's own receive time, so a delayed test goroutine
+		// neither rejects a timely close nor accepts a late one.
+		select {
+		case f, open := <-rc.frames:
+			if !open {
+				return rc.endAt
+			}
+			t.Fatalf("frame %#x arrived while cleanup was gated before the 2,000 ms deadline close, want none", f.kind)
+		default:
+		}
 		left := time.Until(limit)
-		if left <= 0 {
+		if timedOut || left <= 0 {
 			t.Fatalf("provider did not end the stream within %v of the first CANCEL while cleanup was gated (deadline not enforced before release)", raceCloseLimit)
 		}
 		f, ok, err := rc.next(left)
 		if err != nil {
-			t.Fatalf("provider did not end the stream within %v of the first CANCEL while cleanup was gated: %v", raceCloseLimit, err)
+			timedOut = true
+			continue
 		}
 		if !ok {
-			// The reader's own timestamp: a late test goroutine cannot move an
-			// early close into the accepted window.
 			return rc.endAt
 		}
 		t.Fatalf("frame %#x arrived while cleanup was gated before the 2,000 ms deadline close, want none", f.kind)
@@ -617,7 +628,7 @@ func runRaceStartup(t *testing.T, c raceCase) raceOutcome {
 					t.Fatalf("CANCELLED was received %v before gated cleanup was released", releasedAt.Sub(rc.lastAt))
 				}
 				cancelled = len(after) - 1
-				out.latency = time.Since(cancelAt)
+				out.latency = rc.lastAt.Sub(cancelAt) // reader receive time
 			}
 		}
 		// Cleanup proof: staging is empty at CANCELLED, before SHUTDOWN.
