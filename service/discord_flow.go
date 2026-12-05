@@ -550,9 +550,11 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 		outcome = nil
 		switch c.Phase {
 		case DiscordAvailable:
+			// The reservation and its audit row commit before any provider work.
 			c.Phase, c.Submission = DiscordExchanging, submission
 			work = *c
 			c.Code = ""
+			return f.auditAllow(ctx, c, tx, "discord.poll", "claimed")
 		case DiscordApproved:
 			c.Phase = DiscordIssuing
 			work = *c
@@ -612,10 +614,13 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 		return ErrUnavailable
 	}
 	var stored bool
-	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, _ DiscordTransaction) error {
+	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
 		if f.live(c) && c.Phase == DiscordExchanging && ctx.Err() == nil {
 			c.Phase, c.Identity, c.Decision = DiscordAwaitingApproval, identity, [32]byte(decision)
 			stored = true
+			// The verified identity commits with its audit row; the actor is the D
+			// pseudonym derived from the identity just stored.
+			return f.auditAllow(ctx, c, tx, "discord.provider", "identity_verified")
 		}
 		return nil
 	})
@@ -623,6 +628,16 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 		return f.claimFailure(ctx, work.ID, ErrUnavailable)
 	}
 	return nil
+}
+
+// auditAllow stages a pinned success row. Its event time is a fresh qualified
+// lower bound; without one the phase change must not commit.
+func (f *DiscordV2) auditAllow(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, action, reason string) error {
+	now, err := f.timeSample()
+	if err != nil {
+		return ErrUnavailable
+	}
+	return tx.Audit(f.auditAt(ctx, c, action, "allow", reason, now.Lower))
 }
 
 func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) error {
