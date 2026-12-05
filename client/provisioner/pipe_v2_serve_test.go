@@ -359,7 +359,9 @@ func TestPipeV2RetiredGenerationIngressFloodFaultsPair(t *testing.T) {
 	server, client := net.Pipe()
 	defer client.Close()
 	now := time.Now().UTC()
-	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute}
+	// These tests acquire the real lease, also again after a cancel; without a
+	// staging root only Windows can do that.
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute, root: t.TempDir()}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -415,7 +417,9 @@ func TestPipeV2SkippedGenerationFloodFaultsPair(t *testing.T) {
 	server, client := net.Pipe()
 	defer client.Close()
 	now := time.Now().UTC()
-	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute}
+	// These tests acquire the real lease, also again after a cancel; without a
+	// staging root only Windows can do that.
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute, root: t.TempDir()}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
