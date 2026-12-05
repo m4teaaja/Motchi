@@ -51,6 +51,17 @@ if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)
             "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
             "$<TARGET_FILE_DIR:startup_helper_pair_race_smoke>/motchi_provisioner.exe"
         VERBATIM)
+
+    # Manual process-death smoke against the real HelperProcess and helper. Never CTest.
+    motchi_add_test_executable(startup_helper_process_death_smoke NO_TEST
+        SOURCES test_helper_process_death.cpp
+        LIBS motchi_startup_shell)
+    target_include_directories(startup_helper_process_death_smoke PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    add_custom_command(TARGET startup_helper_process_death_smoke POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
+            "$<TARGET_FILE_DIR:startup_helper_process_death_smoke>/motchi_provisioner.exe"
+        VERBATIM)
 endif()
 
 # Manual one-shot local QA only. The target digest/length are compiled from the
