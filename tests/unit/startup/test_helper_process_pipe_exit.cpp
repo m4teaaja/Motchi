@@ -51,8 +51,11 @@ constexpr unsigned kBeforeTrials = 1'000;
 constexpr uint64_t kMaxWriterDelayNs = 2'000;
 
 struct WriterSlot {
-    std::atomic<bool> armed{false};
-    std::atomic<bool> done{false};
+    // Trial numbers make the handoff exact: the writer runs each requested trial once and
+    // acknowledges it, so neither side can miss a flag that changes back and forth.
+    std::atomic<unsigned> requested{0};
+    std::atomic<unsigned> completed{0};
+    std::atomic<bool> signalFailed{false};
     std::atomic<bool> stop{false};
     HANDLE writeEnd = nullptr;
     HANDLE exitEvent = nullptr;
@@ -60,18 +63,21 @@ struct WriterSlot {
 };
 
 void writerLoop(WriterSlot& slot) noexcept {
+    unsigned served = 0;
     while (true) {
-        while (!slot.armed.load(std::memory_order_acquire)) {
+        while (slot.requested.load(std::memory_order_acquire) == served) {
             if (slot.stop.load(std::memory_order_acquire)) return;
             std::this_thread::yield();
         }
+        ++served;
         const auto armedAt = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() - armedAt < slot.delay) {}
         DWORD written = 0;
-        (void)WriteFile(slot.writeEnd, kFrame.data(), static_cast<DWORD>(kFrame.size()), &written, nullptr);
-        (void)SetEvent(slot.exitEvent);
-        slot.done.store(true, std::memory_order_release);
-        while (slot.armed.load(std::memory_order_acquire)) std::this_thread::yield();
+        const BOOL wrote = WriteFile(slot.writeEnd, kFrame.data(), static_cast<DWORD>(kFrame.size()), &written, nullptr);
+        const BOOL signaled = SetEvent(slot.exitEvent);
+        if (!wrote || written != kFrame.size() || !signaled)
+            slot.signalFailed.store(true, std::memory_order_release);
+        slot.completed.store(served, std::memory_order_release);
     }
 }
 
@@ -98,15 +104,14 @@ unsigned lostFramesBeforeWindow() {
         slot.writeEnd = write;
         slot.exitEvent = event;
         slot.delay = std::chrono::nanoseconds(rng % kMaxWriterDelayNs);
-        slot.done.store(false, std::memory_order_relaxed);
-        slot.armed.store(true, std::memory_order_release);
+        const unsigned request = slot.requested.load(std::memory_order_relaxed) + 1;
+        slot.requested.store(request, std::memory_order_release);
 
         std::array<uint8_t, 4> got{};
         const bool result = HelperProcessTestAccess::readBefore(process, got.data(), got.size(),
                                                                 GetTickCount64() + 2'000);
-        while (!slot.done.load(std::memory_order_acquire)) std::this_thread::yield();
-        slot.armed.store(false, std::memory_order_release);
-        if (!result || std::memcmp(got.data(), kFrame.data(), kFrame.size()) != 0) ++lost;
+        while (slot.completed.load(std::memory_order_acquire) != request) std::this_thread::yield();
+        if (slot.signalFailed.load(std::memory_order_acquire) || !result || std::memcmp(got.data(), kFrame.data(), kFrame.size()) != 0) ++lost;
 
         HelperProcessTestAccess::release(process);
         CloseHandle(write);
