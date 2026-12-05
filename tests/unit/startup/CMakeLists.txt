@@ -40,6 +40,10 @@ if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)
         SOURCES test_helper_process.cpp
         LIBS motchi_startup_shell)
     target_include_directories(startup_helper_pair_smoke PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    # Each smoke gets its own output folder, so each POST_BUILD copy has one producer.
+    set_target_properties(startup_helper_pair_smoke PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_TEST_DIR}/pair-smoke")
+    add_dependencies(startup_helper_pair_smoke motchi_provisioner)
     add_custom_command(TARGET startup_helper_pair_smoke POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
@@ -51,6 +55,9 @@ if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)
         SOURCES test_helper_pair_race.cpp
         LIBS motchi_startup_shell)
     target_include_directories(startup_helper_pair_race_smoke PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    set_target_properties(startup_helper_pair_race_smoke PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_TEST_DIR}/pair-race-smoke")
+    add_dependencies(startup_helper_pair_race_smoke motchi_provisioner)
     add_custom_command(TARGET startup_helper_pair_race_smoke POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
