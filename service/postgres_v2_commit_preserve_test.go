@@ -51,10 +51,17 @@ func commitClosedUnderLock(t *testing.T, records []DiscordAudit) (*MemoryDenialJ
 	store := &PostgresV2Store{journal: journal}
 	store.ready.Store(true)
 	store.mu.Lock()
-	releases := 0
+	releases, journaledAtRelease := 0, 0
 	done := make(chan error, 1)
 	go func() {
-		done <- store.Commit(context.Background(), records, func() { t.Error("apply ran after admission closed") }, func() { releases++ })
+		done <- store.Commit(context.Background(), records, func() { t.Error("apply ran after admission closed") }, func() {
+			releases++
+			entries, err := journal.Entries()
+			if err != nil {
+				t.Errorf("read journal at release: %v", err)
+			}
+			journaledAtRelease = len(entries)
+		})
 	}()
 	if !waitForCommitBlockedOnLock() {
 		store.mu.Unlock()
@@ -62,7 +69,18 @@ func commitClosedUnderLock(t *testing.T, records []DiscordAudit) (*MemoryDenialJ
 	}
 	store.failClosed()
 	store.mu.Unlock()
-	return journal, releases, <-done
+	err := <-done
+	// Denials must already be journaled when serialization is released.
+	denials := 0
+	for _, record := range records {
+		if record.Outcome == "deny" {
+			denials++
+		}
+	}
+	if journaledAtRelease != denials {
+		t.Errorf("journal held %d entries at release, want %d", journaledAtRelease, denials)
+	}
+	return journal, releases, err
 }
 
 // A denial staged by Commit must reach the denial journal when admission is
