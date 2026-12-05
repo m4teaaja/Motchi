@@ -77,5 +77,39 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (argc == 2) {
+        std::ifstream file(argv[1], std::ios::binary);
+        std::string corpus;
+        if (!file || !readBounded(file, corpus) || corpus.find('\0') != std::string::npos) return 1;
+        motchi::native_tuf::runVerifierSelfChecks();
+        try {
+            const auto vectors = motchi::native_tuf::Json::parse(corpus);
+            if (!vectors.is_array() || vectors.empty()) return 1;
+            for (const auto& vector : vectors) {
+                if (!vector.is_object() || !vector.contains("input") || !vector.contains("expected")
+                    || !vector.at("expected").is_object()) return 1;
+                const auto actual = motchi::native_tuf::verifyBounded(vector.at("input").dump()).toJson();
+                const auto& expected = vector.at("expected");
+                const std::string expectedStage = expected.at("stage").get<std::string>();
+                const std::string expectedError = expected.at("error").get<std::string>();
+                if (actual.at("stage") != expectedStage || actual.at("error") != expectedError
+                    || actual.at("targetRequests") != expected.at("targetRequests")
+                    || actual.at("verified") != expected.at("verified")
+                    || actual.at("state") != expected.at("state")) {
+                    const std::string name = vector.value("name", "unnamed vector");
+                    std::cerr << "FAIL: " << name << ": Go/native mismatch; Go expected "
+                        << expectedStage << '/' << expectedError << ", native observed "
+                        << actual.at("stage").get<std::string>() << '/'
+                        << actual.at("error").get<std::string>()
+                        << " (state/target request/verified mismatch)\n";
+                    return 1;
+                }
+            }
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "FAIL: " << error.what() << '\n';
+            return 1;
+        }
+    }
     return 2;
 }
