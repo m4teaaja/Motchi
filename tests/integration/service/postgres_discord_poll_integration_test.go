@@ -81,6 +81,28 @@ func (f *durablePollFixture) pollRows(action, reason string) []svc.AuditEvent {
 	return rows
 }
 
+func (f *durablePollFixture) providerDenials() []svc.AuditEvent {
+	f.t.Helper()
+	var rows []svc.AuditEvent
+	for _, e := range f.g.primaryRows("durable provider outage", "discord.provider") {
+		if e.Outcome == "deny" && e.Reason == "provider_unavailable" {
+			rows = append(rows, e)
+		}
+	}
+	return rows
+}
+
+func (f *durablePollFixture) requireNoIssuedState(label string) {
+	f.t.Helper()
+	var accounts, tokens int
+	if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM public.v2_accounts), (SELECT count(*) FROM public.v2_tokens)`).Scan(&accounts, &tokens); err != nil {
+		f.t.Fatalf("%s: inspect issuance state: %v", label, err)
+	}
+	if accounts != 0 || tokens != 0 {
+		f.t.Fatalf("%s created %d accounts and %d tokens, want no issuance state", label, accounts, tokens)
+	}
+}
+
 // refuseAudit installs a trigger that rejects one audit tuple inside the commit.
 func (f *durablePollFixture) refuseAudit(name, action, reason string) {
 	f.t.Helper()
@@ -337,4 +359,79 @@ func TestDurablePollWaitingPollsWriteNoRows(t *testing.T) {
 	if f.rowCount() != before {
 		t.Fatal("quota rejection appended a durable row")
 	}
+}
+
+func TestDurableProviderOutagesCommitTerminalStateAndAudit(t *testing.T) {
+	t.Run("redemption", func(t *testing.T) {
+		f := newDurablePollFixture(t)
+		c := f.availableClaim("qa-durable-provider-redemption")
+		f.h.tokenOutcome = "server_error"
+		w := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
+		f.h.requireNotReady(w)
+		if w.Header().Get("Retry-After") != "10" {
+			t.Fatalf("redemption outage Retry-After = %q, want 10", w.Header().Get("Retry-After"))
+		}
+		rows := f.providerDenials()
+		if len(rows) != 1 || rows[0].RequestID != w.Header().Get("X-Request-ID") || rows[0].Actor != claimSubjectHex(c.ID) || rows[0].Subject != claimSubjectHex(c.ID) {
+			t.Fatalf("redemption outage rows = %+v, want one correlated C->C denial", rows)
+		}
+		f.requirePhase("redemption outage", c.ID, svc.DiscordTerminal)
+		f.requireNoIssuedState("redemption outage")
+	})
+	t.Run("identity", func(t *testing.T) {
+		f := newDurablePollFixture(t)
+		c := f.availableClaim("qa-durable-provider-identity")
+		f.h.identityOutcome = "server_error"
+		w := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
+		f.h.requireNotReady(w)
+		if w.Header().Get("Retry-After") != "10" {
+			t.Fatalf("identity outage Retry-After = %q, want 10", w.Header().Get("Retry-After"))
+		}
+		rows := f.providerDenials()
+		if len(rows) != 1 || rows[0].RequestID != w.Header().Get("X-Request-ID") || rows[0].Actor != claimSubjectHex(c.ID) || rows[0].Subject != claimSubjectHex(c.ID) {
+			t.Fatalf("identity outage rows = %+v, want one correlated C->C denial", rows)
+		}
+		f.requirePhase("identity outage", c.ID, svc.DiscordTerminal)
+		f.requireNoIssuedState("identity outage")
+	})
+	t.Run("membership", func(t *testing.T) {
+		f := newDurablePollFixture(t)
+		c := f.availableClaim("qa-durable-provider-membership")
+		f.h.check(f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), ""), http.StatusAccepted)
+		f.approveClaim(c)
+		f.h.membershipOutcome = "server_error"
+		w := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
+		f.h.requireNotReady(w)
+		if w.Header().Get("Retry-After") != "10" {
+			t.Fatalf("membership outage Retry-After = %q, want 10", w.Header().Get("Retry-After"))
+		}
+		rows := f.providerDenials()
+		if len(rows) != 1 || rows[0].RequestID != w.Header().Get("X-Request-ID") || rows[0].Actor != durableDecisionActor(f.epochOf(c.ID), qaAccount) || rows[0].Subject != claimSubjectHex(c.ID) {
+			t.Fatalf("membership outage rows = %+v, want one correlated D->C denial", rows)
+		}
+		f.requirePhase("membership outage", c.ID, svc.DiscordTerminal)
+		f.requireNoIssuedState("membership outage")
+	})
+}
+
+func TestDurableProviderAuditRefusalReturnsGenericAndRecoversDenial(t *testing.T) {
+	f := newDurablePollFixture(t)
+	c := f.availableClaim("qa-durable-provider-refusal")
+	f.h.tokenOutcome = "server_error"
+	f.refuseAudit("refuse_provider_outage", "discord.provider", "provider_unavailable")
+	w := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
+	f.dropRefusal("refuse_provider_outage")
+	f.h.requireNotReady(w)
+	if w.Header().Get("Retry-After") == "10" {
+		t.Fatal("uncommitted provider denial advertised the terminal 10-second hint")
+	}
+	if f.store.Ready(f.ctx) {
+		t.Fatal("terminal audit refusal did not fence the durable store")
+	}
+	f.restartStore("provider denial journal recovery")
+	rows := f.providerDenials()
+	if len(rows) != 1 || rows[0].RequestID != w.Header().Get("X-Request-ID") {
+		t.Fatalf("recovered provider denial rows = %+v, want one correlated journal record", rows)
+	}
+	f.requirePhase("journal recovered attempted denial", c.ID, svc.DiscordExchanging)
 }
