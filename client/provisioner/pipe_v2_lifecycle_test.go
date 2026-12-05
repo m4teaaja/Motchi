@@ -165,6 +165,8 @@ type delayedProviderClock struct {
 	delay time.Duration
 }
 
+func (c delayedProviderClock) Tick() uint64 { return c.mono }
+
 func (c delayedProviderClock) Sample() (time.Time, uint64, uint64, error) {
 	time.Sleep(c.delay)
 	return c.utc, c.mono, c.host, nil

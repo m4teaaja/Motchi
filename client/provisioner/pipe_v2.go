@@ -228,8 +228,12 @@ func encodePipeV2Frame(f pipeV2Frame) ([]byte, error) {
 
 // PipeV2Clock is the authenticated inherited pair timebase. Implementations
 // must return trusted UTC adjacent to boot-relative monotonic milliseconds.
+// Sample takes its tick before the UTC read, which is right for binding a
+// cutoff and stale for judging one; Tick reads the same base afresh without a
+// second trust snapshot.
 type PipeV2Clock interface {
 	Sample() (trustedUTC time.Time, monotonicMS uint64, hostDeadlineMS uint64, err error)
+	Tick() uint64
 }
 
 func bindPipeV2Expiry(expiry, utc time.Time, mono, host uint64) (Ready, error) {
@@ -322,7 +326,7 @@ func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, cl
 	r.MonotonicDeadlineMS = bound.MonotonicDeadlineMS
 	r.PublicationAnchorMS = bound.PublicationAnchorMS
 	r.ValidFor = min(r.ValidFor, bound.ValidFor)
-	if r.ValidFor < time.Millisecond || lateTick(clock, mono) >= offerCutoff(r, host) {
+	if r.ValidFor < time.Millisecond || max(mono, clock.Tick()) >= offerCutoff(r, host) {
 		return nil, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
 	return &pendingOffer{artifact: a, ready: r, connection: connection, generation: generation, host: host}, nil

@@ -718,19 +718,6 @@ func offerCutoff(r Ready, host uint64) uint64 {
 	return min(r.MonotonicDeadlineMS, r.PublicationAnchorMS+uint64(r.ValidFor/time.Millisecond), host)
 }
 
-// pipeV2Ticker reads the monotonic base of Sample without a trusted UTC read.
-type pipeV2Ticker interface{ Tick() uint64 }
-
-// lateTick is the tick for judging a cutoff. Sample takes its tick before the
-// UTC read: right for binding a cutoff, stale for judging one. Reading the
-// tick again costs no second trust snapshot, so cleanup deadlines keep theirs.
-func lateTick(clock PipeV2Clock, sampled uint64) uint64 {
-	if ticker, ok := clock.(pipeV2Ticker); ok {
-		return max(sampled, ticker.Tick())
-	}
-	return sampled
-}
-
 func validOfferAt(r Ready, clock PipeV2Clock, host uint64) bool {
 	if clock == nil {
 		return false
@@ -739,5 +726,5 @@ func validOfferAt(r Ready, clock PipeV2Clock, host uint64) bool {
 	if err != nil || utc.IsZero() || !utc.Before(time.UnixMilli(int64(r.SignedExpiryUnixMS))) {
 		return false
 	}
-	return lateTick(clock, mono) < offerCutoff(r, host)
+	return max(mono, clock.Tick()) < offerCutoff(r, host)
 }

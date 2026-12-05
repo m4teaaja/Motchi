@@ -48,8 +48,6 @@ type inheritedPipeClock struct {
 	monotonicMS func() uint64
 }
 
-var _ pipeV2Ticker = inheritedPipeClock{}
-
 // Tick reads the same monotonic base as Sample.
 func (c inheritedPipeClock) Tick() uint64 {
 	if c.monotonicMS != nil {

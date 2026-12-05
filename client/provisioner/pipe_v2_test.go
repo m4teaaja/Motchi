@@ -96,6 +96,8 @@ type fixedV2Clock struct {
 	err        error
 }
 
+func (c *fixedV2Clock) Tick() uint64 { return c.mono }
+
 func (c *fixedV2Clock) Sample() (time.Time, uint64, uint64, error) {
 	return c.utc, c.mono, c.host, c.err
 }

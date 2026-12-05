@@ -61,6 +61,8 @@ func (c *blockedConsumeAckConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+func (c *pipeTestClock) Tick() uint64 { return c.mono }
+
 func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 	return c.utc, c.mono, c.host, nil
 }
@@ -69,6 +71,8 @@ type elapsedPipeTestClock struct {
 	start time.Time
 	host  uint64
 }
+
+func (c elapsedPipeTestClock) Tick() uint64 { return uint64(time.Since(c.start) / time.Millisecond) }
 
 func (c elapsedPipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 	now := time.Now()

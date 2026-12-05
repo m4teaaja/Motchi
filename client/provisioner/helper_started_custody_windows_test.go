@@ -23,6 +23,10 @@ type startedCustodyClock struct {
 	host    uint64
 }
 
+func (c startedCustodyClock) Tick() uint64 {
+	return c.mono + uint64(time.Since(c.started)/time.Millisecond)
+}
+
 func (c startedCustodyClock) Sample() (time.Time, uint64, uint64, error) {
 	return time.Now().UTC(), c.mono + uint64(time.Since(c.started)/time.Millisecond), c.host, nil
 }
