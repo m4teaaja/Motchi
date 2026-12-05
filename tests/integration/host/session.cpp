@@ -188,8 +188,8 @@ struct Window final : motchi::host::WindowPort {
     void restoreCapture() noexcept override {
         ++restores;
         if (nestedBreak) {
-            const auto release = event(MOTCHI_RT_INPUT_KEY, 0xe01d, 0);
-            CHECK(session->input(release) == MOTCHI_RT_DISPOSITION_CONSUMED);
+            const auto release = event(MOTCHI_RT_INPUT_KEY, nestedCode, 0);
+            CHECK(session->input(release) == nestedDisposition);
         }
     }
     void closeWindow() noexcept override {
@@ -205,6 +205,8 @@ struct Window final : motchi::host::WindowPort {
     bool nested = false;
     bool deny = false;
     bool nestedBreak = false;
+    uint32_t nestedCode = 0xe01d;
+    uint8_t nestedDisposition = MOTCHI_RT_DISPOSITION_CONSUMED;
 };
 
 struct Fixture {
@@ -337,9 +339,11 @@ void input() {
     test.runtime.intent(MOTCHI_RT_CAPTURE_INTENT_ACQUIRE, stale);
     host.pump();
     CHECK(test.window.acquires == 2);
+    // CE-10: the first break of each consumed make is consumed after CANCEL; an unmatched break passes.
+    CHECK(host.input(event(MOTCHI_RT_INPUT_KEY, 0xe01d, 0)) == MOTCHI_RT_DISPOSITION_CONSUMED);
     CHECK(host.input(event(MOTCHI_RT_INPUT_KEY, 0xe01d, 0)) == MOTCHI_RT_DISPOSITION_PASS);
     for (uint32_t i = 1; i <= 5; ++i) {
-        CHECK(host.input(event(MOTCHI_RT_INPUT_MOUSE_BUTTON, i, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+        CHECK(host.input(event(MOTCHI_RT_INPUT_MOUSE_BUTTON, i, 0)) == MOTCHI_RT_DISPOSITION_CONSUMED);
         CHECK(host.input(event(MOTCHI_RT_INPUT_MOUSE_BUTTON, i, 0)) == MOTCHI_RT_DISPOSITION_PASS);
     }
     motchi::host::InputBuffer inbox;
@@ -352,6 +356,24 @@ void input() {
     CHECK(inbox.events()[0].x == 0.2f && inbox.events()[0].y == 0.8f);
     CHECK(!inbox.push(wheel) && inbox.cancelled() && inbox.events().empty());
     CHECK(ownership.route(release, MOTCHI_RT_DISPOSITION_DROPPED) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    // CE-10: a consumed make keeps its repeat and break consumed across an epoch change.
+    auto atEpoch = [](motchi_rt_input_event e, uint32_t epoch) {
+        e.capture_epoch = epoch;
+        return e;
+    };
+    const auto repeatEvent = event(MOTCHI_RT_INPUT_KEY, 0x1e, 2);
+    CHECK(ownership.route(atEpoch(make, 1), MOTCHI_RT_DISPOSITION_CONSUMED) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(ownership.route(atEpoch(repeatEvent, 2), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(ownership.route(atEpoch(release, 2), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(ownership.route(atEpoch(release, 2), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_PASS);
+    // A make passed to the game keeps its repeat and break across an epoch change.
+    CHECK(ownership.route(atEpoch(make, 3), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_PASS);
+    CHECK(ownership.route(atEpoch(repeatEvent, 4), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_PASS);
+    CHECK(ownership.route(atEpoch(release, 5), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_PASS);
+    // A fresh make replaces a consumed slot.
+    CHECK(ownership.route(atEpoch(make, 6), MOTCHI_RT_DISPOSITION_CONSUMED) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(ownership.route(atEpoch(make, 7), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_PASS);
+    CHECK(ownership.route(atEpoch(release, 8), MOTCHI_RT_DISPOSITION_PASS) == MOTCHI_RT_DISPOSITION_PASS);
     test.finish();
 }
 
@@ -410,6 +432,17 @@ void reviewPairing() {
     // The previous release went to another application.
     CHECK(session.input(held) == MOTCHI_RT_DISPOSITION_PASS);
     CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, held.code, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    // A break of a make passed to the game, deferred across the capture ack, still reaches the game.
+    CHECK(session.input(held) == MOTCHI_RT_DISPOSITION_PASS);
+    test.capture();
+    const auto breaksBefore = test.runtime.breaks;
+    test.window.nestedBreak = true;
+    test.window.nestedCode = held.code;
+    test.window.nestedDisposition = MOTCHI_RT_DISPOSITION_PASS;
+    CHECK(session.surface(facts(false)) == MOTCHI_RT_OK);
+    test.window.nestedBreak = false;
+    CHECK(test.runtime.breaks == breaksBefore + 1 && test.runtime.breakEpoch != 0);
+    CHECK(session.surface(facts()) == MOTCHI_RT_OK);
     test.finish();
 }
 

@@ -24,11 +24,13 @@ uint8_t InputPairs::route(const motchi_rt_input_event& event, uint8_t proposed) 
     if (index == kSlots) return proposed;
     auto& owner = owners_[index];
     if (event.value == 1) {
-        owner = {event.capture_epoch, proposed == MOTCHI_RT_DISPOSITION_CONSUMED};
+        owner = {proposed == MOTCHI_RT_DISPOSITION_CONSUMED};
         return proposed;
     }
-    const bool consumed = owner.epoch == event.capture_epoch && owner.consumed;
-    if (event.value == 0 && owner.epoch == event.capture_epoch) owner = {};
+    // CE-10: the runtime pairs a consumed make with its break across CANCEL and
+    // capture loss, so the break and repeats of a consumed make stay consumed.
+    const bool consumed = owner.consumed;
+    if (event.value == 0) owner = {};
     return consumed ? MOTCHI_RT_DISPOSITION_CONSUMED : MOTCHI_RT_DISPOSITION_PASS;
 }
 

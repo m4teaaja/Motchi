@@ -12,7 +12,8 @@
 
 namespace motchi::host {
 
-// A fresh make replaces the slot. Only a matching epoch owns repeats/breaks.
+// A fresh make replaces the slot. The disposition of a make owns its repeats and
+// its break across capture epochs (CE-10); a break clears the slot.
 class InputPairs {
 public:
     uint8_t route(const motchi_rt_input_event& event, uint8_t proposed) noexcept;
@@ -21,7 +22,6 @@ public:
 
 private:
     struct Owner {
-        uint32_t epoch = 0;
         bool consumed = false;
     };
     std::array<Owner, kSlots> owners_{};
