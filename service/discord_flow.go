@@ -5,10 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -140,7 +143,9 @@ func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 		if !live {
 			return nil, ErrInvalid
 		}
-		transport = &http.Transport{DisableKeepAlives: true}
+		// Disable HTTP/2 so the standard transport cannot transparently replay
+		// an idempotent GET after REFUSED_STREAM within one provider claim.
+		transport = &http.Transport{DisableKeepAlives: true, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}
 	}
 	p := discordProvider{config: cfg, http: &http.Client{Transport: discordTransport{transport}, CheckRedirect: refuseDiscordRedirect}}
 	if rest == nil {
@@ -616,7 +621,7 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 	identityCtx, cancel := context.WithTimeout(ctx, providerBudget)
 	identity, err := f.rest.Identity(identityCtx, token)
 	token = ""
-	if identityCtx.Err() != nil {
+	if identityCtx.Err() != nil && err == nil {
 		err = ErrUnavailable
 	}
 	cancel()
@@ -669,7 +674,15 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 	defer cancel()
 	result := error(ErrUnauth)
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if !f.live(c) {
+		if c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+			return nil
+		}
+		_, livenessCause := f.livenessAt(c)
+		if livenessCause != "" {
+			if err := tx.Audit(f.audit(ctx, c, "discord.cleanup", "deny", livenessCause)); err != nil {
+				return err
+			}
+			c.Terminate()
 			return nil
 		}
 		if errors.Is(cause, ErrUnauth) || errors.Is(cause, ErrForbidden) {
@@ -678,7 +691,7 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 			}
 			result = cause
 		} else {
-			result = &APIError{Status: 503, Code: "not_ready"}
+			result = &APIError{Status: 503, Code: "not_ready", RetryAfter: 1}
 		}
 		c.Terminate()
 		return nil
@@ -695,15 +708,37 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase DiscordPhase) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
 	defer cancel()
-	var cleanupReason string
 	var committed bool
+	var outcome error
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if c == nil || c.Phase != phase {
+		if c == nil {
+			return nil
+		}
+		// A timer may have committed the terminal transition first. Preserve
+		// expiry's generic authentication result by checking the immutable
+		// original cutoffs even though the phase is already terminal.
+		if c.Phase == DiscordTerminal {
+			now, timeErr := f.timeSample()
+			if timeErr == nil && (c.ExpiresAt.Sub(now.Upper) <= 0 || c.MonoUntil-now.Mono <= 0) {
+				outcome = ErrUnauth
+			}
+			return nil
+		}
+		if c.Phase != phase {
 			return nil
 		}
 		now, cause := f.livenessAt(c)
 		if cause != "" {
-			cleanupReason = cause
+			if auditErr := tx.Audit(f.audit(ctx, c, "discord.cleanup", "deny", cause)); auditErr != nil {
+				return auditErr
+			}
+			c.Terminate()
+			outcome = ErrUnauth
+			return nil
+		}
+		// Checked after the sample: expiry keeps precedence over cancellation.
+		if parent.Err() != nil {
+			outcome = ErrUnauth
 			return nil
 		}
 		if err := tx.Audit(f.auditAt(ctx, c, "discord.provider", "deny", "provider_unavailable", now.Lower)); err != nil {
@@ -713,18 +748,30 @@ func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase
 		committed = true
 		return nil
 	})
-	if cleanupReason != "" {
-		f.cleanup(ctx, id, cleanupReason)
-		return ErrUnauth
+	// A staged outcome counts only once the repository decision succeeded.
+	if err == nil && outcome != nil {
+		return outcome
 	}
 	if err != nil || !committed {
-		return &APIError{Status: 503, Code: "not_ready"}
+		return errors.Join(&APIError{Status: 503, Code: "not_ready", RetryAfter: 1}, errProviderUnavailableUncommitted)
 	}
 	return &APIError{Status: 503, Code: "not_ready", RetryAfter: 10}
 }
 
+var errProviderUnavailableUncommitted = errors.New("provider outage terminal transition was not committed")
+
+// providerOutage reports whether a provider-seam error is an outage: the
+// client's unavailable category or a raw transport failure. Anything else,
+// including cancellation and unknown local errors, is not.
 func providerOutage(err error) bool {
-	return errors.Is(err, ErrUnavailable)
+	// A definitive denial or cancellation wins over any transport wrapper.
+	for _, definitive := range []error{ErrUnauth, ErrForbidden, ErrNotFound, context.Canceled} {
+		if errors.Is(err, definitive) {
+			return false
+		}
+	}
+	var transport net.Error
+	return errors.Is(err, ErrUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &transport)
 }
 
 func hwidDigest(key []byte, value string) string {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -120,7 +121,16 @@ func (p discordProvider) request(ctx context.Context, method, endpoint, body, au
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
-		return ErrUnavailable
+		switch {
+		case errors.Is(err, ErrUnauth):
+			return ErrUnauth
+		case errors.Is(err, ErrForbidden):
+			return ErrForbidden
+		case errors.Is(err, ErrNotFound):
+			// Not a received nonmember answer: stay fail closed, but no outage.
+			return errors.Join(ErrUnavailable, ErrNotFound)
+		}
+		return transportFailure(err)
 	}
 	defer resp.Body.Close()
 	switch {
@@ -135,7 +145,7 @@ func (p discordProvider) request(ctx context.Context, method, endpoint, body, au
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderJSON+1))
 	defer clear(b)
 	if err != nil {
-		return ErrUnavailable
+		return transportFailure(err)
 	}
 	if len(b) > maxProviderJSON || !strictV2JSON(b) || json.Unmarshal(b, fields) != nil || *fields == nil {
 		return ErrUnauth
@@ -149,4 +159,13 @@ func validProviderCredential(s string) bool {
 
 func validIdentity(i DiscordIdentity) bool {
 	return validDiscordID(i.UserID) && len(i.Username) >= 1 && len(i.Username) <= 128 && utf8.ValidString(i.Username) && !strings.ContainsFunc(i.Username, unicode.IsControl)
+}
+
+// transportFailure is unavailable to every caller. Cancellation keeps its
+// category so it is never recorded as a provider outage.
+func transportFailure(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return errors.Join(ErrUnavailable, context.Canceled)
+	}
+	return ErrUnavailable
 }

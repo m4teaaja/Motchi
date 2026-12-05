@@ -173,8 +173,17 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 			t.Error("identity lookup did not receive the exchanged token")
 			return svc.DiscordIdentity{}, svc.ErrUnauth
 		}
-		if !h.gated && h.identityOutcome == "server_error" {
-			return svc.DiscordIdentity{}, svc.ErrUnavailable
+		if !h.gated {
+			switch h.identityOutcome {
+			case "server_error", "rate_limited":
+				return svc.DiscordIdentity{}, svc.ErrUnavailable
+			case "timeout":
+				return svc.DiscordIdentity{}, context.DeadlineExceeded
+			case "transport_failure":
+				return svc.DiscordIdentity{}, io.ErrUnexpectedEOF
+			case "malformed_response":
+				return svc.DiscordIdentity{UserID: qaAccount, Username: "bad\x00username"}, nil
+			}
 		}
 		reply, err := h.provider(ctx, h.identity, token)
 		if err != nil {
@@ -186,10 +195,14 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 		switch reply.outcome {
 		case "server_error":
 			return svc.DiscordIdentity{}, svc.ErrUnavailable
+		case "rate_limited":
+			return svc.DiscordIdentity{}, svc.ErrUnavailable
 		case "malformed_response":
 			return svc.DiscordIdentity{UserID: reply.account, Username: "bad\x00username"}, nil
 		case "timeout":
 			return svc.DiscordIdentity{}, context.DeadlineExceeded
+		case "transport_failure":
+			return svc.DiscordIdentity{}, io.ErrUnexpectedEOF
 		case "truncated_body":
 			return svc.DiscordIdentity{}, io.ErrUnexpectedEOF
 		}
@@ -197,8 +210,17 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 	}
 	h.discord.check = func(ctx context.Context, id string) error {
 		h.memberCalls.Add(1)
-		if !h.gated && h.membershipOutcome == "server_error" {
-			return svc.ErrUnavailable
+		if !h.gated {
+			switch h.membershipOutcome {
+			case "server_error", "rate_limited":
+				return svc.ErrUnavailable
+			case "timeout":
+				return context.DeadlineExceeded
+			case "transport_failure":
+				return io.ErrUnexpectedEOF
+			case "malformed_response":
+				return svc.ErrUnauth
+			}
 		}
 		reply, err := h.provider(ctx, h.membership, id)
 		if err != nil {
@@ -207,6 +229,14 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 		switch reply.outcome {
 		case "server_error":
 			return svc.ErrUnavailable
+		case "rate_limited":
+			return svc.ErrUnavailable
+		case "timeout":
+			return context.DeadlineExceeded
+		case "transport_failure":
+			return io.ErrUnexpectedEOF
+		case "malformed_response":
+			return svc.ErrUnauth
 		case "connection_reset":
 			return syscall.ECONNRESET
 		}
@@ -1021,11 +1051,46 @@ func TestDiscordProviderTerminalAuditRefusalReturnsGeneric(t *testing.T) {
 	h.repo.refuseAuditAction = "discord.provider"
 	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
 	h.requireNotReady(w)
-	if w.Header().Get("Retry-After") == "10" {
-		t.Fatal("refused terminal audit advertised the provider retry hint")
+	if got := w.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("refused terminal audit Retry-After = %q, want exact generic value 1", got)
 	}
 	if rows := h.confirmRows("discord.provider", "deny", "provider_unavailable"); len(rows) != 0 {
 		t.Fatalf("refused terminal audit committed rows: %+v", rows)
+	}
+	if rows := h.confirmRows("discord.cleanup", "deny", "exchange_processing"); len(rows) != 0 {
+		t.Fatalf("uncommitted provider transition ran a second cleanup write: %+v", rows)
+	}
+	h.phase(c, "claimed") // A proven rollback leaves admission and the claim phase unchanged.
+}
+
+func TestDiscordMalformedProviderResponsesAreAuthenticationFailures(t *testing.T) {
+	for _, operation := range []string{"redemption", "identity", "membership"} {
+		t.Run(operation, func(t *testing.T) {
+			h := newBrowserTest(t, false)
+			var c *testClaim
+			if operation == "membership" {
+				c = h.approved(nil)
+			} else {
+				c = h.available()
+			}
+			switch operation {
+			case "redemption":
+				h.tokenOutcome = "malformed_response"
+			case "identity":
+				h.identityOutcome = "malformed_response"
+			case "membership":
+				h.membershipOutcome = "malformed_response"
+			}
+			w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+			h.check(w, http.StatusUnauthorized)
+			if got := w.Header().Get("Retry-After"); got != "" {
+				t.Fatalf("malformed %s response Retry-After = %q, want absent", operation, got)
+			}
+			if rows := h.confirmRows("discord.provider", "deny", "provider_unavailable"); len(rows) != 0 {
+				t.Fatalf("malformed %s response committed outage rows: %+v", operation, rows)
+			}
+			h.phase(c, "denied")
+		})
 	}
 }
 
