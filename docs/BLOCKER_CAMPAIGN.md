@@ -15,7 +15,7 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 | 5 | BLD-01: two PDBs differ between builds | 5 | **FAIL** | Owner decision, then Haiku | Decide PDB treatment; confirm or dismiss the one-time executable difference |
 | 10 | Test debt | 6 | **MOSTLY CLOSED**: exit-window regression and smoke folders in candidate | Lead | Remaining: desktop-host input bypass paths are only partly tested |
 | 1 | OD-01 trusted first start | deferred | **BLOCKED**, deferred by owner | Owner | Revisit before wider distribution |
-| 2 | Minecraft host interface | owner | **SPECIFICATION**: owner chose H2; no hook approved | Lead drafts, Sol reviews | Specify the concrete H2 interfaces, then independent review |
+| 2 | Minecraft host interface | owner | **SPEC DRAFT REVIEWED** (H2); no hook approved | Owner reads; steward decides window destruction while quarantined | [H2 specification](development/proposals/MINECRAFT_H2_INTERFACE_SPEC.md); next a synthetic harness under `tests/` once the owner accepts the draft |
 
 Priority 7 of the decision (full integration and acceptance of the corrected components) follows once items 3, 4 and 7 are in the candidate.
 

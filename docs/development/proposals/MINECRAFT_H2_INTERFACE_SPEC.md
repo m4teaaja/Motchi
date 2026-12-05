@@ -1,6 +1,6 @@
 # Minecraft H2 interface specification (draft for independent review)
 
-**Date** · 2026-12-05. **Status** · DRAFT, not approved. The owner chose H2, an in-process adapter, as the preferred target for specification and review ([owner decisions](../../OWNER_DECISIONS.md)). This document implements nothing and approves no hook, game profile, bootstrap mechanism or real-game run. OD-01 is unchanged: how trusted bytes first enter the process is **not** solved here.
+**Date** · 2026-12-05. **Status** · DRAFT, not approved. Independent review signed it off as fit for owner presentation (after two REWORK rounds, `63c3819`); that approves nothing. The owner chose H2, an in-process adapter, as the preferred target for specification and review ([owner decisions](../../OWNER_DECISIONS.md)). This document implements nothing and approves no hook, game profile, bootstrap mechanism or real-game run. OD-01 is unchanged: how trusted bytes first enter the process is **not** solved here.
 
 **Target** · Minecraft Java 26.3, Java 25, Windows x64, one game process. Research evidence exists for one profile only ([findings](../../research/NATIVE_GAME_INTEGRATION_FINDINGS.md)); it is not product evidence.
 
