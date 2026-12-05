@@ -135,6 +135,10 @@ func runAllowedStartup(t *testing.T, h *harness) {
 	if targets != 1 || metadata != 4 {
 		t.Fatalf("target/metadata requests = %d/%d, want 1/4", targets, metadata)
 	}
+	// Proves the handler-boundary counter used by the zero-grant check counts.
+	if got := h.releaseRequests.Load(); got < 5 {
+		t.Fatalf("handler observed %d release request(s), want at least 5", got)
+	}
 	assertStagingEmpty(t, h.stagingRoot)
 }
 
@@ -176,6 +180,9 @@ func runZeroByteDenial(t *testing.T, h *harness) {
 		t.Fatalf("shutdown: %v", err)
 	}
 	_ = waitSlicePipe(t, pipeErr)
+	if got := h.releaseRequests.Load(); got != 0 {
+		t.Fatalf("handler observed %d release request(s) after zero-grant shutdown, want zero", got)
+	}
 }
 
 // cancelAfterByteWriter exposes one real response byte, then holds the service

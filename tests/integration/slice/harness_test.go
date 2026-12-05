@@ -1,10 +1,12 @@
 package slice_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -152,17 +154,21 @@ type helperSide struct {
 // harness composes the real S07 service handler (with its signed immutable
 // inventory) and the real S06 helper.
 type harness struct {
-	t             *testing.T
-	discord       *fakeDiscord
-	inventory     *svc.SignedInventory
-	fixture       *signedFixture
-	server        *httptest.Server
-	origin        string
-	caPool        *x509.CertPool
-	events        chan svc.RequestEvent
-	browserRuns   int
-	requestClosed chan error
-	cancelTarget  *atomic.Bool
+	t               *testing.T
+	discord         *fakeDiscord
+	inventory       *svc.SignedInventory
+	fixture         *signedFixture
+	server          *httptest.Server
+	origin          string
+	caPool          *x509.CertPool
+	events          chan svc.RequestEvent
+	browserRuns     int
+	requestClosed   chan error
+	cancelTarget    *atomic.Bool
+	releaseRequests atomic.Int64
+	tokenCaptures   atomic.Int64
+	secretMu        sync.Mutex
+	capturedSecrets []string
 
 	store       policy.Store
 	stagingRoot string
@@ -254,7 +260,18 @@ func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repo
 		},
 	}
 	_ = os.MkdirAll(server.Config.SpoolDirectory, 0700)
-	handler := server.QAHandler()
+	baseHandler := server.QAHandler()
+	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/releases/") {
+			h.releaseRequests.Add(1)
+		}
+		capture := strings.HasPrefix(r.URL.Path, "/v2/")
+		cw := &captureResponseWriter{ResponseWriter: w, capture: capture}
+		baseHandler.ServeHTTP(cw, r)
+		if capture {
+			h.captureResponseSecrets(cw.body.Bytes())
+		}
+	})
 	if len(wrappers) > 1 {
 		t.Fatal("at most one handler wrapper is supported")
 	}
@@ -264,7 +281,11 @@ func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repo
 	ts.Config.Handler = handler
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
-	t.Cleanup(func() { _ = flow.Close(context.Background()) })
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = flow.Close(closeCtx)
+	})
 	h.server = ts
 	h.caPool = ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 
@@ -292,6 +313,89 @@ func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repo
 
 	h.helper = h.newHelper(host)
 	return h
+}
+
+type captureResponseWriter struct {
+	http.ResponseWriter
+	capture bool
+	body    bytes.Buffer
+}
+
+func (w *captureResponseWriter) Write(p []byte) (int, error) {
+	if w.capture {
+		_, _ = w.body.Write(p)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (h *harness) captureResponseSecrets(body []byte) {
+	var value any
+	var found []string
+	var visit func(any, bool)
+	visit = func(node any, tokenField bool) {
+		switch item := node.(type) {
+		case map[string]any:
+			for key, child := range item {
+				normalized := strings.ToLower(key)
+				if text, ok := child.(string); ok && text != "" && normalized == "accesstoken" {
+					// Counts only issued session tokens, so the audit scan cannot
+					// pass on challenge or claim values alone.
+					h.tokenCaptures.Add(1)
+				}
+				visit(child, strings.Contains(normalized, "token") && !strings.Contains(normalized, "type"))
+			}
+		case []any:
+			for _, child := range item {
+				visit(child, tokenField)
+			}
+		case string:
+			if tokenField && item != "" {
+				found = append(found, item)
+			}
+		}
+	}
+	if json.Unmarshal(body, &value) == nil {
+		visit(value, false)
+	}
+	if len(found) == 0 {
+		lower := strings.ToLower(string(body))
+		for _, key := range []string{"sessiontoken", "refreshtoken", "continuationtoken", "claimtoken"} {
+			needle := `name="` + key + `" value="`
+			if i := strings.Index(lower, needle); i >= 0 {
+				start := i + len(needle)
+				if end := strings.IndexByte(string(body[start:]), '"'); end > 0 {
+					found = append(found, string(body[start:start+end]))
+				}
+			}
+		}
+	}
+	h.secretMu.Lock()
+	h.capturedSecrets = append(h.capturedSecrets, found...)
+	h.secretMu.Unlock()
+}
+
+func (h *harness) captureSecret(value string) {
+	if value == "" {
+		return
+	}
+	h.secretMu.Lock()
+	h.capturedSecrets = append(h.capturedSecrets, value)
+	h.secretMu.Unlock()
+}
+
+func (h *harness) secretsForAudit() []string {
+	h.secretMu.Lock()
+	defer h.secretMu.Unlock()
+	secrets := append([]string(nil), h.capturedSecrets...)
+	h.helper.presenter.mu.Lock()
+	defer h.helper.presenter.mu.Unlock()
+	if len(h.helper.presenter.start) != 0 {
+		secrets = append(secrets, string(h.helper.presenter.start))
+	}
+	if len(h.helper.presenter.confirm) != 0 {
+		secrets = append(secrets, string(h.helper.presenter.confirm))
+	}
+	return secrets
 }
 
 // newHelper builds a fresh S06 helper composition sharing the service trust.
@@ -437,6 +541,8 @@ func (h *harness) runBrowserLeg() {
 	waitSliceSignal(t, h.helper.presenter.openedCh, "browser authorization open")
 	startCode := string(h.helper.presenter.start)
 	confirmCode := string(h.helper.presenter.confirm)
+	h.captureSecret(startCode)
+	h.captureSecret(confirmCode)
 
 	if status, _, _ := b.request(http.MethodGet, "/v2/sessions/discord/start", "", false); status != 200 {
 		t.Fatalf("start page status %d", status)

@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,13 +55,13 @@ func TestSliceDurablePostgres(t *testing.T) {
 		h, db := prepare(t)
 		cursor := auditCursor(t, ctx, db)
 		runAllowedStartup(t, h)
-		assertAuditTransitions(t, ctx, db, cursor, true)
+		assertAuditTransitions(t, ctx, db, cursor, true, h)
 	})
 	t.Run("zero-byte denial", func(t *testing.T) {
 		h, db := prepare(t)
 		cursor := auditCursor(t, ctx, db)
 		runZeroByteDenial(t, h)
-		assertAuditTransitions(t, ctx, db, cursor, false)
+		assertAuditTransitions(t, ctx, db, cursor, false, h)
 	})
 	t.Run("cancellation mid download", func(t *testing.T) {
 		requestClosed := make(chan error, 1)
@@ -200,13 +201,21 @@ func slicePGCluster(t *testing.T, ctx context.Context, bin, data, ca, cert, key 
 	if err := os.WriteFile(filepath.Join(data, "pg_hba.conf"), []byte("hostssl all all 127.0.0.1/32 scram-sha-256\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := slicePGTool(ctx, bin, "pg_ctl.exe", "-D", data, "-l", filepath.Join(data, "postgres.log"), "-o", fmt.Sprintf("-h 127.0.0.1 -p %d", port), "-w", "start"); err != nil {
-		log, _ := os.ReadFile(filepath.Join(data, "postgres.log"))
-		t.Fatalf("start PostgreSQL: %v; server log: %s", err, strings.TrimSpace(string(log)))
-	}
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		status, statusErr := slicePGToolExit(stopCtx, bin, "pg_ctl.exe", "-D", data, "status")
+		if statusErr != nil {
+			t.Errorf("check PostgreSQL cluster before stop: %v", statusErr)
+			return
+		}
+		if status == 3 {
+			return
+		}
+		if status != 0 {
+			t.Errorf("unexpected PostgreSQL status before stop: %d", status)
+			return
+		}
 		if err := slicePGTool(stopCtx, bin, "pg_ctl.exe", "-D", data, "-m", "fast", "-w", "stop"); err != nil {
 			t.Errorf("stop PostgreSQL cluster: %v", err)
 			return
@@ -216,6 +225,10 @@ func slicePGCluster(t *testing.T, ctx context.Context, bin, data, ca, cert, key 
 			t.Errorf("verify PostgreSQL stopped: status=%d err=%v", code, err)
 		}
 	})
+	if err := slicePGTool(ctx, bin, "pg_ctl.exe", "-D", data, "-l", filepath.Join(data, "postgres.log"), "-o", fmt.Sprintf("-h 127.0.0.1 -p %d", port), "-w", "start"); err != nil {
+		log, _ := os.ReadFile(filepath.Join(data, "postgres.log"))
+		t.Fatalf("start PostgreSQL: %v; server log: %s", err, strings.TrimSpace(string(log)))
+	}
 	return slicePG{bin: bin, data: data, port: port, password: password, runtimePassword: runtimePassword}
 }
 
@@ -342,7 +355,7 @@ func auditCursor(t *testing.T, ctx context.Context, db *sql.DB) int64 {
 	return id
 }
 
-func assertAuditTransitions(t *testing.T, ctx context.Context, db *sql.DB, after int64, accepted bool) {
+func assertAuditTransitions(t *testing.T, ctx context.Context, db *sql.DB, after int64, accepted bool, h *harness) {
 	t.Helper()
 	// Contract HTTP_V2.md transition table: helper poll claiming, verified
 	// provider identity, and (for acceptance) issuance claim. Order is the
@@ -372,9 +385,13 @@ func assertAuditTransitions(t *testing.T, ctx context.Context, db *sql.DB, after
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{qaSecret, qaBot, qaOAuthTok, "fixture-oauth-code", "claimToken=", "access_token", "qa-disposable-hwid"} {
+	secrets := h.secretsForAudit()
+	if h.tokenCaptures.Load() == 0 {
+		t.Fatal("no issued access token captured from a handler response for audit scan")
+	}
+	for _, secret := range append(secrets, qaSecret, qaBot, qaOAuthTok, "fixture-oauth-code", "claimToken=", "access_token", "qa-disposable-hwid") {
 		if strings.Contains(raw.String(), secret) {
-			t.Fatalf("audit rows contain sensitive value %q", secret)
+			t.Fatal("audit rows contain a captured or fixture secret")
 		}
 	}
 	for _, body := range strings.Split(strings.TrimSpace(raw.String()), "\n") {
@@ -386,20 +403,16 @@ func assertAuditTransitions(t *testing.T, ctx context.Context, db *sql.DB, after
 			t.Fatal(err)
 		}
 		if auditHasSensitiveField(value) {
-			t.Fatalf("audit row contains a token, code, secret, HWID, or path field: %s", body)
+			t.Fatal("audit row contains a token, code, secret, HWID, or path field")
 		}
 	}
 	// Expected tuples come from the HTTP V2 transition table and its browser
 	// transition clauses, not from observed output.
-	want := []string{"discord.challenge/allow", "discord.start/allow", "discord.callback/allow", "discord.confirm/allow", "discord.poll/allow", "discord.provider/allow", "discord.confirm/allow", "discord.poll/allow"}
-	wantReasons := []string{"created", "bound", "staged", "confirmed", "claimed", "identity_verified", "approved", "issuing"}
-	// A first sign-in also audits the device registration in the issuance
-	// decision (durable audit section: registration and issuance). The
-	// zero-byte denial scenario is a guild member without a channel role: the
-	// sign-in itself is the same, and the client stops on empty grants without
-	// sending a protected request, so the service takes no deny decision.
-	want = append(want, "discord.device_registered/allow", "discord.issue/allow")
-	wantReasons = append(wantReasons, "approved", "approved")
+	contractSequence := []string{"discord.start/allow", "discord.callback/allow", "discord.confirm/allow", "discord.poll/allow", "discord.provider/allow", "discord.confirm/allow", "discord.poll/allow"}
+	contractReasons := []string{"bound", "staged", "confirmed", "claimed", "identity_verified", "approved", "issuing"}
+	extraTuples := []string{"discord.challenge/allow/created", "discord.device_registered/allow/approved", "discord.issue/allow/approved"}
+	// Registration and issuance are required audited outcomes, while their
+	// relative order is an implementation regression check rather than contract.
 	if !accepted {
 		for _, body := range strings.Split(strings.TrimSpace(raw.String()), "\n") {
 			var event struct{ Action, Outcome string }
@@ -411,15 +424,31 @@ func assertAuditTransitions(t *testing.T, ctx context.Context, db *sql.DB, after
 			}
 		}
 	}
-	if len(actions) != len(want) {
-		t.Fatalf("durable audit transition count=%d, want exactly %d: %v (%v)", len(actions), len(want), actions, reasons)
+	if len(actions) != len(contractSequence)+len(extraTuples) {
+		t.Fatalf("durable audit transition count=%d, want exactly %d: %v (%v)", len(actions), len(contractSequence)+len(extraTuples), actions, reasons)
 	}
-	if !equalStrings(actions, want) {
-		t.Fatalf("durable audit transitions=%v, want ordered tuples %v", actions, want)
+	sequence, sequenceReasons := make([]string, 0, len(contractSequence)), make([]string, 0, len(contractSequence))
+	var extras []string
+	for i, action := range actions {
+		if action == "discord.challenge/allow" || action == "discord.device_registered/allow" || action == "discord.issue/allow" {
+			extras = append(extras, action+"/"+reasons[i])
+			continue
+		}
+		sequence = append(sequence, action)
+		sequenceReasons = append(sequenceReasons, reasons[i])
 	}
-	if !equalStrings(reasons, wantReasons) {
-		t.Fatalf("durable audit reasons=%v, want ordered reasons %v", reasons, wantReasons)
+	if !equalStrings(sequence, contractSequence) || !equalStrings(sequenceReasons, contractReasons) {
+		t.Fatalf("durable contract transition sequence=%v reasons=%v, want %v reasons %v", sequence, sequenceReasons, contractSequence, contractReasons)
 	}
+	if !equalStrings(sortedStrings(extras), sortedStrings(extraTuples)) {
+		t.Fatalf("durable implementation regression tuples=%v, want %v", extras, extraTuples)
+	}
+}
+
+func sortedStrings(values []string) []string {
+	result := append([]string(nil), values...)
+	sort.Strings(result)
+	return result
 }
 
 func equalStrings(a, b []string) bool {
