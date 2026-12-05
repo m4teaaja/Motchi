@@ -141,7 +141,9 @@ func raceAwaitDeadlineClose(t *testing.T, rc *raceConn, cancelAt time.Time) time
 			t.Fatalf("provider did not end the stream within %v of the first CANCEL while cleanup was gated: %v", raceCloseLimit, err)
 		}
 		if !ok {
-			return time.Now()
+			// The reader's own timestamp: a late test goroutine cannot move an
+			// early close into the accepted window.
+			return rc.endAt
 		}
 		t.Fatalf("frame %#x arrived while cleanup was gated before the 2,000 ms deadline close, want none", f.kind)
 	}
@@ -315,9 +317,18 @@ func (h *harness) raceHelper(host policy.Host, gate *raceGate) *helperSide {
 
 // raceConn reads provider frames on its own goroutine so the test can write
 // CANCEL or SHUTDOWN without deadlocking against a synchronous net.Pipe.
+// timedFrame keeps the time the reader received a frame, so a frame that sat
+// queued cannot be mistaken for one sent after a later step.
+type timedFrame struct {
+	pipeFrame
+	at time.Time
+}
+
 type raceConn struct {
 	pc          *pipeController
-	frames      chan pipeFrame
+	frames      chan timedFrame
+	lastAt      time.Time // receive time of the frame last returned by next
+	endAt       time.Time // set by the reader before frames is closed
 	stop        chan struct{}
 	endErr      error
 	states      []byte
@@ -326,17 +337,18 @@ type raceConn struct {
 }
 
 func newRaceConn(conn net.Conn) *raceConn {
-	rc := &raceConn{pc: newPipeController(conn), frames: make(chan pipeFrame, 64), stop: make(chan struct{})}
+	rc := &raceConn{pc: newPipeController(conn), frames: make(chan timedFrame, 64), stop: make(chan struct{})}
 	go func() {
 		for {
 			f, err := rc.pc.read()
 			if err != nil {
 				rc.endErr = err
+				rc.endAt = time.Now()
 				close(rc.frames)
 				return
 			}
 			select {
-			case rc.frames <- f:
+			case rc.frames <- timedFrame{pipeFrame: f, at: time.Now()}:
 			case <-rc.stop:
 				return
 			}
@@ -355,7 +367,8 @@ func (rc *raceConn) next(d time.Duration) (pipeFrame, bool, error) {
 		if !open {
 			return pipeFrame{}, false, nil
 		}
-		return f, true, nil
+		rc.lastAt = f.at
+		return f.pipeFrame, true, nil
 	case <-timer.C:
 		return pipeFrame{}, false, errors.New("no provider frame within bound")
 	}
@@ -544,6 +557,7 @@ func runRaceStartup(t *testing.T, c raceCase) raceOutcome {
 	}
 
 	var after []pipeFrame
+	var releasedAt time.Time // stop-once only: when gated cleanup was released
 	cancelled := -1
 	expectedCancelled := 1
 	if c.stopOnce {
@@ -578,6 +592,7 @@ func runRaceStartup(t *testing.T, c raceCase) raceOutcome {
 			// Every frame in the gated window, up to release, must be absent.
 			raceWatchGated(t, rc, cancelAt.Add(raceReleaseAt), "after the repeated CANCEL, before release")
 		}
+		releasedAt = time.Now()
 		if gate != nil {
 			close(gate.release)
 		}
@@ -597,6 +612,10 @@ func runRaceStartup(t *testing.T, c raceCase) raceOutcome {
 			}
 			after = append(after, f)
 			if f.kind == fCancelled {
+				// A CANCELLED queued during the gated window must not pass.
+				if c.stopOnce && rc.lastAt.Before(releasedAt) {
+					t.Fatalf("CANCELLED was received %v before gated cleanup was released", releasedAt.Sub(rc.lastAt))
+				}
 				cancelled = len(after) - 1
 				out.latency = time.Since(cancelAt)
 			}
