@@ -71,6 +71,10 @@ SurfaceResult SurfaceTracker::publish(const SurfaceFacts& facts) noexcept {
 
 motchi_rt_status FrameGate::start(uint64_t handle, std::string_view root, uint32_t readyTimeoutMs) noexcept {
     if (sessionCallDepth_ || blockingDepth_) return MOTCHI_RT_E_REENTRANT;
+    const uint32_t state = session_.state();
+    if (state == MOTCHI_RT_STATE_STOPPING || state == MOTCHI_RT_STATE_QUARANTINED)
+        return MOTCHI_RT_E_BUSY;
+    if (state != MOTCHI_RT_STATE_STOPPED) return MOTCHI_RT_E_WRONG_STATE;
     ++lifetime_;
     hasDeferredSurface_ = false;
     pendingLifetime_ = lifetime_;
@@ -161,6 +165,7 @@ void FrameGate::flushDeferredSurface() noexcept {
         leaveSessionCall();
     }
     flushingSurface_ = false;
+    if (hasDeferredSurface_) window_.wakeDispatch();
 }
 
 void TeardownGate::requestStop() noexcept {

@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <functional>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -22,7 +23,9 @@ struct FakeWindow final : motchi::host::WindowPort {
     bool acquireCapture() noexcept override { if (onAcquire) onAcquire(); return true; }
     void restoreCapture() noexcept override { if (onRestore) onRestore(); }
     void closeWindow() noexcept override { ++closes; }
+    void wakeDispatch() noexcept override { ++wakes; }
     uint32_t closes = 0;
+    uint32_t wakes = 0;
     std::function<void()> onAcquire;
     std::function<void()> onRestore;
 };
@@ -155,13 +158,13 @@ const motchi_rt_api_v1 FakeRuntime::api{{sizeof(FakeRuntime::api), MOTCHI_RT_ABI
     0, 0, 0}, query, create, initialize, surface, frame, input, capture, sample, stop, poll, destroy};
 
 struct Fixture {
-    Fixture() : session(FakeRuntime::api, window), gate(session, kWindow) {
+    Fixture() : gate(FakeRuntime::api, window, kWindow) {
         FakeRuntime::current = &runtime;
         runtime.gate = &gate;
         CHECK(gate.start(kWindow, "C:\\MotchiTest", 1000) == MOTCHI_RT_PENDING);
         runtime.ready();
-        session.pump();
-        CHECK(session.state() == MOTCHI_RT_STATE_READY);
+        gate.pump();
+        CHECK(gate.state() == MOTCHI_RT_STATE_READY);
     }
     ~Fixture() {
         if (runtime.alive) {
@@ -175,9 +178,13 @@ struct Fixture {
     static constexpr uint64_t kWindow = 71;
     FakeRuntime runtime;
     FakeWindow window;
-    motchi::host::Session session;
     motchi::host::FrameGate gate;
 };
+
+static_assert(!std::is_constructible_v<motchi::host::FrameGate, motchi::host::Session&, uint64_t>);
+static_assert(!std::is_copy_constructible_v<motchi::host::FrameGate>);
+static_assert(!std::is_move_constructible_v<motchi::host::FrameGate>);
+static_assert(!std::is_constructible_v<motchi::host::SurfaceTracker, motchi::host::Session&, uint64_t>);
 
 motchi::host::SurfaceFacts facts(uint32_t width = 1920, uint32_t fbWidth = 1920) {
     return {Fixture::kWindow, width, 1080, fbWidth, 1080, 96, 96, true, true, false};
@@ -330,15 +337,44 @@ void pendingSurfaceDoesNotCrossRestart() {
     CHECK(test.runtime.lastSurface.client_width == 1602);
     test.runtime.duringSurface = {};
     test.runtime.stopResult = MOTCHI_RT_OK;
-    test.session.close();
-    test.session.pump();
-    CHECK(test.session.state() == MOTCHI_RT_STATE_STOPPED);
+    test.gate.close();
+    test.gate.pump();
+    CHECK(test.gate.state() == MOTCHI_RT_STATE_STOPPED);
     CHECK(test.gate.start(Fixture::kWindow, "C:\\MotchiTest", 1000) == MOTCHI_RT_PENDING);
     test.runtime.ready();
     test.gate.pump();
     CHECK(test.runtime.surfaces == 4);
     CHECK(test.gate.surface(facts(1700, 1700)) == motchi::host::SurfaceResult::Published);
     CHECK(test.runtime.surfaces == 5 && test.runtime.lastSurface.client_width == 1700);
+}
+
+void rejectedStartPreservesResizeAndStopPermission() {
+    Fixture resize;
+    uint32_t nextWidth = 1601;
+    resize.runtime.duringSurface = [&] {
+        if (nextWidth <= 1603) {
+            CHECK(resize.gate.surface(facts(nextWidth, nextWidth)) == motchi::host::SurfaceResult::Deferred);
+            ++nextWidth;
+        }
+    };
+    const uint32_t wakesBefore = resize.window.wakes;
+    CHECK(resize.gate.surface(facts(1600, 1600)) == motchi::host::SurfaceResult::Published);
+    CHECK(resize.runtime.lastSurface.client_width == 1602);
+    CHECK(resize.window.wakes > wakesBefore);
+    CHECK(resize.gate.start(Fixture::kWindow, "C:\\MotchiTest", 1000) == MOTCHI_RT_E_WRONG_STATE);
+    resize.runtime.duringSurface = {};
+    resize.gate.pump();
+    CHECK(resize.runtime.lastSurface.client_width == 1603);
+    CHECK(resize.runtime.surfaces == 4);
+    CHECK(resize.gate.state() == MOTCHI_RT_STATE_READY);
+
+    motchi::host::TeardownGate teardown(resize.gate);
+    teardown.requestStop();
+    CHECK(resize.gate.state() == MOTCHI_RT_STATE_STOPPING);
+    CHECK(resize.gate.start(Fixture::kWindow, "C:\\MotchiTest", 1000) == MOTCHI_RT_E_BUSY);
+    resize.runtime.stopResult = MOTCHI_RT_OK;
+    teardown.pump();
+    CHECK(teardown.windowDestroyPermitted() && teardown.unloadPermitted());
 }
 
 void teardownRules() {
@@ -350,7 +386,7 @@ void teardownRules() {
     CHECK(!teardown.windowDestroyPermitted() && !teardown.unloadPermitted());
     test.runtime.stopResult = MOTCHI_RT_OK;
     teardown.pump();
-    CHECK(test.session.state() == MOTCHI_RT_STATE_STOPPED);
+    CHECK(test.gate.state() == MOTCHI_RT_STATE_STOPPED);
     CHECK(test.runtime.destroys == 1 && test.window.closes == 1);
     CHECK(teardown.windowDestroyPermitted() && teardown.unloadPermitted());
     CHECK(test.gate.start(Fixture::kWindow, "C:\\MotchiTest", 1000) == MOTCHI_RT_PENDING);
@@ -366,8 +402,7 @@ void teardownRules() {
 
 void startupCannotGrantTeardownPermission() {
     FakeWindow window;
-    motchi::host::Session session(FakeRuntime::api, window);
-    motchi::host::FrameGate gate(session, Fixture::kWindow);
+    motchi::host::FrameGate gate(FakeRuntime::api, window, Fixture::kWindow);
     FakeRuntime runtime;
     FakeRuntime::current = &runtime;
     runtime.gate = &gate;
@@ -407,7 +442,7 @@ void quarantineRules() {
     teardown.requestStop();
     test.runtime.stopResult = MOTCHI_RT_E_QUIESCENCE_TIMEOUT;
     teardown.pump();
-    CHECK(test.session.state() == MOTCHI_RT_STATE_QUARANTINED);
+    CHECK(test.gate.state() == MOTCHI_RT_STATE_QUARANTINED);
     CHECK(test.runtime.destroys == 0 && test.window.closes == 0);
     CHECK(!teardown.windowDestroyPermitted() && !teardown.unloadPermitted());
     test.runtime.stopResult = MOTCHI_RT_OK;
@@ -424,6 +459,7 @@ int main() {
     pumpReentryDefersSurfaceAndDropsFrame();
     resizeRaisedDuringDeferredFlushIsDeliveredBeforeReturn();
     pendingSurfaceDoesNotCrossRestart();
+    rejectedStartPreservesResizeAndStopPermission();
     teardownRules();
     startupCannotGrantTeardownPermission();
     failedDestroyNeverPermitsTeardown();

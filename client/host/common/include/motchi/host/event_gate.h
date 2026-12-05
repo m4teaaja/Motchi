@@ -33,8 +33,10 @@ enum class SurfaceResult : uint8_t {
 
 class SurfaceTracker {
 public:
-    SurfaceTracker(Session& session, uint64_t approvedWindow) noexcept
-        : session_(session), approvedWindow_(approvedWindow) {}
+    SurfaceTracker(const SurfaceTracker&) = delete;
+    SurfaceTracker& operator=(const SurfaceTracker&) = delete;
+    SurfaceTracker(SurfaceTracker&&) = delete;
+    SurfaceTracker& operator=(SurfaceTracker&&) = delete;
 
     SurfaceResult publish(const SurfaceFacts& facts) noexcept;
     [[nodiscard]] SurfaceResult lastResult() const noexcept { return lastResult_; }
@@ -43,6 +45,8 @@ public:
 
 private:
     friend class FrameGate;
+    SurfaceTracker(Session& session, uint64_t approvedWindow) noexcept
+        : session_(session), approvedWindow_(approvedWindow) {}
     void attach(FrameGate* gate) noexcept { gate_ = gate; }
     void reject(motchi_rt_status status, SurfaceResult result) noexcept {
         lastStatus_ = status;
@@ -77,8 +81,12 @@ public:
         FrameGate* gate_;
     };
 
-    FrameGate(Session& session, uint64_t approvedWindow) noexcept
-        : session_(session), surfaces_(session, approvedWindow) { surfaces_.attach(this); }
+    FrameGate(const motchi_rt_api_v1& api, WindowPort& window, uint64_t approvedWindow) noexcept
+        : window_(window), session_(api, window), surfaces_(session_, approvedWindow) { surfaces_.attach(this); }
+    FrameGate(const FrameGate&) = delete;
+    FrameGate& operator=(const FrameGate&) = delete;
+    FrameGate(FrameGate&&) = delete;
+    FrameGate& operator=(FrameGate&&) = delete;
 
     [[nodiscard]] BlockingOperation blockingOperation() noexcept { return BlockingOperation(*this); }
     motchi_rt_status start(uint64_t handle, std::string_view root, uint32_t readyTimeoutMs) noexcept;
@@ -86,6 +94,7 @@ public:
     void close() noexcept;
     bool frame(uint64_t nowNs, uint64_t syntheticIntervalNs = 0) noexcept;
     SurfaceResult surface(const SurfaceFacts& facts) noexcept;
+    [[nodiscard]] uint32_t state() const noexcept { return session_.state(); }
     [[nodiscard]] uint64_t droppedFrames() const noexcept { return droppedFrames_; }
     [[nodiscard]] SurfaceTracker& surfaces() noexcept { return surfaces_; }
 
@@ -97,7 +106,8 @@ private:
     void enterSessionCall() noexcept { ++sessionCallDepth_; }
     void leaveSessionCall() noexcept;
 
-    Session& session_;
+    WindowPort& window_;
+    Session session_;
     SurfaceTracker surfaces_;
     SurfaceFacts deferredSurface_{};
     uint64_t droppedFrames_ = 0;
