@@ -116,3 +116,7 @@ After the successful final merge and verification of `main`, clean up all remain
 ## Execution rules
 
 Treat these decisions as binding, reconcile conflicting documents, continue every session that is not blocked, reuse verified research and implementations, keep independent review and evidence-based acceptance, never silently weaken a requirement, do not expand scope, do not mark unresolved technical issues complete, and escalate only genuinely new decisions.
+
+## 2026-12-05 · Blocker and defect resolution campaign
+
+Priorities, rules and the live list of the ten problems: [blocker campaign](BLOCKER_CAMPAIGN.md). OD-01 stays deferred as recorded in the README; distribution gates are unchanged.
