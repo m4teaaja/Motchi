@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winternl.h>
 #include <aclapi.h>
 #include <objbase.h>
 #include <shlobj.h>
@@ -32,7 +33,7 @@ struct Handle final {
     explicit operator bool() const noexcept { return value != INVALID_HANDLE_VALUE && value != nullptr; }
 };
 struct Identity final { ULONGLONG volume{}; FILE_ID_128 id{}; };
-Failure failure(Category c, Phase p) { return {c,p}; }
+Failure failure(Category c, Phase p, DiagnosticReopen diagnostic=DiagnosticReopen::not_attempted, std::uint32_t nativeError=0) { return {c,p,diagnostic,nativeError}; }
 bool sameId(const Identity& a, const Identity& b) {
     return a.volume==b.volume && std::equal(std::begin(a.id.Identifier),std::end(a.id.Identifier),std::begin(b.id.Identifier));
 }
@@ -129,6 +130,28 @@ bool writeAll(HANDLE h,const std::vector<std::uint8_t>& bytes) {
         if(!WriteFile(h,bytes.data()+done,chunk,&n,nullptr)||n==0)return false; done+=n; }
     return true;
 }
+// Native rename with POSIX replace semantics. Unlike the Win32 wrapper, which
+// returned ERROR_INVALID_PARAMETER for a non-null RootDirectory on this host,
+// the native call accepts a destination name relative to the pinned directory
+// handle. Layout and flags follow FILE_RENAME_INFORMATION in the Windows Driver
+// Kit documentation of NtSetInformationFile (information class 65).
+NTSTATUS renameRelative(HANDLE source, HANDLE directory, const std::wstring& name) {
+    using SetInformation = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, int);
+    constexpr int kFileRenameInformationEx = 65;
+    constexpr ULONG kReplaceIfExists = 0x1, kPosixSemantics = 0x2;
+    constexpr NTSTATUS kUnavailable = static_cast<NTSTATUS>(0xC00000BBL);  // STATUS_NOT_SUPPORTED
+    struct Information final { ULONG flags; HANDLE root; ULONG length; WCHAR name[64]; };
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    const auto call = ntdll ? reinterpret_cast<SetInformation>(GetProcAddress(ntdll, "NtSetInformationFile")) : nullptr;
+    if (!call || name.empty() || name.size() >= 64) return kUnavailable;
+    Information information{};
+    information.flags = kReplaceIfExists | kPosixSemantics;
+    information.root = directory;
+    information.length = static_cast<ULONG>(name.size() * sizeof(wchar_t));
+    std::copy(name.begin(), name.end(), information.name);
+    IO_STATUS_BLOCK status{};
+    return call(source, &status, &information, static_cast<ULONG>(sizeof(information)), kFileRenameInformationEx);
+}
 std::wstring randomName() {
     GUID id{}; if (CoCreateGuid(&id)!=S_OK) return {};
     wchar_t text[64]{}; if (StringFromGUID2(id,text,64)==0) return {};
@@ -156,12 +179,12 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
         intended.size()>(committedName==L"state-v1.json"?65536u:512u) || !options.cancelled || !options.clockTrusted || !options.expired)
         return {{},failure(Category::invalid_input,Phase::request_validation)};
     if (!localNtfs(directory)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-    Handle dir=openPath(directory,FILE_LIST_DIRECTORY|FILE_ADD_FILE|FILE_DELETE_CHILD|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
+    Handle dir=openPath(directory,FILE_LIST_DIRECTORY|FILE_ADD_FILE|FILE_DELETE_CHILD|FILE_TRAVERSE|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
     if (!dir || !noReparse(dir.value,true) || !exactAcl(dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     const auto dirId=identity(dir.value); if(!dirId) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-    Handle lock=openPath(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|READ_CONTROL|WRITE_DAC,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH|FILE_FLAG_OVERLAPPED);
+    Handle lock=openPath(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|DELETE|READ_CONTROL|WRITE_DAC,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH|FILE_FLAG_OVERLAPPED);
     if(!lock) return {{},failure(Category::state_io,Phase::locked_read)};
     if(GetLastError()==ERROR_ALREADY_EXISTS) {
         if(!noReparse(lock.value,false)||!singleLink(lock.value)||!exactAcl(lock.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
@@ -209,31 +232,27 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
         if(!check||!checkId||!sameId(*currentId,*checkId)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     }
     if(checkpoint(options,Boundary::before_replace_boundary)) return {{},failure(Category::state_timeout,Phase::publication)};
-    // SetFileInformationByHandle binds the source to the pinned temp handle and
-    // uses the retained directory handle as the destination root.
+    // The source is bound to the pinned temp handle and the destination name is
+    // resolved against the retained directory handle.
     const std::wstring target(committedName);
-    alignas(FILE_RENAME_INFO) std::array<std::byte,sizeof(FILE_RENAME_INFO)+64*sizeof(wchar_t)> renameBytes{};
-    auto* rename=reinterpret_cast<FILE_RENAME_INFO*>(renameBytes.data());
-    rename->ReplaceIfExists=TRUE; rename->RootDirectory=dir.value;
-    rename->FileNameLength=static_cast<DWORD>(target.size()*sizeof(wchar_t));
-    std::copy(target.begin(),target.end(),rename->FileName);
-    const DWORD renameBufferSize=static_cast<DWORD>(sizeof(FILE_RENAME_INFO)+rename->FileNameLength);
-    if(!SetFileInformationByHandle(temp.value,FileRenameInfo,rename,renameBufferSize)) {
+    const NTSTATUS renamed=renameRelative(temp.value,dir.value,target);
+    if(renamed<0) {
+        const auto replaceError=static_cast<std::uint32_t>(renamed);
         // Boundary entered and replacement failure: only diagnostic reopen is permitted.
         Handle diagnostic=openPath(directory/std::wstring(committedName),GENERIC_READ|FILE_READ_ATTRIBUTES|READ_CONTROL,
             FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN);
-        (void)diagnostic;
-        return {{},failure(Category::state_durability_uncertain,Phase::publication)};
+        const auto reopenResult=diagnostic?DiagnosticReopen::opened:DiagnosticReopen::failed;
+        return {{},failure(Category::state_durability_uncertain,Phase::publication,reopenResult,replaceError)};
     }
     const auto diagnosticReopen=[&]() {
         Handle diagnostic=openPath(directory/std::wstring(committedName),GENERIC_READ|FILE_READ_ATTRIBUTES|READ_CONTROL,
             FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN);
-        return static_cast<bool>(diagnostic);
+        return diagnostic?DiagnosticReopen::opened:DiagnosticReopen::failed;
     };
-    if(checkpoint(options,Boundary::after_replace)) { (void)diagnosticReopen(); return {{},failure(Category::state_durability_uncertain,Phase::publication)}; }
+    if(checkpoint(options,Boundary::after_replace)) { return {{},failure(Category::state_durability_uncertain,Phase::publication,diagnosticReopen())}; }
     // FlushFileBuffers(temp) covers file data, not the NTFS directory entry.
     // No qualified namespace durability primitive exists in this adapter.
-    if(checkpoint(options,Boundary::after_durability)) { (void)diagnosticReopen(); return {{},failure(Category::state_durability_uncertain,Phase::publication)}; }
+    if(checkpoint(options,Boundary::after_durability)) { return {{},failure(Category::state_durability_uncertain,Phase::publication,diagnosticReopen())}; }
     if(checkpoint(options,Boundary::before_reopen)) return {{},failure(Category::state_durability_uncertain,Phase::publication)};
     Handle reopened=openPath(directory/std::wstring(committedName),GENERIC_READ|FILE_READ_ATTRIBUTES|READ_CONTROL,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN);

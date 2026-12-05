@@ -5,6 +5,7 @@
 #include <aclapi.h>
 
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -14,8 +15,8 @@
 using namespace motchi::native_tuf::store;
 
 namespace {
-bool protectedDirectory(const std::filesystem::path& path) {
-    std::filesystem::create_directories(path);
+bool protectedObject(const std::filesystem::path& path, bool directory) {
+    if(directory) std::filesystem::create_directories(path);
     HANDLE token{};
     if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)) return false;
     DWORD size{}; GetTokenInformation(token,TokenUser,nullptr,0,&size);
@@ -35,6 +36,11 @@ bool protectedDirectory(const std::filesystem::path& path) {
         DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,nullptr,nullptr,acl,nullptr);
     LocalFree(acl);
     return result==ERROR_SUCCESS;
+}
+bool protectedDirectory(const std::filesystem::path& path) { return protectedObject(path,true); }
+bool writeProtectedFile(const std::filesystem::path& path, const std::string& bytes) {
+    { std::ofstream output(path,std::ios::binary); if(!output.write(bytes.data(),static_cast<std::streamsize>(bytes.size()))) return false; }
+    return protectedObject(path,false);
 }
 std::filesystem::path newDirectory(unsigned id) {
     return std::filesystem::current_path()/L"out"/L"native-tuf-store"/L"store-tests"/(L"case-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(id));
@@ -63,6 +69,146 @@ int main() {
         std::cerr<<"oversized marker was accepted\n"; return 1;
     }
 
+    unsigned id=0;
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: protected contention lock setup\n"; return 2; }
+        bool lockDeleteBlocked=false, directoryRenameBlocked=false;
+        const auto moved=directory.wstring()+L"-moved";
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor([&](Boundary at){
+            if(at!=Boundary::after_lock) return false;
+            const BOOL deleted=DeleteFileW((directory/L"state-v1.lock").c_str());
+            lockDeleteBlocked=deleted==FALSE && GetFileAttributesW((directory/L"state-v1.lock").c_str())!=INVALID_FILE_ATTRIBUTES;
+            const BOOL renamed=MoveFileExW(directory.c_str(),moved.c_str(),MOVEFILE_WRITE_THROUGH);
+            directoryRenameBlocked=renamed==FALSE && GetFileAttributesW(directory.c_str())!=INVALID_FILE_ATTRIBUTES;
+            return true;
+        }));
+        if(!expectedFailure(result,Category::state_io)||!lockDeleteBlocked||!directoryRenameBlocked) {
+            std::cerr<<"directory/lock pinning failed: lock-delete-blocked="<<lockDeleteBlocked
+                     <<" directory-rename-blocked="<<directoryRenameBlocked<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: share-delete positive-control setup\n"; return 2; }
+        HANDLE first=CreateFileW((directory/L"state-v1.lock").c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
+        if(first==INVALID_HANDLE_VALUE) { std::cerr<<"BLOCKED: legacy lock open control\n"; return 2; }
+        OVERLAPPED firstOv{};
+        if(!LockFileEx(first,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&firstOv)) {
+            CloseHandle(first); std::cerr<<"BLOCKED: legacy lock acquire control\n"; return 2;
+        }
+        const auto movedLock=directory/L"renamed-while-locked";
+        const bool moved=MoveFileExW((directory/L"state-v1.lock").c_str(),movedLock.c_str(),MOVEFILE_WRITE_THROUGH)!=FALSE;
+        HANDLE second=INVALID_HANDLE_VALUE;
+        OVERLAPPED secondOv{};
+        bool secondLock=false;
+        if(moved&&writeProtectedFile(directory/L"state-v1.lock","")) {
+            second=CreateFileW((directory/L"state-v1.lock").c_str(),GENERIC_READ|GENERIC_WRITE,
+                FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
+            if(second!=INVALID_HANDLE_VALUE) secondLock=LockFileEx(second,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&secondOv)!=FALSE;
+        }
+        if(secondLock) UnlockFileEx(second,0,1,0,&secondOv);
+        if(second!=INVALID_HANDLE_VALUE) CloseHandle(second);
+        UnlockFileEx(first,0,1,0,&firstOv); CloseHandle(first);
+        const auto dir2=newDirectory(++id), movedDir=std::filesystem::path(dir2.wstring()+L"-renamed");
+        if(!protectedDirectory(dir2)) { std::cerr<<"BLOCKED: directory rename positive-control setup\n"; return 2; }
+        HANDLE directoryHandle=CreateFileW(dir2.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES|DELETE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+        const bool directoryMoved=directoryHandle!=INVALID_HANDLE_VALUE &&
+            MoveFileExW(dir2.c_str(),movedDir.c_str(),MOVEFILE_WRITE_THROUGH)!=FALSE;
+        if(directoryHandle!=INVALID_HANDLE_VALUE) CloseHandle(directoryHandle);
+        if(!moved||!secondLock||!directoryMoved) {
+            std::cerr<<"BLOCKED: share-delete positive control incomplete; lock-moved="<<moved
+                     <<" second-lock-acquired="<<secondLock<<" directory-moved="<<directoryMoved<<"\n";
+        } else std::cout<<"PASS: share-delete allows lock replacement and pinned-directory rename\n";
+        std::filesystem::remove_all(directory);
+        std::filesystem::remove_all(movedDir);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: protected contention lock setup\n"; return 2; }
+        HANDLE lock=CreateFileW((directory/L"state-v1.lock").c_str(),GENERIC_READ|GENERIC_WRITE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_ALWAYS,FILE_FLAG_OVERLAPPED,nullptr);
+        if(lock==INVALID_HANDLE_VALUE) { std::cerr<<"BLOCKED: could not open contention lock\n"; return 2; }
+        OVERLAPPED ov{};
+        if(!LockFileEx(lock,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&ov)) {
+            CloseHandle(lock); std::cerr<<"BLOCKED: could not hold contention lock\n"; return 2;
+        }
+        const auto started=std::chrono::steady_clock::now();
+        const auto timed=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+        const auto elapsed=std::chrono::steady_clock::now()-started;
+        UnlockFileEx(lock,0,1,0,&ov); CloseHandle(lock);
+        if(!expectedFailure(timed,Category::state_timeout)||elapsed<std::chrono::milliseconds(1800)||elapsed>std::chrono::seconds(3)) {
+            std::cerr<<"two-second lock deadline failed; elapsed-ms="
+                     <<std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: protected cancellation lock setup\n"; return 2; }
+        HANDLE lock=CreateFileW((directory/L"state-v1.lock").c_str(),GENERIC_READ|GENERIC_WRITE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_ALWAYS,FILE_FLAG_OVERLAPPED,nullptr);
+        if(lock==INVALID_HANDLE_VALUE) { std::cerr<<"BLOCKED: could not open cancellation lock\n"; return 2; }
+        OVERLAPPED ov{};
+        if(!LockFileEx(lock,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&ov)) {
+            CloseHandle(lock); std::cerr<<"BLOCKED: could not hold cancellation lock\n"; return 2;
+        }
+        auto cancelled=optionsFor(); cancelled.cancelled=[] { return true; };
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},cancelled);
+        UnlockFileEx(lock,0,1,0,&ov); CloseHandle(lock);
+        if(!expectedFailure(result,Category::state_timeout)) { std::cerr<<"lock cancellation did not fail as STATE_TIMEOUT\n"; return 1; }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","{}")) { std::cerr<<"BLOCKED: ACL fixture setup\n"; return 2; }
+        if(SetNamedSecurityInfoW(const_cast<LPWSTR>((directory/L"state-v1.json").c_str()),SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,nullptr,nullptr,nullptr,nullptr)!=ERROR_SUCCESS) {
+            std::cerr<<"BLOCKED: host refused ACL mutation fixture\n";
+        } else {
+            const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+            if(!expectedFailure(result,Category::state_corrupt)) { std::cerr<<"ACL-invalid committed file was accepted\n"; return 1; }
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","{}")) { std::cerr<<"BLOCKED: hard-link fixture setup\n"; return 2; }
+        if(!CreateHardLinkW((directory/L"hardlink.json").c_str(),(directory/L"state-v1.json").c_str(),nullptr)) {
+            std::cerr<<"BLOCKED: filesystem refused hard-link fixture\n";
+        } else {
+            const auto linked=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+            if(!expectedFailure(linked,Category::state_corrupt)) { std::cerr<<"hard-linked committed file was accepted\n"; return 1; }
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"link-target","x")) { std::cerr<<"BLOCKED: reparse fixture setup\n"; return 2; }
+        if(!CreateSymbolicLinkW((directory/L"state-v1.json").c_str(),(directory/L"link-target").c_str(),SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+            std::cerr<<"BLOCKED: host policy does not permit symlink fixture; win32-error="<<GetLastError()<<"\n";
+        } else {
+            const auto linked=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+            if(!expectedFailure(linked,Category::state_corrupt)) { std::cerr<<"reparse-point committed file was accepted\n"; return 1; }
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","{}")) { std::cerr<<"BLOCKED: identity-swap fixture setup\n"; return 2; }
+        bool swapped=false;
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor([&](Boundary at){
+            if(at!=Boundary::before_replace_checks) return false;
+            swapped=DeleteFileW((directory/L"state-v1.json").c_str())!=FALSE && writeProtectedFile(directory/L"state-v1.json","{} ");
+            return false;
+        }));
+        if(!swapped||!expectedFailure(result,Category::state_corrupt)) { std::cerr<<"committed-name identity swap was not rejected\n"; return 1; }
+        std::filesystem::remove_all(directory);
+    }
+
     struct FaultCase final { Boundary boundary; Category category; };
     const std::array<FaultCase,10> faults{{
         {Boundary::after_lock,Category::state_io},
@@ -76,14 +222,14 @@ int main() {
         {Boundary::before_reopen,Category::state_durability_uncertain},
         {Boundary::after_reopen,Category::clock_untrusted}
     }};
-    unsigned id=0;
+    unsigned failedAssertions=0;
     for(const auto& item:faults) {
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected disposable directory ACL setup\n"; return 2; }
         const std::vector<std::uint8_t> bytes{'{','}'};
         bool reached=false;
         const auto result=Publish(directory,L"state-v1.json",bytes,optionsFor([&](Boundary at){if(at==item.boundary) reached=true;return at==item.boundary;}));
-        if(!reached) { std::cerr<<"NOT_RUN: publication boundary "<<id<<" was not reached\n"; std::filesystem::remove_all(directory); continue; }
+        if(!reached) { std::cerr<<"FAIL: contract-reachable publication boundary "<<static_cast<int>(item.boundary)<<" was not reached\n"; ++failedAssertions; std::filesystem::remove_all(directory); continue; }
         if(!expectedFailure(result,item.category)) { std::cerr<<"publication fault mapped to wrong result at boundary "<<id<<" expected="<<static_cast<int>(item.category)<<" actual="<<(result.failure?static_cast<int>(result.failure->category):-1)<<" phase="<<(result.failure?static_cast<int>(result.failure->phase):-1)<<"\n"; return 1; }
         std::filesystem::remove_all(directory);
     }
@@ -93,53 +239,54 @@ int main() {
         const std::vector<std::uint8_t> bytes{'{','}'};
         const auto result=Publish(directory,L"state-v1.json",bytes,optionsFor());
         if(!expectedFailure(result,Category::state_durability_uncertain)) { std::cerr<<"unqualified namespace durability was reported as success\n"; return 1; }
+        if(result.failure->nativeError!=0) { std::cerr<<"replacement failed; native-status="<<result.failure->nativeError<<"\n"; return 1; }
         std::ifstream input(directory/L"state-v1.json",std::ios::binary);
         const std::string actual((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
-        if(actual!="{}") { std::cerr<<"exact reopen bytes were not published\n"; return 1; }
+        if(actual!="{}") {
+            std::cerr<<"exact reopen bytes were not published; win32-error="<<result.failure->nativeError
+                     <<" diagnostic-reopen="<<static_cast<int>(result.failure->diagnosticReopen)<<"\n";
+            ++failedAssertions;
+        }
+        input.close();  // An open stream would block removal of the case directory.
         std::filesystem::remove_all(directory);
     }
     {
+        // An existing committed record is replaced while the adapter holds it open.
         const auto directory=newDirectory(++id);
-        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected disposable directory ACL setup\n"; return 2; }
-        const std::vector<std::uint8_t> bytes{'{','}'};
-        const auto baseline=Publish(directory,L"state-v1.json",bytes,optionsFor());
-        if(!expectedFailure(baseline,Category::state_durability_uncertain)) { std::cerr<<"baseline publication did not fail closed\n"; return 1; }
-        if(!CreateHardLinkW((directory/L"hardlink.json").c_str(),(directory/L"state-v1.json").c_str(),nullptr)) {
-            std::cerr<<"BLOCKED: filesystem refused hard-link fixture\n";
-        } else {
-            const auto linked=Publish(directory,L"state-v1.json",bytes,optionsFor());
-            if(!expectedFailure(linked,Category::state_corrupt)) { std::cerr<<"hard-linked committed file was accepted\n"; return 1; }
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","old-record")) { std::cerr<<"BLOCKED: replacement fixture setup\n"; return 2; }
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+        std::ifstream input(directory/L"state-v1.json",std::ios::binary);
+        const std::string actual((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        input.close();
+        std::size_t entries=0;
+        for(const auto& entry:std::filesystem::directory_iterator(directory)) { (void)entry; ++entries; }
+        if(!expectedFailure(result,Category::state_durability_uncertain)||result.failure->nativeError!=0||actual!="{}"||entries!=2) {
+            std::cerr<<"existing record was not replaced; native-status="<<(result.failure?result.failure->nativeError:0)<<" entries="<<entries<<"\n"; ++failedAssertions;
         }
         std::filesystem::remove_all(directory);
     }
     {
+        // A refused replacement keeps the old record, stays uncertain and performs the diagnostic reopen.
         const auto directory=newDirectory(++id);
-        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected disposable directory ACL setup\n"; return 2; }
-        const std::vector<std::uint8_t> bytes{'{','}'};
-        const auto baseline=Publish(directory,L"state-v1.json",bytes,optionsFor());
-        if(!expectedFailure(baseline,Category::state_durability_uncertain)) { std::cerr<<"baseline publication did not fail closed\n"; return 1; }
-        const bool changed=DeleteFileW((directory/L"state-v1.json").c_str())!=FALSE &&
-            static_cast<bool>(std::ofstream(directory/L"state-v1.json",std::ios::binary).write("{}",2));
-        if(!changed) { std::cerr<<"BLOCKED: host prevented identity-swap fixture\n"; }
-        else {
-            const auto swapped=Publish(directory,L"state-v1.json",bytes,optionsFor());
-            if(!expectedFailure(swapped,Category::state_corrupt)) { std::cerr<<"committed-name identity swap was accepted\n"; return 1; }
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","old-record")) { std::cerr<<"BLOCKED: refused replacement fixture setup\n"; return 2; }
+        HANDLE blocker=INVALID_HANDLE_VALUE;
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor([&](Boundary at){
+            if(at==Boundary::before_replace_boundary)
+                blocker=CreateFileW((directory/L"state-v1.json").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+            return false;
+        }));
+        const bool held=blocker!=INVALID_HANDLE_VALUE;
+        if(held) CloseHandle(blocker);
+        std::ifstream input(directory/L"state-v1.json",std::ios::binary);
+        const std::string actual((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        input.close();
+        if(!held||!expectedFailure(result,Category::state_durability_uncertain)||result.failure->nativeError==0||
+           result.failure->diagnosticReopen!=DiagnosticReopen::opened||actual!="old-record") {
+            std::cerr<<"refused replacement was not reported; held="<<held<<"\n"; ++failedAssertions;
         }
         std::filesystem::remove_all(directory);
     }
-    {
-        const auto directory=newDirectory(++id);
-        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected disposable directory ACL setup\n"; return 2; }
-        const auto target=directory/L"link-target";
-        std::ofstream(target).write("x",1);
-        if(!CreateSymbolicLinkW((directory/L"state-v1.json").c_str(),target.c_str(),SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
-            std::cerr<<"BLOCKED: host policy does not permit symlink fixture\n";
-        } else {
-            const auto linked=Publish(directory,L"state-v1.json",std::vector<std::uint8_t>{'{','}'},optionsFor());
-            if(!expectedFailure(linked,Category::state_corrupt)) { std::cerr<<"reparse-point committed file was accepted\n"; return 1; }
-        }
-        std::filesystem::remove_all(directory);
-    }
-    std::cout<<"native store reachable fault corpus PASS; see NOT_RUN boundary rows above\n";
+    if(failedAssertions!=0) { std::cerr<<"FAIL: "<<failedAssertions<<" required store assertions failed\n"; return 1; }
+    std::cout<<"native store reachable fault corpus PASS\n";
     return 0;
 }

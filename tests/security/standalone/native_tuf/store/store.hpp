@@ -19,7 +19,13 @@ enum class Phase {
     request_validation, locked_read, secure_open_read_decode_validate,
     operation_binding, clock_evaluation, publication
 };
-struct Failure final { Category category; Phase phase; };
+enum class DiagnosticReopen { not_attempted, failed, opened };
+struct Failure final {
+    Category category;
+    Phase phase;
+    DiagnosticReopen diagnosticReopen{DiagnosticReopen::not_attempted};
+    std::uint32_t nativeError{};
+};
 template<class T> struct Result final { std::optional<T> value; std::optional<Failure> failure; };
 
 enum class Boundary {
