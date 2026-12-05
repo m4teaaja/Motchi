@@ -407,6 +407,56 @@ func TestPipeV2RetiredGenerationIngressFloodFaultsPair(t *testing.T) {
 	}
 }
 
+func TestPipeV2SkippedGenerationFloodFaultsPair(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	now := time.Now().UTC()
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, nil, nil)
+	}()
+
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1<<20, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(frame[6:8]) != p2Entitlements {
+		t.Fatalf("expected entitlements: %v", err)
+	}
+	// Drain whatever else the provider emits so the fault is not a write stall.
+	go func() {
+		for {
+			if _, err := readProvider(client); err != nil {
+				return
+			}
+		}
+	}()
+	// Distinct lower IDs that were never opened share one budget.
+	flood := make([][]byte, 0, pipeV2MaxFramesPerGeneration+1)
+	for i := uint32(0); i <= pipeV2MaxFramesPerGeneration; i++ {
+		flood = append(flood, makeControllerFrame(p2Cancel, 1+i, 3+i, nil))
+	}
+	_ = writeControllerFrames(client, flood...)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(fmt.Sprint(err), "frame_budget") {
+			t.Fatalf("expected frame-budget pair fault, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("skipped-generation frame flood did not fault the pair")
+	}
+}
+
 type stallingService struct {
 	target  string
 	entered chan struct{}

@@ -271,6 +271,9 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 		connection = 1
 	}
 	genFrames := make(map[uint32]uint32)
+	// Shared budget for lower generations that were skipped and never opened, so
+	// distinct stale IDs cannot allocate counters without bound.
+	var skippedFrames uint32
 	w := v2Writer{conn: conn, genFrames: genFrames, cutoff: hostDeadline}
 	var inSeq, lastGen, activeGen uint32
 	var cancelOp context.CancelFunc
@@ -382,7 +385,12 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 			// Every non-control ingress frame is charged to its own generation
 			// before stale generations are ignored. Retired counts remain attached
 			// to the pair so stale-frame floods cannot evade the contract budget.
-			if err := chargeGenerationFrame(genFrames, f.generation); err != nil {
+			if _, opened := genFrames[f.generation]; f.generation != 0 && f.generation < lastGen && !opened {
+				if skippedFrames++; skippedFrames > pipeV2MaxFramesPerGeneration {
+					wipe(f.payload)
+					return pipeFault("frame_budget")
+				}
+			} else if err := chargeGenerationFrame(genFrames, f.generation); err != nil {
 				wipe(f.payload)
 				return err
 			}
@@ -714,9 +722,14 @@ func validOfferAt(r Ready, clock PipeV2Clock, host uint64) bool {
 	if clock == nil {
 		return false
 	}
-	utc, mono, _, err := clock.Sample()
-	if err != nil || utc.IsZero() || !utc.Before(time.UnixMilli(int64(r.SignedExpiryUnixMS))) {
-		return false
+	// A sample reads its monotonic tick before UTC: right for binding a cutoff,
+	// stale for judging one. The second sample's tick follows the first UTC read.
+	for range 2 {
+		utc, mono, _, err := clock.Sample()
+		if err != nil || utc.IsZero() || !utc.Before(time.UnixMilli(int64(r.SignedExpiryUnixMS))) ||
+			mono >= offerCutoff(r, host) {
+			return false
+		}
 	}
-	return mono < offerCutoff(r, host)
+	return true
 }

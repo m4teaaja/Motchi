@@ -322,7 +322,7 @@ func newPendingOffer(a *StagedArtifact, connection uint64, generation uint32, cl
 	r.MonotonicDeadlineMS = bound.MonotonicDeadlineMS
 	r.PublicationAnchorMS = bound.PublicationAnchorMS
 	r.ValidFor = min(r.ValidFor, bound.ValidFor)
-	if r.ValidFor < time.Millisecond {
+	if r.ValidFor < time.Millisecond || !validOfferAt(r, clock, host) {
 		return nil, failure(StageVerifyArtifact, CodeMetadataExpired, nil)
 	}
 	return &pendingOffer{artifact: a, ready: r, connection: connection, generation: generation, host: host}, nil

@@ -56,14 +56,26 @@ func (p *ownedSignInPresenter) PresentCodes(ctx context.Context, start, confirm 
 	text = append(text, asciiUTF16(confirm)...)
 	text = append(text, 0)
 	caption := append(utf16.Encode([]rune("Motchi device authorization")), 0)
-	defer wipeUTF16(text)
-	defer wipeUTF16(caption)
+	// The native call reads these buffers, so whoever runs it wipes them; a
+	// presenter that gives up on a stalled dialog must not wipe them underneath it.
+	var buffersOwned atomic.Bool
+	defer func() {
+		if buffersOwned.CompareAndSwap(false, true) {
+			wipeUTF16(text)
+			wipeUTF16(caption)
+		}
+	}()
 	var dialogThread atomic.Uint32
 	dialogDone := make(chan struct{})
 	return runSignInCodeDialog(ctx, func() error {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		defer close(dialogDone)
+		if !buffersOwned.CompareAndSwap(false, true) {
+			return context.Canceled
+		}
+		defer wipeUTF16(text)
+		defer wipeUTF16(caption)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
