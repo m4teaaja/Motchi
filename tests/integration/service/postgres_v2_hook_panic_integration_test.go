@@ -19,11 +19,15 @@ func TestDurableV2HookPanicPreservesDenialAndFencesAdmission(t *testing.T) {
 
 	// Positive control: an ordinary UpdateV2 with a passing hook commits its denial.
 	controlDenial := denialAt("qa.v2_hook_control")
+	hookRan := 0
 	if err := store.UpdateV2(f.ctx, func(tx svc.V2Transaction) error {
-		tx.BeforeCommit(func() error { return nil })
+		tx.BeforeCommit(func() error { hookRan++; return nil })
 		return tx.Audit(controlDenial)
 	}); err != nil {
 		t.Fatalf("positive control UpdateV2 failed: %v", err)
+	}
+	if hookRan != 1 {
+		t.Fatalf("positive control commit hook ran %d times, want 1", hookRan)
 	}
 	if n := f.primaryAuditCount("positive control", controlDenial.Action); n != 1 {
 		t.Fatalf("positive control committed %d denials, want 1", n)

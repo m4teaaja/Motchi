@@ -223,8 +223,9 @@ func requireSameAudit(t *testing.T, label string, got, want svc.DiscordAudit) {
 	}
 }
 
-// denialAt returns a fully populated mandatory denial. Every field is set so
-// that dropping or altering any of them changes the payload comparison.
+// denialAt returns a mandatory denial with every field a denial may carry.
+// Release stays empty because validAuditEvent allows it only on an allowed
+// release.activate event.
 func denialAt(action string) svc.DiscordAudit {
 	return svc.DiscordAudit{
 		At:        time.Now().UTC().Truncate(time.Microsecond),

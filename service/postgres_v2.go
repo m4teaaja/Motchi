@@ -613,8 +613,11 @@ func (p *PostgresV2Store) GuardV2(ctx context.Context, digest [32]byte, visit fu
 
 func (p *PostgresV2Store) Commit(ctx context.Context, records []DiscordAudit, apply, releaseSerialization func()) error {
 	if p == nil || p.AdmissionClosed() || ctx.Err() != nil || len(records) > v2AuditLimit {
+		// Preserve staged denials before releasing serialization, so a
+		// panicking release callback cannot drop them. The release is deferred
+		// so a panicking preservation cannot keep serialization held.
 		if releaseSerialization != nil {
-			releaseSerialization()
+			defer releaseSerialization()
 		}
 		if p != nil {
 			p.failClosed()
@@ -626,8 +629,9 @@ func (p *PostgresV2Store) Commit(ctx context.Context, records []DiscordAudit, ap
 	defer p.mu.Unlock()
 	if p.AdmissionClosed() {
 		if releaseSerialization != nil {
-			releaseSerialization()
+			defer releaseSerialization()
 		}
+		p.preserveDenialsLocked(ctx, records, p.protected.Audit.LastEventID)
 		return ErrUnavailable
 	}
 	tx, err := p.DB.BeginTx(ctx, nil)

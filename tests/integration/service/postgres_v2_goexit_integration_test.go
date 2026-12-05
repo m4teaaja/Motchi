@@ -3,7 +3,6 @@ package service_test
 import (
 	"runtime"
 	"testing"
-	"time"
 
 	svc "github.com/m4teaaja/Motchi/service"
 )
@@ -20,11 +19,9 @@ func runGoexitCall(t *testing.T, call func()) (returnedNormally bool) {
 		call()
 		returnedNormally = true
 	}()
-	select {
-	case <-done:
-	case <-time.After(time.Minute):
-		t.Fatal("runtime.Goexit call did not terminate its goroutine")
-	}
+	// Always join: the call is bounded by the fixture context, and a stall is
+	// reported by the test binary timeout instead of overlapping the teardown.
+	<-done
 	return returnedNormally
 }
 
