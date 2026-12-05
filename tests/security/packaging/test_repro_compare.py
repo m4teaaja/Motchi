@@ -74,6 +74,15 @@ class ReproCompareTests(unittest.TestCase):
     def assertParsed(self, pe, expected):
         self.assertEqual(pe, {"status": "parsed", "differing_bytes": expected})
 
+    def test_symbol_file_in_distribution_tree_is_refused(self):
+        for name in ("bin/app.pdb", "bin/APP.PDB"):
+            with self.subTest(name=name):
+                first = self.tree("sym_a_" + name[4:7], {"bin/app.exe": build_pe(), name: b"symbols"})
+                second = self.tree("sym_b_" + name[4:7], {"bin/app.exe": build_pe(), name: b"symbols"})
+                code, out, err = self.compare(first, second)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("symbol file in distribution tree", err)
+
     def test_identical_trees_exit_zero(self):
         first = self.tree("a", {"bin/app.exe": build_pe(), "readme.txt": b"hi"})
         second = self.tree("b", {"readme.txt": b"hi", "bin/app.exe": build_pe()})

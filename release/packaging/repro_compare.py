@@ -192,6 +192,10 @@ def hash_file(full: Path, rel: str, expected: tuple) -> tuple[str, int]:
 def read_tree(directory: str) -> tuple[Path, dict[str, tuple], list[dict]]:
     root = Path(directory).resolve()
     snapshot = scan(root)
+    for rel, (kind, _) in sorted(snapshot.items()):
+        if kind == "file" and rel.casefold().endswith(".pdb"):
+            # Symbols are not distributed or compared (ADR-005); finding one here means the tree is wrong.
+            raise CompareError(f"symbol file in distribution tree: {rel}")
     entries: list[dict] = []
     for rel, (kind, ident) in sorted(snapshot.items()):
         if kind == "dir":

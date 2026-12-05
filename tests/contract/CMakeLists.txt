@@ -67,6 +67,10 @@ if(MSVC)
                 -Require "motchi_standalone.exe,motchi_standalone_startup.exe,motchi_provisioner.exe")
     set_tests_properties(foundation_pe_hardening_ship PROPERTIES TIMEOUT 120 LABELS "foundation")
 
+    add_test(NAME foundation_ship_has_no_symbols
+        COMMAND "${CMAKE_COMMAND}" "-DDIR=${MOTCHI_SHIP_DIR}" -P "${CMAKE_SOURCE_DIR}/build/ci/foundation/check-no-symbols.cmake")
+    set_tests_properties(foundation_ship_has_no_symbols PROPERTIES TIMEOUT 60 LABELS "foundation")
+
     # Deliberately unhardened fixture image (no CFG, no CET, dynamic CRT) in its own directory. The check
     # must reject it and name each missing property; an unrelated failure does not satisfy the regex.
     add_executable(contract_pe_rejected_fixture startup/headers_c.c)
