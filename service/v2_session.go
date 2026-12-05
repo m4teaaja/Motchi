@@ -160,6 +160,11 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, key []byte, hw
 		return nil
 	})
 	if err != nil {
+		// A cutoff crossed while waiting for the repository stays 401, with
+		// the audited liveness write on a detached context.
+		if f.remaining(&work) <= 0 {
+			return AuthResult{}, f.claimFailure(ctx, work.ID, ErrUnauth)
+		}
 		if errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
 			return AuthResult{}, ErrUnauth
 		}

@@ -390,7 +390,9 @@ func expiryResponse(r *http.Request, status int, body string) *http.Response {
 func expiryFailure(r *http.Request, outcome string) (*http.Response, error) {
 	switch outcome {
 	case "timeout":
-		return nil, context.DeadlineExceeded
+		// Answer only when the production provider budget ends the request.
+		<-r.Context().Done()
+		return nil, r.Context().Err()
 	case "transport_failure":
 		return nil, io.ErrUnexpectedEOF
 	case "rate_limited":
@@ -489,4 +491,55 @@ func TestDiscordPollProviderFailureMatrixAcrossCallSites(t *testing.T) {
 			})
 		}
 	}
+}
+
+// refusingStore models a cutoff passing while issuance waits for the repository:
+// the first call fails with the canceled context and never runs its visit.
+type refusingStore struct {
+	*cleanupTestStore
+	clock *expiryClock
+	calls *int
+}
+
+func (s refusingStore) UpdateDiscord(ctx context.Context, selector DiscordSelector, visit func(*DiscordClaim, DiscordTransaction) error) error {
+	*s.calls++
+	if *s.calls == 1 {
+		crossExpiryCutoff(s.clock, "utc")
+		return context.DeadlineExceeded
+	}
+	return s.cleanupTestStore.UpdateDiscord(ctx, selector, visit)
+}
+
+func TestIssueCutoffWhileWaitingForRepositoryIsAuthenticationDenial(t *testing.T) {
+	clock := &expiryClock{utc: expiryNow}
+	claim, _ := expiryClaim(DiscordIssuing)
+	claim.Identity = DiscordIdentity{UserID: expiryAccount, Username: "qa"}
+	base := &cleanupTestStore{claim: &claim}
+	rest := expiryREST{membership: func(context.Context, string) (DiscordMembership, error) {
+		return DiscordMembership{InGuild: true, RoleIDs: []string{"3"}}, nil
+	}}
+	flow := &DiscordV2{store: refusingStore{base, clock, new(int)}, epoch: expiryEpoch, rest: rest, fences: make(map[string]struct{}), qualifiedTime: clock.sample}
+	_, err := flow.issue(context.Background(), claim, make([]byte, 32), expiryHWID, false)
+	if !errors.Is(err, ErrUnauth) || errors.Is(err, ErrUnavailable) {
+		t.Fatalf("cutoff during repository wait = %v, want ErrUnauth", err)
+	}
+	requireExpiryRows(t, base, "discord.cleanup", "deny", "expired", 1)
+}
+
+func TestIssueNonMemberAfterBudgetIsNotAnOutage(t *testing.T) {
+	t.Parallel()
+	claim, _ := expiryClaim(DiscordIssuing)
+	claim.Identity = DiscordIdentity{UserID: expiryAccount, Username: "qa"}
+	store := &cleanupTestStore{claim: &claim}
+	clock := &expiryClock{utc: expiryNow}
+	rest := expiryREST{membership: func(ctx context.Context, _ string) (DiscordMembership, error) {
+		// The client reports a received 404 as a non-member without an error.
+		return expiryAfterBudget(ctx, DiscordMembership{}, nil)
+	}}
+	flow := &DiscordV2{store: store, epoch: expiryEpoch, rest: rest, fences: make(map[string]struct{}), qualifiedTime: clock.sample}
+	grant, err := flow.membership(context.Background(), expiryAccount)
+	if err != nil || grant.mask != 0 {
+		t.Fatalf("late non-member = mask %d err %v, want a definitive non-member", grant.mask, err)
+	}
+	requireExpiryRows(t, store, "discord.provider", "deny", "provider_unavailable", 0)
 }

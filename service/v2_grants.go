@@ -26,7 +26,8 @@ func (f *DiscordV2) membership(ctx context.Context, account string) (v2Grant, er
 	memberCtx, cancel := context.WithTimeout(ctx, providerBudget)
 	defer cancel()
 	m, err := f.rest.Membership(memberCtx, account)
-	if memberCtx.Err() != nil && err == nil {
+	// A late non-member answer is definitive; only a late grant is dropped.
+	if memberCtx.Err() != nil && err == nil && m.InGuild {
 		return g, ErrUnavailable
 	}
 	if err != nil {
