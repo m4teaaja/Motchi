@@ -129,6 +129,7 @@ func (f *DiscordV2) timeSample() (V2Time, error) {
 	defer f.timeMu.Unlock()
 	lower, upper, mono, ok := f.qualifiedTime()
 	if !ok || lower.IsZero() || upper.Before(lower) || mono < f.lastMono || lower.Before(f.lastUTC) {
+		f.clockUnavailable.Store(true)
 		f.closed.Store(true)
 		return V2Time{}, ErrUnavailable
 	}

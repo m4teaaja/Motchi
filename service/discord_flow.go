@@ -31,20 +31,22 @@ var (
 type DiscordClock func() (time.Time, time.Duration)
 
 type DiscordV2 struct {
-	store         V2Repository
-	provider      discordProvider
-	rest          DiscordREST
-	timeMu        sync.Mutex
-	lastMono      time.Duration
-	lastUTC       time.Time
-	qualifiedTime V2Clock
-	crossEpoch    bool
-	observation   atomic.Uint64
-	epoch         string
-	closed        atomic.Bool
-	production    bool
-	fenceMu       sync.Mutex
-	fences        map[string]struct{}
+	store            V2Repository
+	provider         discordProvider
+	rest             DiscordREST
+	timeMu           sync.Mutex
+	lastMono         time.Duration
+	lastUTC          time.Time
+	qualifiedTime    V2Clock
+	crossEpoch       bool
+	observation      atomic.Uint64
+	epoch            string
+	closed           atomic.Bool
+	clockUnavailable atomic.Bool
+	production       bool
+	fenceMu          sync.Mutex
+	fences           map[string]struct{}
+	cleanupAttempt   func(string, string)
 }
 
 // NewDiscordV2 wires the enrolled Discord profile for the production origin.
@@ -247,12 +249,14 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 		return Challenge{}, err
 	}
 	if f.closed.Load() {
-		f.cleanup(c.ID, "flow_closed")
+		f.cleanup(ctx, c.ID, "flow_closed")
 		return Challenge{}, ErrUnavailable
 	}
 	// A helper that disappears must not leave a staged code resident indefinitely.
 	claimID := c.ID
-	time.AfterFunc(f.remaining(&claim), func() { f.cleanup(claimID, "expired") })
+	time.AfterFunc(f.remaining(&claim), func() {
+		f.cleanup(context.Background(), claimID, f.livenessCause(&claim))
+	})
 	return c, nil
 }
 
@@ -267,9 +271,29 @@ func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
 	return min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
 }
 
-func (f *DiscordV2) cleanup(id, reason string) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+func (f *DiscordV2) livenessCause(c *DiscordClaim) string {
+	if f.clockUnavailable.Load() {
+		return "clock_unavailable"
+	}
+	if f.closed.Load() || c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+		return "flow_closed"
+	}
+	now, err := f.timeSample()
+	if err != nil {
+		return "clock_unavailable"
+	}
+	if min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) <= 0 {
+		return "expired"
+	}
+	return ""
+}
+
+func (f *DiscordV2) cleanup(parent context.Context, id, reason string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
 	defer cancel()
+	if f.cleanupAttempt != nil {
+		defer f.cleanupAttempt(id, reason)
+	}
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
 		if c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
 			return nil
@@ -316,14 +340,7 @@ func (f *DiscordV2) cleanup(id, reason string) {
 // Inspect liveness at the serialization point. Expiration erases all retained
 // credentials even when the client is asking only for a static page.
 func (f *DiscordV2) live(c *DiscordClaim) bool {
-	if c == nil || f.closed.Load() || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
-		if c != nil {
-			c.Terminate()
-		}
-		return false
-	}
-	now, err := f.timeSample()
-	if err == nil && f.liveAt(c, now) {
+	if f.livenessCause(c) == "" {
 		return true
 	}
 	if c != nil {
@@ -420,16 +437,19 @@ func (f *DiscordV2) fence(id string) (func(), error) {
 func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (DiscordClaim, error) {
 	var work DiscordClaim
 	var outcome error
-	var expired bool
+	var cleanupReason string
 	submission := sha256.Sum256([]byte(strconv.FormatBool(p.Remember) + ":" + hwid))
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: p.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
 		outcome = ErrUnauth
 		if c == nil {
 			return nil
 		}
-		wasActive := c.Phase != DiscordTerminal
-		if !f.live(c) {
-			expired = wasActive
+		if cause := f.livenessCause(c); cause != "" {
+			// A spent claim has nothing left to clean up after a failed audit.
+			if c.Phase != DiscordTerminal {
+				cleanupReason = cause
+			}
+			c.Terminate()
 			return tx.Audit(f.audit(ctx, c, "discord.poll", "deny", "spent_or_expired"))
 		}
 		if c.Phase == DiscordExchanging || c.Phase == DiscordIssuing {
@@ -451,8 +471,8 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 		return nil
 	})
 	if err != nil {
-		if expired {
-			f.cleanup(p.ID, "expired")
+		if cleanupReason != "" {
+			f.cleanup(ctx, p.ID, cleanupReason)
 		}
 		return DiscordClaim{}, err
 	}

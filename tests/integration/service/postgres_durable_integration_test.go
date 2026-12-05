@@ -197,7 +197,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedBefore); err != nil {
 			t.Fatal("read accepted-time floor before cleanup")
 		}
-		waitDurableCleanup(t)
+		waitDurableTerminal(t, primaryDB, ctx, claim.ID)
 		var phase int
 		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
 			t.Fatalf("expiry cleanup did not commit a terminal claim: phase=%d err=%v", phase, err)
@@ -223,7 +223,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 
 	t.Run("cleanup sample failure still commits using last qualified time", func(t *testing.T) {
 		h, flow, claim, base := newDurableExpiringFlowWithSampleFailure(t, store.V2Repository(), true)
-		waitDurableCleanup(t)
+		waitDurableTerminal(t, primaryDB, ctx, claim.ID)
 		var phase int
 		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
 			t.Fatalf("failed cleanup sample did not commit terminal claim: phase=%d err=%v", phase, err)
@@ -244,6 +244,8 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 			"browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:DEFGHJKMNPQR"),
 		}), "")
 		checkV2Wire(t, unrelated, http.StatusServiceUnavailable, "not_ready", 602)
+		originalPoll := h.request(http.MethodPost, qaPoll, jsonText(h.proof(claim, nil, false)), "")
+		checkV2Wire(t, originalPoll, http.StatusUnauthorized, "authentication_failed", 301)
 		if err := flow.Close(ctx); err != nil {
 			t.Fatal("close failed-sample cleanup flow")
 		}
@@ -282,7 +284,18 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 						t.Fatal("read unchanged-row baseline before no-op cleanup")
 					}
 				}
-				waitDurableCleanup(t)
+				lock, err := primaryDB.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal("begin no-op timer synchronization lock")
+				}
+				if _, err := lock.ExecContext(ctx, `LOCK TABLE public.v2_discord_claims IN ACCESS EXCLUSIVE MODE`); err != nil {
+					t.Fatal("lock claim table to observe no-op timer attempt")
+				}
+				waitDurableCleanupBlocked(t, primaryDB, ctx)
+				if err := lock.Commit(); err != nil {
+					t.Fatal("release no-op timer synchronization lock")
+				}
+				waitDurableCleanupFinished(t, primaryDB, ctx)
 				subjectHash := sha256.Sum256([]byte(claim.ID))
 				var events int
 				if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, fmt.Sprintf("%x", subjectHash[:16])).Scan(&events); err != nil || events != 0 {
@@ -314,6 +327,14 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 
 	t.Run("cleanup audit failure fences the flow and preserves the claim", func(t *testing.T) {
 		h, _, claim := newDurableExpiringFlow(t, store.V2Repository())
+		start := h.bind(claim, "56789ABCDEFG", http.StatusSeeOther)
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatal("durable browser start did not set its binding cookie before cleanup failure")
+		}
+		callbackCode := "qa-oauth-code-cleanup-audit-failure"
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, callbackCode, ""), "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, callback, http.StatusSeeOther, "", 0)
 		subjectHash := sha256.Sum256([]byte(claim.ID))
 		subject := fmt.Sprintf("%x", subjectHash[:16])
 		if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.cleanup_audit_attempt_seq`); err != nil {
@@ -325,7 +346,7 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER reject_cleanup_audit BEFORE INSERT ON public.v2_audit_events FOR EACH ROW EXECUTE FUNCTION public.reject_cleanup_audit()`); err != nil {
 			t.Fatal("create cleanup audit failure trigger")
 		}
-		waitDurableCleanup(t)
+		waitCleanupSequence(t, primaryDB, ctx)
 		var called bool
 		var attempts int64
 		if err := primaryDB.QueryRowContext(ctx, `SELECT is_called,last_value FROM public.cleanup_audit_attempt_seq`).Scan(&called, &attempts); err != nil || !called || attempts != 1 {
@@ -368,6 +389,10 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
 		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
 			t.Fatal("durable store did not recover after cleanup audit failure")
+		}
+		var recovered int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='expired' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&recovered); err != nil || recovered != 1 {
+			t.Fatalf("recovered journal denial count=%d, want exact expiry denial: %v", recovered, err)
 		}
 		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
 		if err != nil || inventory.Activate(ctx, inputs) != nil {
@@ -1868,7 +1893,7 @@ func newDurableExpiringFlowWithSampleFailure(t *testing.T, repository svc.V2Repo
 			elapsed = 117*time.Second + time.Since(clockStart) - time.Duration(nearExpiryNanos.Load())
 		}
 		now := base.Add(elapsed)
-		return now, now, elapsed, !(failCleanupSample && n > 2)
+		return now, now, elapsed, !(failCleanupSample && n == 3)
 	}
 	flow, err := svc.NewDiscordV2WithTime(h.cfg, repository, h.discord, h.transport, clock)
 	if err != nil {
@@ -1881,11 +1906,58 @@ func newDurableExpiringFlowWithSampleFailure(t *testing.T, repository svc.V2Repo
 	return h, flow, claim, base
 }
 
-func waitDurableCleanup(t *testing.T) {
+func waitDurableTerminal(t *testing.T, db *sql.DB, ctx context.Context, id string) {
 	t.Helper()
-	// The injected clock leaves a 3 s timer delay through the real
-	// time.AfterFunc path. Leave room for scheduler and SQL latency.
-	time.Sleep(3200 * time.Millisecond)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var phase int
+		if err := db.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, id).Scan(&phase); err == nil && phase == int(svc.DiscordTerminal) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expiry timer did not commit the terminal claim before the deadline")
+}
+
+func waitCleanupSequence(t *testing.T, db *sql.DB, ctx context.Context) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var called bool
+		if err := db.QueryRowContext(ctx, `SELECT is_called FROM public.cleanup_audit_attempt_seq`).Scan(&called); err == nil && called {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expiry cleanup did not reach the injected audit failure")
+}
+
+func waitDurableCleanupBlocked(t *testing.T, db *sql.DB, ctx context.Context) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var blocked bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND datname=current_database() AND state='active' AND wait_event_type='Lock' AND query LIKE '%v2_discord_claims%')`).Scan(&blocked)
+		if err == nil && blocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expiry timer did not attempt the no-op claim lookup before the deadline")
+}
+
+func waitDurableCleanupFinished(t *testing.T, db *sql.DB, ctx context.Context) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var active bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND datname=current_database() AND state='active' AND query LIKE '%v2_discord_claims%')`).Scan(&active)
+		if err == nil && !active {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("observed no-op timer attempt did not finish before the deadline")
 }
 
 func randomQAPassword(t *testing.T) string {

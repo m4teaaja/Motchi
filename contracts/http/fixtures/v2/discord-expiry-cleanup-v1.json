@@ -5,19 +5,31 @@
     "outcome": "deny",
     "reason": "expired"
   },
+  "expiryPollDenial": {
+    "action": "discord.poll",
+    "outcome": "deny",
+    "reason": "spent_or_expired"
+  },
   "errorCleanupEvents": [
     { "caller": "flow_closed", "action": "discord.cleanup", "outcome": "deny", "reason": "flow_closed" },
-    { "caller": "exchange_failure", "action": "discord.cleanup", "outcome": "deny", "reason": "exchange_failed" },
+    { "caller": "clock_failure", "action": "discord.cleanup", "outcome": "deny", "reason": "clock_unavailable" },
+    { "caller": "exchange_processing", "action": "discord.cleanup", "outcome": "deny", "reason": "exchange_processing" },
     { "caller": "lane_refusal", "action": "discord.cleanup", "outcome": "deny", "reason": "lane_refused" },
-    { "caller": "issuance_failure", "action": "discord.cleanup", "outcome": "deny", "reason": "issuance_failed" },
-    { "caller": "failed_deny_commit", "action": "discord.cleanup", "outcome": "deny", "reason": "deny_commit_failed" }
+    { "caller": "issuance_processing", "action": "discord.cleanup", "outcome": "deny", "reason": "issuance_processing" },
+    { "caller": "request_termination", "action": "discord.cleanup", "outcome": "deny", "reason": "request_termination" }
   ],
+  "denialPreservation": {
+    "scope": "staged_denial_only",
+    "beforeVisitor": "flow_fenced_code_discarded_no_journal_record",
+    "provenPreCommitFailure": "durable_credentials_may_remain_but_are_unusable_through_this_flow",
+    "uncertainCommit": "durable_claim_and_audit_may_have_committed_flow_remains_fenced_until_reconciliation"
+  },
   "acceptedTimeAdvance": false,
   "failedSampleTimestamp": "last_qualified_utc",
   "noOpClaims": ["missing", "foreign_epoch", "terminal"],
   "outcomes": [
     { "name": "success", "phase": "terminal_committed", "audit": "one_cleanup_event", "flow": "open", "cachedCode": "removed" },
     { "name": "no_op", "phase": "unchanged", "audit": "no_event", "flow": "open", "cachedCode": "unchanged" },
-    { "name": "audit_failure", "phase": "unchanged", "audit": "denial_preserved_or_fenced", "flow": "fenced_until_restart", "cachedCode": "discarded" }
+    { "name": "cleanup_failure", "phase": "unchanged_or_uncertain", "audit": "staged_denial_preserved_only_if_visitor_ran", "flow": "fenced_until_reconciliation", "cachedCode": "discarded" }
   ]
 }

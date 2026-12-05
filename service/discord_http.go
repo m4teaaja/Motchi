@@ -323,7 +323,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 		_ = visit(nil, nil)
 	} else if err := f.store.UpdateDiscord(ctx, lookup, visit); err != nil {
 		if terminalID != "" {
-			f.cleanup(terminalID, "deny_commit_failed")
+			f.cleanup(ctx, terminalID, "request_termination")
 		}
 		return "", ErrUnavailable
 	}
@@ -514,7 +514,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 		if work.Phase == DiscordExchanging {
 			err := f.exchange(workCtx, &work, in.Verifier)
 			if err != nil {
-				f.cleanup(work.ID, "exchange_failed")
+				f.cleanup(ctx, work.ID, "exchange_processing")
 				discordError(w, err)
 				return
 			}
@@ -522,7 +522,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 			releaseLane()
 			releaseLane = func() {}
 			if !s.authLane.Acquire(workCtx, LaneRequest{ID: laneID, Source: source, Account: work.Identity.UserID}) {
-				f.cleanup(work.ID, "lane_refused")
+				f.cleanup(ctx, work.ID, "lane_refused")
 				if f.remaining(&work) <= 0 {
 					discordError(w, ErrUnauth)
 				} else {
@@ -533,7 +533,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 			releaseLane = func() { s.authLane.ReleaseAndDispatch(laneID) }
 			out, err := f.issue(workCtx, work, s.Config.V2BindingKey, digest, in.Remember)
 			if err != nil {
-				f.cleanup(work.ID, "issuance_failed")
+				f.cleanup(ctx, work.ID, "issuance_processing")
 				discordError(w, err)
 				return
 			}
