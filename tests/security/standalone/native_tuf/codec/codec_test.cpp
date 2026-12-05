@@ -85,8 +85,8 @@ void run(){
 
     auto markerMismatch=markerBytes;const std::string anchorDigest(64,'a');const auto anchorAt=std::search(markerMismatch.begin(),markerMismatch.end(),anchorDigest.begin(),anchorDigest.end());
     require(anchorAt!=markerMismatch.end(),"marker anchor digest not found");std::fill(anchorAt,anchorAt+64,'c');auto anchorFailure=LoadState(markerMismatch,minimal,clock,"test",chain1);expectFailure(anchorFailure,"STATE_BINDING","OPERATION_BINDING","marker anchor mismatch");expectDiagnostic(anchorFailure,"binding","anchor mismatch must fail binding");
-    expectFailure(LoadState(markerBytes,minimal,clock,"test",{}),"STATE_BINDING","OPERATION_BINDING","empty authenticated root chain");
-    expectFailure(LoadState(markerBytes,minimal,clock,"test",{root2}),"STATE_BINDING","OPERATION_BINDING","chain origin differs from marker anchor");
+    expectFailure(LoadState(markerBytes,read(fixtures/"valid"/"populated.json"),clock,"test",{}),"STATE_BINDING","OPERATION_BINDING","empty authenticated root chain");
+    expectFailure(LoadState(markerBytes,read(fixtures/"valid"/"populated.json"),clock,"test",{root2}),"STATE_BINDING","OPERATION_BINDING","chain origin differs from marker anchor");
     auto corruptWithoutOrigin=populated;corruptWithoutOrigin["accepted"]["dev"]["promotionOrdinal"]=0;expectFailure(LoadState(markerBytes,withBytes(corruptWithoutOrigin.dump()),clock,"test",{}),"STATE_CORRUPT","SECURE_OPEN_READ_DECODE_VALIDATE","intrinsic record corruption precedes unavailable chain origin");
     auto wrongEnvironment=LoadState(markerBytes,minimal,clock,"staging",chain1);expectFailure(wrongEnvironment,"STATE_BINDING","OPERATION_BINDING","requested environment mismatch");
     auto foreignCurrent=Json::parse(base);foreignCurrent["root"]["version"]=3;foreignCurrent["root"]["sha256"]=std::string(64,'c');auto missingRoot=LoadState(markerBytes,withBytes(foreignCurrent.dump()),clock,"test",{root1,root2});expectFailure(missingRoot,"STATE_BINDING","OPERATION_BINDING","record root absent from chain");
