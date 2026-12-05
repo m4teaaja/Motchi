@@ -5,9 +5,12 @@
 
 namespace motchi::startup {
 
+namespace launch { struct StandaloneAdapterTestAccess; }
+
 // One reader per independently authenticated, exclusively owned helper pipe pair.
 // The transport worker owns reads, writes and both directions' generation budget.
 class PipeV2Reader final {
+    friend struct launch::StandaloneAdapterTestAccess;
 public:
     using ReadExact = bool (*)(void*, std::span<uint8_t>) noexcept;
     using WriteFrame = bool (*)(void*, uint16_t, uint32_t, const HandoffNonce&) noexcept;

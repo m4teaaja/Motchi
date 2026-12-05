@@ -303,10 +303,12 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
         // single read owner polls the pin gate here, sends CANCEL when allowed,
         // then keeps draining the exact frame and the helper's acknowledgement.
         if (generation_ != 0 && cancellation_ && !cancelSent_ &&
-            cancellation_->requestedGeneration() == generation_ && reader_ &&
-            beforeCancelWrite_ && beforeCancelWrite_(beforeCancelWriteContext_)) {
-            if (!reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation_, *cancellation_,
-                                             &HelperProcess::writeNonceCallback, this)) return false;
+            cancellation_->requestedGeneration() == generation_ && reader_ && beforeCancelWrite_) {
+            const auto gate = beforeCancelWrite_(beforeCancelWriteContext_);
+            if (gate == CancelGate::Abort) return false;
+            if (gate == CancelGate::Write &&
+                !reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation_, *cancellation_,
+                                              &HelperProcess::writeNonceCallback, this)) return false;
         }
         if (GetTickCount64() >= deadline_) return false;
         if (testRead_) {
@@ -377,7 +379,7 @@ bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
 
 bool HelperProcess::writeNonce(uint16_t type, uint32_t generation, const HandoffNonce& nonce) noexcept {
     if (type == MOTCHI_SP_V2_CANCEL) {
-        if (beforeCancelWrite_ && !beforeCancelWrite_(beforeCancelWriteContext_)) return false;
+        if (beforeCancelWrite_ && beforeCancelWrite_(beforeCancelWriteContext_) != CancelGate::Write) return false;
         const bool sent = writePayload(type, generation, {});
         if (sent) cancelSent_ = true;
         return sent;

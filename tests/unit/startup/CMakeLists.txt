@@ -13,6 +13,11 @@ motchi_add_test_executable(unit_startup_pipe_v2_cancel
     LIBS motchi_startup_shell)
 set_tests_properties(unit_startup_pipe_v2_cancel PROPERTIES LABELS "unit;startup;cancel")
 
+motchi_add_test_executable(unit_startup_adapter_loop
+    SOURCES test_adapter_loop.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_startup_adapter_loop PROPERTIES LABELS "unit;startup;cancel")
+
 motchi_add_test_executable(unit_runtime_retirement
     SOURCES test_runtime_retirement.cpp
     LIBS motchi_startup_shell)

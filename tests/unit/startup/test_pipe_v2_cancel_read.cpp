@@ -82,8 +82,10 @@ bool pollOwner(void* context) noexcept {
     return true;
 }
 
-bool pinGate(void* context) noexcept {
-    return ++static_cast<FakePipe*>(context)->gatePolls >= 2;
+motchi::startup::launch::HelperProcess::CancelGate pinGate(void* context) noexcept {
+    return ++static_cast<FakePipe*>(context)->gatePolls >= 2 ?
+        motchi::startup::launch::HelperProcess::CancelGate::Write :
+        motchi::startup::launch::HelperProcess::CancelGate::Wait;
 }
 
 std::vector<uint8_t> frame(uint16_t type, uint32_t seq, uint32_t generation,

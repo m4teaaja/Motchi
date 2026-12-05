@@ -17,6 +17,9 @@ namespace motchi::startup::launch {
 // Owns the fixed helper pair, V2 provider adapter, staging custody, and one
 // verified runtime child for the standalone development shell.
 class StandaloneAdapter final : public Provider, public VerifiedLaunchAdapter {
+    // Startup unit tests drive the worker's real decision paths with a fake
+    // helper byte stream and synthetic process facts. Shipping has no redirect.
+    friend struct StandaloneAdapterTestAccess;
 public:
     StandaloneAdapter(std::shared_ptr<StartupEventQueue> events, std::wstring stagingRoot) noexcept;
     StandaloneAdapter(const StandaloneAdapter&) = delete;
@@ -48,6 +51,16 @@ protected:
                                              const Cancellation& cancellation) noexcept override;
 
 private:
+    struct ProcessTestHooks final {
+        void* context = nullptr;
+        bool (*helperRunning)(void*) noexcept = nullptr;
+        bool (*helperWait)(void*, uint32_t, uint32_t&) noexcept = nullptr;
+        bool (*helperTerminate)(void*) noexcept = nullptr;
+        bool (*runtimeRunning)(void*) noexcept = nullptr;
+        bool (*runtimeCleanup)(void*) noexcept = nullptr;
+        bool (*runtimeWait)(void*, uint32_t, uint32_t&) noexcept = nullptr;
+        bool (*runtimeTerminate)(void*, uint32_t) noexcept = nullptr;
+    };
     enum class CommandKind : uint8_t { None, Authenticate, SelectBuild };
     struct Command final {
         CommandKind kind = CommandKind::None;
@@ -62,9 +75,10 @@ private:
     void run() noexcept;
     void runCommand(Command command) noexcept;
     void readFrames(uint32_t controllerGeneration, uint16_t operationType) noexcept;
+    void serviceCancellation(uint32_t generation) noexcept;
     void pollPendingRetirement() noexcept;
     void publishRuntimeFinished(uint32_t exitCode) noexcept;
-    [[nodiscard]] bool beforeCancelWrite() noexcept;
+    [[nodiscard]] HelperProcess::CancelGate beforeCancelWrite() noexcept;
     void finishPair(uint32_t controllerGeneration, bool retired, bool helperAlreadyExited = false,
                     uint32_t helperExitCode = 0) noexcept;
     void publishFailure(uint32_t generation, uint16_t code, bool retryable) noexcept;
@@ -72,6 +86,13 @@ private:
     [[nodiscard]] bool queueCommand(Command command) noexcept;
     [[nodiscard]] uint64_t makeLeaseId() noexcept;
     [[nodiscard]] bool acquireProfileLease() noexcept;
+    [[nodiscard]] bool helperRunning() const noexcept;
+    [[nodiscard]] bool waitHelper(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
+    [[nodiscard]] bool terminateHelper() noexcept;
+    [[nodiscard]] bool runtimeRunning() const noexcept;
+    [[nodiscard]] bool runtimeCleanupSucceeded() const noexcept;
+    [[nodiscard]] bool waitRuntime(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
+    [[nodiscard]] bool terminateRuntime(uint32_t waitMs) noexcept;
 
     std::shared_ptr<StartupEventQueue> events_;
     std::shared_ptr<Cancellation> cancellation_;
@@ -105,6 +126,10 @@ private:
     uint32_t runtimeExitCode_ = 0;
     uint32_t cancelWriteGeneration_ = 0;
     bool settledErrorSeen_ = false;
+    bool protectedErrorAwaitingCancel_ = false;
+    bool cancelRuntimeTerminationRequested_ = false;
+    bool failedOutcomeSent_ = false;
+    ProcessTestHooks processTestHooks_{};
 };
 
 }  // namespace motchi::startup::launch

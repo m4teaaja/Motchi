@@ -17,6 +17,8 @@
 
 namespace motchi::startup {
 
+namespace launch { struct StandaloneAdapterTestAccess; }
+
 enum class View : uint8_t { Dormant, AwaitingPair, Authenticating, DiscordLogin, SelectBuild, Progress, OfferPending,
                             ConsumePending, Starting, Error, Cancelling, Terminal };
 enum class Stage : uint8_t { None, VerifyMetadata, Download, VerifyArtifact };
@@ -114,6 +116,7 @@ private:
     friend class StartupController;
     friend class VerifiedLaunchAdapter;
     friend class PipeV2Reader;
+    friend struct launch::StandaloneAdapterTestAccess;
     enum class Decision : uint8_t { Pending, LaunchAdmitted, ReadyClaimed, Retiring, ContinueRequested, AbortRequested,
                                     ReadyCommitted, Continue, Abort };
     // One lock-free word is the authority for attempt identity, launch admission, and the

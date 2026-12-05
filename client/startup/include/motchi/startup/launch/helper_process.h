@@ -20,10 +20,12 @@ class HelperProcess final {
     // Defined only by startup unit tests, which replace the pipe byte source.
     // No public member can redirect transport I/O.
     friend struct HelperProcessTestAccess;
+    friend struct StandaloneAdapterTestAccess;
 
 public:
     using ReadPoll = bool (*)(void*) noexcept;
-    using BeforeCancelWrite = bool (*)(void*) noexcept;
+    enum class CancelGate : uint8_t { Wait, Write, Abort };
+    using BeforeCancelWrite = CancelGate (*)(void*) noexcept;
     using ReadChunk = bool (*)(void*, std::span<uint8_t>, size_t&) noexcept;
     using WriteChunk = bool (*)(void*, std::span<const uint8_t>) noexcept;
     HelperProcess() = default;
