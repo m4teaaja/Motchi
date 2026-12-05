@@ -58,6 +58,13 @@ constexpr std::string_view newRecord="ordinary-record-v1\npayload=new-complete\n
 constexpr DWORD writerKillCode=91;
 constexpr DWORD readerTimeoutMs=10000;
 constexpr DWORD writerWaitMs=10000;
+// Owns a proc-thread attribute list; the list is deleted on every exit path.
+struct AttributeList final {
+    std::vector<std::uint8_t> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST list{nullptr};
+    AttributeList()=default; AttributeList(const AttributeList&)=delete; AttributeList& operator=(const AttributeList&)=delete;
+    ~AttributeList() { if(list) DeleteProcThreadAttributeList(list); }
+};
 // Every child runs in a kill-on-close job, so a dead parent cannot leave an orphan.
 struct Process final {
     HANDLE job{nullptr};
@@ -75,12 +82,25 @@ struct Process final {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
         limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return false;
-        STARTUPINFOW startup{}; startup.cb=sizeof(startup); startup.dwFlags=STARTF_USESHOWWINDOW; startup.wShowWindow=SW_HIDE;
+        // The job-list attribute places the suspended child in the job at creation, so no
+        // window exists in which a live child sits outside the job. Any setup failure fails closed.
+        AttributeList attributes;
+        SIZE_T attributeBytes=0;
+        InitializeProcThreadAttributeList(nullptr,1,0,&attributeBytes);  // reports the size; fails by design
+        if(attributeBytes==0) return false;
+        attributes.storage.resize(attributeBytes);
+        attributes.list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.storage.data());
+        if(!InitializeProcThreadAttributeList(attributes.list,1,0,&attributeBytes)) { attributes.list=nullptr; return false; }
+        HANDLE jobList[1]{job};  // must stay alive until CreateProcessW returns
+        if(!UpdateProcThreadAttribute(attributes.list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobList,sizeof(jobList),nullptr,nullptr)) return false;
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb=sizeof(startup); startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW; startup.StartupInfo.wShowWindow=SW_HIDE;
+        startup.lpAttributeList=attributes.list;
         PROCESS_INFORMATION info{}; std::vector<wchar_t> mutableCommand(command.begin(),command.end()); mutableCommand.push_back(L'\0');
-        // Suspended start: the child is in the job before it executes any code.
-        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,&startup,&info)) return false;
+        // Handle inheritance stays disabled, as before. Suspended start: the child runs no code until resumed.
+        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,
+            CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,&startup.StartupInfo,&info)) return false;
         process=info.hProcess; thread=info.hThread;
-        if(!AssignProcessToJobObject(job,process)) return false;
         return ResumeThread(thread)!=static_cast<DWORD>(-1);
     }
     // Succeeds only when the process was alive, TerminateProcess succeeded, it exited
