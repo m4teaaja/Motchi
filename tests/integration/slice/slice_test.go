@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,7 +77,10 @@ func errorCode(f pipeFrame) uint16 { return binary.LittleEndian.Uint16(f.payload
 // /v2/me, four metadata GETs, target GET, S05 TUF verification, staging and the
 // Pipe V2 offer -> CONSUME_READY -> READY_CONSUMED handshake.
 func TestSliceAllowedStartup(t *testing.T) {
-	h := newHarness(t)
+	runAllowedStartup(t, newHarness(t))
+}
+
+func runAllowedStartup(t *testing.T, h *harness) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -124,12 +128,16 @@ func TestSliceAllowedStartup(t *testing.T) {
 	if err := pc.write(fShutdown, 0, nil); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
-	if err := <-pipeErr; err != nil {
+	if err := waitSlicePipe(t, pipeErr); err != nil {
 		t.Fatalf("provider: %v", err)
 	}
 	targets, metadata := h.countRoutes()
 	if targets != 1 || metadata != 4 {
 		t.Fatalf("target/metadata requests = %d/%d, want 1/4", targets, metadata)
+	}
+	// Proves the handler-boundary counter used by the zero-grant check counts.
+	if got := h.releaseRequests.Load(); got < 5 {
+		t.Fatalf("handler observed %d release request(s), want at least 5", got)
 	}
 	assertStagingEmpty(t, h.stagingRoot)
 }
@@ -137,7 +145,10 @@ func TestSliceAllowedStartup(t *testing.T) {
 // TestSliceZeroByteDenial drives a user with no channel role: the mapped Startup
 // error is 401 (CodeNotEntitled) and zero artifact bytes are served.
 func TestSliceZeroByteDenial(t *testing.T) {
-	h := newHarness(t)
+	runZeroByteDenial(t, newHarness(t))
+}
+
+func runZeroByteDenial(t *testing.T, h *harness) {
 	h.discord.denyChannelRoles()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -168,7 +179,10 @@ func TestSliceZeroByteDenial(t *testing.T) {
 	if err := pc.write(fShutdown, 0, nil); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
-	_ = <-pipeErr
+	_ = waitSlicePipe(t, pipeErr)
+	if got := h.releaseRequests.Load(); got != 0 {
+		t.Fatalf("handler observed %d release request(s) after zero-grant shutdown, want zero", got)
+	}
 }
 
 // cancelAfterByteWriter exposes one real response byte, then holds the service
@@ -207,14 +221,28 @@ func (w cancelAfterByteWriter) Write(data []byte) (int, error) {
 // has reached staging and checks that the service observes request cancellation.
 func TestSliceCancellationMidDownload(t *testing.T) {
 	requestClosed := make(chan error, 1)
+	cancelTarget := &atomic.Bool{}
 	h := newHarness(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/v1/releases/targets/") {
+			if cancelTarget.Load() && strings.HasPrefix(r.URL.Path, "/v1/releases/targets/") {
 				w = cancelAfterByteWriter{ResponseWriter: w, ctx: r.Context(), result: requestClosed}
 			}
 			next.ServeHTTP(w, r)
 		})
 	})
+	h.requestClosed = requestClosed
+	h.cancelTarget = cancelTarget
+	runCancellationMidDownload(t, h)
+}
+
+func runCancellationMidDownload(t *testing.T, h *harness) {
+	requestClosed := h.requestClosed
+	if requestClosed == nil {
+		t.Fatal("cancellation response observer is not configured")
+	}
+	if h.cancelTarget != nil {
+		h.cancelTarget.Store(true)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -262,7 +290,7 @@ func TestSliceCancellationMidDownload(t *testing.T) {
 	if err := pc.write(fShutdown, 0, nil); err != nil {
 		t.Fatalf("shutdown: %v", err)
 	}
-	if err := <-pipeErr; err != nil {
+	if err := waitSlicePipe(t, pipeErr); err != nil {
 		t.Fatalf("provider: %v", err)
 	}
 	if extra, err := pc.read(); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
@@ -282,7 +310,10 @@ func TestSliceCancellationMidDownload(t *testing.T) {
 // against the same service and asserts the target is requested again (no
 // persistent cache under OD-12).
 func TestSliceSecondStartupDownloadsFresh(t *testing.T) {
-	h := newHarness(t)
+	runSecondStartupFresh(t, newHarness(t))
+}
+
+func runSecondStartupFresh(t *testing.T, h *harness) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
@@ -315,7 +346,7 @@ func TestSliceSecondStartupDownloadsFresh(t *testing.T) {
 		if err := pc.write(fShutdown, 0, nil); err != nil {
 			t.Fatalf("shutdown: %v", err)
 		}
-		if err := <-pipeErr; err != nil {
+		if err := waitSlicePipe(t, pipeErr); err != nil {
 			t.Fatalf("provider: %v", err)
 		}
 	}
@@ -328,6 +359,17 @@ func TestSliceSecondStartupDownloadsFresh(t *testing.T) {
 		t.Fatalf("second target/metadata requests = %d/%d, want 1/4 (fresh download)", targets, metadata)
 	}
 	assertStagingEmpty(t, h.stagingRoot)
+}
+
+func waitSlicePipe(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(25 * time.Second):
+		t.Fatal("pipe provider did not stop before deadline")
+		return nil
+	}
 }
 
 func hostForSlice() policy.Host {
