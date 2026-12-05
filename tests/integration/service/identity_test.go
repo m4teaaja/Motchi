@@ -57,6 +57,8 @@ type repo struct {
 	sessionHook                       func()
 	updateDiscordHook                 func()
 	updateDiscordAfterHook            func()
+	updateV2BeforeHook                func(context.Context) error
+	afterUnknownCommitHook            func()
 	requireDiscordAudit               bool
 	mu                                repoLock
 	accounts                          map[string]svc.Account

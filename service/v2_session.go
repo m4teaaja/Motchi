@@ -221,7 +221,11 @@ func (f *DiscordV2) claimRefresh(ctx context.Context, in refreshInput, digest [3
 		// Cutoff equality retains the existing expiry outcome and takes
 		// precedence over accepted-time regression.
 		if !f.liveAt(c, now) || c.Operation != "refresh" {
-			if c.Phase != DiscordTerminal {
+			// A wrong operation/binding is a denial, not expiry. Keep the
+			// challenge available for its intended flow; only an elapsed
+			// challenge cutoff authorizes terminal cleanup here.
+			expired := !c.ExpiresAt.After(now.Upper) || c.Epoch == f.epoch && c.MonoUntil <= now.Mono
+			if expired && c.Phase != DiscordTerminal {
 				c.Terminate()
 			}
 			return tx.Audit(f.audit(ctx, c, "refresh.proof", "deny", "challenge_or_binding"))
@@ -292,7 +296,9 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 	defer clear(credentials.refresh)
 	var out AuthResult
 	outcome := ErrUnauth
+	visited := false
 	err = f.store.UpdateV2(ctx, func(tx V2Transaction) error {
+		visited = true
 		now, err := f.acceptTime(tx)
 		if err != nil {
 			return err
@@ -350,8 +356,10 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 	if err == nil {
 		return out, outcome
 	}
-	if errors.Is(err, ErrV2NotCommitted) {
-		if errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
+	if !visited || errors.Is(err, ErrV2NotCommitted) {
+		// Nothing committed. An elapsed cutoff, including one consumed by the
+		// repository lock wait, or a refusal at commit stays a definitive 401.
+		if f.remaining(&work) <= 0 || errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
 			return AuthResult{}, ErrUnauth
 		}
 		return AuthResult{}, refundRefresh()

@@ -141,6 +141,11 @@ func (r *repo) beginV2() *browserTx {
 }
 
 func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error) error {
+	if r.updateV2BeforeHook != nil {
+		if err := r.updateV2BeforeHook(ctx); err != nil {
+			return err
+		}
+	}
 	if !r.mu.LockCtx(ctx) {
 		return svc.ErrV2NotCommitted
 	}
@@ -172,6 +177,9 @@ func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error
 					locked = false
 				}); err != nil {
 					return errors.Join(svc.ErrV2NotCommitted, err)
+				}
+				if r.afterUnknownCommitHook != nil {
+					r.afterUnknownCommitHook()
 				}
 				return svc.ErrUnavailable
 			}

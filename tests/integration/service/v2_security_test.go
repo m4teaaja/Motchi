@@ -107,6 +107,9 @@ func TestV2RefreshRejectsWrongDeviceAndDoesNotSpendOnInvalidProof(t *testing.T) 
 	crossOperation.Operation = "discord"
 	crossOperation.Signature = b64(ed25519.Sign(right, proofMessage(t, crossOperation)))
 	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(crossOperation, s.RefreshToken), ""), 401, "authentication_failed", 301)
+	if h.repo.browser[discord.ID].Phase == svc.DiscordTerminal {
+		t.Fatal("invalid refresh terminalized a live Discord challenge")
+	}
 	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(legitimate, s.RefreshToken), ""), 200, "", 0)
 }
 
@@ -278,6 +281,44 @@ func TestV2RefreshClaimAuditRefusalRollsBackAndSkipsMembership(t *testing.T) {
 	}
 }
 
+func TestV2RefreshPreVisitFailuresUseExpiryAndCommitCertainty(t *testing.T) {
+	t.Run("expiry while repository visit is unavailable", func(t *testing.T) {
+		h := newAuthTest(t)
+		session := h.issueSession(true, "new")
+		key := qaDeviceKey(false)
+		challenge := h.refreshChallenge(key)
+		body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+		h.repo.updateV2BeforeHook = func(context.Context) error {
+			h.clock.set(ptrInt(121), ptrInt(121))
+			return svc.ErrV2NotCommitted
+		}
+		checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 401, "authentication_failed", 301)
+	})
+	t.Run("pre-visit admission fence", func(t *testing.T) {
+		h := newAuthTest(t)
+		session := h.issueSession(true, "new")
+		key := qaDeviceKey(false)
+		challenge := h.refreshChallenge(key)
+		body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+		h.repo.updateV2BeforeHook = func(context.Context) error { return svc.ErrUnavailable }
+		checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+	})
+}
+
+func ptrInt(value int) *int { return &value }
+
+// A rotation that may have committed stays unknown even once the challenge
+// cutoff has passed: the helper must not be told to keep its predecessor.
+func TestV2RefreshUnknownRotationAfterCutoffStaysUnknown(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.repo.v2CommitFault = "unknown"
+	h.repo.afterUnknownCommitHook = func() { h.clock.set(ptrInt(121), ptrInt(121)) }
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 500, "refresh_outcome_unknown", 301)
+}
 func TestV2RefreshProviderOutageKeepsSpendAndAllowsFreshChallenge(t *testing.T) {
 	h := newAuthTest(t)
 	session := h.issueSession(true, "new")

@@ -27,10 +27,12 @@ const (
 type durableConfirmCheckpoint struct {
 	*svc.PostgresCheckpointStore
 	armed atomic.Bool
+	fired atomic.Bool
 }
 
 func (c *durableConfirmCheckpoint) AdvanceProtected(ctx context.Context, expected, next svc.ProtectedCheckpoint) error {
 	if c.armed.Load() {
+		c.fired.Store(true)
 		return errors.New("injected protected checkpoint fault after SQL commit")
 	}
 	return c.PostgresCheckpointStore.AdvanceProtected(ctx, expected, next)

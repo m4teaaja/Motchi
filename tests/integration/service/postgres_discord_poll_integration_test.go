@@ -73,9 +73,7 @@ func durableRefreshRequest(f *durablePollFixture, token string, key ed25519.Priv
 func (f *durablePollFixture) rewire() {
 	f.t.Helper()
 	h := f.h
-	flow, err := svc.NewDiscordV2(h.cfg, f.store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
-		return time.Now().UTC(), 0
-	})
+	flow, err := svc.NewDiscordV2(h.cfg, f.store.V2Repository(), h.discord, h.transport, h.clock.now)
 	if err != nil {
 		f.t.Fatal("create durable DiscordV2 poll flow")
 	}
@@ -92,6 +90,19 @@ func (f *durablePollFixture) rowCount() int {
 		f.t.Fatalf("count durable audit rows: %v", err)
 	}
 	return n
+}
+
+func (f *durablePollFixture) acceptedFloors(label string) (time.Time, time.Time) {
+	f.t.Helper()
+	var primary time.Time
+	if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&primary); err != nil {
+		f.t.Fatalf("%s: read primary accepted-time floor: %v", label, err)
+	}
+	protected, err := f.checkpoint.LoadProtected(f.ctx)
+	if err != nil {
+		f.t.Fatalf("%s: read protected accepted-time floor: %v", label, err)
+	}
+	return primary.UTC(), protected.AcceptedAt.UTC()
 }
 
 // pollRows returns the committed allow rows with one action and reason.
@@ -405,6 +416,21 @@ func TestDurableFirstSignInThenReturningRefreshAuditsClaimAndCheckpointBoundary(
 		if n := len(f.pollRows("refresh.claim", "spent")); n != 1 {
 			t.Errorf("refresh provider entry saw %d committed spend rows, want 1", n)
 		}
+		var primaryFloor time.Time
+		if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&primaryFloor); err != nil {
+			t.Errorf("read primary accepted-time floor at membership entry: %v", err)
+		}
+		protected, err := f.checkpoint.LoadProtected(f.ctx)
+		if err != nil || !primaryFloor.Equal(f.h.clock.nowTime().Truncate(time.Microsecond)) || !protected.AcceptedAt.Equal(primaryFloor) {
+			t.Errorf("membership entry floors primary=%s protected=%s err=%v", primaryFloor, protected.AcceptedAt, err)
+		}
+		for label, token := range map[string]string{"predecessor": session.RefreshToken, "linked access": session.AccessToken} {
+			digest := sha256.Sum256(decodedBrowser(t, token))
+			var count int
+			if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT count(*) FROM public.v2_tokens WHERE token_digest=$1`, digest[:]).Scan(&count); err != nil || count != 1 {
+				t.Errorf("%s at membership entry count=%d err=%v, want intact", label, count, err)
+			}
+		}
 		return nil
 	}
 	contextDigest := sha256.Sum256(decodedBrowser(t, session.RefreshToken))
@@ -441,6 +467,20 @@ func TestDurableFirstSignInThenReturningRefreshAuditsClaimAndCheckpointBoundary(
 	if w.Header().Get("Retry-After") != "" {
 		t.Fatal("uncertain rotation advertised Retry-After")
 	}
+	if !f.checkpoint.fired.Load() || !f.store.AdmissionClosed() {
+		t.Fatalf("rotation fault fired=%v admission closed=%v", f.checkpoint.fired.Load(), f.store.AdmissionClosed())
+	}
+	oldDigest := sha256.Sum256(decodedBrowser(t, rotated.RefreshToken))
+	var active, retired, refreshRows int
+	if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT count(*) FROM public.v2_tokens WHERE token_digest=$1`, oldDigest[:]).Scan(&active); err != nil {
+		t.Fatal("inspect committed rotation active predecessor")
+	}
+	if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT count(*) FROM public.v2_token_tombstones WHERE token_digest=$1`, oldDigest[:]).Scan(&retired); err != nil {
+		t.Fatal("inspect committed rotation retired predecessor")
+	}
+	if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT count(*) FROM public.v2_tokens WHERE account_id=$1 AND kind=2`, qaAccount).Scan(&refreshRows); err != nil || active != 0 || retired != 1 || refreshRows != 1 {
+		t.Fatalf("checkpoint boundary SQL state activeOld=%d retiredOld=%d refreshRows=%d err=%v", active, retired, refreshRows, err)
+	}
 }
 
 func TestDurableRefreshClaimCheckpointFaultSpendsBeforeProvider(t *testing.T) {
@@ -470,6 +510,77 @@ func TestDurableRefreshClaimCheckpointFaultSpendsBeforeProvider(t *testing.T) {
 	if !found {
 		t.Fatal("checkpoint fault lost the durably committed refresh spend audit")
 	}
+	if !f.store.AdmissionClosed() {
+		t.Fatal("spend checkpoint fault did not fence admission")
+	}
+}
+
+func TestDurableRefreshNewerFloorPrecedesRotationAndRegressionIsRejected(t *testing.T) {
+	t.Run("newer", func(t *testing.T) {
+		f := newDurablePollFixture(t)
+		session := durableRememberedSession(f)
+		utc, mono := 1, 1
+		f.h.clock.set(&utc, &mono)
+		key := qaDeviceKey(false)
+		challenge, body := durableRefreshRequest(f, session.RefreshToken, key)
+		f.h.discord.check = func(context.Context, string) error {
+			f.requirePhase("newer floor membership entry", challenge.ID, svc.DiscordTerminal)
+			primary, protected := f.acceptedFloors("newer floor membership entry")
+			want := qaUTC.Add(time.Second).Truncate(time.Microsecond)
+			if !primary.Equal(want) || !protected.Equal(want) {
+				t.Errorf("membership entry floors primary=%s protected=%s, want %s", primary, protected, want)
+			}
+			for _, token := range []string{session.RefreshToken, session.AccessToken} {
+				digest := sha256.Sum256(decodedBrowser(t, token))
+				var count int
+				if err := f.g.primaryDB.QueryRowContext(f.ctx, `SELECT count(*) FROM public.v2_tokens WHERE token_digest=$1`, digest[:]).Scan(&count); err != nil || count != 1 {
+					t.Errorf("predecessor/linked access missing at membership entry: count=%d err=%v", count, err)
+				}
+			}
+			laterUTC, laterMono := 2, 2
+			f.h.clock.set(&laterUTC, &laterMono)
+			return nil
+		}
+		w := f.h.request("POST", qaRefresh, body, "")
+		checkV2Wire(t, w, 200, "", 0)
+		primary, protected := f.acceptedFloors("after rotation")
+		want := qaUTC.Add(2 * time.Second).Truncate(time.Microsecond)
+		if !primary.Equal(want) || !protected.Equal(want) {
+			t.Fatalf("post-rotation floors primary=%s protected=%s, want %s", primary, protected, want)
+		}
+	})
+
+	t.Run("regressed primary and protected floors", func(t *testing.T) {
+		f := newDurablePollFixture(t)
+		durableRememberedSession(f)
+		primary, protected := f.acceptedFloors("before regression")
+		if !primary.Equal(protected) || primary.IsZero() {
+			t.Fatalf("initial primary=%s protected=%s floors are not established", primary, protected)
+		}
+		accept := func(lower time.Time) error {
+			return f.store.V2Repository().UpdateV2(f.ctx, func(tx svc.V2Transaction) error {
+				return tx.AcceptTime(svc.V2Time{Lower: lower, Upper: lower, Epoch: "durable-floor-test"})
+			})
+		}
+		if err := accept(primary); err != nil {
+			t.Fatalf("equal durable floor rejected: %v", err)
+		}
+		newer := primary.Add(time.Second)
+		if err := accept(newer); err != nil {
+			t.Fatalf("newer durable floor rejected: %v", err)
+		}
+		primary, protected = f.acceptedFloors("after newer floor")
+		if !primary.Equal(newer) || !protected.Equal(newer) {
+			t.Fatalf("newer floors primary=%s protected=%s, want %s", primary, protected, newer)
+		}
+		if err := accept(newer.Add(-time.Millisecond)); err == nil {
+			t.Fatal("regressed durable floor accepted")
+		}
+		afterPrimary, afterProtected := f.acceptedFloors("after rejected regression")
+		if !afterPrimary.Equal(newer) || !afterProtected.Equal(newer) {
+			t.Fatalf("regression changed primary=%s protected=%s floors", afterPrimary, afterProtected)
+		}
+	})
 }
 
 func TestDurableProviderOutagesCommitTerminalStateAndAudit(t *testing.T) {
