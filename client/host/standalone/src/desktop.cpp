@@ -65,6 +65,25 @@ bool Desktop::event(UINT message, WPARAM wparam, LPARAM lparam) {
         event.kind = MOTCHI_RT_INPUT_MOUSE_MOVE;
         hasPosition = true;
         break;
+    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONUP: case WM_NCRBUTTONDOWN: case WM_NCRBUTTONUP:
+    case WM_NCMBUTTONDOWN: case WM_NCMBUTTONUP: case WM_NCXBUTTONDOWN: case WM_NCXBUTTONUP:
+    case WM_NCLBUTTONDBLCLK: case WM_NCRBUTTONDBLCLK: case WM_NCMBUTTONDBLCLK: case WM_NCXBUTTONDBLCLK: {
+        // Non-client buttons are not client input, but a release still closes its make.
+        // A make is passed to the system and supersedes its slot; a release is matched.
+        event.kind = MOTCHI_RT_INPUT_MOUSE_BUTTON;
+        if (message == WM_NCLBUTTONDOWN || message == WM_NCLBUTTONUP || message == WM_NCLBUTTONDBLCLK) event.code = 1;
+        else if (message == WM_NCRBUTTONDOWN || message == WM_NCRBUTTONUP || message == WM_NCRBUTTONDBLCLK) event.code = 2;
+        else if (message == WM_NCMBUTTONDOWN || message == WM_NCMBUTTONUP || message == WM_NCMBUTTONDBLCLK) event.code = 3;
+        else event.code = GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? 4u : 5u;
+        const bool up = message == WM_NCLBUTTONUP || message == WM_NCRBUTTONUP ||
+                        message == WM_NCMBUTTONUP || message == WM_NCXBUTTONUP;
+        event.value = up ? 0 : 1;
+        if (!up) {
+            session.supersede(event);
+            return false;
+        }
+        return session.input(event) != MOTCHI_RT_DISPOSITION_PASS;
+    }
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
         event.kind = MOTCHI_RT_INPUT_WHEEL;
         event.code = message == WM_MOUSEHWHEEL ? 1u : 0u;
@@ -177,7 +196,8 @@ LRESULT CALLBACK Desktop::procedure(HWND window, UINT message, WPARAM wparam, LP
         break;
     }
     if (desktop->event(message, wparam, lparam))
-        return message == WM_XBUTTONDOWN || message == WM_XBUTTONUP ? TRUE : 0;
+        return message == WM_XBUTTONDOWN || message == WM_XBUTTONUP || message == WM_NCXBUTTONDOWN ||
+               message == WM_NCXBUTTONUP || message == WM_NCXBUTTONDBLCLK ? TRUE : 0;
     return DefWindowProcW(window, message, wparam, lparam);
 }
 

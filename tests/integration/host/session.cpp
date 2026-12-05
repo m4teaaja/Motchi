@@ -36,6 +36,7 @@ struct Runtime {
     uint32_t destroys = 0;
     uint32_t readyCalls = 0;
     uint32_t breaks = 0;
+    uint32_t mouseBreaks = 0;
     uint32_t breakEpoch = 0;
     uint32_t escapeMakes = 0;
     bool escapeCloses = false;
@@ -104,6 +105,7 @@ struct Runtime {
             ++r.breaks;
             r.breakEpoch = event.capture_epoch;
         }
+        if (event.kind == MOTCHI_RT_INPUT_MOUSE_BUTTON && event.value == 0) ++r.mouseBreaks;
         if (event.kind == MOTCHI_RT_INPUT_KEY && event.code == 1 && event.value == 1) {
             ++r.escapeMakes;
             if (r.escapeCloses) r.intent(MOTCHI_RT_CAPTURE_INTENT_RELEASE, r.epoch);
@@ -491,6 +493,48 @@ void bypassMakeSupersedes() {
     test.finish();
 }
 
+// A repeat dropped by a re-entrant operation follows its make: swallowed when the
+// make was suppressed, passed when the make was passed to the game.
+void reentrantRepeatFollowsMake() {
+    Fixture test;
+    test.start();
+    test.ready();
+    auto& session = test.session;
+    test.capture();
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 1)) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    test.window.nestedBreak = true;
+    test.window.nestedCode = 0x1e;
+    test.window.nestedValue = 2;
+    test.window.nestedDisposition = MOTCHI_RT_DISPOSITION_CONSUMED;
+    CHECK(session.surface(facts(false)) == MOTCHI_RT_OK);
+    test.window.nestedBreak = false;
+    test.window.nestedValue = 0;
+    CHECK(session.surface(facts()) == MOTCHI_RT_OK);
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 1)) == MOTCHI_RT_DISPOSITION_PASS);
+    test.capture();
+    test.window.nestedBreak = true;
+    test.window.nestedCode = 0x1e;
+    test.window.nestedValue = 2;
+    test.window.nestedDisposition = MOTCHI_RT_DISPOSITION_PASS;
+    CHECK(session.surface(facts(false)) == MOTCHI_RT_OK);
+    test.window.nestedBreak = false;
+    test.window.nestedValue = 0;
+    CHECK(session.surface(facts()) == MOTCHI_RT_OK);
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    test.finish();
+}
+
+// Every key code the runtime accepts has a ledger slot, not only set-1 scan codes.
+void unslottedKeyCodesPair() {
+    motchi::host::InputPairs pairs;
+    CHECK(pairs.route(event(MOTCHI_RT_INPUT_KEY, 0xf1, 1), MOTCHI_RT_DISPOSITION_CONSUMED) ==
+          MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(pairs.route(event(MOTCHI_RT_INPUT_KEY, 0xf1, 0), MOTCHI_RT_DISPOSITION_PASS) ==
+          MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(pairs.route(event(MOTCHI_RT_INPUT_KEY, 0xf1, 0), MOTCHI_RT_DISPOSITION_PASS) ==
+          MOTCHI_RT_DISPOSITION_PASS);
+}
+
 void reviewPairing() {
     Fixture test;
     test.start();
@@ -526,6 +570,8 @@ void reviewPairing() {
     CHECK(session.surface(facts()) == MOTCHI_RT_OK);
     test.finish();
     pairingSurvivesRestart();
+    reentrantRepeatFollowsMake();
+    unslottedKeyCodesPair();
     droppedAcquireCancels(MOTCHI_RT_INPUT_KEY, 0x1e, 1);
     droppedAcquireCancels(MOTCHI_RT_INPUT_WHEEL, 0, 1);
     droppedMakeSupersedes();
@@ -624,10 +670,16 @@ void reviewWindow() {
     runtime.intent(MOTCHI_RT_CAPTURE_INTENT_ACQUIRE, runtime.epoch);
     tick();
     CHECK(platform.lease == hwnd);
+    // A client-area make consumed while captured; its release happens in the non-client area.
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 10));
     platform.active = nullptr;
     SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE, 0);
     tick();
     CHECK(platform.lease == nullptr && platform.restores == 2 && runtime.cancels == 1);
+    // CE-10 through the non-client path: the consumed make's release reaches the runtime and is swallowed.
+    const auto mouseBreaks = runtime.mouseBreaks;
+    SendMessageW(hwnd, WM_NCLBUTTONUP, HTCAPTION, 0);
+    CHECK(runtime.mouseBreaks == mouseBreaks + 1);
     CHECK(desktop.timerInterval == 0);
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
     tick();

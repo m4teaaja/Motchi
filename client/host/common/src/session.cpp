@@ -10,12 +10,13 @@
 namespace motchi::host {
 
 size_t InputPairs::slot(const motchi_rt_input_event& event) noexcept {
-    if (event.kind == MOTCHI_RT_INPUT_KEY && (event.code & 0x7fu) &&
-        (event.code < 0x80u || (event.code & 0xffffff80u) == 0xe000u)) {
-        return (event.code & 0x7fu) + (event.code >= 0xe000u ? 128u : 0u);
+    // Set-1 scan codes as RUNTIME_V1 defines them: one byte, optionally 0xE0-prefixed.
+    if (event.kind == MOTCHI_RT_INPUT_KEY && event.code) {
+        if (event.code <= 0xffu) return event.code;
+        if ((event.code & 0xffffff00u) == 0xe000u) return 256u + (event.code & 0xffu);
     }
     if (event.kind == MOTCHI_RT_INPUT_MOUSE_BUTTON && event.code >= 1 && event.code <= MOTCHI_RT_MAX_MOUSE_BUTTON)
-        return 255 + event.code;
+        return kKeySlots + event.code - 1;
     return kSlots;
 }
 
@@ -220,8 +221,9 @@ uint8_t Session::input(motchi_rt_input_event event) {
             return pairs_.route(event, MOTCHI_RT_DISPOSITION_PASS);
         }
         cancelPending_ = true;
-        // A dropped make of a valid key or button supersedes its slot with the disposition applied.
-        if (event.value == 1 && slot != InputPairs::kSlots) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
+        // A dropped make supersedes its slot. A repeat follows its make: consumed stays
+        // consumed, passed stays passed. Other input has no slot and is dropped.
+        if (slot != InputPairs::kSlots) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
         return MOTCHI_RT_DISPOSITION_DROPPED;
     }
     ++depth_;

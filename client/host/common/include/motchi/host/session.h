@@ -17,7 +17,9 @@ namespace motchi::host {
 class InputPairs {
 public:
     uint8_t route(const motchi_rt_input_event& event, uint8_t proposed) noexcept;
-    static constexpr size_t kSlots = 256 + MOTCHI_RT_MAX_MOUSE_BUTTON;
+    // One slot per set-1 scan code (plain and 0xE0-prefixed), then the mouse buttons.
+    static constexpr size_t kKeySlots = 512;
+    static constexpr size_t kSlots = kKeySlots + MOTCHI_RT_MAX_MOUSE_BUTTON;
     static size_t slot(const motchi_rt_input_event& event) noexcept;
 
 private:
