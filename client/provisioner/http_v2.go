@@ -313,17 +313,19 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 			return nil, nil, err
 		}
 		if errors.As(err, &f) && f.Code == CodeNotEntitled {
+			outcome := failure(StageAuthenticate, CodeNotEntitled, nil)
 			if clearErr := a.clearRemembered(ctx); clearErr != nil {
-				return nil, nil, clearErr
+				return nil, nil, markRefreshClearPending(outcome)
 			}
-			return nil, nil, failure(StageAuthenticate, CodeNotEntitled, nil)
+			return nil, nil, outcome
 		}
 		// Once the refresh POST may have been dispatched, every other outcome
 		// can have consumed the predecessor and is treated as interactive recovery.
+		outcome := failure(StageAuthenticate, CodeAuthentication, nil)
 		if clearErr := a.clearRemembered(ctx); clearErr != nil {
-			return nil, nil, clearErr
+			return nil, nil, markRefreshClearPending(outcome)
 		}
-		return nil, nil, failure(StageAuthenticate, CodeAuthentication, nil)
+		return nil, nil, outcome
 	}
 	result, grants, err := a.acceptSession(ctx, out, true, true, predecessor)
 	if err != nil {
@@ -337,10 +339,11 @@ func (a *HTTPV2Authenticator) refresh(ctx context.Context, key DeviceKey, pub ed
 		// been consumed and the successor is unknown. Clear the predecessor and
 		// report the uncertain rotation as Startup 301 (fresh interactive auth),
 		// never a protocol error that could preserve a spent predecessor.
+		outcome := failure(StageAuthenticate, CodeAuthentication, nil)
 		if clearErr := a.clearRemembered(ctx); clearErr != nil {
-			return nil, nil, clearErr
+			return nil, nil, markRefreshClearPending(outcome)
 		}
-		return nil, nil, failure(StageAuthenticate, CodeAuthentication, nil)
+		return nil, nil, outcome
 	}
 	return result, grants, nil
 }

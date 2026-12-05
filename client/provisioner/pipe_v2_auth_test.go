@@ -64,6 +64,10 @@ func (s *rotatingFixtureStore) Clear(ctx context.Context) error {
 }
 
 func enrolledRotatingPipe(t *testing.T, now time.Time, meFailure func() (*http.Response, error)) (*Coordinator, *rotatingFixtureStore, []byte, *atomic.Int32) {
+	return enrolledRotatingPipeWithRefreshFailure(t, now, meFailure, nil)
+}
+
+func enrolledRotatingPipeWithRefreshFailure(t *testing.T, now time.Time, meFailure, refreshFailure func() (*http.Response, error)) (*Coordinator, *rotatingFixtureStore, []byte, *atomic.Int32) {
 	t.Helper()
 	predecessor, successor := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
 	store := &rotatingFixtureStore{value: predecessor}
@@ -86,6 +90,9 @@ func enrolledRotatingPipe(t *testing.T, now time.Time, meFailure func() (*http.R
 				ID: enc64(make([]byte, 16)), Nonce: enc64(make([]byte, 32)), State: enc64(make([]byte, 32)), ExpiresAt: expiry,
 			})
 		case "/v2/sessions/refresh":
+			if refreshFailure != nil {
+				return refreshFailure()
+			}
 			return v2TestResponse(http.StatusOK, struct {
 				Access    string    `json:"accessToken"`
 				Refresh   string    `json:"refreshToken"`
@@ -369,6 +376,71 @@ func TestHTTPV2PostRotationMeFailureKeepsRetryAndRetirementCoupled(t *testing.T)
 			c.mu.Unlock()
 			if err != nil || len(stored) != 0 || !retired || store.clearCalls.Load() != 3 {
 				t.Fatal("successful settlement did not retire the successor and release the fence")
+			}
+		})
+	}
+}
+
+func TestHTTPV2RefreshPostFailureKeepsClassificationAndRetirementCoupled(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		reason string
+		want   ErrorCode
+	}{
+		{"ambiguous result", 0, "", CodeAuthentication},
+		{"definitive 401", http.StatusUnauthorized, "authentication_failed", CodeAuthentication},
+		{"definitive 403", http.StatusForbidden, "forbidden", CodeNotEntitled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refreshFailure := func() (*http.Response, error) {
+				if tc.status == 0 {
+					return nil, syscall.ECONNRESET
+				}
+				resp, err := v2TestResponse(tc.status, map[string]string{
+					"error": tc.reason, "requestId": "0123456789abcdef0123456789abcdef",
+				})
+				if err != nil {
+					return nil, err
+				}
+				return resp, nil
+			}
+			now := time.Now().UTC()
+			c, store, _, _ := enrolledRotatingPipeWithRefreshFailure(t, now, nil, refreshFailure)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			t.Cleanup(func() {
+				store.failClear.Store(false)
+				if err := c.Close(context.Background()); err != nil {
+					t.Error(err)
+				}
+			})
+			store.failClear.Store(true)
+			grants, err := c.Authenticate(ctx, 1, DeviceCredential{2, 0}, NewEvents())
+			var f *Failure
+			if len(grants) != 0 || !errors.As(err, &f) || f.Code != tc.want || f.Retryable != retryable(tc.want) || !f.refreshClearPending {
+				t.Fatalf("want classified failure %d with pending clear and no grants, got %+v and %v", tc.want, f, grants)
+			}
+			if errors.As(err, &f) && (f.Code == CodeStaging || errors.Unwrap(f) != nil) {
+				t.Fatalf("clear failure replaced or exposed the refresh outcome: %+v", f)
+			}
+			stored, err := store.Load(ctx)
+			if err != nil || len(stored) != 32 || store.clearCalls.Load() != 1 {
+				t.Fatal("failed refresh clear did not retain the stale secret under a pending retirement")
+			}
+			if _, err := c.Authenticate(ctx, 2, DeviceCredential{2, 0}, NewEvents()); !errors.As(err, &f) || f.Code != CodeStaging || store.clearCalls.Load() != 1 {
+				t.Fatalf("retry was admitted before stale-secret retirement: %+v", f)
+			}
+			store.failClear.Store(false)
+			if err := c.clearRefresh(ctx); err != nil {
+				t.Fatalf("pending stale-secret retirement did not retry: %v", err)
+			}
+			stored, err = store.Load(ctx)
+			c.mu.Lock()
+			pending := c.refresh != nil
+			c.mu.Unlock()
+			if err != nil || len(stored) != 0 || pending || store.clearCalls.Load() != 2 {
+				t.Fatal("successful clear retry did not retire stale secret and release admission fence")
 			}
 		})
 	}
