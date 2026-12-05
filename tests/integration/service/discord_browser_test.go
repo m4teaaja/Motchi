@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,9 +56,19 @@ type browserClock struct {
 	utc, mono          int
 	samples, regressAt int
 	regressed          bool
-	// jumpAt names one sample index that reports jumpUTC and jumpMono instead of
-	// the normal values. Later samples are unaffected.
-	jumpAt, jumpUTC, jumpMono int
+	// jumpIn counts down the samples of the goroutine jumpBy; the last one reports
+	// jumpUTC and jumpMono. Background samplers cannot consume the jump.
+	jumpIn, jumpUTC, jumpMono int
+	jumpBy                    string
+}
+
+func callerGoroutine() string {
+	buf := make([]byte, 64)
+	fields := strings.Fields(string(buf[:runtime.Stack(buf, false)]))
+	if len(fields) < 2 {
+		return ""
+	}
+	return fields[1]
 }
 
 func (c *browserClock) now() (time.Time, time.Duration) {
@@ -65,9 +76,10 @@ func (c *browserClock) now() (time.Time, time.Duration) {
 	defer c.mu.Unlock()
 	c.samples++
 	utc, mono := qaUTC.Add(time.Duration(c.utc)*time.Second), time.Duration(c.mono)*time.Second
-	if c.jumpAt != 0 && c.samples == c.jumpAt {
-		c.jumpAt = 0
-		utc, mono = qaUTC.Add(time.Duration(c.jumpUTC)*time.Second), time.Duration(c.jumpMono)*time.Second
+	if c.jumpIn != 0 && callerGoroutine() == c.jumpBy {
+		if c.jumpIn--; c.jumpIn == 0 {
+			utc, mono = qaUTC.Add(time.Duration(c.jumpUTC)*time.Second), time.Duration(c.jumpMono)*time.Second
+		}
 	}
 	if c.regressAt != 0 && c.samples == c.regressAt {
 		c.regressed = true
@@ -76,13 +88,13 @@ func (c *browserClock) now() (time.Time, time.Duration) {
 	return utc, mono
 }
 
-// pastExpiryOnSample makes only the n-th qualified sample from now report a time
+// pastExpiryOnSample makes only the calling goroutine's n-th qualified sample from now report a time
 // past the claim cutoff (120 seconds UTC and monotonic), so the sample taken for
 // an allow row can land after expiry while the liveness sample before it does not.
 func (c *browserClock) pastExpiryOnSample(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.jumpAt, c.jumpUTC, c.jumpMono = c.samples+n, 121, 121
+	c.jumpIn, c.jumpUTC, c.jumpMono, c.jumpBy = n, 121, 121, callerGoroutine()
 }
 
 func (c *browserClock) set(utc, mono *int) {
