@@ -48,6 +48,16 @@ type inheritedPipeClock struct {
 	monotonicMS func() uint64
 }
 
+var _ pipeV2Ticker = inheritedPipeClock{}
+
+// Tick reads the same monotonic base as Sample.
+func (c inheritedPipeClock) Tick() uint64 {
+	if c.monotonicMS != nil {
+		return c.monotonicMS()
+	}
+	return helperNow()
+}
+
 func (c inheritedPipeClock) Sample() (time.Time, uint64, uint64, error) {
 	if (c.enrollment == nil && c.trustedUTC == nil) || c.deadline == 0 {
 		return time.Time{}, 0, 0, errors.New("shared startup epoch unavailable")
