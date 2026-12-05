@@ -129,6 +129,7 @@ private:
     bool protectedErrorAwaitingCancel_ = false;
     bool cancelRuntimeTerminationRequested_ = false;
     bool failedOutcomeSent_ = false;
+    bool shutdownSent_ = false;
     ProcessTestHooks processTestHooks_{};
 };
 

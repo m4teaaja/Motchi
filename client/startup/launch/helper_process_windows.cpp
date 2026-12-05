@@ -310,11 +310,18 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
                 !reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation_, *cancellation_,
                                               &HelperProcess::writeNonceCallback, this)) return false;
         }
-        if (GetTickCount64() >= deadline_) return false;
+        uint64_t readDeadline = deadline_;
+        if (cancelSent_ && cancellation_) {
+            const uint64_t cleanupDeadline = cancellation_->retirementDeadline(generation_);
+            if (cleanupDeadline == 0) return false;
+            readDeadline = std::min(readDeadline, cleanupDeadline);
+        }
+        const uint64_t now = cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64();
+        if (now >= readDeadline) return false;
         if (testRead_) {
             size_t count = 0;
             if (!testRead_(testIoContext_, bytes.subspan(done), count) || count > bytes.size() - done) return false;
-            if (count == 0) { Sleep(1); continue; }
+            if (count == 0) { Sleep(static_cast<DWORD>(std::min<uint64_t>(1, readDeadline - now))); continue; }
             done += count;
             continue;
         }
@@ -322,7 +329,7 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
         if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr)) return false;
         if (available == 0) {
             if (process_ && WaitForSingleObject(process_.get(), 0) == WAIT_OBJECT_0) return false;
-            Sleep(4); continue;
+            Sleep(static_cast<DWORD>(std::min<uint64_t>(4, readDeadline - now))); continue;
         }
         const DWORD wanted = static_cast<DWORD>(std::min<size_t>(bytes.size() - done, available));
         DWORD count = 0;
@@ -330,12 +337,20 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
             return false;
         done += count;
     }
-    return GetTickCount64() < deadline_;
+    uint64_t readDeadline = deadline_;
+    if (cancelSent_ && cancellation_) {
+        const uint64_t cleanupDeadline = cancellation_->retirementDeadline(generation_);
+        if (cleanupDeadline == 0) return false;
+        readDeadline = std::min(readDeadline, cleanupDeadline);
+    }
+    const uint64_t now = cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64();
+    return now < readDeadline;
 }
 
-bool HelperProcess::writeAll(std::span<const uint8_t> bytes) noexcept {
+bool HelperProcess::writeAll(std::span<const uint8_t> bytes, uint64_t deadline) noexcept {
     if (testWrite_) return testWrite_(testIoContext_, bytes);
-    if (!parentInput_ || bytes.empty() || GetTickCount64() >= deadline_) return false;
+    if (!parentInput_ || bytes.empty() || (cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64()) >= deadline)
+        return false;
     size_t done = 0;
     while (done < bytes.size()) {
         DWORD count = 0;
@@ -343,14 +358,23 @@ bool HelperProcess::writeAll(std::span<const uint8_t> bytes) noexcept {
         if (!WriteFile(parentInput_.get(), bytes.data() + done, wanted, &count, nullptr) || count == 0 || count > wanted)
             return false;
         done += count;
-        if (GetTickCount64() >= deadline_) return false;
+        if ((cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64()) >= deadline) return false;
     }
     return true;
 }
 
 bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
                                std::span<const uint8_t> payload) noexcept {
-    if (payload.size() > MOTCHI_SP_V2_MAX_PAYLOAD || outputSequence_ == UINT32_MAX || GetTickCount64() >= deadline_)
+    uint64_t writeDeadline = deadline_;
+    if (type == MOTCHI_SP_V2_CANCEL || cancelSent_) {
+        if (!cancellation_) return false;
+        const uint32_t cleanupGeneration = generation != 0 ? generation : generation_;
+        const uint64_t cleanupDeadline = cancellation_->retirementDeadline(cleanupGeneration);
+        if (cleanupDeadline == 0) return false;
+        writeDeadline = std::min(writeDeadline, cleanupDeadline);
+    }
+    if (payload.size() > MOTCHI_SP_V2_MAX_PAYLOAD || outputSequence_ == UINT32_MAX ||
+        (cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64()) >= writeDeadline)
         return false;
     std::array<uint8_t, MOTCHI_SP_V2_HEADER_SIZE + MOTCHI_SP_V2_MAX_PAYLOAD> frame{};
     frame[0] = 'M'; frame[1] = 'T'; frame[2] = 'S'; frame[3] = 'P';
@@ -365,7 +389,8 @@ bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
         frame[20 + i] = static_cast<uint8_t>(payload.size() >> (i * 8));
     }
     std::copy(payload.begin(), payload.end(), frame.begin() + MOTCHI_SP_V2_HEADER_SIZE);
-    const bool result = writeAll(std::span<const uint8_t>(frame).first(MOTCHI_SP_V2_HEADER_SIZE + payload.size()));
+    const bool result = writeAll(std::span<const uint8_t>(frame).first(MOTCHI_SP_V2_HEADER_SIZE + payload.size()),
+                                 writeDeadline);
     if (result) outputSequence_ = seq;
     return result;
 }

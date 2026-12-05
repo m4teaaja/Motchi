@@ -24,7 +24,7 @@ class HelperProcess final {
 
 public:
     using ReadPoll = bool (*)(void*) noexcept;
-    enum class CancelGate : uint8_t { Wait, Write, Abort };
+    enum class CancelGate : uint8_t { Wait, Write, Abort, Settled };
     using BeforeCancelWrite = CancelGate (*)(void*) noexcept;
     using ReadChunk = bool (*)(void*, std::span<uint8_t>, size_t&) noexcept;
     using WriteChunk = bool (*)(void*, std::span<const uint8_t>) noexcept;
@@ -64,7 +64,7 @@ private:
     [[nodiscard]] bool readExactBefore(uint8_t* bytes, size_t size, uint64_t deadline) noexcept;
     [[nodiscard]] bool writeFrame(uint16_t type, uint32_t generation,
                                   std::span<const uint8_t> payload) noexcept;
-    [[nodiscard]] bool writeAll(std::span<const uint8_t> bytes) noexcept;
+    [[nodiscard]] bool writeAll(std::span<const uint8_t> bytes, uint64_t deadline) noexcept;
     void reset() noexcept;
 
     VerifiedImagePin image_;

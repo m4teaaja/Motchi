@@ -59,6 +59,7 @@ public:
     // outstanding work and completes connection cleanup before acknowledging.
     [[nodiscard]] uint32_t requestedGeneration() const noexcept;
     [[nodiscard]] uint64_t retirementDeadline(uint32_t generation) const noexcept;
+    [[nodiscard]] uint64_t monotonicNowMs() const noexcept { return clockNow(); }
     [[nodiscard]] uint64_t hostDeadlineMs() const noexcept { return deadlineMs_.load(); }
     [[nodiscard]] bool launchAllowed(uint32_t generation, uint64_t expiresMs) const noexcept;
     [[nodiscard]] bool readinessAllowed(uint32_t generation) const noexcept;

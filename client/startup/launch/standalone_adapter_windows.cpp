@@ -332,6 +332,7 @@ void StandaloneAdapter::runCommand(Command command) noexcept {
     protectedErrorAwaitingCancel_ = false;
     cancelRuntimeTerminationRequested_ = false;
     failedOutcomeSent_ = false;
+    shutdownSent_ = false;
     std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_DEVICE_AUTH> auth{
         command.mode, static_cast<uint8_t>(command.remember ? 1 : 0), 0, 0};
     std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_SELECT_BUILD> select{command.channel, 0, 0, 0};
@@ -360,11 +361,27 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
     for (;;) {
         if (!reader_ || !events_) { finishPair(controllerGeneration, true); return; }
         const auto result = reader_->read(&HelperProcess::readCallback, &helper_);
+        if (failedOutcomeSent_ && shutdownSent_) {
+            uint32_t code = UINT32_MAX;
+            const bool exited = waitHelper(kPairCleanupMs, code);
+            finishPair(controllerGeneration, true, exited, code);
+            return;
+        }
         if (deferredOutcomeRetirement_.take(controllerGeneration)) {
-            finishPair(controllerGeneration, true);
+            if (failedOutcomeSent_ && shutdownSent_) {
+                uint32_t code = UINT32_MAX;
+                const bool exited = waitHelper(kPairCleanupMs, code);
+                finishPair(controllerGeneration, true, exited, code);
+            } else finishPair(controllerGeneration, true);
             return;
         }
         if (result != PipeV2Reader::Result::Frame) {
+            if (settledErrorSeen_ && helper_.cancelSent() && shutdownSent_) {
+                uint32_t code = UINT32_MAX;
+                const bool exited = waitHelper(kPairCleanupMs, code);
+                finishPair(controllerGeneration, true, exited, code);
+                return;
+            }
             const bool cancelPending = cancellation_ &&
                 cancellation_->requestedGeneration() == controllerGeneration;
             uint32_t exitCode = 0;
@@ -438,11 +455,25 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
         }
         if (frameType == MOTCHI_SP_V2_ERROR) {
             const auto errorCode = decoded->error.code;
+            if (errorCode == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED &&
+                decoded->protocolState == MOTCHI_STARTUP_V2_STATE_CANCELLING) {
+                publishFailure(controllerGeneration, errorCode, false);
+                finishPair(controllerGeneration, true);
+                return;
+            }
             if (errorCode == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED) {
                 protectedErrorAwaitingCancel_ = true;
             } else {
                 settledErrorSeen_ = true;
                 helperCleanupProof_.settledError(controllerGeneration);
+            }
+            if (helper_.cancelSent() && settledErrorSeen_) {
+                if (!shutdownSent_ && reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+                    shutdownSent_ = true;
+                    helperCleanupProof_.shutdownSent(controllerGeneration);
+                }
+                operationType = 0;
+                continue;
             }
             return;
         }
@@ -452,10 +483,13 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
                 deadline != 0 && decoded->receivedMs < deadline);
             // The helper keeps serving after CANCELLED. Only now is it safe to
             // request its clean exit; SHUTDOWN before this ACK can strand proof.
-            if (detail::nextHelperControlFrame(false, reader_->correlatedCancel(), helper_.cancelSent()) ==
+            if (!shutdownSent_ &&
+                detail::nextHelperControlFrame(false, reader_->correlatedCancel(), helper_.cancelSent()) ==
                     detail::HelperControlFrame::Shutdown &&
-                reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_))
+                reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+                shutdownSent_ = true;
                 helperCleanupProof_.shutdownSent(controllerGeneration);
+            }
             finishPair(controllerGeneration, true);
             return;
         }
@@ -480,8 +514,16 @@ void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired, 
     uint32_t exitCode = 0;
     bool helperExited = helperAlreadyExited;
     if (helperAlreadyExited) exitCode = helperExitCode;
-    else helperExited = waitHelper(kPairCleanupMs, exitCode);
-    if (!helperExited) {
+    else {
+        uint32_t waitMs = kPairCleanupMs;
+        if (helper_.cancelSent() && cancellation_ && controllerGeneration != 0) {
+            const uint64_t deadline = cancellation_->retirementDeadline(controllerGeneration);
+            const uint64_t now = GetTickCount64();
+            waitMs = deadline > now ? static_cast<uint32_t>(std::min<uint64_t>(waitMs, deadline - now)) : 0;
+        }
+        helperExited = waitHelper(waitMs, exitCode);
+    }
+    if (!helperExited && !helper_.cancelSent()) {
         helperExited = terminateHelper();
         if (helperExited) exitCode = UINT32_MAX;  // A forced exit is not clean SHUTDOWN proof.
     }
@@ -558,10 +600,17 @@ bool StandaloneAdapter::pumpReadOwner() noexcept {
     if (events_) (void)dispatchConsumeReady(*events_);
     (void)dispatchVerifiedLaunch(events_.get());
     (void)dispatchLaunchOutcome();
+    if (generation != 0 && failedOutcomeSent_ && !shutdownSent_ && reader_ &&
+        reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+        shutdownSent_ = true;
+        helperCleanupProof_.shutdownSent(generation);
+    }
+    if (generation != 0 && failedOutcomeSent_ && shutdownSent_) return true;
     return generation == 0 || !deferredOutcomeRetirement_.requested(generation);
 }
 
 HelperProcess::CancelGate StandaloneAdapter::beforeCancelWrite() noexcept {
+    if (failedOutcomeSent_) return HelperProcess::CancelGate::Settled;
     if (!cancellation_ || activeControllerGeneration_ == 0) return HelperProcess::CancelGate::Abort;
     const uint64_t deadline = cancellation_->retirementDeadline(activeControllerGeneration_);
     if (deadline == 0) return HelperProcess::CancelGate::Abort;
@@ -581,8 +630,9 @@ HelperProcess::CancelGate StandaloneAdapter::beforeCancelWrite() noexcept {
         [this] { publishRuntimeFinished(1); });
     // The staging pin is dropped above. An exited runtime has released its image
     // pin: scoped retention is only authorized after a started outcome.
+    if (GetTickCount64() >= deadline) return HelperProcess::CancelGate::Abort;
     if (!runtimeRunning()) return HelperProcess::CancelGate::Write;
-    return GetTickCount64() >= deadline ? HelperProcess::CancelGate::Abort : HelperProcess::CancelGate::Wait;
+    return HelperProcess::CancelGate::Wait;
 }
 
 bool StandaloneAdapter::helperRunning() const noexcept {
@@ -619,8 +669,9 @@ void StandaloneAdapter::serviceCancellation(uint32_t generation) noexcept {
         readFrames(generation, 0);
         return;
     }
-    if (failedOutcomeSent_ || settledErrorSeen_) {
-        if (reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+    if (failedOutcomeSent_) {
+        if (!shutdownSent_ && reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+            shutdownSent_ = true;
             helperCleanupProof_.shutdownSent(generation);
             uint32_t code = UINT32_MAX;
             const bool exited = waitHelper(kPairCleanupMs, code);
@@ -636,6 +687,15 @@ void StandaloneAdapter::serviceCancellation(uint32_t generation) noexcept {
     if (gate != HelperProcess::CancelGate::Write) return;
     const bool sent = reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation,
         *cancellation_, &HelperProcess::writeNonceCallback, &helper_);
+    if (sent && settledErrorSeen_) {
+        if (reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+            shutdownSent_ = true;
+            helperCleanupProof_.shutdownSent(generation);
+        } else {
+            finishPair(generation, true);
+            return;
+        }
+    }
     if (sent) readFrames(generation, 0);
     else finishPair(generation, true);
 }
