@@ -110,10 +110,12 @@ The V1 `Accept` wording now scopes the exact delegated-role requirement to the a
 
 ## Amendment 2026-12-05 · Symbol files and the reproducibility gate (BLD-01)
 
-**Owner decision.** Linker program databases (`.pdb`) of shipped images are not part of the distribution package and are not part of the mandatory byte-for-byte reproducibility comparison. Reason: the pinned `link.exe` wrote different PDB bytes for identical inputs, and no supported setting made them identical ([S11 handoff](../../handoffs/S11.md)). No further work is required on PDB byte identity.
+**Owner decision.** Linker program databases (`.pdb`) of shipped images are not part of the distribution package and are not part of the mandatory byte-for-byte reproducibility comparison. Reason: pinned `link.exe` 14.44 wrote different PDB bytes for identical inputs under the tested `/Brepro /DEBUG:FULL` settings; no supported setting tested made them identical ([S11 handoff](../../handoffs/S11.md)). No further work is required on PDB byte identity.
 
 **The exemption covers PDB files only.** Every shipped EXE, DLL, static library and other distributed file keeps the existing reproducibility requirement. A difference in an executable is not exempt, including timestamp or CodeView fields.
 
 **Build rule.** Shipping targets write their linker PDB to `<build>/symbols/`, outside `<build>/ship/`. The `foundation_ship_has_no_symbols` test and `release/packaging/repro_compare.py` fail when a PDB is inside the distribution tree.
+
+**Inventory rule.** The committed `release/packaging/windows-msvc-release-ship-inventory.txt` is the authoritative 15-file ship set; both the symbol scan and BLD-01 comparison reject any missing or extra file.
 
 **Archive requirements.** Symbols are archived separately with restricted access. Each archive entry binds the PDB to its build identifier, source commit, toolchain identity and exact EXE or DLL (SHA-256 and length), with the CodeView GUID and age of the image matching the PDB. Archiving refuses a mismatch, a missing PDB and an existing destination. The archive tool is **not implemented yet**, and the storage location, retention and access list for released builds are **open**; distribution stays blocked until they exist. This amendment changes no signing, TUF, expiry or authorization rule.

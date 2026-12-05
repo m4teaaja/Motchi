@@ -53,13 +53,19 @@ class ReproCompareTests(unittest.TestCase):
             path.write_bytes(content)
         return root
 
-    def compare(self, first, second, output=None):
+    def compare(self, first, second, output=None, inventory=None):
+        if inventory is None:
+            inventory = self.base / f"inventory-{len(list(self.base.glob('inventory-*.txt')))}.txt"
+            files = sorted(path.relative_to(first).as_posix() for path in first.rglob("*") if path.is_file())
+            inventory.write_text("".join(f"{path}\n" for path in files), encoding="utf-8")
         args = ["--first", str(first), "--second", str(second)]
+        args += ["--inventory", str(inventory)]
         if output is not None:
             args += ["--output", str(output)]
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = repro_compare.main(args)
+        with mock.patch.object(repro_compare, "CANONICAL_INVENTORY", inventory):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = repro_compare.main(args)
         return code, out.getvalue(), err.getvalue()
 
     def changed_pe(self, **kwargs):
@@ -74,11 +80,34 @@ class ReproCompareTests(unittest.TestCase):
     def assertParsed(self, pe, expected):
         self.assertEqual(pe, {"status": "parsed", "differing_bytes": expected})
 
+    def committed_inventory_tree(self, name, omitted=None, extra=False):
+        inventory = repro_compare.REPOSITORY_INVENTORY
+        paths = inventory.read_text(encoding="utf-8").splitlines()
+        files = {path: b"fixture" for path in paths if path != omitted}
+        if extra:
+            files["unexpected.txt"] = b"extra"
+        return self.tree(name, files)
+
+    def test_committed_inventory_detects_file_missing_from_both_trees(self):
+        omitted = "lib/motchi_startup_shell.lib"
+        first = self.committed_inventory_tree("missing_both_a", omitted=omitted)
+        second = self.committed_inventory_tree("missing_both_b", omitted=omitted)
+        code, out, err = self.compare(first, second, inventory=repro_compare.REPOSITORY_INVENTORY)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn(f"missing=['{omitted}']", err)
+
+    def test_committed_inventory_detects_extra_file_in_both_trees(self):
+        first = self.committed_inventory_tree("extra_both_a", extra=True)
+        second = self.committed_inventory_tree("extra_both_b", extra=True)
+        code, out, err = self.compare(first, second, inventory=repro_compare.REPOSITORY_INVENTORY)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("extra=['unexpected.txt']", err)
+
     def test_symbol_file_in_distribution_tree_is_refused(self):
-        for name in ("bin/app.pdb", "bin/APP.PDB"):
+        for index, name in enumerate(("bin/app.pdb", "bin/APP.PDB")):
             with self.subTest(name=name):
-                first = self.tree("sym_a_" + name[4:7], {"bin/app.exe": build_pe(), name: b"symbols"})
-                second = self.tree("sym_b_" + name[4:7], {"bin/app.exe": build_pe(), name: b"symbols"})
+                first = self.tree(f"sym_a_{index}", {"bin/app.exe": build_pe(), name: b"symbols"})
+                second = self.tree(f"sym_b_{index}", {"bin/app.exe": build_pe(), name: b"symbols"})
                 code, out, err = self.compare(first, second)
                 self.assertEqual((code, out), (2, ""))
                 self.assertIn("symbol file in distribution tree", err)
@@ -98,21 +127,32 @@ class ReproCompareTests(unittest.TestCase):
     def test_missing_file_reported(self):
         first = self.tree("a", {"x.txt": b"x", "y.txt": b"y"})
         second = self.tree("b", {"x.txt": b"x"})
-        code, out, _ = self.compare(first, second)
-        self.assertEqual(code, 1)
-        document = json.loads(out)
-        self.assertEqual(document["missing"], ["y.txt"])
-        self.assertEqual(document["extra"], [])
-        self.assertEqual(document["changed"], [])
+        code, out, err = self.compare(first, second)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("second file set differs from expected ship inventory", err)
 
     def test_extra_file_reported(self):
         first = self.tree("a", {"x.txt": b"x"})
         second = self.tree("b", {"x.txt": b"x", "z/y.txt": b"y"})
-        code, out, _ = self.compare(first, second)
-        self.assertEqual(code, 1)
-        document = json.loads(out)
-        self.assertEqual(document["missing"], [])
-        self.assertEqual(document["extra"], ["z/", "z/y.txt"])
+        code, out, err = self.compare(first, second)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("second file set differs from expected ship inventory", err)
+
+    def test_empty_inventory_refused(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"x"})
+        inventory = self.base / "empty-inventory.txt"
+        inventory.write_bytes(b"")
+        code, out, err = self.compare(first, second, inventory=inventory)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("expected ship inventory is empty", err)
+
+    def test_inventory_argument_is_required(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"x"})
+        with self.assertRaises(SystemExit) as caught:
+            repro_compare.main(["--first", str(first), "--second", str(second)])
+        self.assertEqual(caught.exception.code, 2)
 
     def test_changed_non_pe_reported_without_pe_diagnosis(self):
         first = self.tree("a", {"x.txt": b"one"})
@@ -226,7 +266,9 @@ class ReproCompareTests(unittest.TestCase):
         empty = self.base / "empty"
         empty.mkdir()
         present = self.tree("present", {"x.txt": b"x"})
-        code, _, err = self.compare(empty, present)
+        inventory = self.base / "expected.txt"
+        inventory.write_text("x.txt\n", encoding="utf-8")
+        code, _, err = self.compare(empty, present, inventory=inventory)
         self.assertEqual(code, 2)
         self.assertIn("directory has no files", err)
 
@@ -258,7 +300,7 @@ class ReproCompareTests(unittest.TestCase):
     def test_output_is_deterministic_and_relative(self):
         files_a = {"bin/app.exe": build_pe(), "a.txt": b"a", "deep/er/c.txt": b"c"}
         first = self.tree("a", files_a)
-        second = self.tree("b", {"x.txt": b"one", "bin/app.exe": build_pe(timestamp=0x44444444)})
+        second = self.tree("b", {"a.txt": b"b", "bin/app.exe": build_pe(timestamp=0x44444444), "deep/er/c.txt": b"c"})
         # Same content created in the opposite order must give the same bytes.
         reversed_first = self.base / "a_reversed"
         reversed_first.mkdir()
@@ -279,8 +321,9 @@ class ReproCompareTests(unittest.TestCase):
         self.assertEqual(text, json.dumps(document, indent=2, sort_keys=True) + "\n")
         self.assertEqual(document["schema"], 1)
         self.assertIn("not a signed attestation", document["scope"])
-        self.assertEqual(document["extra"], ["x.txt"])
-        self.assertEqual(document["missing"], ["a.txt", "deep/", "deep/er/", "deep/er/c.txt"])
+        # The inventory makes unequal file sets a refusal, so a report only ever lists changed files.
+        self.assertEqual((document["extra"], document["missing"]), ([], []))
+        self.assertEqual([item["path"] for item in document["changed"]], ["a.txt", "bin/app.exe"])
 
     def test_output_contains_no_absolute_paths(self):
         first = self.tree("a", {"bin/app.exe": build_pe(), "x.txt": b"x"})

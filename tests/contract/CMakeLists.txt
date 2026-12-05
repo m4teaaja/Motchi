@@ -68,7 +68,9 @@ if(MSVC)
     set_tests_properties(foundation_pe_hardening_ship PROPERTIES TIMEOUT 120 LABELS "foundation")
 
     add_test(NAME foundation_ship_has_no_symbols
-        COMMAND "${CMAKE_COMMAND}" "-DDIR=${MOTCHI_SHIP_DIR}" -P "${CMAKE_SOURCE_DIR}/build/ci/foundation/check-no-symbols.cmake")
+        COMMAND "${CMAKE_COMMAND}" "-DDIR=${MOTCHI_SHIP_DIR}"
+                "-DINVENTORY=${CMAKE_SOURCE_DIR}/release/packaging/windows-msvc-release-ship-inventory.txt"
+                -P "${CMAKE_SOURCE_DIR}/build/ci/foundation/check-no-symbols.cmake")
     set_tests_properties(foundation_ship_has_no_symbols PROPERTIES TIMEOUT 60 LABELS "foundation")
 
     # Deliberately unhardened fixture image (no CFG, no CET, dynamic CRT) in its own directory. The check
