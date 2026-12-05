@@ -10,12 +10,13 @@
 namespace motchi::host {
 
 size_t InputPairs::slot(const motchi_rt_input_event& event) noexcept {
-    if (event.kind == MOTCHI_RT_INPUT_KEY && (event.code & 0x7fu) &&
-        (event.code < 0x80u || (event.code & 0xffffff80u) == 0xe000u)) {
-        return (event.code & 0x7fu) + (event.code >= 0xe000u ? 128u : 0u);
+    // Set-1 scan codes as RUNTIME_V1 defines them: one byte, optionally 0xE0-prefixed.
+    if (event.kind == MOTCHI_RT_INPUT_KEY && event.code) {
+        if (event.code <= 0xffu) return event.code;
+        if ((event.code & 0xffffff00u) == 0xe000u) return 256u + (event.code & 0xffu);
     }
     if (event.kind == MOTCHI_RT_INPUT_MOUSE_BUTTON && event.code >= 1 && event.code <= MOTCHI_RT_MAX_MOUSE_BUTTON)
-        return 255 + event.code;
+        return kKeySlots + event.code - 1;
     return kSlots;
 }
 
@@ -24,12 +25,16 @@ uint8_t InputPairs::route(const motchi_rt_input_event& event, uint8_t proposed) 
     if (index == kSlots) return proposed;
     auto& owner = owners_[index];
     if (event.value == 1) {
-        owner = {event.capture_epoch, proposed == MOTCHI_RT_DISPOSITION_CONSUMED};
+        // The host suppresses every make that is not PASS (consumed or dropped), so
+        // the system never saw it and must not see its break either.
+        owner = {true, proposed != MOTCHI_RT_DISPOSITION_PASS};
         return proposed;
     }
-    const bool consumed = owner.epoch == event.capture_epoch && owner.consumed;
-    if (event.value == 0 && owner.epoch == event.capture_epoch) owner = {};
-    return consumed ? MOTCHI_RT_DISPOSITION_CONSUMED : MOTCHI_RT_DISPOSITION_PASS;
+    // CE-10: the runtime pairs a consumed make with its break across CANCEL and
+    // capture loss, so the break and repeats of a consumed make stay consumed.
+    const bool suppressed = owner.suppressed;
+    if (event.value == 0) owner = {};
+    return suppressed ? MOTCHI_RT_DISPOSITION_CONSUMED : MOTCHI_RT_DISPOSITION_PASS;
 }
 
 bool InputBuffer::push(const motchi_rt_input_event& event) noexcept {
@@ -101,7 +106,7 @@ motchi_rt_status Session::start(uint64_t handle, std::string_view root, uint32_t
     focused_ = false;
     closePending_ = false;
     cancelPending_ = false;
-    pairs_ = {};
+    // The pairing ledger follows the host input stream, so it survives stop/start.
     ready_.store(MOTCHI_RT_PENDING);
     intent_.store(0);
     const motchi_rt_query_info query{sizeof(query), MOTCHI_RT_PROFILE_STANDALONE_DEV, MOTCHI_RT_PLATFORM_WINDOWS_X64,
@@ -216,11 +221,21 @@ uint8_t Session::input(motchi_rt_input_event event) {
             return pairs_.route(event, MOTCHI_RT_DISPOSITION_PASS);
         }
         cancelPending_ = true;
+        // A dropped make supersedes its slot. A repeat follows its make: consumed stays
+        // consumed, passed stays passed. A repeat without a recorded make, and input
+        // without a slot, is dropped.
+        if (slot != InputPairs::kSlots && (event.value == 1 || pairs_.recorded(slot))) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
         return MOTCHI_RT_DISPOSITION_DROPPED;
     }
     ++depth_;
     ScopeExit leave([this] { leaveDispatch(); });
     return pairs_.route(event, send(event));
+}
+
+void Session::supersede(motchi_rt_input_event event) noexcept {
+    if (event.value != 1) return;
+    event.capture_epoch = epoch_;
+    (void)pairs_.route(event, MOTCHI_RT_DISPOSITION_PASS);
 }
 
 void Session::flushBreaks() {

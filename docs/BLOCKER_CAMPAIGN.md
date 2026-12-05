@@ -1,0 +1,32 @@
+# Blocker and defect campaign
+
+**Owner decision · 2026-12-05.** Work concentrates on removing the ten problems of the 2026-12-05 status report. The OD-01 first-trust problem stays deferred as recorded in the [README](../README.md); no further bootstrap research. The open security finding and all distribution gates remain. Luna and Haiku implement independent packages in parallel; Sol reviews. No general audits, no re-running unchanged passed tests outside integration boundaries, no new features, no unapproved hooks, no gate bypass and no PASS without evidence. A repeated REWORK is answered with a root-cause analysis, not another identical fix round. Finished corrections go into the shared integration candidate promptly. Local host blocks are reported separately from product defects.
+
+Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s05-s08`.
+
+| # | Problem | Priority | Status | Responsible | Next step |
+| --- | --- | --- | --- | --- | --- |
+| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL** | Sol (breakdown), then Luna | Start the first two native qualification packages |
+| 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN** | Luna; Sol (budget); owner approves | Accept the ordinary startup load; submit the budget proposal |
+| 8 | DS-08 crash coverage | 2 | **PARTIAL**, in candidate | Lead | Add restart-load and failed-replacement kill cases after item 4 |
+| 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **FIXED** in candidate (Sol sign-off) | Lead | Close when hosted CI confirms the candidate |
+| 7 | S13-B host event gate | 3 | **REDESIGN** | Haiku; Sol reviews | Implement the narrowed design below |
+| 9 | D3D12 device removal (R-S02-1) | 4 | **OPEN** | Haiku | Repeated device-removal stress test |
+| 5 | BLD-01: two PDBs differ between builds | 5 | **FAIL** | Owner decision, then Haiku | Decide PDB treatment; confirm or dismiss the one-time executable difference |
+| 10 | Test debt | 6 | **IN PROGRESS** | Haiku | `readExactBefore` regression and separate smoke folders |
+| 1 | OD-01 trusted first start | deferred | **BLOCKED**, deferred by owner | Owner | Revisit before wider distribution |
+| 2 | Minecraft host interface | owner | **WAITING** | Owner | Decide D1 to D4 of the [proposal](development/proposals/MINECRAFT_HOST_INTERFACE_PROPOSAL.md) |
+
+Priority 7 of the decision (full integration and acceptance of the corrected components) follows once items 3, 4 and 7 are in the candidate.
+
+## S13-B root cause and narrowed design
+
+Repeated REWORK had three causes: the gate duplicated deferral that `Session` already does and synthesized surface facts to replay a loss; one stated rule contradicted CE-10 (a release after close must stay consumed) and one could not be enforced (the standalone host uses `Session` directly by design); and the contract of `wakeDispatch` was never stated. Narrowed design:
+
+1. The gate is the only entry for a game host and forwards `input` and `cancel` always. It does not try to hide the public `Session` type.
+2. Busy means an open blocking scope or a `Session` call made by the gate.
+3. A surface fact that arrives while busy is validated and only the newest is kept. If it shows lost focus, lost visibility or minimized, the gate calls `Session::cancel()` at once. No synthetic facts and no delivery budget. A `0x0` framebuffer means unknown, not lost.
+4. When the gate becomes idle: execute a latched close, otherwise deliver the newest surface once, then always pump. Facts that arrive during that delivery are delivered after a posted wake. `wakeDispatch` must post and never run synchronously.
+5. Frames are dropped while busy, while a close is latched or while a surface is pending.
+6. Teardown is permitted only when the lifetime has started, `Session` reports stopped and no gate or `Session` call is on the stack.
+7. Retained input pairing belongs to `Session` and follows CE-10, also after close.

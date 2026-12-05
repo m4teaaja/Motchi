@@ -28,6 +28,11 @@ motchi_add_test_executable(unit_startup_process_retirement
     LIBS motchi_startup_shell)
 set_tests_properties(unit_startup_process_retirement PROPERTIES LABELS "unit;startup;custody")
 
+motchi_add_test_executable(unit_startup_helper_process_pipe_exit
+    SOURCES test_helper_process_pipe_exit.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_startup_helper_process_pipe_exit PROPERTIES LABELS "unit;startup;cancel")
+
 # Manual local process-pair smoke only. It is omitted whenever a network
 # enrollment manifest is configured, and is never part of aggregate CTest.
 if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)
@@ -51,6 +56,26 @@ if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)
             "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
             "$<TARGET_FILE_DIR:startup_helper_pair_race_smoke>/motchi_provisioner.exe"
         VERBATIM)
+
+    # Manual process-death smoke against the real HelperProcess and helper. Never CTest.
+    motchi_add_test_executable(startup_helper_process_death_smoke NO_TEST
+        SOURCES test_helper_process_death.cpp
+        LIBS motchi_startup_shell)
+    target_include_directories(startup_helper_process_death_smoke PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    # Dedicated directory: the pair smokes' POST_BUILD copies write MOTCHI_TEST_DIR/bin.
+    set(_startup_helper_process_death_dir "${MOTCHI_TEST_DIR}/process-death-smoke")
+    set_target_properties(startup_helper_process_death_smoke PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${_startup_helper_process_death_dir}")
+    set(_startup_helper_process_death_copy "${_startup_helper_process_death_dir}/motchi_provisioner.exe")
+    add_custom_command(OUTPUT "${_startup_helper_process_death_copy}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_startup_helper_process_death_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
+            "${_startup_helper_process_death_copy}"
+        DEPENDS motchi_provisioner "${MOTCHI_SHIP_DIR}/bin/motchi_provisioner.exe"
+        VERBATIM)
+    add_custom_target(startup_helper_process_death_helper DEPENDS "${_startup_helper_process_death_copy}")
+    add_dependencies(startup_helper_process_death_smoke startup_helper_process_death_helper)
 endif()
 
 # Manual one-shot local QA only. The target digest/length are compiled from the

@@ -10,6 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace motchi::native_tuf::store;
@@ -52,9 +53,215 @@ PublishOptions optionsFor(std::function<bool(Boundary)> inject={}) {
 bool expectedFailure(const Result<Published>& result,Category category) {
     return result.failure && result.failure->category==category && !result.value;
 }
+constexpr std::string_view oldRecord="ordinary-record-v1\npayload=old-complete\noffer=disabled\nactivation=disabled\n";
+constexpr std::string_view newRecord="ordinary-record-v1\npayload=new-complete\noffer=disabled\nactivation=disabled\n";
+constexpr DWORD writerKillCode=91;
+constexpr DWORD readerTimeoutMs=10000;
+constexpr DWORD writerWaitMs=10000;
+// Owns a proc-thread attribute list; the list is deleted on every exit path.
+struct AttributeList final {
+    std::vector<std::uint8_t> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST list{nullptr};
+    AttributeList()=default; AttributeList(const AttributeList&)=delete; AttributeList& operator=(const AttributeList&)=delete;
+    ~AttributeList() { if(list) DeleteProcThreadAttributeList(list); }
+};
+// Every child runs in a kill-on-close job, so a dead parent cannot leave an orphan.
+struct Process final {
+    HANDLE job{nullptr};
+    HANDLE process{INVALID_HANDLE_VALUE};
+    HANDLE thread{INVALID_HANDLE_VALUE};
+    ~Process() {
+        if(job) CloseHandle(job);  // kill-on-close terminates any surviving child
+        if(thread!=INVALID_HANDLE_VALUE) CloseHandle(thread);
+        if(process!=INVALID_HANDLE_VALUE) CloseHandle(process);
+    }
+    Process()=default; Process(const Process&)=delete; Process& operator=(const Process&)=delete;
+    bool start(const std::wstring& command) {
+        job=CreateJobObjectW(nullptr,nullptr);
+        if(!job) return false;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return false;
+        // The job-list attribute places the suspended child in the job at creation, so no
+        // window exists in which a live child sits outside the job. Any setup failure fails closed.
+        AttributeList attributes;
+        SIZE_T attributeBytes=0;
+        InitializeProcThreadAttributeList(nullptr,1,0,&attributeBytes);  // reports the size; fails by design
+        if(attributeBytes==0) return false;
+        attributes.storage.resize(attributeBytes);
+        attributes.list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.storage.data());
+        if(!InitializeProcThreadAttributeList(attributes.list,1,0,&attributeBytes)) { attributes.list=nullptr; return false; }
+        HANDLE jobList[1]{job};  // must stay alive until CreateProcessW returns
+        if(!UpdateProcThreadAttribute(attributes.list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobList,sizeof(jobList),nullptr,nullptr)) return false;
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb=sizeof(startup); startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW; startup.StartupInfo.wShowWindow=SW_HIDE;
+        startup.lpAttributeList=attributes.list;
+        PROCESS_INFORMATION info{}; std::vector<wchar_t> mutableCommand(command.begin(),command.end()); mutableCommand.push_back(L'\0');
+        // Handle inheritance stays disabled, as before. Suspended start: the child runs no code until resumed.
+        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,
+            CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,&startup.StartupInfo,&info)) return false;
+        process=info.hProcess; thread=info.hThread;
+        return ResumeThread(thread)!=static_cast<DWORD>(-1);
+    }
+    // Succeeds only when the process was alive, TerminateProcess succeeded, it exited
+    // within the bound, and its exit code is exactly the injected one.
+    bool terminateVerified(DWORD code, DWORD& exitCode) {
+        if(process==INVALID_HANDLE_VALUE) return false;
+        if(WaitForSingleObject(process,0)==WAIT_OBJECT_0) { GetExitCodeProcess(process,&exitCode); return false; }
+        if(!TerminateProcess(process,code)) return false;
+        if(WaitForSingleObject(process,5000)!=WAIT_OBJECT_0) return false;
+        if(!GetExitCodeProcess(process,&exitCode)) return false;
+        return exitCode==code;
+    }
+};
+struct DirectoryCleanup final {
+    std::filesystem::path path;
+    ~DirectoryCleanup() { std::error_code ignored; std::filesystem::remove_all(path,ignored); }
+};
+std::wstring quote(const std::wstring& value) { return L"\""+value+L"\""; }
+std::wstring executablePath() { std::vector<wchar_t> path(32768); const DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size())); return n&&n<path.size()?std::wstring(path.data(),n):std::wstring{}; }
+// Writer exit codes: 20 setup, 21 publish failed, 22 published. A parked writer never
+// exits by itself; only the parent's TerminateProcess(91) ends it, so 91 is the sole kill proof.
+// Reader exit codes: 40 exact old record, 41 exact new record, 30 other record,
+// 31 Publish did not stop at the locked validator, 19 bad arguments.
+constexpr DWORD readerOldCode=40;
+constexpr DWORD readerNewCode=41;
+// Marker reader exit codes: 50 absent, 51 exact intended marker, 30 anything else, 31 validator not reached.
+constexpr DWORD readerAbsentCode=50;
+constexpr DWORD readerIntendedCode=51;
+constexpr std::string_view markerIntended="enrollment-marker-v1\npayload=complete\n";
+int childMain(int argc,wchar_t** argv) {
+    if(argc==7&&std::wstring_view(argv[1])==L"--crash-writer") {
+        HANDLE barrier=OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[3]);
+        HANDLE release=OpenEventW(SYNCHRONIZE,FALSE,argv[4]);
+        if(!barrier||!release) { if(barrier) CloseHandle(barrier); if(release) CloseHandle(release); return 20; }
+        const std::wstring_view where=argv[5];
+        const Boundary point=where==L"before"?Boundary::before_replace_boundary:where==L"reopen"?Boundary::before_reopen:Boundary::after_replace;
+        auto options=optionsFor([&](Boundary at){
+            if(at!=point) return false;
+            if(!SetEvent(barrier)) return true;
+            // Park until terminated. The parent never signals release; it ends this process with
+            // TerminateProcess(91), and the kill-on-close job ends it if the parent dies first.
+            // No timeout here: a timed release would let the writer finish and exit 22 before the kill.
+            if(WaitForSingleObject(release,INFINITE)!=WAIT_OBJECT_0) return true;
+            return false;
+        });
+        const bool marker=std::wstring_view(argv[6])==L"marker";
+        const auto result=marker
+            ?Publish(argv[2],L"enrollment-v1.json",std::vector<std::uint8_t>(markerIntended.begin(),markerIntended.end()),options)
+            :Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(newRecord.begin(),newRecord.end()),options);
+        CloseHandle(release); CloseHandle(barrier);
+        return result.failure?21:22;
+    }
+    if(argc==3&&std::wstring_view(argv[1])==L"--fresh-reader") {
+        // The locked validator is the store's only read hook: it observes the committed
+        // bytes under the OS lock and then aborts, so the reader never replaces the record.
+        std::optional<std::vector<std::uint8_t>> observed;
+        bool validatorReached=false;
+        auto options=optionsFor();
+        options.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& bytes) -> std::optional<Failure> {
+            validatorReached=true; observed=bytes;
+            return Failure{Category::state_binding,Phase::operation_binding};
+        };
+        const auto result=Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(oldRecord.begin(),oldRecord.end()),options);
+        if(!validatorReached||!expectedFailure(result,Category::state_binding)) return 31;
+        if(!observed) return readerAbsentCode;
+        const std::string_view record(reinterpret_cast<const char*>(observed->data()),observed->size());
+        if(record==oldRecord) return readerOldCode;
+        if(record==newRecord) return readerNewCode;
+        return 30;
+    }
+    if(argc==3&&std::wstring_view(argv[1])==L"--fresh-marker-reader") {
+        // Same locked-validator observation for enrollment-v1.json; the validator always aborts,
+        // so this reader never replaces the marker.
+        std::optional<std::vector<std::uint8_t>> observed;
+        bool validatorReached=false;
+        auto options=optionsFor();
+        options.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& bytes) -> std::optional<Failure> {
+            validatorReached=true; observed=bytes;
+            return Failure{Category::state_binding,Phase::operation_binding};
+        };
+        const auto result=Publish(argv[2],L"enrollment-v1.json",std::vector<std::uint8_t>(markerIntended.begin(),markerIntended.end()),options);
+        if(!validatorReached||!expectedFailure(result,Category::state_binding)) return 31;
+        if(!observed) return readerAbsentCode;
+        const std::string_view record(reinterpret_cast<const char*>(observed->data()),observed->size());
+        if(record==markerIntended) return readerIntendedCode;
+        return 30;
+    }
+    return 19;
+}
+// state: replace state-v1.json over the old record. marker: publish enrollment-v1.json with no
+// marker present. record: publish state-v1.json while the enrollment marker exists and no record does.
+enum class Scenario { state, marker, record };
+std::wstring writerCommand(const std::filesystem::path& directory,const std::wstring& event,const wchar_t* boundary,Scenario scenario) {
+    return quote(executablePath())+L" --crash-writer "+quote(directory.wstring())+L" "+quote(event)+L" "+quote(event+L"-release")+L" "+boundary+(scenario==Scenario::marker?L" marker":L" state");
+}
+std::wstring readerCommand(const std::filesystem::path& directory,Scenario scenario) {
+    return quote(executablePath())+(scenario==Scenario::marker?L" --fresh-marker-reader ":L" --fresh-reader ")+quote(directory.wstring());
+}
+// Expected tokens name the accepted reader codes: old 40, new 41, absent 50, marker intended 51.
+bool readerAccepts(DWORD code,std::wstring_view expected) {
+    if(expected==L"old") return code==readerOldCode;
+    if(expected==L"new") return code==readerNewCode;
+    if(expected==L"either") return code==readerOldCode||code==readerNewCode;
+    if(expected==L"absent") return code==readerAbsentCode;
+    if(expected==L"intended") return code==readerIntendedCode;
+    if(expected==L"absent-or-intended") return code==readerAbsentCode||code==readerIntendedCode;
+    if(expected==L"absent-or-new") return code==readerAbsentCode||code==readerNewCode;
+    return false;
+}
+bool runCrashCase(const std::filesystem::path& directory,unsigned serial,const wchar_t* boundary,const wchar_t* expected,Scenario scenario=Scenario::state) {
+    DirectoryCleanup cleanup{directory};
+    bool fixture=protectedDirectory(directory);
+    if(scenario==Scenario::state) fixture=fixture&&writeProtectedFile(directory/L"state-v1.json",std::string(oldRecord));
+    if(scenario==Scenario::record) fixture=fixture&&writeProtectedFile(directory/L"enrollment-v1.json",std::string(markerIntended));
+    if(!fixture) { std::cerr<<"crash fixture setup failed; serial="<<serial<<"\n"; return false; }
+    const std::wstring event=L"Local\\MotchiNativeTufStoreCrash-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(serial);
+    HANDLE barrier=CreateEventW(nullptr,TRUE,FALSE,event.c_str()); if(!barrier) { std::cerr<<"barrier creation failed; win32="<<GetLastError()<<"\n"; return false; }
+    HANDLE release=CreateEventW(nullptr,TRUE,FALSE,(event+L"-release").c_str());
+    if(!release) { std::cerr<<"release event creation failed; win32="<<GetLastError()<<"\n"; CloseHandle(barrier); return false; }
+    Process writer;
+    bool ok=writer.start(writerCommand(directory,event,boundary,scenario));
+    if(!ok) std::cerr<<"writer launch failed; win32="<<GetLastError()<<"\n";
+    DWORD barrierWait=WAIT_FAILED;
+    if(ok) { barrierWait=WaitForSingleObject(barrier,writerWaitMs); ok=barrierWait==WAIT_OBJECT_0; }
+    // The kill must succeed and the writer must report exactly the injected code,
+    // proving it was alive at the barrier. An already-exited writer fails here.
+    DWORD writerExit=DWORD(-1);
+    const bool killed=writer.terminateVerified(writerKillCode,writerExit);
+    CloseHandle(release); CloseHandle(barrier);
+    if(!ok||!killed) { std::cerr<<"writer barrier/kill failed; serial="<<serial<<" wait="<<barrierWait<<" killed="<<killed<<" exit="<<writerExit<<"\n"; return false; }
+    Process reader;
+    if(!reader.start(readerCommand(directory,scenario))) { std::cerr<<"reader launch failed; win32="<<GetLastError()<<"\n"; return false; }
+    const DWORD readerWait=WaitForSingleObject(reader.process,readerTimeoutMs);
+    DWORD readerExit=DWORD(-1);
+    if(readerWait!=WAIT_OBJECT_0) {
+        DWORD ignored=0; reader.terminateVerified(92,ignored);
+        std::cerr<<"reader timed out; serial="<<serial<<"\n";
+        return false;
+    }
+    if(!GetExitCodeProcess(reader.process,&readerExit)||!readerAccepts(readerExit,expected)) {
+        std::wcerr<<L"reader assertion failed; serial="<<serial<<L" expected="<<expected<<L" exit="<<readerExit<<L"\n";
+        return false;
+    }
+    // The marker is published first: no state record may exist at any marker kill point.
+    if(scenario==Scenario::marker&&std::filesystem::exists(directory/L"state-v1.json")) {
+        std::cerr<<"state record present after marker publication; serial="<<serial<<"\n"; return false;
+    }
+    // The record publication must leave the enrollment marker present and byte-identical.
+    if(scenario==Scenario::record) {
+        std::ifstream marker(directory/L"enrollment-v1.json",std::ios::binary);
+        const std::string actualMarker((std::istreambuf_iterator<char>(marker)),std::istreambuf_iterator<char>());
+        marker.close();
+        if(actualMarker!=markerIntended) { std::cerr<<"enrollment marker missing or changed by record publication; serial="<<serial<<"\n"; return false; }
+    }
+    return true;
+}
 }
 
-int main() {
+int wmain(int argc,wchar_t** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    if(argc>1) return childMain(argc,argv);
     unsigned failedAssertions=0;
     const auto now=std::chrono::steady_clock::now();
     PublishOptions options{now+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
@@ -62,6 +269,47 @@ int main() {
     const auto invalid=Publish({},L"state-v1.json",{1},options);
     if(!invalid.failure || invalid.failure->category!=Category::invalid_input || invalid.failure->phase!=Phase::request_validation) {
         std::cerr<<"invalid request did not map to INVALID_INPUT / REQUEST_VALIDATION\n"; return 1;
+    }
+    {
+        const auto pre=newDirectory(9001), post=newDirectory(9002), moved=newDirectory(9003);
+        if(!runCrashCase(pre,9001,L"before",L"old")) {
+            std::cerr<<"FAIL: killed at pre-replacement barrier did not reload the exact old record through the locked validator\n"; return 1;
+        }
+        std::cout<<"PASS: pre-replacement kill reloaded the exact old record\n";
+        if(!runCrashCase(post,9002,L"after",L"either")) {
+            std::cerr<<"FAIL: post-replacement kill did not reload one exact complete old or new record\n"; return 1;
+        }
+        std::cout<<"PASS: post-replacement kill reloaded one exact complete old or new record\n";
+        // Mutation control: with the barrier after rename the reader must load the exact NEW
+        // record (code 41), which is the case-1 old-record assertion failing.
+        if(!runCrashCase(moved,9003,L"after",L"new")) {
+            std::cerr<<"FAIL: regression control did not load the exact new record with the barrier after rename\n"; return 1;
+        }
+        std::cout<<"PASS: regression control reproduced case-1 failure after rename (exact new record)\n";
+        const auto restored=newDirectory(9004);
+        if(!runCrashCase(restored,9004,L"before",L"old")) {
+            std::cerr<<"FAIL: restored pre-replacement barrier no longer reloads the exact old record\n"; return 1;
+        }
+        std::cout<<"PASS: restored pre-replacement barrier preserves case 1\n";
+        std::filesystem::remove_all(pre); std::filesystem::remove_all(post); std::filesystem::remove_all(moved); std::filesystem::remove_all(restored);
+    }
+    {
+        // DS-08 enrollment kill points: at boundary entry (before the final checks and the replacement)
+        // and after a successful replacement. NOT covered: a kill after a replacement that reported failure,
+        // and the ordinary full load and startup validation, for which the store has no API.
+        if(!runCrashCase(newDirectory(9005),9005,L"before",L"absent",Scenario::marker)) { std::cerr<<"FAIL: enrollment marker killed before replacement invocation left a marker\n"; return 1; }
+        std::cout<<"PASS: enrollment marker killed before replacement left no marker\n";
+        if(!runCrashCase(newDirectory(9006),9006,L"after",L"absent-or-intended",Scenario::marker)) { std::cerr<<"FAIL: enrollment marker killed after replacement was neither absent nor exact intended bytes\n"; return 1; }
+        std::cout<<"PASS: enrollment marker killed after replacement was absent or exact intended\n";
+        if(!runCrashCase(newDirectory(9007),9007,L"reopen",L"absent-or-intended",Scenario::marker)) { std::cerr<<"FAIL: enrollment marker killed before reopen was neither absent nor exact intended bytes\n"; return 1; }
+        std::cout<<"PASS: enrollment marker killed before reopen was absent or exact intended\n";
+        // Record publication (state-v1.json) with the marker present and no record yet.
+        if(!runCrashCase(newDirectory(9008),9008,L"before",L"absent",Scenario::record)) { std::cerr<<"FAIL: record killed before replacement invocation was not absent with marker intact\n"; return 1; }
+        std::cout<<"PASS: record killed before replacement left no record with marker intact\n";
+        if(!runCrashCase(newDirectory(9009),9009,L"after",L"absent-or-new",Scenario::record)) { std::cerr<<"FAIL: record killed after replacement was neither absent nor exact intended bytes\n"; return 1; }
+        std::cout<<"PASS: record killed after replacement was absent or exact intended, marker intact\n";
+        if(!runCrashCase(newDirectory(9010),9010,L"reopen",L"absent-or-new",Scenario::record)) { std::cerr<<"FAIL: record killed before reopen was neither absent nor exact intended bytes\n"; return 1; }
+        std::cout<<"PASS: record killed before reopen was absent or exact intended, marker intact\n";
     }
     const auto badName=Publish(std::filesystem::path(L"."),L"other.json",{1},options);
     if(!badName.failure || badName.failure->category!=Category::invalid_input) {

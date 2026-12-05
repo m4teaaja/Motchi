@@ -29,6 +29,7 @@ public:
     using ReadChunk = bool (*)(void*, std::span<uint8_t>, size_t&) noexcept;
     using WriteChunk = bool (*)(void*, std::span<const uint8_t>) noexcept;
     using TestTerminate = void (*)(void*) noexcept;
+    using BeforeExitObserve = void (*)(void*) noexcept;
     HelperProcess() = default;
     HelperProcess(const HelperProcess&) = delete;
     HelperProcess& operator=(const HelperProcess&) = delete;
@@ -105,6 +106,9 @@ private:
     WriteChunk testWrite_ = nullptr;
     TestTerminate testTerminate_ = nullptr;
     void* testIoContext_ = nullptr;
+    // Test-only: runs after an empty pipe peek and before the exit observation.
+    BeforeExitObserve testBeforeExitObserve_ = nullptr;
+    void* testBeforeExitContext_ = nullptr;
 };
 
 }  // namespace motchi::startup::launch

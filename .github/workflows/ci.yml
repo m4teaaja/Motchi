@@ -195,6 +195,7 @@ jobs:
           python --version
           python -m unittest discover -s tests/mock/discord_admin_bot -p 'test_*.py' -v
           python -m unittest discover -s tests/security/packaging -p 'test_*.py' -v
+          python -m unittest discover -s tests/game-qa/approved-host -p 'test_*.py' -v
           python release/packaging/dependency_inventory.py --root . --output "$RUNNER_TEMP/dependency-inventory.json"
 
   c-header-linux:

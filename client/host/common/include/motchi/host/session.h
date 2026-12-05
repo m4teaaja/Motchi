@@ -12,17 +12,22 @@
 
 namespace motchi::host {
 
-// A fresh make replaces the slot. Only a matching epoch owns repeats/breaks.
+// A fresh make replaces the slot. The disposition of a make owns its repeats and
+// its break across capture epochs (CE-10); a break clears the slot.
 class InputPairs {
 public:
     uint8_t route(const motchi_rt_input_event& event, uint8_t proposed) noexcept;
-    static constexpr size_t kSlots = 256 + MOTCHI_RT_MAX_MOUSE_BUTTON;
+    // True while a make of this slot is recorded and its break has not arrived.
+    [[nodiscard]] bool recorded(size_t slot) const noexcept { return owners_[slot].recorded; }
+    // One slot per set-1 scan code (plain and 0xE0-prefixed), then the mouse buttons.
+    static constexpr size_t kKeySlots = 512;
+    static constexpr size_t kSlots = kKeySlots + MOTCHI_RT_MAX_MOUSE_BUTTON;
     static size_t slot(const motchi_rt_input_event& event) noexcept;
 
 private:
     struct Owner {
-        uint32_t epoch = 0;
-        bool consumed = false;
+        bool recorded = false;
+        bool suppressed = false;
     };
     std::array<Owner, kSlots> owners_{};
 };
@@ -85,6 +90,9 @@ public:
     motchi_rt_status frame(uint64_t nowNs, uint64_t syntheticIntervalNs = 0);
     motchi_rt_status sample(uint64_t nowNs, uint64_t syntheticIntervalNs);
     uint8_t input(motchi_rt_input_event event);
+    // Records a fresh make that the host applies without the runtime (e.g. a
+    // native shortcut passed to the system), so it supersedes any stale slot.
+    void supersede(motchi_rt_input_event event) noexcept;
     void cancel();
     void close();
     void pump();
