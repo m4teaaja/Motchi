@@ -26,6 +26,21 @@ NATIVE_QA_LOCK = {
 
 
 class DependencyInventoryTests(unittest.TestCase):
+    NATIVE_TUF = "tests/security/standalone/native_tuf/CMakeLists.txt"
+    NATIVE_TUF_STATE = "tests/security/standalone/native_tuf/state/CMakeLists.txt"
+    NATIVE_QA_CMAKE = "client/provisioner/native-qa/CMakeLists.txt"
+    README = "tests/security/release/tuf/testdata/README.md"
+
+    def write_text(self, root, relative, text):
+        (root / relative).parent.mkdir(parents=True, exist_ok=True)
+        (root / relative).write_text(text, encoding="utf-8")
+
+    def replace_in(self, root, relative, old, new):
+        path = root / relative
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
     def write_native_qa_lock(self, root, lock):
         (root / "client/provisioner/native-qa").mkdir(parents=True, exist_ok=True)
         (root / "client/provisioner/native-qa/dependency-lock.json").write_text(
@@ -47,11 +62,12 @@ class DependencyInventoryTests(unittest.TestCase):
         (root / ".github/workflows/ci.yml").write_text(
             "uses: actions/checkout@" + "b" * 40 + " # v1.0\n", encoding="utf-8")
         (root / "tests/security/standalone/native_tuf/state").mkdir(parents=True)
-        for relative in ("tests/security/standalone/native_tuf/CMakeLists.txt",
-                         "tests/security/standalone/native_tuf/state/CMakeLists.txt"):
+        for relative in (self.NATIVE_TUF, self.NATIVE_TUF_STATE):
             (root / relative).write_text(
+                "FetchContent_Declare(nlohmann_json\n"
                 "    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz\n"
-                "    URL_HASH SHA256=" + "c" * 64 + "\n", encoding="utf-8")
+                "    URL_HASH SHA256=" + "c" * 64 + "\n"
+                "    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)\n", encoding="utf-8")
         (root / "tests/security/release/tuf/testdata").mkdir(parents=True)
         (root / "tests/security/release/tuf/testdata/README.md").write_text(
             "source archive SHA-256 " + "d" * 64 + "; static libsodium.lib SHA-256 " + "e" * 64
@@ -137,6 +153,83 @@ class DependencyInventoryTests(unittest.TestCase):
             self.assertEqual(nlohmann["license"]["name"], "NOT_RECORDED_IN_TRACKED_FILE")
             self.assertTrue(any("nlohmann/json license" in gap for gap in document["gaps"]))
             self.assertEqual(document["status"], "PASS_WITH_GAPS")
+
+    def test_test_only_entries_do_not_claim_native_qa_consumer(self):
+        temp, root = self.fixture()
+        with temp:
+            for item in build_inventory(root)["native_test_inputs"]:
+                self.assertNotIn("consumers", item)
+
+    def test_native_qa_archive_urls_must_be_https_and_expected_file(self):
+        for key, bad in (
+                ("libsodium", "http://download.libsodium.org/libsodium/releases/libsodium-1.0.22-msvc.zip"),
+                ("libsodium", "https://download.libsodium.org/libsodium/releases/other.zip"),
+                ("nlohmann_json", "https://github.com/nlohmann/json/releases/download/v3.12.0/other.tar.xz"),
+                ("nlohmann_json", "not a url")):
+            temp, root = self.fixture()
+            with temp:
+                lock = copy.deepcopy(NATIVE_QA_LOCK)
+                lock[key]["archive"] = bad
+                self.write_native_qa_lock(root, lock)
+                with self.assertRaisesRegex(InventoryError, "malformed native QA pin"):
+                    build_inventory(root)
+
+    def test_readme_pins_must_be_present_on_different_build_path(self):
+        # The fixture's lock archive differs from the README source archive, so these exercise the different-build path.
+        for old, new in (
+                ("static libsodium.lib SHA-256 " + "e" * 64, "static libsodium.lib SHA-256 xyz"),
+                ("upstream ISC license SHA-256 " + "f" * 64, "upstream ISC license SHA-256 " + "f" * 63),
+                ("source archive SHA-256 " + "d" * 64, "source archive SHA-256 " + "d" * 63)):
+            temp, root = self.fixture()
+            with temp:
+                self.replace_in(root, self.README, old, new)
+                with self.assertRaisesRegex(InventoryError, "tracked libsodium 1.0.22 pins missing or malformed"):
+                    build_inventory(root)
+
+    def test_commented_native_qa_lock_read_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            self.write_text(root, self.NATIVE_QA_CMAKE,
+                            '# file(READ "${CMAKE_CURRENT_SOURCE_DIR}/dependency-lock.json" dependency_lock)\n')
+            with self.assertRaisesRegex(InventoryError, "no active read"):
+                build_inventory(root)
+
+    def test_bracket_commented_native_qa_lock_read_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            self.write_text(root, self.NATIVE_QA_CMAKE,
+                            '#[[\nfile(READ "${CMAKE_CURRENT_SOURCE_DIR}/dependency-lock.json" dependency_lock)\n]]\n')
+            with self.assertRaisesRegex(InventoryError, "no active read"):
+                build_inventory(root)
+
+    def test_overlong_url_hash_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            self.replace_in(root, self.NATIVE_TUF, "SHA256=" + "c" * 64, "SHA256=" + "c" * 65)
+            with self.assertRaisesRegex(InventoryError, "malformed tracked URL_HASH"):
+                build_inventory(root)
+
+    def test_url_and_url_hash_must_come_from_same_fetch_block(self):
+        temp, root = self.fixture()
+        with temp:
+            self.write_text(root, self.NATIVE_TUF,
+                            "FetchContent_Declare(nlohmann_json\n"
+                            "    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz)\n"
+                            "FetchContent_Declare(other_dependency\n"
+                            "    URL_HASH SHA256=" + "c" * 64 + ")\n")
+            with self.assertRaisesRegex(InventoryError, "missing or duplicated"):
+                build_inventory(root)
+
+    def test_commented_url_hash_is_not_a_pin(self):
+        temp, root = self.fixture()
+        with temp:
+            self.write_text(root, self.NATIVE_TUF,
+                            "FetchContent_Declare(nlohmann_json\n"
+                            "    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz\n"
+                            "    # URL_HASH SHA256=" + "c" * 64 + "\n"
+                            "    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)\n")
+            with self.assertRaisesRegex(InventoryError, "missing or duplicated"):
+                build_inventory(root)
 
     def test_inventory_is_deterministic(self):
         temp, root = self.fixture()
