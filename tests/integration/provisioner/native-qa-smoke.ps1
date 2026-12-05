@@ -263,8 +263,12 @@ Push-Location $out
 try {
     Invoke-PreflightCMake -S "$root/client/provisioner/native-qa" -B "$out/native-helper" -G Ninja `
         "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_BUILD_TYPE=Release `
-        "-DMOTCHI_SODIUM_ARCHIVE=$archive" "-DCMAKE_CXX_COMPILER=$cl" "-DCMAKE_LINKER=$link" @nlohmannArgument
+        "-DMOTCHI_SODIUM_ARCHIVE=$archive" "-DCMAKE_CXX_COMPILER=$cl" "-DCMAKE_LINKER=$link" `
+        -DMOTCHI_NATIVE_QA_ENABLE_DISPOSABLE_PIPE_FIXTURE=ON @nlohmannArgument
     if ($LASTEXITCODE) { throw 'Native QA helper configure failed' }
+    if (!(Select-String -LiteralPath "$out/native-helper/build.ninja" -Pattern 'motchi_pipe_v2_disposable_fixture' -Quiet)) {
+        throw 'Explicit disposable fixture option did not create its isolated QA target'
+    }
     $pinnedJsonHeaderHash = (Get-FileHash -LiteralPath "$out/native-helper/verified-nlohmann-json/json/include/nlohmann/json.hpp").Hash
     $pinnedSodiumHeaderHash = (Get-FileHash -LiteralPath "$out/native-helper/verified-libsodium/libsodium/include/sodium.h").Hash
     Add-Content -LiteralPath "$out/native-helper/verified-nlohmann-json/json/include/nlohmann/json.hpp" -Value '// synthetic stale source corruption' -Encoding ascii
@@ -294,6 +298,7 @@ try {
     if ($LASTEXITCODE) { throw 'Native verifier positive/rejection tests failed' }
     'PASS CTest native verifier positive/rejection cases' | Add-Content -LiteralPath $evidencePath -Encoding utf8
     Copy-Item "$out/native-helper/motchi_provisioner.exe" .\motchi_provisioner.exe
+    Copy-Item "$out/native-helper/motchi_pipe_v2_disposable_fixture.exe" .\motchi_pipe_v2_disposable_fixture.exe
     & .\motchi_provisioner.exe --synthetic-verifier-self-test
     if ($LASTEXITCODE) { throw 'Synthetic verifier positive/rejection path failed' }
     'PASS helper synthetic verifier self-test' | Add-Content -LiteralPath $evidencePath -Encoding utf8
@@ -325,17 +330,17 @@ inline constexpr uint64_t kMotchiHelperLength = $length;
     if ($LASTEXITCODE) { throw "Pair smoke failed: $LASTEXITCODE" }
     'PASS native helper pairing smoke' | Add-Content -LiteralPath $evidencePath -Encoding utf8
     & python "$PSScriptRoot/native_qa_fixtures.py" (Join-Path $out 'motchi_provisioner.exe') `
-        (Join-Path $out 'motchi_standalone_startup.exe')
+        (Join-Path $out 'motchi_standalone_startup.exe') (Join-Path $out 'motchi_pipe_v2_disposable_fixture.exe')
     if ($LASTEXITCODE) { throw 'QA pipe/helper fixtures failed' }
     'PASS Python pipe/helper fixtures' | Add-Content -LiteralPath $evidencePath -Encoding utf8
     # Scan and hash exactly the three freshly built images, after all builds completed.
-    $images = @('motchi_provisioner.exe','startup_helper_pair_smoke.exe','motchi_standalone_startup.exe')
+    $images = @('motchi_provisioner.exe','motchi_pipe_v2_disposable_fixture.exe','startup_helper_pair_smoke.exe','motchi_standalone_startup.exe')
     $imagePaths = @($images | ForEach-Object { Join-Path $out $_ })
     $beforeScan = @($imagePaths | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
     $scanOutput = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root/build/ci/foundation/check-pe-hardening.ps1" -Directory $out 2>&1 | Out-String)
     if ($LASTEXITCODE) { throw 'PE check failed' }
-    if ($scanOutput -notmatch '(?m)^pe-hardening: 3 images, 0 failures\s*$') {
-        throw "PE scanner did not report exactly three images and zero failures: $scanOutput"
+    if ($scanOutput -notmatch '(?m)^pe-hardening: 4 images, 0 failures\s*$') {
+        throw "PE scanner did not report exactly four images and zero failures: $scanOutput"
     }
     $scanOutput | Add-Content -LiteralPath $evidencePath -Encoding utf8
     $afterScan = @($imagePaths | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
@@ -344,6 +349,6 @@ inline constexpr uint64_t kMotchiHelperLength = $length;
         "$([IO.Path]::GetFileName($imagePath)) SHA256 $((Get-FileHash -LiteralPath $imagePath).Hash)" |
             Add-Content -LiteralPath $evidencePath -Encoding utf8
     }
-    'PASS final PE scan; exactly three scanned images; image hashes unchanged by scan' | Add-Content -LiteralPath $evidencePath -Encoding utf8
+'PASS final PE scan; exactly four scanned images; image hashes unchanged by scan' | Add-Content -LiteralPath $evidencePath -Encoding utf8
     Get-Content -LiteralPath $evidencePath
 } finally { Pop-Location }
