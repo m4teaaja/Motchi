@@ -7,7 +7,7 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 | # | Problem | Priority | Status | Responsible | Next step |
 | --- | --- | --- | --- | --- | --- |
 | 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL** | Sol (breakdown), then Luna | Start the first two native qualification packages |
-| 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN** | Luna; Sol (budget); owner approves | Accept the ordinary startup load; submit the budget proposal |
+| 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN** | Luna; Sol (budget); owner approves | Accept the ordinary startup load; owner decides the [budget proposal](development/proposals/MOT-004_BUDGET_PROPOSAL.md) |
 | 8 | DS-08 crash coverage | 2 | **PARTIAL**, in candidate | Lead | Add restart-load and failed-replacement kill cases after item 4 |
 | 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **FIXED** in candidate (Sol sign-off) | Lead | Close when hosted CI confirms the candidate |
 | 7 | S13-B host event gate | 3 | **REDESIGN** | Haiku; Sol reviews | Implement the narrowed design below |
