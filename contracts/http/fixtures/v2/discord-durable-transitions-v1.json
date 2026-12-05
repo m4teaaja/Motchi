@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "status": "steward_amendment_draft_pending_provider_and_consumer_review",
+  "status": "accepted_after_provider_and_consumer_review_2026-12-05",
   "implementation": "none",
   "requestId": "server_generated_id_of_transition_request_even_in_detached_bounded_context",
   "eventTime": "qualified_utc_lower_bound_sampled_for_transition",

@@ -35,8 +35,8 @@ func TestV2DiscordDurableTransitionsGolden(t *testing.T) {
 		}
 	}
 	v2Fixtures(t, "discord-durable-transitions-v1", &golden)
-	if golden.Version != 1 || golden.Status != "steward_amendment_draft_pending_provider_and_consumer_review" || golden.Implementation != "none" {
-		t.Fatalf("draft status = version %d, %q, implementation %q", golden.Version, golden.Status, golden.Implementation)
+	if golden.Version != 1 || golden.Status != "accepted_after_provider_and_consumer_review_2026-12-05" || golden.Implementation != "none" {
+		t.Fatalf("amendment status = version %d, %q, implementation %q", golden.Version, golden.Status, golden.Implementation)
 	}
 	if golden.RequestID != "server_generated_id_of_transition_request_even_in_detached_bounded_context" || golden.EventTime != "qualified_utc_lower_bound_sampled_for_transition" {
 		t.Fatalf("request/time definitions = %q / %q", golden.RequestID, golden.EventTime)
