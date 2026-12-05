@@ -244,6 +244,10 @@ bool runCrashCase(const std::filesystem::path& directory,unsigned serial,const w
         std::wcerr<<L"reader assertion failed; serial="<<serial<<L" expected="<<expected<<L" exit="<<readerExit<<L"\n";
         return false;
     }
+    // The marker is published first: no state record may exist at any marker kill point.
+    if(scenario==Scenario::marker&&std::filesystem::exists(directory/L"state-v1.json")) {
+        std::cerr<<"state record present after marker publication; serial="<<serial<<"\n"; return false;
+    }
     // The record publication must leave the enrollment marker present and byte-identical.
     if(scenario==Scenario::record) {
         std::ifstream marker(directory/L"enrollment-v1.json",std::ios::binary);
@@ -290,7 +294,9 @@ int wmain(int argc,wchar_t** argv) {
         std::filesystem::remove_all(pre); std::filesystem::remove_all(post); std::filesystem::remove_all(moved); std::filesystem::remove_all(restored);
     }
     {
-        // DS-08 enrollment kill points. Ordinary full load and startup validation are NOT covered: the store has no API for them.
+        // DS-08 enrollment kill points: at boundary entry (before the final checks and the replacement)
+        // and after a successful replacement. NOT covered: a kill after a replacement that reported failure,
+        // and the ordinary full load and startup validation, for which the store has no API.
         if(!runCrashCase(newDirectory(9005),9005,L"before",L"absent",Scenario::marker)) { std::cerr<<"FAIL: enrollment marker killed before replacement invocation left a marker\n"; return 1; }
         std::cout<<"PASS: enrollment marker killed before replacement left no marker\n";
         if(!runCrashCase(newDirectory(9006),9006,L"after",L"absent-or-intended",Scenario::marker)) { std::cerr<<"FAIL: enrollment marker killed after replacement was neither absent nor exact intended bytes\n"; return 1; }
