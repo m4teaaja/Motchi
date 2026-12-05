@@ -194,6 +194,14 @@ class DependencyInventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(InventoryError, "no active read"):
                 build_inventory(root)
 
+    def test_declare_inside_multiline_string_is_not_a_pin(self):
+        temp, root = self.fixture()
+        with temp:
+            text = (root / self.NATIVE_TUF).read_text(encoding="utf-8")
+            self.write_text(root, self.NATIVE_TUF, 'message("\n' + text + '")\n')
+            with self.assertRaisesRegex(InventoryError, "FetchContent_Declare block missing"):
+                build_inventory(root)
+
     def test_overlong_readme_digest_is_rejected(self):
         for digest in ("d", "e", "f"):
             temp, root = self.fixture()

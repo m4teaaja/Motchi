@@ -125,7 +125,8 @@ def cmake_active_text(text: str) -> str:
     while pos < length:
         char = text[pos]
         if in_quote:
-            out.append(char)
+            # A quoted argument spanning lines must never put its text at a command position.
+            out.append(" " if char == "\n" else char)
             if char == "\\" and pos + 1 < length:
                 out.append(text[pos + 1])
                 pos += 2
@@ -165,7 +166,7 @@ def fetchcontent_pin(root: Path, relative: str, name: str = "nlohmann_json") -> 
     """Return the URL and URL_HASH of one active FetchContent_Declare block, read from the same block."""
     text = require_file(root, relative).read_text(encoding="utf-8")
     active = cmake_active_text(text)
-    blocks = re.findall(r"(?i)\bFetchContent_Declare\s*\(\s*" + re.escape(name) + r"\b([^)]*)\)", active)
+    blocks = re.findall(r"(?im)^[ \t]*FetchContent_Declare\s*\(\s*" + re.escape(name) + r"\b([^)]*)\)", active)
     if len(blocks) != 1:
         raise InventoryError(f"tracked {name} FetchContent_Declare block missing or duplicated: {relative}")
     urls = re.findall(r"^[ \t]*URL[ \t]+(\S+)[ \t]*$", blocks[0], re.MULTILINE)
