@@ -735,3 +735,41 @@ func TestV2RefreshClockFenceInsideRotationIsNotExpiry(t *testing.T) {
 	}
 	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
 }
+
+// A challenge that expires while the provider-denial audit waits for the
+// repository is expiry, not a retryable refusal.
+func TestV2RefreshExpiryDuringProviderDenialAuditIsAuthentication(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.discord.check = func(context.Context, string) error {
+		h.repo.updateV2BeforeHook = func(context.Context) error {
+			h.clock.set(ptrInt(121), ptrInt(121))
+			return svc.ErrV2NotCommitted
+		}
+		return svc.ErrUnauth
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 401, "authentication_failed", 301)
+}
+
+// A visit that stages only a denial row cannot have rotated or retired
+// anything, so an uncertain commit of it is still "not committed".
+func TestV2RefreshUnknownDenialOnlyCommitIsNotCommitted(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.discord.check = func(context.Context, string) error {
+		// The predecessor stops being live between the spend and the rotation.
+		for id, account := range h.repo.v2 {
+			account.Refresh.ExpiresAt = account.Refresh.IssuedAt
+			h.repo.v2[id] = account
+		}
+		h.repo.v2CommitFault = "unknown-denial"
+		return nil
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+}

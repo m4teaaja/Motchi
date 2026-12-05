@@ -165,6 +165,15 @@ func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error
 		return errors.Join(svc.ErrV2NotCommitted, tx.rollback(ctx, err))
 	}
 	for _, e := range tx.audit {
+		if r.v2CommitFault == "unknown-denial" && e.Action == "refresh.rotate" && e.Outcome == "deny" {
+			if err := tx.finish(ctx, func() {}, func() {
+				r.mu.Unlock()
+				locked = false
+			}); err != nil {
+				return errors.Join(svc.ErrV2NotCommitted, err)
+			}
+			return svc.ErrUnavailable
+		}
 		if e.Action == "refresh.rotate" && e.Outcome == "allow" || e.Action == "refresh.retire" {
 			switch r.v2CommitFault {
 			case "rollback":

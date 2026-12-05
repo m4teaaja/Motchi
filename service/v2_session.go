@@ -304,6 +304,10 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 			}
 			return tx.Audit(v2Audit(ctx, now, key, account, account, "refresh.provider", "deny", "provider_authentication"))
 		}); err != nil {
+			// The challenge may have expired while this audit waited.
+			if f.elapsed(&work) {
+				return AuthResult{}, ErrUnauth
+			}
 			return AuthResult{}, refundRefresh()
 		}
 		return AuthResult{}, ErrUnauth
@@ -316,7 +320,8 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 	defer clear(credentials.refresh)
 	var out AuthResult
 	outcome := ErrUnauth
-	visited := false
+	// mutates records that the visit staged work that can rotate or retire.
+	visited, mutates := false, false
 	err = f.store.UpdateV2(ctx, func(tx V2Transaction) error {
 		visited = true
 		now, err := f.acceptTime(tx)
@@ -340,6 +345,7 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 			event.Outcome, event.Reason = "deny", "expired_or_replayed"
 			return tx.Audit(event)
 		}
+		mutates = true
 		before := *a
 		prior := a.Refresh.V2Token
 		if err := g.observe(ctx, tx, a, now, key); err != nil {
@@ -384,7 +390,7 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 	if err == nil {
 		return out, outcome
 	}
-	if !visited || errors.Is(err, ErrV2NotCommitted) {
+	if !visited || !mutates || errors.Is(err, ErrV2NotCommitted) {
 		// Nothing committed. An elapsed cutoff, including one consumed by the
 		// repository lock wait, or a refusal at commit stays a definitive 401.
 		if f.elapsed(&work) || errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
