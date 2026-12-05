@@ -120,7 +120,8 @@ struct DirectoryCleanup final {
 };
 std::wstring quote(const std::wstring& value) { return L"\""+value+L"\""; }
 std::wstring executablePath() { std::vector<wchar_t> path(32768); const DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size())); return n&&n<path.size()?std::wstring(path.data(),n):std::wstring{}; }
-// Writer exit codes: 20 setup, 21 publish failed, 22 published, 23 release wait not signaled.
+// Writer exit codes: 20 setup, 21 publish failed, 22 published. A parked writer never
+// exits by itself; only the parent's TerminateProcess(91) ends it, so 91 is the sole kill proof.
 // Reader exit codes: 40 exact old record, 41 exact new record, 30 other record,
 // 31 Publish did not stop at the locked validator, 19 bad arguments.
 constexpr DWORD readerOldCode=40;
@@ -131,17 +132,17 @@ int childMain(int argc,wchar_t** argv) {
         HANDLE release=OpenEventW(SYNCHRONIZE,FALSE,argv[4]);
         if(!barrier||!release) { if(barrier) CloseHandle(barrier); if(release) CloseHandle(release); return 20; }
         const Boundary target=std::wstring_view(argv[5])==L"before"?Boundary::before_replace_boundary:Boundary::after_replace;
-        bool releaseFailed=false;
         auto options=optionsFor([&](Boundary at){
             if(at!=target) return false;
             if(!SetEvent(barrier)) return true;
-            // Bounded: if the parent never releases or kills us, fail instead of hanging.
-            if(WaitForSingleObject(release,writerWaitMs)!=WAIT_OBJECT_0) { releaseFailed=true; return true; }
+            // Park until terminated. The parent never signals release; it ends this process with
+            // TerminateProcess(91), and the kill-on-close job ends it if the parent dies first.
+            // No timeout here: a timed release would let the writer finish and exit 22 before the kill.
+            if(WaitForSingleObject(release,INFINITE)!=WAIT_OBJECT_0) return true;
             return false;
         });
         const auto result=Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(newRecord.begin(),newRecord.end()),options);
         CloseHandle(release); CloseHandle(barrier);
-        if(releaseFailed) return 23;
         return result.failure?21:22;
     }
     if(argc==4&&std::wstring_view(argv[1])==L"--fresh-reader") {
