@@ -29,7 +29,7 @@ struct Failure final {
 template<class T> struct Result final { std::optional<T> value; std::optional<Failure> failure; };
 
 enum class Boundary {
-    after_lock, after_temp_create, after_temp_write, after_temp_flush,
+    after_lock_create, after_lock, after_temp_create, after_temp_write, after_temp_flush,
     before_replace_checks, before_replace_boundary, after_replace,
     after_durability, before_reopen, after_reopen
 };

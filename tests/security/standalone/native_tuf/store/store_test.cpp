@@ -55,6 +55,7 @@ bool expectedFailure(const Result<Published>& result,Category category) {
 }
 
 int main() {
+    unsigned failedAssertions=0;
     const auto now=std::chrono::steady_clock::now();
     PublishOptions options{now+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
         [](const std::optional<std::vector<std::uint8_t>>&) { return std::optional<Failure>{}; },{}};
@@ -194,6 +195,27 @@ int main() {
         std::filesystem::remove_all(directory);
     }
     {
+        // Pause writer A as soon as the lock name is visible. Writer B must
+        // observe its atomically protected ACL and reach LockFileEx rather
+        // than rejecting a transient object as corrupt.
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: atomic lock ACL fixture setup\n"; return 2; }
+        std::optional<Failure> second;
+        const auto first=Publish(directory,L"state-v1.json",{'a'},optionsFor([&](Boundary at){
+            if(at!=Boundary::after_lock_create) return false;
+            auto brief=optionsFor(); brief.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
+            second=Publish(directory,L"state-v1.json",{'b'},brief).failure;
+            return false;
+        }));
+        if(!second||second->category==Category::state_corrupt||
+           (second->category!=Category::state_timeout&&second->category!=Category::state_durability_uncertain)) {
+            std::cerr<<"second writer rejected newly visible lock before OS locking; category="
+                     <<(second?static_cast<int>(second->category):-1)<<"\n"; ++failedAssertions;
+        }
+        (void)first;
+        std::filesystem::remove_all(directory);
+    }
+    {
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"enrollment-v1.json","marker")) { std::cerr<<"BLOCKED: marker duplicate fixture setup\n"; return 2; }
         bool validatedMarker=false;
@@ -227,6 +249,44 @@ int main() {
             std::cerr<<"stale caller transition replaced bytes without locked policy validation\n"; return 1;
         }
         input.close();
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","validated")) { std::cerr<<"BLOCKED: snapshot write-sharing fixture setup\n"; return 2; }
+        bool validated=false, externalWriteOpened=false;
+        auto protectedSnapshot=optionsFor([&](Boundary at){
+            if(at!=Boundary::before_replace_boundary) return false;
+            HANDLE writer=CreateFileW((directory/L"state-v1.json").c_str(),GENERIC_WRITE,
+                FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
+            externalWriteOpened=writer!=INVALID_HANDLE_VALUE;
+            if(externalWriteOpened) CloseHandle(writer);
+            return false;
+        });
+        protectedSnapshot.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& current) {
+            validated=current&&std::string(current->begin(),current->end())=="validated";
+            return std::optional<Failure>{};
+        };
+        const auto result=Publish(directory,L"state-v1.json",{'n','e','w'},protectedSnapshot);
+        if(!validated||externalWriteOpened||!expectedFailure(result,Category::state_durability_uncertain)) {
+            std::cerr<<"validated snapshot permitted a concurrent write; opened="<<externalWriteOpened<<"\n"; ++failedAssertions;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: absent destination collision fixture setup\n"; return 2; }
+        bool raced=false;
+        const auto result=Publish(directory,L"state-v1.json",{'n','e','w'},optionsFor([&](Boundary at){
+            if(at==Boundary::before_replace_boundary) raced=writeProtectedFile(directory/L"state-v1.json","arrived-after-check");
+            return false;
+        }));
+        std::ifstream input(directory/L"state-v1.json",std::ios::binary);
+        const std::string actual((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        input.close();
+        if(!raced||!expectedFailure(result,Category::state_durability_uncertain)||actual!="arrived-after-check") {
+            std::cerr<<"absent destination race overwrote unvalidated bytes; raced="<<raced<<" actual="<<actual<<"\n"; ++failedAssertions;
+        }
         std::filesystem::remove_all(directory);
     }
     {
@@ -358,7 +418,6 @@ int main() {
         {Boundary::before_reopen,Category::state_durability_uncertain},
         {Boundary::after_reopen,Category::state_durability_uncertain}
     }};
-    unsigned failedAssertions=0;
     for(const auto& item:faults) {
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected disposable directory ACL setup\n"; return 2; }
@@ -388,7 +447,7 @@ int main() {
         if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: late expiry fixture setup\n"; return 2; }
         unsigned evaluations=0;
         auto late=optionsFor();
-        late.expired=[&] { return ++evaluations==3; };
+        late.expired=[&] { return ++evaluations==4; };
         const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
         if(!expectedFailure(result,Category::state_durability_uncertain)) {
             std::cerr<<"late expiry overrode uncertain namespace durability\n"; return 1;
@@ -400,7 +459,7 @@ int main() {
         if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: late clock fixture setup\n"; return 2; }
         unsigned evaluations=0;
         auto late=optionsFor();
-        late.clockTrusted=[&] { return ++evaluations!=3; };
+        late.clockTrusted=[&] { return ++evaluations!=4; };
         const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
         if(!expectedFailure(result,Category::state_durability_uncertain)) {
             std::cerr<<"late clock failure overrode uncertain namespace durability\n"; return 1;
@@ -457,6 +516,32 @@ int main() {
         if(!held||!expectedFailure(result,Category::state_durability_uncertain)||result.failure->nativeError==0||
            result.failure->diagnosticReopen!=DiagnosticReopen::opened||actual!="old-record") {
             std::cerr<<"refused replacement was not reported; held="<<held<<"\n"; ++failedAssertions;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: boundary expiry fixture setup\n"; return 2; }
+        unsigned evaluations=0; bool boundaryReached=false;
+        auto late=optionsFor([&](Boundary at){boundaryReached=boundaryReached||at==Boundary::before_replace_boundary; return false;});
+        late.expired=[&] { return ++evaluations==3; };
+        const auto result=Publish(directory,L"state-v1.json",{'x'},late);
+        if(!boundaryReached||!expectedFailure(result,Category::expired)||std::filesystem::exists(directory/L"state-v1.json")) {
+            std::cerr<<"expiry arising at replacement boundary did not prevent rename; evaluations="<<evaluations
+                     <<" category="<<(result.failure?static_cast<int>(result.failure->category):-1)<<"\n"; ++failedAssertions;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: boundary clock fixture setup\n"; return 2; }
+        unsigned evaluations=0; bool boundaryReached=false;
+        auto late=optionsFor([&](Boundary at){boundaryReached=boundaryReached||at==Boundary::before_replace_boundary; return false;});
+        late.clockTrusted=[&] { return ++evaluations!=3; };
+        const auto result=Publish(directory,L"state-v1.json",{'x'},late);
+        if(!boundaryReached||!expectedFailure(result,Category::clock_untrusted)||std::filesystem::exists(directory/L"state-v1.json")) {
+            std::cerr<<"clock distrust arising at replacement boundary did not prevent rename; evaluations="<<evaluations
+                     <<" category="<<(result.failure?static_cast<int>(result.failure->category):-1)<<"\n"; ++failedAssertions;
         }
         std::filesystem::remove_all(directory);
     }

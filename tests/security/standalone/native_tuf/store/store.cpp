@@ -104,22 +104,32 @@ bool exactAcl(HANDLE h) {
     }
     return sawUser && sawSystem;
 }
-bool protectAcl(HANDLE h) {
+Handle createProtected(const std::filesystem::path& path,DWORD access,DWORD share,DWORD flags) {
     std::vector<std::uint8_t> userBytes;
     PSID user{};
-    if (!currentUserSid(user,userBytes)) return false;
+    if(!currentUserSid(user,userBytes)) { SetLastError(ERROR_INVALID_OWNER); return {}; }
     std::array<std::uint8_t,SECURITY_MAX_SID_SIZE> systemBytes{};
     DWORD systemSize=static_cast<DWORD>(systemBytes.size());
-    if (!CreateWellKnownSid(WinLocalSystemSid,nullptr,systemBytes.data(),&systemSize)) return false;
+    if(!CreateWellKnownSid(WinLocalSystemSid,nullptr,systemBytes.data(),&systemSize)) return {};
     EXPLICIT_ACCESSW entries[2]{};
-    for (auto& entry:entries) { entry.grfAccessPermissions=FILE_ALL_ACCESS; entry.grfAccessMode=SET_ACCESS; entry.grfInheritance=NO_INHERITANCE; entry.Trustee.TrusteeForm=TRUSTEE_IS_SID; entry.Trustee.TrusteeType=TRUSTEE_IS_USER; }
+    for(auto& entry:entries) {
+        entry.grfAccessPermissions=FILE_ALL_ACCESS;
+        entry.grfAccessMode=SET_ACCESS;
+        entry.grfInheritance=NO_INHERITANCE;
+        entry.Trustee.TrusteeForm=TRUSTEE_IS_SID;
+        entry.Trustee.TrusteeType=TRUSTEE_IS_USER;
+    }
     entries[0].Trustee.ptstrName=static_cast<LPWSTR>(user);
     entries[1].Trustee.ptstrName=reinterpret_cast<LPWSTR>(systemBytes.data());
     PACL acl{};
-    if (SetEntriesInAclW(2,entries,nullptr,&acl)!=ERROR_SUCCESS) return false;
-    std::unique_ptr<void,decltype(&LocalFree)> guard(acl,LocalFree);
-    return SetSecurityInfo(h,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
-        nullptr,nullptr,acl,nullptr)==ERROR_SUCCESS;
+    if(SetEntriesInAclW(2,entries,nullptr,&acl)!=ERROR_SUCCESS) return {};
+    std::unique_ptr<void,decltype(&LocalFree)> aclGuard(acl,LocalFree);
+    SECURITY_DESCRIPTOR descriptor{};
+    if(!InitializeSecurityDescriptor(&descriptor,SECURITY_DESCRIPTOR_REVISION) ||
+       !SetSecurityDescriptorDacl(&descriptor,TRUE,acl,FALSE) ||
+       !SetSecurityDescriptorControl(&descriptor,SE_DACL_PROTECTED,SE_DACL_PROTECTED)) return {};
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes),&descriptor,FALSE};
+    return Handle(CreateFileW(path.c_str(),access,share,&attributes,CREATE_NEW,flags,nullptr));
 }
 Handle openPath(const std::filesystem::path& p, DWORD access, DWORD share, DWORD creation, DWORD flags) {
     return Handle(CreateFileW(p.c_str(),access,share,nullptr,creation,flags,nullptr));
@@ -158,7 +168,7 @@ bool writeAll(HANDLE h,const std::vector<std::uint8_t>& bytes) {
 // the native call accepts a destination name relative to the pinned directory
 // handle. Layout and flags follow FILE_RENAME_INFORMATION in the Windows Driver
 // Kit documentation of NtSetInformationFile (information class 65).
-NTSTATUS renameRelative(HANDLE source, HANDLE directory, const std::wstring& name) {
+NTSTATUS renameRelative(HANDLE source, HANDLE directory, const std::wstring& name,bool replace) {
     using SetInformation = NTSTATUS (NTAPI*)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, int);
     constexpr int kFileRenameInformationEx = 65;
     constexpr ULONG kReplaceIfExists = 0x1, kPosixSemantics = 0x2;
@@ -168,7 +178,7 @@ NTSTATUS renameRelative(HANDLE source, HANDLE directory, const std::wstring& nam
     const auto call = ntdll ? reinterpret_cast<SetInformation>(GetProcAddress(ntdll, "NtSetInformationFile")) : nullptr;
     if (!call || name.empty() || name.size() >= 64) return kUnavailable;
     Information information{};
-    information.flags = kReplaceIfExists | kPosixSemantics;
+    information.flags = (replace?kReplaceIfExists:0) | kPosixSemantics;
     information.root = directory;
     information.length = static_cast<ULONG>(name.size() * sizeof(wchar_t));
     std::copy(name.begin(), name.end(), information.name);
@@ -207,14 +217,24 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     if (!dir) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     if (!noReparse(dir.value,true)||!directoryPathMatchesHandle(directory,dir.value)||!exactAcl(dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     const auto dirId=identity(dir.value); if(!dirId) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-    Handle lock=openPath(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|READ_CONTROL|WRITE_DAC,
-        FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH|FILE_FLAG_OVERLAPPED);
-    const DWORD lockOpenError=GetLastError();
-    if(!lock) return {{},failure(Category::state_io,Phase::locked_read,DiagnosticReopen::not_attempted,GetLastError())};
+    constexpr DWORD lockFlags=FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH|FILE_FLAG_OVERLAPPED;
+    Handle lock=createProtected(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|READ_CONTROL,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,lockFlags);
+    DWORD lockOpenError=ERROR_SUCCESS;
+    if(!lock) {
+        lockOpenError=GetLastError();
+        if(lockOpenError!=ERROR_FILE_EXISTS&&lockOpenError!=ERROR_ALREADY_EXISTS)
+            return {{},failure(Category::state_io,Phase::locked_read,DiagnosticReopen::not_attempted,lockOpenError)};
+        lock=openPath(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|READ_CONTROL,
+            FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_EXISTING,lockFlags);
+        if(!lock) return {{},failure(Category::state_io,Phase::locked_read,DiagnosticReopen::not_attempted,GetLastError())};
+        lockOpenError=ERROR_ALREADY_EXISTS;
+    }
     if(!directoryPathMatchesHandle(directory,dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+    if(checkpoint(options,Boundary::after_lock_create)) return {{},failure(Category::state_io,Phase::locked_read)};
     if(lockOpenError==ERROR_ALREADY_EXISTS) {
         if(!noReparse(lock.value,false)||!singleLink(lock.value)||!exactAcl(lock.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-    } else if(!protectAcl(lock.value)||!noReparse(lock.value,false)||!singleLink(lock.value)||!exactAcl(lock.value))
+    } else if(!noReparse(lock.value,false)||!singleLink(lock.value)||!exactAcl(lock.value))
         return {{},failure(Category::state_io,Phase::locked_read)};
     OVERLAPPED ov{};
     for (;;) {
@@ -228,7 +248,7 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::locked_read)};
     if(checkpoint(options,Boundary::after_lock)) return {{},failure(Category::state_io,Phase::locked_read)};
     Handle current=openPath(directory/std::wstring(committedName),GENERIC_READ|FILE_READ_ATTRIBUTES|READ_CONTROL,
-        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN);
+        FILE_SHARE_READ|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN);
     const DWORD currentOpenError=GetLastError();
     if(!directoryPathMatchesHandle(directory,dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     std::optional<Identity> currentId;
@@ -255,11 +275,11 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     if(!options.clockTrusted()) return {{},failure(Category::clock_untrusted,Phase::clock_evaluation)};
     if(options.expired()) return {{},failure(Category::expired,Phase::clock_evaluation)};
     const std::wstring tempName=randomName(); if(tempName.empty()) return {{},failure(Category::state_io,Phase::publication)};
-    Handle temp=openPath(directory/tempName,GENERIC_READ|GENERIC_WRITE|DELETE|READ_CONTROL|WRITE_DAC,
-        FILE_SHARE_READ,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH);
+    Handle temp=createProtected(directory/tempName,GENERIC_READ|GENERIC_WRITE|DELETE|READ_CONTROL,
+        FILE_SHARE_READ,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH);
     if(!temp) return {{},failure(Category::state_io,Phase::publication)};
     TempCleanup tempCleanup{temp.value,false};
-    if(!protectAcl(temp.value)||!noReparse(temp.value,false)||!singleLink(temp.value)||!exactAcl(temp.value)) return {{},failure(Category::state_io,Phase::publication)};
+    if(!noReparse(temp.value,false)||!singleLink(temp.value)||!exactAcl(temp.value)) return {{},failure(Category::state_io,Phase::publication)};
     const auto tempId=identity(temp.value); if(!tempId) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     if(checkpoint(options,Boundary::after_temp_create)||!writeAll(temp.value,intended)||checkpoint(options,Boundary::after_temp_write)) return {{},failure(Category::state_io,Phase::publication)};
     if(!FlushFileBuffers(temp.value)||checkpoint(options,Boundary::after_temp_flush)) return {{},failure(Category::state_io,Phase::publication)};
@@ -284,10 +304,13 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     }
     if(checkpoint(options,Boundary::before_replace_boundary)) return {{},failure(Category::state_timeout,Phase::publication)};
     if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::publication)};
+    if(!options.clockTrusted()) return {{},failure(Category::clock_untrusted,Phase::clock_evaluation)};
+    if(options.expired()) return {{},failure(Category::expired,Phase::clock_evaluation)};
+    if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::publication)};
     // The source is bound to the pinned temp handle and the destination name is
     // resolved against the retained directory handle.
     const std::wstring target(committedName);
-    const NTSTATUS renamed=renameRelative(temp.value,dir.value,target);
+    const NTSTATUS renamed=renameRelative(temp.value,dir.value,target,currentId.has_value());
     tempCleanup.boundaryEntered=true;
     if(renamed<0) {
         const auto replaceError=static_cast<std::uint32_t>(renamed);
