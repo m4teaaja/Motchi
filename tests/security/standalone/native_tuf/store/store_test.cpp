@@ -55,22 +55,43 @@ bool expectedFailure(const Result<Published>& result,Category category) {
 }
 constexpr std::string_view oldRecord="ordinary-record-v1\npayload=old-complete\noffer=disabled\nactivation=disabled\n";
 constexpr std::string_view newRecord="ordinary-record-v1\npayload=new-complete\noffer=disabled\nactivation=disabled\n";
+constexpr DWORD writerKillCode=91;
+constexpr DWORD readerTimeoutMs=10000;
+constexpr DWORD writerWaitMs=10000;
+// Every child runs in a kill-on-close job, so a dead parent cannot leave an orphan.
 struct Process final {
+    HANDLE job{nullptr};
     HANDLE process{INVALID_HANDLE_VALUE};
     HANDLE thread{INVALID_HANDLE_VALUE};
-    ~Process() { stop(); if(thread!=INVALID_HANDLE_VALUE) CloseHandle(thread); if(process!=INVALID_HANDLE_VALUE) CloseHandle(process); }
+    ~Process() {
+        if(job) CloseHandle(job);  // kill-on-close terminates any surviving child
+        if(thread!=INVALID_HANDLE_VALUE) CloseHandle(thread);
+        if(process!=INVALID_HANDLE_VALUE) CloseHandle(process);
+    }
     Process()=default; Process(const Process&)=delete; Process& operator=(const Process&)=delete;
     bool start(const std::wstring& command) {
+        job=CreateJobObjectW(nullptr,nullptr);
+        if(!job) return false;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return false;
         STARTUPINFOW startup{}; startup.cb=sizeof(startup); startup.dwFlags=STARTF_USESHOWWINDOW; startup.wShowWindow=SW_HIDE;
         PROCESS_INFORMATION info{}; std::vector<wchar_t> mutableCommand(command.begin(),command.end()); mutableCommand.push_back(L'\0');
-        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&info)) return false;
-        process=info.hProcess; thread=info.hThread; return true;
+        // Suspended start: the child is in the job before it executes any code.
+        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,&startup,&info)) return false;
+        process=info.hProcess; thread=info.hThread;
+        if(!AssignProcessToJobObject(job,process)) return false;
+        return ResumeThread(thread)!=static_cast<DWORD>(-1);
     }
-    bool stop(DWORD code=91) {
-        if(process==INVALID_HANDLE_VALUE) return true;
-        DWORD wait=WaitForSingleObject(process,0);
-        if(wait!=WAIT_OBJECT_0) { if(!TerminateProcess(process,code)) return false; wait=WaitForSingleObject(process,5000); }
-        return wait==WAIT_OBJECT_0;
+    // Succeeds only when the process was alive, TerminateProcess succeeded, it exited
+    // within the bound, and its exit code is exactly the injected one.
+    bool terminateVerified(DWORD code, DWORD& exitCode) {
+        if(process==INVALID_HANDLE_VALUE) return false;
+        if(WaitForSingleObject(process,0)==WAIT_OBJECT_0) { GetExitCodeProcess(process,&exitCode); return false; }
+        if(!TerminateProcess(process,code)) return false;
+        if(WaitForSingleObject(process,5000)!=WAIT_OBJECT_0) return false;
+        if(!GetExitCodeProcess(process,&exitCode)) return false;
+        return exitCode==code;
     }
 };
 struct DirectoryCleanup final {
@@ -79,38 +100,49 @@ struct DirectoryCleanup final {
 };
 std::wstring quote(const std::wstring& value) { return L"\""+value+L"\""; }
 std::wstring executablePath() { std::vector<wchar_t> path(32768); const DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size())); return n&&n<path.size()?std::wstring(path.data(),n):std::wstring{}; }
+// Writer exit codes: 20 setup, 21 publish failed, 22 published, 23 release wait not signaled.
+// Reader exit codes: 40 exact old record, 41 exact new record, 30 other record,
+// 31 Publish did not stop at the locked validator, 19 bad arguments.
+constexpr DWORD readerOldCode=40;
+constexpr DWORD readerNewCode=41;
 int childMain(int argc,wchar_t** argv) {
-    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     if(argc==6&&std::wstring_view(argv[1])==L"--crash-writer") {
         HANDLE barrier=OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[3]);
         HANDLE release=OpenEventW(SYNCHRONIZE,FALSE,argv[4]);
         if(!barrier||!release) { if(barrier) CloseHandle(barrier); if(release) CloseHandle(release); return 20; }
         const Boundary target=std::wstring_view(argv[5])==L"before"?Boundary::before_replace_boundary:Boundary::after_replace;
+        bool releaseFailed=false;
         auto options=optionsFor([&](Boundary at){
             if(at!=target) return false;
             if(!SetEvent(barrier)) return true;
-            WaitForSingleObject(release,INFINITE);
+            // Bounded: if the parent never releases or kills us, fail instead of hanging.
+            if(WaitForSingleObject(release,writerWaitMs)!=WAIT_OBJECT_0) { releaseFailed=true; return true; }
             return false;
         });
         const auto result=Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(newRecord.begin(),newRecord.end()),options);
-        CloseHandle(release); CloseHandle(barrier); return result.failure?21:22;
+        CloseHandle(release); CloseHandle(barrier);
+        if(releaseFailed) return 23;
+        return result.failure?21:22;
     }
     if(argc==4&&std::wstring_view(argv[1])==L"--fresh-reader") {
         const std::wstring_view choice=argv[3];
-        bool loaded=false,offerPossible=false,activationPossible=false,stopped=false;
-        auto options=optionsFor([&](Boundary at){ if(at==Boundary::before_replace_checks) stopped=true; return at==Boundary::before_replace_checks; });
-        options.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& bytes) {
-            const std::string_view record=bytes?std::string_view(reinterpret_cast<const char*>(bytes->data()),bytes->size()):std::string_view{};
-            loaded=bytes&&(choice==L"either"?(record==oldRecord||record==newRecord):record==(choice==L"old"?oldRecord:newRecord));
-            if(loaded) {
-                offerPossible=record.find("offer=enabled")!=std::string_view::npos;
-                activationPossible=record.find("activation=enabled")!=std::string_view::npos;
-            }
-            return std::optional<Failure>{};
+        if(choice!=L"old"&&choice!=L"new"&&choice!=L"either") return 19;
+        // The locked validator is the store's only read hook: it observes the committed
+        // bytes under the OS lock and then aborts, so the reader never replaces the record.
+        std::optional<std::vector<std::uint8_t>> observed;
+        bool validatorReached=false;
+        auto options=optionsFor();
+        options.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& bytes) -> std::optional<Failure> {
+            validatorReached=true; observed=bytes;
+            return Failure{Category::state_binding,Phase::operation_binding};
         };
         const auto result=Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(oldRecord.begin(),oldRecord.end()),options);
-        if(!loaded||offerPossible||activationPossible||!stopped||!expectedFailure(result,Category::state_io)) return 30;
-        return 0;
+        if(!validatorReached||!expectedFailure(result,Category::state_binding)) return 31;
+        if(!observed) return 30;
+        const std::string_view record(reinterpret_cast<const char*>(observed->data()),observed->size());
+        if(record==oldRecord&&(choice==L"old"||choice==L"either")) return readerOldCode;
+        if(record==newRecord&&(choice==L"new"||choice==L"either")) return readerNewCode;
+        return 30;
     }
     return 19;
 }
@@ -120,33 +152,50 @@ std::wstring writerCommand(const std::filesystem::path& directory,const std::wst
 std::wstring readerCommand(const std::filesystem::path& directory,const wchar_t* expected) {
     return quote(executablePath())+L" --fresh-reader "+quote(directory.wstring())+L" "+expected;
 }
-bool runCrashCase(const std::filesystem::path& directory,unsigned serial,const wchar_t* boundary,const wchar_t* expected,bool expectReaderSuccess) {
+// expected is "old", "new" or "either": the exact reader code that proves the loaded record.
+bool readerAccepts(DWORD code,std::wstring_view expected) {
+    if(expected==L"old") return code==readerOldCode;
+    if(expected==L"new") return code==readerNewCode;
+    return code==readerOldCode||code==readerNewCode;
+}
+bool runCrashCase(const std::filesystem::path& directory,unsigned serial,const wchar_t* boundary,const wchar_t* expected) {
     DirectoryCleanup cleanup{directory};
     if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json",std::string(oldRecord))) { std::cerr<<"crash fixture setup failed; serial="<<serial<<"\n"; return false; }
     const std::wstring event=L"Local\\MotchiNativeTufStoreCrash-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(serial);
     HANDLE barrier=CreateEventW(nullptr,TRUE,FALSE,event.c_str()); if(!barrier) { std::cerr<<"barrier creation failed; win32="<<GetLastError()<<"\n"; return false; }
     HANDLE release=CreateEventW(nullptr,TRUE,FALSE,(event+L"-release").c_str());
     if(!release) { std::cerr<<"release event creation failed; win32="<<GetLastError()<<"\n"; CloseHandle(barrier); return false; }
-    Process writer; bool ok=writer.start(writerCommand(directory,event,boundary));
+    Process writer;
+    bool ok=writer.start(writerCommand(directory,event,boundary));
     if(!ok) std::cerr<<"writer launch failed; win32="<<GetLastError()<<"\n";
     DWORD barrierWait=WAIT_FAILED;
-    if(ok) { barrierWait=WaitForSingleObject(barrier,10000); ok=barrierWait==WAIT_OBJECT_0; }
-    // Always reap the writer, including timeout and assertion-failure paths.
-    const bool reaped=writer.stop(); CloseHandle(release); CloseHandle(barrier);
-    if(!ok||!reaped) { std::cerr<<"writer barrier/reap failed; serial="<<serial<<" wait="<<barrierWait<<" reaped="<<reaped<<"\n"; return false; }
-    Process reader; if(!reader.start(readerCommand(directory,expected))) { std::cerr<<"reader launch failed; win32="<<GetLastError()<<"\n"; return false; }
-    const DWORD readerWait=WaitForSingleObject(reader.process,10000);
-    DWORD exitCode=DWORD(-1); if(readerWait==WAIT_OBJECT_0) GetExitCodeProcess(reader.process,&exitCode);
-    const bool readerReaped=reader.stop();
-    if(!readerReaped) { std::cerr<<"reader process did not reap; serial="<<serial<<" wait="<<readerWait<<"\n"; return false; }
-    if(readerWait!=WAIT_OBJECT_0||(expectReaderSuccess?exitCode!=0:exitCode!=30)) std::cerr<<"reader assertion failed; serial="<<serial<<" wait="<<readerWait<<" exit="<<exitCode<<" expected-success="<<expectReaderSuccess<<"\n";
-    return readerWait==WAIT_OBJECT_0&&(expectReaderSuccess?exitCode==0:exitCode==30);
+    if(ok) { barrierWait=WaitForSingleObject(barrier,writerWaitMs); ok=barrierWait==WAIT_OBJECT_0; }
+    // The kill must succeed and the writer must report exactly the injected code,
+    // proving it was alive at the barrier. An already-exited writer fails here.
+    DWORD writerExit=DWORD(-1);
+    const bool killed=writer.terminateVerified(writerKillCode,writerExit);
+    CloseHandle(release); CloseHandle(barrier);
+    if(!ok||!killed) { std::cerr<<"writer barrier/kill failed; serial="<<serial<<" wait="<<barrierWait<<" killed="<<killed<<" exit="<<writerExit<<"\n"; return false; }
+    Process reader;
+    if(!reader.start(readerCommand(directory,expected))) { std::cerr<<"reader launch failed; win32="<<GetLastError()<<"\n"; return false; }
+    const DWORD readerWait=WaitForSingleObject(reader.process,readerTimeoutMs);
+    DWORD readerExit=DWORD(-1);
+    if(readerWait!=WAIT_OBJECT_0) {
+        DWORD ignored=0; reader.terminateVerified(92,ignored);
+        std::cerr<<"reader timed out; serial="<<serial<<"\n";
+        return false;
+    }
+    if(!GetExitCodeProcess(reader.process,&readerExit)||!readerAccepts(readerExit,expected)) {
+        std::wcerr<<L"reader assertion failed; serial="<<serial<<L" expected="<<expected<<L" exit="<<readerExit<<L"\n";
+        return false;
+    }
+    return true;
 }
 }
 
 int wmain(int argc,wchar_t** argv) {
-    if(argc>1) return childMain(argc,argv);
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    if(argc>1) return childMain(argc,argv);
     unsigned failedAssertions=0;
     const auto now=std::chrono::steady_clock::now();
     PublishOptions options{now+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
@@ -157,22 +206,23 @@ int wmain(int argc,wchar_t** argv) {
     }
     {
         const auto pre=newDirectory(9001), post=newDirectory(9002), moved=newDirectory(9003);
-        if(!runCrashCase(pre,9001,L"before",L"old",true)) {
-            std::cerr<<"FAIL: killed at pre-replacement barrier did not restart with exactly the old record and disabled offer/activation\n"; return 1;
+        if(!runCrashCase(pre,9001,L"before",L"old")) {
+            std::cerr<<"FAIL: killed at pre-replacement barrier did not reload the exact old record through the locked validator\n"; return 1;
         }
-        std::cout<<"PASS: pre-replacement kill preserved exact old record; offer/activation disabled\n";
-        if(!runCrashCase(post,9002,L"after",L"either",true)) {
-            std::cerr<<"FAIL: post-replacement kill did not restart with one complete old or new record and disabled offer/activation\n"; return 1;
+        std::cout<<"PASS: pre-replacement kill reloaded the exact old record\n";
+        if(!runCrashCase(post,9002,L"after",L"either")) {
+            std::cerr<<"FAIL: post-replacement kill did not reload one exact complete old or new record\n"; return 1;
         }
-        std::cout<<"PASS: post-replacement kill loaded one complete old/new record; offer/activation disabled\n";
-        // Mutation control: moving the case-1 barrier after rename must violate its old-record assertion.
-        if(!runCrashCase(moved,9003,L"after",L"old",false)) {
-            std::cerr<<"FAIL: regression control did not reproduce case-1 failure with the barrier after rename\n"; return 1;
+        std::cout<<"PASS: post-replacement kill reloaded one exact complete old or new record\n";
+        // Mutation control: with the barrier after rename the reader must load the exact NEW
+        // record (code 41), which is the case-1 old-record assertion failing.
+        if(!runCrashCase(moved,9003,L"after",L"new")) {
+            std::cerr<<"FAIL: regression control did not load the exact new record with the barrier after rename\n"; return 1;
         }
-        std::cout<<"PASS: regression control reproduced case-1 failure after rename\n";
+        std::cout<<"PASS: regression control reproduced case-1 failure after rename (exact new record)\n";
         const auto restored=newDirectory(9004);
-        if(!runCrashCase(restored,9004,L"before",L"old",true)) {
-            std::cerr<<"FAIL: restored pre-replacement barrier no longer preserves the old record\n"; return 1;
+        if(!runCrashCase(restored,9004,L"before",L"old")) {
+            std::cerr<<"FAIL: restored pre-replacement barrier no longer reloads the exact old record\n"; return 1;
         }
         std::cout<<"PASS: restored pre-replacement barrier preserves case 1\n";
         std::filesystem::remove_all(pre); std::filesystem::remove_all(post); std::filesystem::remove_all(moved); std::filesystem::remove_all(restored);
