@@ -36,6 +36,8 @@ public:
 
     [[nodiscard]] bool start(const StartupLaunchContext& context, PipeV2Reader& reader,
                              Cancellation& cancellation, HANDLE supervisorLease = nullptr) noexcept;
+    // Controller generation for Cancellation/deadline state, independent of the
+    // per-pipe wire generation carried by frames.
     void setCancellationGeneration(uint32_t generation) noexcept {
         if (generation != 0 && generation_ != generation) { generation_ = generation; cancelSent_ = false; }
     }
@@ -58,7 +60,7 @@ public:
     [[nodiscard]] bool terminate() noexcept;
     void quarantine() noexcept;
     [[nodiscard]] bool cleanupMayBeActive() const noexcept {
-        return cancelAttempted_ || cancelSent_ || shutdownAttempted_ || quarantined_;
+        return cancelAttempted_ || cancelSent_ || outcomeMayClean_ || shutdownAttempted_ || quarantined_;
     }
     [[nodiscard]] uint64_t cleanupDeadline() const noexcept { return cleanupDeadline_; }
 
@@ -86,12 +88,14 @@ private:
     void* readPollContext_ = nullptr;
     detail::StopRequestLatch stopRequested_;
     uint32_t processId_ = 0;
-    uint32_t generation_ = 0;
+    uint32_t generation_ = 0;  // Controller namespace: Cancellation and cleanup proof.
+    uint32_t wireGeneration_ = 0;  // Current PipeV2Reader operation namespace.
     uint32_t outputSequence_ = 0;
     uint64_t deadline_ = 0;
     uint64_t cleanupDeadline_ = 0;
     bool cancelAttempted_ = false;
     bool cancelSent_ = false;
+    bool outcomeMayClean_ = false;
     bool shutdownAttempted_ = false;
     bool quarantined_ = false;
     bool jobAssigned_ = false;

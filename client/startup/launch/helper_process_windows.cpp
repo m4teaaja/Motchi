@@ -348,7 +348,12 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
 }
 
 bool HelperProcess::writeAll(std::span<const uint8_t> bytes, uint64_t deadline) noexcept {
-    if (testWrite_) return testWrite_(testIoContext_, bytes);
+    if (testWrite_) {
+        if (!testWrite_(testIoContext_, bytes)) return false;
+        // A successful write callback can still report after the host cutoff.
+        // Callers for cleanup-capable frames have already latched custody.
+        return (cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64()) < deadline;
+    }
     if (!parentInput_ || bytes.empty() || (cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64()) >= deadline)
         return false;
     size_t done = 0;
@@ -368,8 +373,9 @@ bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
     uint64_t writeDeadline = deadline_;
     if (type == MOTCHI_SP_V2_CANCEL || type == MOTCHI_SP_V2_SHUTDOWN || cancelSent_) {
         if (!cancellation_) return false;
-        const uint32_t cleanupGeneration = generation != 0 ? generation : generation_;
-        const uint64_t reportedDeadline = cancellation_->retirementDeadline(cleanupGeneration);
+        // generation_ is the controller namespace. `generation` is the pipe
+        // namespace (zero for SHUTDOWN), so it must never key cancellation.
+        const uint64_t reportedDeadline = cancellation_->retirementDeadline(generation_);
         if (cleanupDeadline_ == 0 && reportedDeadline != 0) cleanupDeadline_ = reportedDeadline;
         if (type == MOTCHI_SP_V2_CANCEL && cleanupDeadline_ == 0) return false;
         if (cleanupDeadline_ != 0) writeDeadline = std::min(writeDeadline, cleanupDeadline_);
@@ -399,6 +405,11 @@ bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
 bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
                                  std::span<const uint8_t> payload) noexcept {
     if (type == MOTCHI_SP_V2_CANCEL) cancelAttempted_ = true;
+    if (type == MOTCHI_SP_V2_LAUNCH_OUTCOME && payload.size() == MOTCHI_SP_V2_PAYLOAD_LAUNCH_OUTCOME &&
+        (payload[0] == MOTCHI_SP_V2_OUTCOME_FAILED || payload[0] == MOTCHI_SP_V2_OUTCOME_ABANDONED))
+        outcomeMayClean_ = true;
+    if (type == MOTCHI_SP_V2_DEVICE_AUTH || type == MOTCHI_SP_V2_SELECT_BUILD)
+        wireGeneration_ = generation;
     if (type == MOTCHI_SP_V2_SHUTDOWN) shutdownAttempted_ = true;
     const bool result = writeFrame(type, generation, payload);
     if (!result && !cleanupMayBeActive()) (void)terminate();
@@ -408,7 +419,7 @@ bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
 bool HelperProcess::writeNonce(uint16_t type, uint32_t generation, const HandoffNonce& nonce) noexcept {
     if (type == MOTCHI_SP_V2_CANCEL) {
         if (beforeCancelWrite_ && beforeCancelWrite_(beforeCancelWriteContext_) != CancelGate::Write) return false;
-        const bool sent = writePayload(type, generation, {});
+        const bool sent = writePayload(type, wireGeneration_, {});
         if (sent) cancelSent_ = true;
         return sent;
     }
@@ -453,11 +464,12 @@ void HelperProcess::quarantine() noexcept {
     process_ = detail::Handle{};
     job_ = detail::Handle{};
     image_ = VerifiedImagePin{};
-    processId_ = generation_ = outputSequence_ = 0;
+    processId_ = generation_ = wireGeneration_ = outputSequence_ = 0;
     deadline_ = 0;
     cleanupDeadline_ = 0;
     cancelAttempted_ = false;
     cancelSent_ = false;
+    outcomeMayClean_ = false;
     shutdownAttempted_ = false;
     quarantined_ = true;
     jobAssigned_ = false;
@@ -475,11 +487,12 @@ void HelperProcess::reset() noexcept {
     process_ = detail::Handle{};
     job_ = detail::Handle{};
     image_ = VerifiedImagePin{};
-    processId_ = generation_ = outputSequence_ = 0;
+    processId_ = generation_ = wireGeneration_ = outputSequence_ = 0;
     deadline_ = 0;
     cleanupDeadline_ = 0;
     cancelAttempted_ = false;
     cancelSent_ = false;
+    outcomeMayClean_ = false;
     shutdownAttempted_ = false;
     quarantined_ = false;
     jobAssigned_ = false;

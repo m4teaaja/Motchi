@@ -23,6 +23,7 @@ struct StandaloneAdapterTestAccess {
         std::vector<uint8_t> output;
         StandaloneAdapter* adapter = nullptr;
         std::shared_ptr<Cancellation> cancellation;
+        uint32_t controllerGeneration = 7;  // Fresh-pipe wire generation is 1 after retry.
         bool helperExited = true;
         bool runtimeAlive = false;
         bool cleanup = true;
@@ -33,6 +34,7 @@ struct StandaloneAdapterTestAccess {
         bool failedOutcomeWhilePinned = false;
         bool failWrites = false;
         bool partialCancelWrite = false;
+        bool outcomeCrossesDeadline = false;
         bool outcomeOnPoll = false;
         bool outcomeQueued = false;
         bool holdRead = false;
@@ -78,22 +80,25 @@ struct StandaloneAdapterTestAccess {
         if (p.partialCancelWrite && bytes.size() >= MOTCHI_SP_V2_HEADER_SIZE &&
             bytes[MOTCHI_SP_V2_OFFSET_TYPE] == static_cast<uint8_t>(MOTCHI_SP_V2_CANCEL)) {
             p.output.insert(p.output.end(), bytes.begin(), bytes.begin() + 7);
-            syntheticNowMs = p.cancellation->retirementDeadline(1);
+            syntheticNowMs = p.cancellation->retirementDeadline(p.controllerGeneration);
             return false;
         }
         p.output.insert(p.output.end(), bytes.begin(), bytes.end());
+        if (p.outcomeCrossesDeadline && bytes.size() >= MOTCHI_SP_V2_HEADER_SIZE &&
+            bytes[MOTCHI_SP_V2_OFFSET_TYPE] == static_cast<uint8_t>(MOTCHI_SP_V2_LAUNCH_OUTCOME))
+            syntheticNowMs += 20;
         return !p.failWrites;
     }
     static bool poll(void* context) noexcept {
         auto& p = *static_cast<Pipe*>(context);
-        if (++p.polls == 4) requestCancel(*p.cancellation, 1);
+        if (++p.polls == 4) requestCancel(*p.cancellation, p.controllerGeneration);
         return true;
     }
     static bool outcomePoll(void* context) noexcept {
         auto& p = *static_cast<Pipe*>(context);
         if (p.outcomeOnPoll && !p.outcomeQueued) {
             p.outcomeQueued = true;
-            (void)p.adapter->enqueueLaunchOutcome(1, MOTCHI_SP_V2_OUTCOME_FAILED);
+            (void)p.adapter->enqueueLaunchOutcome(p.controllerGeneration, MOTCHI_SP_V2_OUTCOME_FAILED);
         }
         return p.adapter && p.adapter->pumpReadOwner();
     }
@@ -134,12 +139,15 @@ struct StandaloneAdapterTestAccess {
         adapter.reader_ = std::make_unique<PipeV2Reader>(pairId);
         auto& reader = *adapter.reader_;
         adapter.cancellation_ = cancellation;
-        adapter.activeControllerGeneration_ = 1;
+        pipe.controllerGeneration = 7;
+        adapter.activeControllerGeneration_ = pipe.controllerGeneration;
         adapter.pairReceipt_ = reader.receipt();
-        adapter.helperCleanupProof_.begin(1);
+        adapter.helperCleanupProof_.begin(pipe.controllerGeneration);
         adapter.helper_.reader_ = &reader;
         adapter.helper_.cancellation_ = cancellation.get();
-        adapter.helper_.generation_ = 1;
+        adapter.helper_.generation_ = pipe.controllerGeneration;
+        adapter.helper_.wireGeneration_ = 1;
+        CHECK(pipe.controllerGeneration != 1);
         adapter.helper_.deadline_ = GetTickCount64() + 60'000;
         adapter.helper_.testRead_ = read;
         adapter.helper_.testWrite_ = write;
@@ -173,12 +181,12 @@ struct StandaloneAdapterTestAccess {
         adapter.helper_.readPoll_ = deadlinePoll;
         adapter.helper_.readPollContext_ = nullptr;
     }
-    static void request(Pipe& pipe) noexcept { requestCancel(*pipe.cancellation, 1); }
-    static void expire(Pipe& pipe) noexcept { requestExpired(*pipe.cancellation, 1); }
-    static void shortCleanup(Pipe& pipe) noexcept { requestShortCleanup(*pipe.cancellation, 1); }
+    static void request(Pipe& pipe) noexcept { requestCancel(*pipe.cancellation, pipe.controllerGeneration); }
+    static void expire(Pipe& pipe) noexcept { requestExpired(*pipe.cancellation, pipe.controllerGeneration); }
+    static void shortCleanup(Pipe& pipe) noexcept { requestShortCleanup(*pipe.cancellation, pipe.controllerGeneration); }
     static uint64_t syntheticNow() noexcept { return syntheticNowMs; }
     static uint64_t cleanupDeadline(const Pipe& pipe) noexcept {
-        return pipe.cancellation->retirementDeadline(1);
+        return pipe.cancellation->retirementDeadline(pipe.controllerGeneration);
     }
     static void advanceToCleanupDeadline(const Pipe& pipe) noexcept {
         syntheticNowMs = cleanupDeadline(pipe);
@@ -189,20 +197,41 @@ struct StandaloneAdapterTestAccess {
     static bool beginAuth(StandaloneAdapter& adapter) noexcept {
         const std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_DEVICE_AUTH> request{
             MOTCHI_STARTUP_V2_REQUEST_INTERACTIVE, 0, 0, 0};
-        return adapter.reader_->beginOperationFrame(MOTCHI_SP_V2_DEVICE_AUTH, 1, request,
+        return adapter.reader_->beginOperationFrame(MOTCHI_SP_V2_DEVICE_AUTH, adapter.activeControllerGeneration_, request,
             &HelperProcess::writePayloadCallback, &adapter.helper_);
     }
-    static void readFrames(StandaloneAdapter& adapter) noexcept { adapter.readFrames(1, MOTCHI_SP_V2_DEVICE_AUTH); }
+    static void readFrames(StandaloneAdapter& adapter) noexcept {
+        adapter.readFrames(adapter.activeControllerGeneration_, MOTCHI_SP_V2_DEVICE_AUTH);
+    }
     static bool helperRetired(const StandaloneAdapter& adapter) noexcept {
         return adapter.helperCleanupProof_.helperRetired();
     }
     static bool cancelSent(const StandaloneAdapter& adapter) noexcept { return adapter.helper_.cancelSent(); }
+    static bool cleanupMayBeActive(const StandaloneAdapter& adapter) noexcept {
+        return adapter.helper_.cleanupMayBeActive();
+    }
+    static void crossOutcomeDeadline(StandaloneAdapter& adapter, Pipe& pipe) noexcept {
+        requestShortCleanup(*pipe.cancellation, pipe.controllerGeneration);
+        adapter.helper_.deadline_ = syntheticNowMs + 10;
+        pipe.outcomeCrossesDeadline = true;
+    }
     static bool shutdownSent(const StandaloneAdapter& adapter) noexcept { return adapter.shutdownSent_; }
     static bool settledError(const StandaloneAdapter& adapter) noexcept { return adapter.settledErrorSeen_; }
     static uint16_t frameType(const StandaloneAdapter& adapter) noexcept { return adapter.reader_->type(); }
     static bool correlated(const StandaloneAdapter& adapter) noexcept { return adapter.reader_->correlatedCancel(); }
     static HelperProcess::CancelGate gate(StandaloneAdapter& adapter) noexcept { return adapter.beforeCancelWrite(); }
-    static void serviceCancel(StandaloneAdapter& adapter) noexcept { adapter.serviceCancellation(1); }
+    static void serviceCancel(StandaloneAdapter& adapter) noexcept {
+        adapter.serviceCancellation(adapter.activeControllerGeneration_);
+    }
+    static uint32_t controllerGeneration(const StandaloneAdapter& adapter) noexcept {
+        return adapter.activeControllerGeneration_;
+    }
+    static uint64_t helperCleanupDeadline(const StandaloneAdapter& adapter) noexcept {
+        return adapter.helper_.cleanupDeadline();
+    }
+    static bool writeCancel(StandaloneAdapter& adapter) noexcept {
+        return adapter.helper_.writeNonce(MOTCHI_SP_V2_CANCEL, 1, HandoffNonce{});
+    }
     static bool protectedError(const StandaloneAdapter& adapter) noexcept { return adapter.protectedErrorAwaitingCancel_; }
     static void setRuntime(Pipe& pipe, bool running, bool clean) noexcept { pipe.runtimeAlive = running; pipe.cleanup = clean; }
     static unsigned terminateCalls(const Pipe& pipe) noexcept { return pipe.terminateCalls; }
@@ -222,7 +251,7 @@ struct StandaloneAdapterTestAccess {
     }
     static bool writeFailedShutdown(StandaloneAdapter& adapter) noexcept {
         const std::array<uint8_t, 4> payload{};
-        return HelperProcess::writePayloadCallback(&adapter.helper_, MOTCHI_SP_V2_SHUTDOWN, 1, payload);
+        return HelperProcess::writePayloadCallback(&adapter.helper_, MOTCHI_SP_V2_SHUTDOWN, 0, payload);
     }
     static void terminateActiveHelper(StandaloneAdapter& adapter) noexcept {
         (void)adapter.helper_.terminate();
@@ -307,7 +336,21 @@ TEST_CASE("adapter drains CANCELLED queued behind DEVICE_ENTITLEMENTS") {
     CHECK(StandaloneAdapterTestAccess::correlated(adapter));
     CHECK(pipe.cursor == pipe.input.size());
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+    CHECK(cancellation->helperRetiredBefore(7, cancellation->retirementDeadline(7)));
+}
+
+TEST_CASE("CANCEL writes wire generation while reading controller retirement deadline") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    StandaloneAdapterTestAccess::bind(adapter, 76, pipe, cancellation);
+    CHECK(pipe.controllerGeneration != 1);
+    StandaloneAdapterTestAccess::request(pipe);
+    CHECK(StandaloneAdapterTestAccess::writeCancel(adapter));
+    CHECK(StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_CANCEL));
+    CHECK(StandaloneAdapterTestAccess::helperCleanupDeadline(adapter) ==
+          cancellation->retirementDeadline(pipe.controllerGeneration));
 }
 
 TEST_CASE("cancel gate waits for runtime image pins once, not settings cleanup") {
@@ -351,7 +394,7 @@ TEST_CASE("protected 302 remains cancellable until matching ACK") {
     StandaloneAdapterTestAccess::request(pipe);
     StandaloneAdapterTestAccess::serviceCancel(adapter);
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+    CHECK(cancellation->helperRetiredBefore(7, cancellation->retirementDeadline(7)));
 }
 
 TEST_CASE("failed launch outcome settles by clean shutdown when helper already cleared generation") {
@@ -367,11 +410,11 @@ TEST_CASE("failed launch outcome settles by clean shutdown when helper already c
     CHECK(StandaloneAdapterTestAccess::beginAuth(adapter));
     StandaloneAdapterTestAccess::markConsumed(adapter);
     pipe.input.clear(); pipe.cursor = 0;
-    CHECK(adapter.enqueueLaunchOutcome(1, MOTCHI_SP_V2_OUTCOME_FAILED));
+    CHECK(adapter.enqueueLaunchOutcome(StandaloneAdapterTestAccess::controllerGeneration(adapter), MOTCHI_SP_V2_OUTCOME_FAILED));
     StandaloneAdapterTestAccess::request(pipe);
     StandaloneAdapterTestAccess::serviceCancel(adapter);
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+    CHECK(cancellation->helperRetiredBefore(7, cancellation->retirementDeadline(7)));
 }
 
 TEST_CASE("helper exit before CANCELLED does not prove helper retirement") {
@@ -389,7 +432,7 @@ TEST_CASE("helper exit before CANCELLED does not prove helper retirement") {
     StandaloneAdapterTestAccess::serviceCancel(adapter);
     CHECK(StandaloneAdapterTestAccess::cancelSent(adapter));
     CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(!cancellation->helperRetired(1));
+    CHECK(!cancellation->helperRetired(7));
 }
 
 TEST_CASE("unreleased runtime image pins abort without helper proof at cleanup deadline") {
@@ -408,7 +451,7 @@ TEST_CASE("unreleased runtime image pins abort without helper proof at cleanup d
     StandaloneAdapterTestAccess::serviceCancel(adapter);
     CHECK(StandaloneAdapterTestAccess::terminateCalls(pipe) == 1);
     CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(!cancellation->helperRetired(1));
+    CHECK(!cancellation->helperRetired(7));
 }
 
 TEST_CASE("failed launch settlement leaves the read and shuts down without CANCEL") {
@@ -433,7 +476,7 @@ TEST_CASE("failed launch settlement leaves the read and shuts down without CANCE
     CHECK(!pipe.failedOutcomeWhilePinned);
     CHECK(!pipe.stagingPinHeld);
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+    CHECK(cancellation->helperRetiredBefore(7, cancellation->retirementDeadline(7)));
 }
 
 TEST_CASE("failed launch outcome waits for an active runtime image owner") {
@@ -443,9 +486,32 @@ TEST_CASE("failed launch outcome waits for an active runtime image owner") {
     StandaloneAdapterTestAccess::Pipe pipe;
     StandaloneAdapterTestAccess::bind(adapter, 91, pipe, cancellation);
     StandaloneAdapterTestAccess::setRuntime(pipe, true, false);
-    CHECK(!adapter.enqueueLaunchOutcome(1, MOTCHI_SP_V2_OUTCOME_FAILED));
+    CHECK(!adapter.enqueueLaunchOutcome(StandaloneAdapterTestAccess::controllerGeneration(adapter), MOTCHI_SP_V2_OUTCOME_FAILED));
     CHECK(StandaloneAdapterTestAccess::terminateCalls(pipe) == 1);
     CHECK(!StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_LAUNCH_OUTCOME));
+}
+
+TEST_CASE("failed launch outcome crossing host cutoff retains cleanup custody") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    StandaloneAdapterTestAccess::bind(adapter, 95, pipe, cancellation);
+    CHECK(pipe.controllerGeneration != 1);
+    std::array<uint8_t, 8> hello{};
+    pipe.input = frame(MOTCHI_SP_V2_HELLO_ACK, 1, 0, hello);
+    StandaloneAdapterTestAccess::hello(adapter);
+    pipe.input.clear(); pipe.cursor = 0;
+    CHECK(StandaloneAdapterTestAccess::beginAuth(adapter));
+    StandaloneAdapterTestAccess::markConsumed(adapter);
+    StandaloneAdapterTestAccess::crossOutcomeDeadline(adapter, pipe);
+    CHECK(!adapter.enqueueLaunchOutcome(StandaloneAdapterTestAccess::controllerGeneration(adapter),
+                                        MOTCHI_SP_V2_OUTCOME_FAILED));
+    CHECK(StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_LAUNCH_OUTCOME));
+    CHECK(StandaloneAdapterTestAccess::cleanupMayBeActive(adapter));
+    CHECK(StandaloneAdapterTestAccess::terminateCalls(pipe) == 0);
+    CHECK(!StandaloneAdapterTestAccess::settledError(adapter));
+    CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
 }
 
 TEST_CASE("ordinary ERROR racing an already written CANCEL settles by clean shutdown") {
@@ -472,7 +538,7 @@ TEST_CASE("ordinary ERROR racing an already written CANCEL settles by clean shut
     CHECK(StandaloneAdapterTestAccess::cancelSent(adapter));
     CHECK(StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_SHUTDOWN));
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+    CHECK(cancellation->helperRetiredBefore(7, cancellation->retirementDeadline(7)));
 }
 
 TEST_CASE("ordinary ERROR uses cancellable cleanup when its settlement is ambiguous") {
@@ -500,7 +566,7 @@ TEST_CASE("ordinary ERROR uses cancellable cleanup when its settlement is ambigu
     CHECK(StandaloneAdapterTestAccess::cancelSent(adapter));
     CHECK(StandaloneAdapterTestAccess::correlated(adapter));
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+    CHECK(cancellation->helperRetiredBefore(7, cancellation->retirementDeadline(7)));
 }
 
 TEST_CASE("cancellation-stage 803 never proves helper cleanup") {
@@ -524,7 +590,7 @@ TEST_CASE("cancellation-stage 803 never proves helper cleanup") {
     StandaloneAdapterTestAccess::readFrames(adapter);
     CHECK(StandaloneAdapterTestAccess::cancelSent(adapter));
     CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(!cancellation->helperRetired(1));
+    CHECK(!cancellation->helperRetired(7));
 }
 
 TEST_CASE("runtime exit observed at cleanup deadline aborts late CANCEL") {
@@ -561,7 +627,7 @@ TEST_CASE("resumed helper read stops at the latched cleanup deadline") {
     CHECK(StandaloneAdapterTestAccess::syntheticNow() <= cleanupDeadline + 30);
     CHECK(StandaloneAdapterTestAccess::syntheticNow() < cancellation->hostDeadlineMs());
     CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
-    CHECK(!cancellation->helperRetired(1));
+    CHECK(!cancellation->helperRetired(7));
 }
 
 TEST_CASE("ERROR then SHUTDOWN does not add a wait beyond the latched cleanup deadline") {
@@ -624,7 +690,7 @@ TEST_CASE("final adapter stop bounds and quarantines a helper with active cleanu
     StandaloneAdapterTestAccess::expire(pipe);
     StandaloneAdapterTestAccess::prepareFailedShutdown(adapter, pipe);
     uint32_t exitCode = UINT32_MAX;
-    CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 1, exitCode));
+    CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 7, exitCode));
     CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) <= 1'000);
     CHECK(pipe.terminateCalls == 0);
     CHECK(StandaloneAdapterTestAccess::quarantined(adapter));
@@ -653,7 +719,7 @@ TEST_CASE("cleanup deadline remains latched after pair teardown") {
     const uint64_t deadline = StandaloneAdapterTestAccess::cleanupDeadline(pipe);
     StandaloneAdapterTestAccess::advanceToCleanupDeadline(pipe);
     CHECK(StandaloneAdapterTestAccess::syntheticNow() == deadline);
-    StandaloneAdapterTestAccess::finishPair(adapter, 1);
+    StandaloneAdapterTestAccess::finishPair(adapter, 7);
     uint32_t exitCode = UINT32_MAX;
     CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 0, exitCode));
     CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) == 0);

@@ -52,8 +52,8 @@ private:
     const uint64_t pairId_;
     const MonotonicClock clock_;
     uint32_t nextSequence_ = 1;
-    uint32_t wireGeneration_ = 0;
-    uint32_t controllerGeneration_ = 0;
+    uint32_t wireGeneration_ = 0;       // Per-pipe protocol namespace.
+    uint32_t controllerGeneration_ = 0; // StartupController/Cancellation namespace.
     std::array<uint16_t, 2> frameCounts_{};
     uint16_t type_ = 0;
     bool helloAccepted_ = false;
