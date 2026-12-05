@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net/url"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -56,20 +58,105 @@ func (p *ownedSignInPresenter) PresentCodes(ctx context.Context, start, confirm 
 	caption := append(utf16.Encode([]rune("Motchi device authorization")), 0)
 	defer wipeUTF16(text)
 	defer wipeUTF16(caption)
-	proc := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxTimeoutW")
-	result, _, callErr := proc.Call(0, uintptr(unsafe.Pointer(&text[0])), uintptr(unsafe.Pointer(&caption[0])),
-		0x00000040|0x00040000, 0, uintptr(millis))
-	runtime.KeepAlive(text)
-	runtime.KeepAlive(caption)
-	if result == 0 || callErr == syscall.ERROR_PROC_NOT_FOUND {
-		return errors.New("authorization code display unavailable")
-	}
-	if ctx.Err() != nil || result == 32000 {
-		return context.DeadlineExceeded
-	}
-	return nil
+	var dialogThread atomic.Uint32
+	dialogDone := make(chan struct{})
+	return runSignInCodeDialog(ctx, func() error {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer close(dialogDone)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		threadID, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetCurrentThreadId").Call()
+		dialogThread.Store(uint32(threadID))
+		proc := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxTimeoutW")
+		result, _, callErr := proc.Call(0, uintptr(unsafe.Pointer(&text[0])), uintptr(unsafe.Pointer(&caption[0])),
+			0x00000040|0x00040000, 0, uintptr(millis))
+		runtime.KeepAlive(text)
+		runtime.KeepAlive(caption)
+		if result == 0 || callErr == syscall.ERROR_PROC_NOT_FOUND {
+			return errors.New("authorization code display unavailable")
+		}
+		if ctx.Err() != nil || result == 32000 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	}, func() { dismissOwnedSignInDialog(&dialogThread, dialogDone) })
 }
 
+const signInDialogCancelBound = 2 * time.Second
+
+func runSignInCodeDialog(ctx context.Context, show func() error, dismiss func()) error {
+	if ctx == nil || show == nil {
+		return errors.New("authorization code display unavailable")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- show()
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		if dismiss != nil {
+			go dismiss()
+		}
+		timer := time.NewTimer(signInDialogCancelBound)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return ctx.Err()
+		case <-timer.C:
+			return errors.New("authorization code dialog did not close promptly")
+		}
+	}
+}
+
+func dismissOwnedSignInDialog(threadID *atomic.Uint32, done <-chan struct{}) {
+	for {
+		if id := threadID.Load(); id != 0 && postCloseToOwnedDialog(id) {
+			return
+		}
+		select {
+		case <-done:
+			return
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// Go never frees callbacks and allows only a limited number of them, so the
+// dismiss retry loop shares one. EnumThreadWindows is synchronous; the mutex
+// guards the result of the single enumeration in flight.
+var (
+	dialogEnumMu       sync.Mutex
+	dialogEnumPosted   bool
+	dialogEnumCallback = sync.OnceValue(func() uintptr { return syscall.NewCallback(closeDialogWindow) })
+)
+
+func closeDialogWindow(hwnd, _ uintptr) uintptr {
+	user32 := syscall.NewLazyDLL("user32.dll")
+	var className [32]uint16
+	n, _, _ := user32.NewProc("GetClassNameW").Call(hwnd, uintptr(unsafe.Pointer(&className[0])), uintptr(len(className)))
+	if syscall.UTF16ToString(className[:n]) != "#32770" {
+		return 1
+	}
+	result, _, _ := user32.NewProc("PostMessageW").Call(hwnd, 0x0010, 0, 0) // WM_CLOSE
+	dialogEnumPosted = result != 0
+	return 0
+}
+
+func postCloseToOwnedDialog(threadID uint32) bool {
+	dialogEnumMu.Lock()
+	defer dialogEnumMu.Unlock()
+	dialogEnumPosted = false
+	syscall.NewLazyDLL("user32.dll").NewProc("EnumThreadWindows").Call(uintptr(threadID), dialogEnumCallback(), 0)
+	return dialogEnumPosted
+}
 func (p *ownedSignInPresenter) ClearCodes() {}
 
 func asciiUTF16(value []byte) []uint16 {

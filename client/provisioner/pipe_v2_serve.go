@@ -46,10 +46,10 @@ type v2ReadinessResult struct {
 type v2Writer struct {
 	conn net.Conn
 	seq  uint32
-	// genFrames points at the shared combined per-generation frame budget;
-	// generation selects which generation the budget currently accounts for.
+	// genFrames holds the shared combined per-generation frame budgets.
+	// generation identifies the active generation for egress accounting.
 	// HELLO_ACK and other generation-0 frames never count against it.
-	genFrames  *uint32
+	genFrames  map[uint32]uint32
 	generation uint32
 	cutoff     time.Time
 }
@@ -104,18 +104,20 @@ func (w *v2Writer) sendBy(kind uint16, g uint32, p []byte, deadline time.Time) e
 // countFrame charges one egress frame against the active generation's combined
 // budget and faults on overflow. Generation-0 control frames are not counted.
 func (w *v2Writer) countFrame(g uint32) error {
-	return chargeFrame(w.genFrames, w.generation, g)
-}
-
-// chargeFrame bills one ingress or egress frame of generation g against the
-// active generation's combined budget and faults on overflow. A nil counter,
-// a generation-0 control frame, or a frame for another generation is not billed.
-func chargeFrame(frames *uint32, generation, g uint32) error {
-	if frames == nil || g == 0 || g != generation {
+	if g != w.generation {
 		return nil
 	}
-	*frames = *frames + 1
-	if *frames > pipeV2MaxFramesPerGeneration {
+	return chargeGenerationFrame(w.genFrames, g)
+}
+
+// chargeGenerationFrame bills one ingress or egress frame against its
+// generation's combined budget. Generation-0 control frames are not billed.
+func chargeGenerationFrame(frames map[uint32]uint32, generation uint32) error {
+	if frames == nil || generation == 0 {
+		return nil
+	}
+	frames[generation]++
+	if frames[generation] > pipeV2MaxFramesPerGeneration {
 		return pipeFault("frame_budget")
 	}
 	return nil
@@ -268,8 +270,8 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 	if connection == 0 {
 		connection = 1
 	}
-	var genFrames uint32
-	w := v2Writer{conn: conn, genFrames: &genFrames, cutoff: hostDeadline}
+	genFrames := make(map[uint32]uint32)
+	w := v2Writer{conn: conn, genFrames: genFrames, cutoff: hostDeadline}
 	var inSeq, lastGen, activeGen uint32
 	var cancelOp context.CancelFunc
 	var generationCtx context.Context
@@ -377,16 +379,16 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 				wipe(f.payload)
 				return pipeFault("bad_generation")
 			}
+			// Every non-control ingress frame is charged to its own generation
+			// before stale generations are ignored. Retired counts remain attached
+			// to the pair so stale-frame floods cannot evade the contract budget.
+			if err := chargeGenerationFrame(genFrames, f.generation); err != nil {
+				wipe(f.payload)
+				return err
+			}
 			if f.generation != 0 && f.generation < lastGen {
 				wipe(f.payload)
 				continue
-			}
-			// Charge the ingress frame against the active generation's combined
-			// budget; the frame that opens a new generation resets and counts
-			// itself inside its case below.
-			if err := chargeFrame(&genFrames, activeGen, f.generation); err != nil {
-				wipe(f.payload)
-				return err
 			}
 			switch f.kind {
 			case p2DeviceAuth, p2Select:
@@ -394,7 +396,7 @@ func ServePipeV2Fixture(parent context.Context, conn net.Conn, c *Coordinator, a
 					return pipeFault("bad_generation")
 				}
 				lastGen, activeGen, awaitingSelection = f.generation, f.generation, false
-				genFrames, w.generation = 1, f.generation
+				w.generation = f.generation
 				opctx, cancel := context.WithCancel(ctx)
 				cancelOp = cancel
 				generationCtx, cancelGeneration = newPipeGenerationContext(ctx)
