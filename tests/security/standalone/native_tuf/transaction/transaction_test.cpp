@@ -1,7 +1,8 @@
-#include "store.hpp"
+#include "../store/store.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <aclapi.h>
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <fstream>
@@ -67,7 +68,231 @@ bool unchangedFailure(const std::filesystem::path& d,const LoadOptions& o,Catego
     return failure(result,c,p)&&committed(d)==before;
 }
 }
-int main() {
+// DS-08 restart. A writer child is killed at a publication point, or after a refused replacement,
+// then a fresh child runs the ordinary read-only Load. Accepted outcomes: the exact old record, the
+// exact new record, or one typed failure with no data. Mixed or partial bytes are never accepted.
+namespace {
+constexpr DWORD kRestartKillCode=91;
+constexpr DWORD kRestartReadTimeoutMs=10000;
+constexpr DWORD kRestartOldCode=60;
+constexpr DWORD kRestartNewCode=61;
+// When true, the writer holds the destination without FILE_SHARE_DELETE at the replacement
+// boundary, so the rename is refused. Setting it to false is the counter-proof that case 10 is not vacuous.
+constexpr bool kHoldDestinationForRefusal=true;
+constexpr DWORD restartFailureCode(Category c,Phase p) { return 200+static_cast<DWORD>(c)*16+static_cast<DWORD>(p); }
+std::vector<std::uint8_t> markerFixture() { return read(fixtures/L"enrollment"/L"valid"/L"marker.json"); }
+std::vector<std::uint8_t> oldFixture() { return read(fixtures/L"valid"/L"minimal.json"); }
+std::vector<std::uint8_t> freshFixture() { return read(fixtures/L"valid"/L"populated.json"); }
+motchi::native_tuf::codec::Json jsonOf(const std::vector<std::uint8_t>& bytes) { return motchi::native_tuf::codec::Json::parse(std::string(bytes.begin(),bytes.end())); }
+PublishOptions restartPublishOptions(std::function<bool(Boundary)> inject) {
+    return {std::chrono::steady_clock::now()+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
+        [](const std::optional<std::vector<std::uint8_t>>&) { return std::optional<Failure>{}; },std::move(inject)};
+}
+LoadOptions restartLoadOptions() { return options(); }
+struct RestartAttributes final {
+    std::vector<std::uint8_t> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST list{nullptr};
+    RestartAttributes()=default; RestartAttributes(const RestartAttributes&)=delete; RestartAttributes& operator=(const RestartAttributes&)=delete;
+    ~RestartAttributes() { if(list) DeleteProcThreadAttributeList(list); }
+};
+// Kill-on-close job: a dead parent cannot leave a surviving child.
+struct RestartProcess final {
+    HANDLE job{nullptr};
+    HANDLE process{INVALID_HANDLE_VALUE};
+    HANDLE thread{INVALID_HANDLE_VALUE};
+    RestartProcess()=default; RestartProcess(const RestartProcess&)=delete; RestartProcess& operator=(const RestartProcess&)=delete;
+    ~RestartProcess() {
+        if(job) CloseHandle(job);
+        if(thread!=INVALID_HANDLE_VALUE) CloseHandle(thread);
+        if(process!=INVALID_HANDLE_VALUE) CloseHandle(process);
+    }
+    bool start(const std::wstring& command) {
+        job=CreateJobObjectW(nullptr,nullptr);
+        if(!job) return false;
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof(limits))) return false;
+        RestartAttributes attributes;
+        SIZE_T bytes=0;
+        InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
+        if(bytes==0) return false;
+        attributes.storage.resize(bytes);
+        attributes.list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.storage.data());
+        if(!InitializeProcThreadAttributeList(attributes.list,1,0,&bytes)) { attributes.list=nullptr; return false; }
+        HANDLE jobList[1]{job};
+        if(!UpdateProcThreadAttribute(attributes.list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,jobList,sizeof(jobList),nullptr,nullptr)) return false;
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb=sizeof(startup);
+        startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW; startup.StartupInfo.wShowWindow=SW_HIDE;
+        startup.lpAttributeList=attributes.list;
+        PROCESS_INFORMATION info{};
+        std::vector<wchar_t> mutableCommand(command.begin(),command.end()); mutableCommand.push_back(L'\0');
+        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,
+            CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT,nullptr,nullptr,&startup.StartupInfo,&info)) return false;
+        process=info.hProcess; thread=info.hThread;
+        return ResumeThread(thread)!=static_cast<DWORD>(-1);
+    }
+    // Succeeds only when the process was alive, TerminateProcess succeeded, it exited in bound, and the code is exact.
+    bool terminateVerified(DWORD code,DWORD& exitCode) {
+        if(process==INVALID_HANDLE_VALUE) return false;
+        if(WaitForSingleObject(process,0)==WAIT_OBJECT_0) { GetExitCodeProcess(process,&exitCode); return false; }
+        if(!TerminateProcess(process,code)) return false;
+        if(WaitForSingleObject(process,5000)!=WAIT_OBJECT_0) return false;
+        if(!GetExitCodeProcess(process,&exitCode)) return false;
+        return exitCode==code;
+    }
+};
+std::wstring restartExecutable() { std::vector<wchar_t> path(32768); const DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size())); return n&&n<path.size()?std::wstring(path.data(),n):std::wstring{}; }
+std::wstring restartQuote(const std::wstring& value) { return L"\""+value+L"\""; }
+// Writer exit codes: 20 setup, 21 publish failed unexpectedly, 22 published without parking, 23 refusal not observed, 24 released.
+int restartWriterMain(int argc,wchar_t** argv) {
+    if(argc!=8) return 19;
+    HANDLE barrier=OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[3]);
+    HANDLE release=OpenEventW(SYNCHRONIZE,FALSE,argv[4]);
+    if(!barrier||!release) { if(barrier) CloseHandle(barrier); if(release) CloseHandle(release); return 20; }
+    const std::filesystem::path dir=argv[2];
+    const std::wstring_view point=argv[5], target=argv[6], mode=argv[7];
+    const bool refuse=mode==L"refuse";
+    const bool marker=target==L"marker";
+    const wchar_t* name=marker?L"enrollment-v1.json":L"state-v1.json";
+    const auto bytes=marker?markerFixture():freshFixture();
+    const Boundary at=point==L"before"?Boundary::before_replace_boundary:point==L"reopen"?Boundary::before_reopen:Boundary::after_replace;
+    HANDLE blocker=INVALID_HANDLE_VALUE;
+    const auto result=Publish(dir,name,bytes,restartPublishOptions([&](Boundary reached) {
+        if(refuse) {
+            if constexpr(kHoldDestinationForRefusal) {
+                if(reached==Boundary::before_replace_boundary)
+                    blocker=CreateFileW((dir/name).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+            }
+            return false;
+        }
+        if(reached!=at) return false;
+        if(!SetEvent(barrier)) return true;
+        // Parked until the parent's TerminateProcess(91). The parent never signals release.
+        return WaitForSingleObject(release,INFINITE)!=WAIT_OBJECT_0;
+    }));
+    if(refuse) {
+        const bool refused=result.failure&&!result.value&&result.failure->category==Category::state_durability_uncertain&&
+            result.failure->phase==Phase::publication&&result.failure->diagnosticReopen==DiagnosticReopen::opened&&result.failure->nativeError!=0;
+        if(!refused||blocker==INVALID_HANDLE_VALUE) return 23;
+        // The typed refusal is recorded; the process parks with the blocker still held until killed.
+        SetEvent(barrier);
+        WaitForSingleObject(release,INFINITE);
+        return 24;
+    }
+    return result.failure?21:22;
+}
+// Reader exit codes: 60 exact old record, 61 exact new record, 200+category*16+phase typed failure, 30 other bytes, 32/33 malformed result.
+int restartLoadMain(int argc,wchar_t** argv) {
+    if(argc!=3) return 19;
+    const std::filesystem::path dir=argv[2];
+    const auto result=Load(dir,restartLoadOptions());
+    if(result.failure) return result.value?32:restartFailureCode(result.failure->category,result.failure->phase);
+    if(!result.value) return 33;
+    const auto disk=read(dir/L"state-v1.json");
+    const auto& record=result.value->state.record;
+    if(disk==oldFixture()&&record==jsonOf(oldFixture())) return kRestartOldCode;
+    if(disk==freshFixture()&&record==jsonOf(freshFixture())) return kRestartNewCode;
+    return 30;
+}
+int restartChildMain(int argc,wchar_t** argv) {
+    const std::wstring_view mode=argv[1];
+    if(mode==L"--restart-writer") return restartWriterMain(argc,argv);
+    if(mode==L"--restart-load") return restartLoadMain(argc,argv);
+    return 19;
+}
+enum class RestartTarget { marker, state };
+enum class RestartFixture { none, markerOnly, markerAndOld };
+enum class Committed { absent, old, fresh };
+struct RestartCase final {
+    const wchar_t* name;
+    RestartTarget target;
+    const wchar_t* point;
+    bool refuse;
+    RestartFixture fixture;
+    std::vector<DWORD> accepted;
+    bool markerPresent;
+    std::vector<Committed> state;
+};
+bool committedIs(const std::map<std::wstring,std::vector<std::uint8_t>>& now,const wchar_t* name,Committed want,
+                 const std::vector<std::uint8_t>& oldBytes,const std::vector<std::uint8_t>& freshBytes) {
+    const auto found=now.find(name);
+    if(want==Committed::absent) return found==now.end();
+    if(found==now.end()) return false;
+    return found->second==(want==Committed::old?oldBytes:freshBytes);
+}
+// Returns 0 PASS, 1 FAIL, 2 BLOCKED (fixture or host setup).
+int runRestartCase(const std::filesystem::path& root,unsigned serial,const RestartCase& c) {
+    const auto dir=root/(L"restart-"+std::to_wstring(serial));
+    const auto marker=markerFixture(), oldBytes=oldFixture(), freshBytes=freshFixture();
+    bool fixture=protectedDirectory(dir);
+    if(fixture&&c.fixture!=RestartFixture::none) fixture=protectedFile(dir/L"enrollment-v1.json",marker);
+    if(fixture&&c.fixture==RestartFixture::markerAndOld) fixture=protectedFile(dir/L"state-v1.json",oldBytes);
+    if(!fixture) { std::wcerr<<L"BLOCKED: restart fixture setup; case="<<c.name<<L"\n"; return 2; }
+    const std::wstring event=L"Local\\MotchiNativeTufRestart-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(serial);
+    HANDLE barrier=CreateEventW(nullptr,TRUE,FALSE,event.c_str());
+    HANDLE release=CreateEventW(nullptr,TRUE,FALSE,(event+L"-release").c_str());
+    if(!barrier||!release) {
+        if(barrier) CloseHandle(barrier);
+        if(release) CloseHandle(release);
+        std::wcerr<<L"BLOCKED: restart event setup; case="<<c.name<<L"\n"; return 2;
+    }
+    const std::wstring exe=restartExecutable();
+    RestartProcess writer;
+    const bool started=writer.start(restartQuote(exe)+L" --restart-writer "+restartQuote(dir.wstring())+L" "+restartQuote(event)+
+        L" "+restartQuote(event+L"-release")+L" "+c.point+L" "+(c.target==RestartTarget::marker?L"marker":L"state")+L" "+(c.refuse?L"refuse":L"publish"));
+    bool parked=false;
+    DWORD writerExit=DWORD(-1);
+    if(started) { HANDLE objects[2]{barrier,writer.process}; parked=WaitForMultipleObjects(2,objects,FALSE,kRestartReadTimeoutMs)==WAIT_OBJECT_0; }
+    const bool killed=started&&writer.terminateVerified(kRestartKillCode,writerExit);
+    CloseHandle(release); CloseHandle(barrier);
+    if(!parked||!killed) { std::wcerr<<L"FAIL: "<<c.name<<L": writer did not park and die with code 91; exit="<<writerExit<<L"\n"; return 1; }
+    RestartProcess reader;
+    if(!reader.start(restartQuote(exe)+L" --restart-load "+restartQuote(dir.wstring()))) { std::wcerr<<L"FAIL: "<<c.name<<L": reader launch failed\n"; return 1; }
+    if(WaitForSingleObject(reader.process,kRestartReadTimeoutMs)!=WAIT_OBJECT_0) {
+        DWORD ignored=0; reader.terminateVerified(92,ignored);
+        std::wcerr<<L"FAIL: "<<c.name<<L": fresh load timed out\n"; return 1;
+    }
+    DWORD readerExit=DWORD(-1);
+    GetExitCodeProcess(reader.process,&readerExit);
+    if(std::find(c.accepted.begin(),c.accepted.end(),readerExit)==c.accepted.end()) {
+        std::wcerr<<L"FAIL: "<<c.name<<L": fresh Load exit "<<readerExit<<L" not accepted\n"; return 1;
+    }
+    const auto now=committed(dir);
+    const auto markerFound=now.find(L"enrollment-v1.json");
+    const bool markerOk=c.markerPresent?(markerFound!=now.end()&&markerFound->second==marker):markerFound==now.end();
+    bool stateOk=false;
+    for(const auto choice:c.state) stateOk=stateOk||committedIs(now,L"state-v1.json",choice,oldBytes,freshBytes);
+    if(!markerOk||!stateOk) { std::wcerr<<L"FAIL: "<<c.name<<L": committed bytes not exact after restart\n"; return 1; }
+    std::wcout<<L"PASS: "<<c.name<<L" (fresh Load exit "<<readerExit<<L")\n";
+    return 0;
+}
+int runRestartCases(const std::filesystem::path& root) {
+    using F=RestartFixture; using T=RestartTarget; using C=Committed;
+    const std::vector<RestartCase> cases{
+        {L"1 state replacement killed before replacement",T::state,L"before",false,F::markerAndOld,{kRestartOldCode},true,{C::old}},
+        {L"2 state replacement killed after replacement",T::state,L"after",false,F::markerAndOld,{kRestartOldCode,kRestartNewCode},true,{C::old,C::fresh}},
+        {L"3 state replacement killed before reopen",T::state,L"reopen",false,F::markerAndOld,{kRestartOldCode,kRestartNewCode},true,{C::old,C::fresh}},
+        {L"4 enrollment marker killed before publication",T::marker,L"before",false,F::none,{restartFailureCode(Category::state_missing,Phase::locked_read)},false,{C::absent}},
+        {L"5 enrollment marker killed after publication",T::marker,L"after",false,F::none,{restartFailureCode(Category::state_missing,Phase::locked_read)},true,{C::absent}},
+        {L"6 enrollment marker killed before reopen",T::marker,L"reopen",false,F::none,{restartFailureCode(Category::state_missing,Phase::locked_read)},true,{C::absent}},
+        {L"7 record killed before replacement",T::state,L"before",false,F::markerOnly,{restartFailureCode(Category::state_missing,Phase::locked_read)},true,{C::absent}},
+        {L"8 record killed after replacement",T::state,L"after",false,F::markerOnly,{kRestartNewCode},true,{C::fresh}},
+        {L"9 record killed before reopen",T::state,L"reopen",false,F::markerOnly,{kRestartNewCode},true,{C::fresh}},
+        {L"10 replacement refused then killed",T::state,L"before",true,F::markerAndOld,{kRestartOldCode},true,{C::old}},
+    };
+    unsigned serial=100;
+    for(const auto& c:cases) {
+        const int rc=runRestartCase(root,++serial,c);
+        if(rc!=0) return rc;
+    }
+    return 0;
+}
+}
+
+int wmain(int argc,wchar_t** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    if(argc>1) return restartChildMain(argc,argv);
     unsigned id=0; auto root=std::filesystem::current_path()/L"out"/L"native-tuf-transaction"/std::to_wstring(GetCurrentProcessId());
     const auto missing=caseDir(root,++id);
     if(!protectedDirectory(missing)) { std::cout<<"BLOCKED: removed-directory fixture ACL setup\n"; return 2; }
@@ -180,6 +405,7 @@ int main() {
     const auto link=caseDir(root,++id); if(!protectedDirectory(link)) return 2; const auto linkTarget=link/L"target"; if(!protectedFile(linkTarget,record)) return 2;
     if(!CreateSymbolicLinkW((link/L"state-v1.json").c_str(),linkTarget.c_str(),SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) std::cout<<"BLOCKED: host refused reparse fixture\n";
     else { if(!protectedFile(link/L"enrollment-v1.json",marker)||!unchangedFailure(link,options(),Category::state_corrupt,Phase::secure_open_read_decode_validate)) { std::cerr<<"reparse file was accepted\n"; return 1; } }
+    if(const int restart=runRestartCases(root); restart!=0) return restart;
     std::filesystem::remove_all(root);
     std::cout<<"native startup load transaction PASS; reparse fixture BLOCKED by host policy where applicable\n";
     return 0;
