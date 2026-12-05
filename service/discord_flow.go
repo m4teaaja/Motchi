@@ -688,7 +688,7 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 			}
 			result = cause
 		} else {
-			result = &APIError{Status: 503, Code: "not_ready"}
+			result = &APIError{Status: 503, Code: "not_ready", RetryAfter: 1}
 		}
 		c.Terminate()
 		return nil
@@ -711,16 +711,17 @@ func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase
 		if c == nil || c.Phase != phase {
 			return nil
 		}
-		if parent.Err() != nil {
-			outcome = ErrUnauth
-			return nil
-		}
 		now, cause := f.livenessAt(c)
 		if cause != "" {
 			if auditErr := tx.Audit(f.audit(ctx, c, "discord.cleanup", "deny", cause)); auditErr != nil {
 				return auditErr
 			}
 			c.Terminate()
+			outcome = ErrUnauth
+			return nil
+		}
+		// Checked after the sample: expiry keeps precedence over cancellation.
+		if parent.Err() != nil {
 			outcome = ErrUnauth
 			return nil
 		}
@@ -746,6 +747,12 @@ var errProviderUnavailableUncommitted = errors.New("provider outage terminal tra
 // client's unavailable category or a raw transport failure. Anything else,
 // including cancellation and unknown local errors, is not.
 func providerOutage(err error) bool {
+	// A definitive denial or cancellation wins over any transport wrapper.
+	for _, definitive := range []error{ErrUnauth, ErrForbidden, ErrNotFound, context.Canceled} {
+		if errors.Is(err, definitive) {
+			return false
+		}
+	}
 	var transport net.Error
 	return errors.Is(err, ErrUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &transport)
 }

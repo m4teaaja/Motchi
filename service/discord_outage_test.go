@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"syscall"
 	"testing"
 )
@@ -14,7 +15,8 @@ func TestProviderOutageClassification(t *testing.T) {
 			t.Errorf("%v must be an outage", err)
 		}
 	}
-	for _, err := range []error{nil, ErrUnauth, ErrForbidden, ErrNotFound, context.Canceled, io.ErrClosedPipe, errors.New("local processing failure")} {
+	for _, err := range []error{nil, ErrUnauth, ErrForbidden, ErrNotFound, context.Canceled, io.ErrClosedPipe, errors.New("local processing failure"),
+		&url.Error{Op: "Get", URL: "https://provider.test", Err: ErrUnauth}, &url.Error{Op: "Get", URL: "https://provider.test", Err: context.Canceled}} {
 		if providerOutage(err) {
 			t.Errorf("%v must not be an outage", err)
 		}
