@@ -18,8 +18,22 @@ public:
             generation, 0, std::memory_order_acq_rel, std::memory_order_acquire);
     }
 
+    [[nodiscard]] bool requested(uint32_t generation) const noexcept {
+        return generation != 0 && generation_.load(std::memory_order_acquire) == generation;
+    }
+
 private:
     std::atomic<uint32_t> generation_{0};
+};
+
+class StopRequestLatch final {
+public:
+    void request() noexcept { requested_.store(true, std::memory_order_release); }
+    void startAttempt() noexcept {}  // A concurrent stop is terminal and cannot be cleared here.
+    [[nodiscard]] bool requested() const noexcept { return requested_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool helloAllowed() const noexcept { return !requested(); }
+private:
+    std::atomic<bool> requested_{false};
 };
 
 class PendingRetirementProofs final {
@@ -72,6 +86,12 @@ template<class ReleasePin, class SendCancel>
 [[nodiscard]] bool releasePinBeforeCancel(ReleasePin&& releasePin, SendCancel&& sendCancel) {
     std::forward<ReleasePin>(releasePin)();
     return std::forward<SendCancel>(sendCancel)();
+}
+
+template<class ReleaseHostPin, class WriteCancel>
+[[nodiscard]] bool beforeCancelWrite(ReleaseHostPin&& releaseHostPin, WriteCancel&& writeCancel) {
+    if (!std::forward<ReleaseHostPin>(releaseHostPin)()) return false;
+    return std::forward<WriteCancel>(writeCancel)();
 }
 
 template<class PublishFinished>

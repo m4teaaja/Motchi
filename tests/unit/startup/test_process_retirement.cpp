@@ -51,6 +51,20 @@ TEST_CASE("outcome rejection teardown is deferred from the pipe read poll and co
     CHECK(finishCalls == 1);
 }
 
+TEST_CASE("outcome rejection ends the helper read poll promptly") {
+    detail::DeferredOutcomeRetirement deferred;
+    deferred.request(11);
+    unsigned readPolls = 0;
+    bool readContinues = true;
+    while (readContinues && readPolls != 8) {
+        ++readPolls;
+        readContinues = !deferred.requested(11);
+    }
+    CHECK(readPolls == 1);
+    CHECK(!readContinues);
+    CHECK(deferred.take(11));
+}
+
 TEST_CASE("adapter termination publishes runtime completion after releasing its process handle") {
     bool runtimeHandleOwned = true;
     bool runtimeFinished = false;
@@ -88,6 +102,26 @@ TEST_CASE("CANCEL releases the host staging pin before helper cleanup starts") {
     CHECK(sent);
     CHECK(!pinned);
     CHECK(helperCleanupStarted);
+}
+
+TEST_CASE("CANCEL write releases runtime custody before writing the frame") {
+    bool runtimePinHeld = true;
+    bool writeStarted = false;
+    const bool sent = detail::beforeCancelWrite(
+        [&] { runtimePinHeld = false; return true; },
+        [&] { writeStarted = true; return !runtimePinHeld; });
+    CHECK(sent);
+    CHECK(writeStarted);
+    CHECK(!runtimePinHeld);
+}
+
+TEST_CASE("stop requested during helper startup stays latched through HELLO") {
+    detail::StopRequestLatch stop;
+    CHECK(!stop.requested());
+    stop.request();
+    stop.startAttempt();
+    CHECK(stop.requested());
+    CHECK(!stop.helloAllowed());
 }
 
 TEST_CASE("transient settings cleanup failure retains paths for the next poll") {

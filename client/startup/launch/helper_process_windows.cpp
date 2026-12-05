@@ -138,7 +138,8 @@ bool helperContextValid(const StartupLaunchContext& context, const Cancellation&
 bool HelperProcess::start(const StartupLaunchContext& context, PipeV2Reader& reader,
                           Cancellation& cancellation, HANDLE supervisorLease) noexcept {
     if (running() || !helperContextValid(context, cancellation)) return false;
-    stopRequested_.store(false);
+    stopRequested_.startAttempt();
+    if (!stopRequested_.helloAllowed()) { reset(); return false; }
     std::array<wchar_t, 32768> modulePath{};
     const DWORD moduleLength = GetModuleFileNameW(nullptr, modulePath.data(), static_cast<DWORD>(modulePath.size()));
     if (moduleLength == 0 || moduleLength >= modulePath.size()) return false;
@@ -275,7 +276,7 @@ bool HelperProcess::readExactBefore(uint8_t* bytes, size_t size, uint64_t deadli
     if (!parentOutput_ || !bytes || size == 0) return false;
     size_t done = 0;
     while (done < size) {
-        if (stopRequested_.load() || GetTickCount64() >= deadline || (cancellation_ && generation_ != 0 &&
+        if (stopRequested_.requested() || GetTickCount64() >= deadline || (cancellation_ && generation_ != 0 &&
             cancellation_->requestedGeneration() == generation_)) return false;
         DWORD available = 0;
         if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr)) return false;
@@ -296,8 +297,8 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
     if (bytes.empty()) return true;
     size_t done = 0;
     while (done < bytes.size()) {
-        if (stopRequested_.load()) return false;
-        if (readPoll_) readPoll_(readPollContext_);
+        if (stopRequested_.requested()) return false;
+        if (readPoll_ && !readPoll_(readPollContext_)) return false;
         if (generation_ != 0 && cancellation_ && reader_ && !cancelSent_ &&
             cancellation_->requestedGeneration() == generation_) {
             cancelSent_ = reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation_, *cancellation_,
@@ -364,7 +365,12 @@ bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
 }
 
 bool HelperProcess::writeNonce(uint16_t type, uint32_t generation, const HandoffNonce& nonce) noexcept {
-    if (type == MOTCHI_SP_V2_CANCEL) return writePayload(type, generation, {});
+    if (type == MOTCHI_SP_V2_CANCEL) {
+        if (beforeCancelWrite_ && !beforeCancelWrite_(beforeCancelWriteContext_)) return false;
+        const bool sent = writePayload(type, generation, {});
+        if (sent) cancelSent_ = true;
+        return sent;
+    }
     return writePayload(type, generation, nonce);
 }
 
@@ -403,7 +409,6 @@ void HelperProcess::reset() noexcept {
     cancellation_ = nullptr;
     readPoll_ = nullptr;
     readPollContext_ = nullptr;
-    stopRequested_.store(false);
 }
 
 bool HelperProcess::readCallback(void* context, std::span<uint8_t> bytes) noexcept {

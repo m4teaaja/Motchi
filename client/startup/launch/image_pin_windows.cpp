@@ -264,7 +264,26 @@ bool VerifiedImagePin::retireStagedImage() noexcept {
     image_ = detail::Handle{};
     HANDLE rawFile = CreateFileW(extendedImage.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (rawFile == INVALID_HANDLE_VALUE) return false;
+    if (rawFile == INVALID_HANDLE_VALUE) {
+        // Keep this cleanup retryable after a transient DELETE-open failure.
+        // Reacquire the read pin only if the name still resolves to the same
+        // file identity that was validated above.
+        HANDLE rawRestore = CreateFileW(extendedImage.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (rawRestore != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION restored{};
+            if (GetFileInformationByHandle(rawRestore, &restored) &&
+                restored.dwVolumeSerialNumber == expectedImage.dwVolumeSerialNumber &&
+                restored.nFileIndexHigh == expectedImage.nFileIndexHigh &&
+                restored.nFileIndexLow == expectedImage.nFileIndexLow &&
+                restored.nFileSizeHigh == expectedImage.nFileSizeHigh &&
+                restored.nFileSizeLow == expectedImage.nFileSizeLow && finalPathEquals(rawRestore, extendedImage))
+                image_ = detail::Handle(rawRestore);
+            else
+                CloseHandle(rawRestore);
+        }
+        return false;
+    }
     detail::Handle deleteFile(rawFile);
     BY_HANDLE_FILE_INFORMATION actualImage{};
     if (!GetFileInformationByHandle(rawFile, &actualImage) ||

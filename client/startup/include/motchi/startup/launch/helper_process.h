@@ -9,6 +9,7 @@
 
 #include "motchi/startup/launch/handshake.h"
 #include "motchi/startup/launch/image_pin.h"
+#include "motchi/startup/launch/adapter_custody.h"
 #include "motchi/startup/pipe_v2_reader.h"
 
 namespace motchi::startup::launch {
@@ -17,7 +18,8 @@ namespace motchi::startup::launch {
 // stdin/stdout pair. All frame reads and writes stay on one transport owner.
 class HelperProcess final {
 public:
-    using ReadPoll = void (*)(void*) noexcept;
+    using ReadPoll = bool (*)(void*) noexcept;
+    using BeforeCancelWrite = bool (*)(void*) noexcept;
     HelperProcess() = default;
     HelperProcess(const HelperProcess&) = delete;
     HelperProcess& operator=(const HelperProcess&) = delete;
@@ -29,7 +31,10 @@ public:
         if (generation != 0) { generation_ = generation; cancelSent_ = false; }
     }
     void setReadPoll(ReadPoll callback, void* context) noexcept { readPoll_ = callback; readPollContext_ = context; }
-    void requestStop() noexcept { stopRequested_.store(true); }
+    void setBeforeCancelWrite(BeforeCancelWrite callback, void* context) noexcept {
+        beforeCancelWrite_ = callback; beforeCancelWriteContext_ = context;
+    }
+    void requestStop() noexcept { stopRequested_.request(); }
     [[nodiscard]] bool running() const noexcept { return static_cast<bool>(process_); }
     [[nodiscard]] uint32_t processId() const noexcept { return processId_; }
     [[nodiscard]] bool readExact(std::span<uint8_t> bytes) noexcept;
@@ -62,13 +67,15 @@ private:
     Cancellation* cancellation_ = nullptr;
     ReadPoll readPoll_ = nullptr;
     void* readPollContext_ = nullptr;
-    std::atomic<bool> stopRequested_{false};
+    detail::StopRequestLatch stopRequested_;
     uint32_t processId_ = 0;
     uint32_t generation_ = 0;
     uint32_t outputSequence_ = 0;
     uint64_t deadline_ = 0;
     bool cancelSent_ = false;
     bool jobAssigned_ = false;
+    BeforeCancelWrite beforeCancelWrite_ = nullptr;
+    void* beforeCancelWriteContext_ = nullptr;
 };
 
 }  // namespace motchi::startup::launch

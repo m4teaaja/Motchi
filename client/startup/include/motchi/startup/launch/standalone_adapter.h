@@ -64,10 +64,11 @@ private:
     void readFrames(uint32_t controllerGeneration, uint16_t operationType) noexcept;
     void pollPendingRetirement() noexcept;
     void publishRuntimeFinished(uint32_t exitCode) noexcept;
+    [[nodiscard]] bool beforeCancelWrite() noexcept;
     void finishPair(uint32_t controllerGeneration, bool retired, bool helperAlreadyExited = false,
                     uint32_t helperExitCode = 0) noexcept;
     void publishFailure(uint32_t generation, uint16_t code, bool retryable) noexcept;
-    void pumpReadOwner() noexcept;
+    [[nodiscard]] bool pumpReadOwner() noexcept;
     [[nodiscard]] bool queueCommand(Command command) noexcept;
     [[nodiscard]] uint64_t makeLeaseId() noexcept;
     [[nodiscard]] bool acquireProfileLease() noexcept;
