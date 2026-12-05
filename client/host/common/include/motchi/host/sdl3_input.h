@@ -118,10 +118,11 @@ struct TextTranslation {
     size_t count = 0;  // valid entries written to the caller's array
 };
 
-// Carries fractional wheel deltas between events, per axis, in 1/120 notch units. Each call rounds the total
-// to the nearest unit and keeps the residual, which stays within [-0.5, 0.5]. The error therefore stays bounded
-// and does not grow with the number of events. Reset it when the wheel state is lost, such as on a focus
-// change or a session restart.
+// Carries fractional wheel deltas between events, per axis, in 1/120 notch units. Each non-zero call rounds the
+// total to the nearest unit, ties to even, and keeps the residual, which stays within [-0.5, 0.5]. The error
+// therefore stays bounded and does not grow with the number of events. A zero delta emits nothing and leaves the
+// residual untouched, so an idle axis never emits against its own zero input. Reset it when the wheel state is
+// lost, such as on a focus change or a session restart.
 class WheelAccumulator {
 public:
     static constexpr uint32_t kVertical = 0;
@@ -144,6 +145,8 @@ private:
 [[nodiscard]] Translation translateMotion(const MotionFact& fact) noexcept;
 
 // Translates a button change to a MOUSE_BUTTON event. Buttons 2 and 3 are swapped to the Runtime V1 numbering.
+// A release with unusable geometry (zero or negative window size, non-finite position) is still emitted, at
+// (0, 0), so the runtime can pair it with its consumed make (CE-10). A make with unusable geometry is Invalid.
 [[nodiscard]] Translation translateButton(const ButtonFact& fact) noexcept;
 
 // Translates a wheel fact to up to two WHEEL events. The flipped flag is undone first, then the deltas are

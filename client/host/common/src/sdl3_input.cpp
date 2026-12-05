@@ -142,8 +142,11 @@ bool decodeScalar(std::string_view text, size_t& i, uint32_t& scalar) noexcept {
 }  // namespace
 
 int32_t WheelAccumulator::add(uint32_t axis, double notches) noexcept {
+    // An axis with no input stays silent and keeps its residue. It never emits against a zero delta.
+    if (notches == 0.0) return 0;
     const double total = residual_[axis] + notches * static_cast<double>(kWheelUnitsPerNotch);
-    const double whole = std::round(total);
+    // Round to nearest, ties to even (the default FE_TONEAREST mode), so 7.5 and -7.5 are symmetric.
+    const double whole = std::nearbyint(total);
     residual_[axis] = total - whole;
     return static_cast<int32_t>(whole);
 }
@@ -179,7 +182,13 @@ Translation translateButton(const ButtonFact& fact) noexcept {
     event.code = code;
     event.value = fact.down ? 1 : 0;
     event.timestamp_ns = fact.timestampNs;
-    if (!normalizePosition(fact.pointer, event)) return invalid();
+    if (!normalizePosition(fact.pointer, event)) {
+        // A release must reach the runtime so a consumed make gets its break (CE-10). Like desktop.cpp, unusable
+        // geometry falls back to (0, 0). A make with unusable geometry is still rejected.
+        if (fact.down) return invalid();
+        event.x = 0.0f;
+        event.y = 0.0f;
+    }
     return emitOne(event);
 }
 
