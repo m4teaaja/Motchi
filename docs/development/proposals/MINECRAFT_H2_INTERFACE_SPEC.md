@@ -46,7 +46,7 @@ Each row is a separate approval item. No game class or method is approved until 
 
 **Inventory first.** A version-exact list of every path by which the game learns about input: events, polled key and mouse state, cached key bindings, raw and relative mouse motion, wheel, text and IME. An event filter alone proves nothing about state reads; a path without a suppression mechanism blocks approval.
 
-**Dispositions.** `PASS`: the game receives the event unchanged, exactly once. `CONSUMED`: the game receives nothing on any path. `DROPPED`: the host also withholds it, and withholds the matching release. An `input` error or a disabled Motchi: new input passes to the game; releases of earlier consumed presses stay withheld.
+**Dispositions.** `PASS`: the game receives the event unchanged, exactly once. `CONSUMED`: the game receives nothing on any path. `DROPPED`: the host also withholds it. **The routing chosen for a press holds until its release**, also across an `input` error, a disabled Motchi and quarantine: for a withheld press, repeats, release and polled state stay withheld; for a passed press, repeats, release and polled state stay passed. Only presses that begin after a fault or disable pass to the game.
 
 **Acceptance trace.** For each path: zero observations of consumed input, **and** exactly-once delivery of passed input with no key left stuck in game-owned state. Cases: consume then release; repeat; focus lost while held, released elsewhere, focus regained; ClickGUI closed while held; game screen change or policy change while held; overflow and `CANCEL`; nested frames while held; faults; stop and quarantine while held; modifier and mouse-button combinations.
 
@@ -57,7 +57,7 @@ A 5,000 ms timeout means `QUARANTINED`, **not** stopped. The host may then not c
 ## Dispatch and lifetime rules
 
 - All dispatch calls come from the single thread identified for I2. Facts from other threads are queued with a bound and delivered there.
-- Nested frame or surface events are dropped or deferred by the S13-B gate and never forwarded. No blocking game operation is called from a Motchi callback.
+- Nested events are never forwarded **while nested**. The S13-B gate drops nested frames. It keeps the newest valid surface fact and delivers it once the host is idle, and cancels interaction at once if a nested fact shows lost focus, visibility or a minimized window, so no required surface transition is lost. No blocking game operation is called from a Motchi callback.
 - A failure in Motchi disables Motchi and restores input and cursor. It never terminates the game or a game thread.
 - Native images are not unloaded while the process runs unless `motchi_rt_unload_permitted` holds; the default is to keep them loaded.
 
