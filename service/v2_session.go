@@ -197,22 +197,43 @@ func (f *DiscordV2) claimRefresh(ctx context.Context, in refreshInput, digest [3
 	var work DiscordClaim
 	var account string
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: in.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		now, err := f.acceptTime(tx)
-		if err != nil {
-			return err
-		}
-		a, err := tx.Predecessor(digest)
+		// Use one qualified sample for challenge liveness, the accepted-time
+		// floor, and the audit timestamp. In particular, equality at the
+		// durable floor is valid and AcceptTime advances only newer samples.
+		now, err := f.timeSample()
 		if err != nil {
 			return err
 		}
 		if c == nil {
+			// Denial rows keep the durable floor check they had before.
+			if err := tx.AcceptTime(now); err != nil {
+				return err
+			}
+			a, err := tx.Predecessor(digest)
+			if err != nil {
+				return err
+			}
 			if a == nil || a.Refresh.Digest == digest {
 				return nil
 			}
 			return tx.Audit(v2Audit(ctx, now, key, a.DiscordID, a.DiscordID, "refresh.proof", "deny", "predecessor_replay"))
 		}
-		if !f.live(c) || c.Operation != "refresh" {
+		// Cutoff equality retains the existing expiry outcome and takes
+		// precedence over accepted-time regression.
+		if !f.liveAt(c, now) || c.Operation != "refresh" {
+			if c.Phase != DiscordTerminal {
+				c.Terminate()
+			}
 			return tx.Audit(f.audit(ctx, c, "refresh.proof", "deny", "challenge_or_binding"))
+		}
+		// Every live path below validates the floor first; only a strictly
+		// newer sample advances it.
+		if err := tx.AcceptTime(now); err != nil {
+			return err
+		}
+		a, err := tx.Predecessor(digest)
+		if err != nil {
+			return err
 		}
 		if a == nil || a.Refresh.Digest != digest || !verifyV2Proof(c, in.State, in.Proof, a.Device.PublicKey, digest) {
 			return tx.Audit(f.audit(ctx, c, "refresh.proof", "deny", "proof_or_predecessor"))
@@ -222,6 +243,9 @@ func (f *DiscordV2) claimRefresh(ctx context.Context, in refreshInput, digest [3
 		}
 		if !a.Refresh.live(now, a, true) {
 			return tx.Audit(f.audit(ctx, c, "refresh.proof", "deny", "invalidated_predecessor"))
+		}
+		if err := tx.Audit(v2Audit(ctx, now, key, a.DiscordID, a.DiscordID, "refresh.claim", "allow", "spent")); err != nil {
+			return err
 		}
 		work, account = *c, a.DiscordID
 		c.Terminate()

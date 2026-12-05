@@ -1,6 +1,9 @@
 package service_test
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"net/http"
 	"strings"
 	"sync"
@@ -40,6 +43,28 @@ func newDurablePollFixture(t *testing.T) *durablePollFixture {
 	})
 	fx.rewire()
 	return fx
+}
+
+func durableRememberedSession(f *durablePollFixture) svc.AuthResult {
+	f.t.Helper()
+	remember := true
+	claim := f.h.approved(&remember)
+	w := f.h.request("POST", qaPoll, jsonText(f.h.proof(claim, &remember, false)), "")
+	f.h.check(w, http.StatusCreated)
+	return dto[svc.AuthResult](f.t, w)
+}
+
+func durableRefreshRequest(f *durablePollFixture, token string, key ed25519.PrivateKey) (testClaim, string) {
+	f.t.Helper()
+	w := f.h.request("POST", qaChallenge, jsonText(map[string]string{"operation": "refresh", "devicePublicKey": b64(key.Public().(ed25519.PublicKey))}), "")
+	f.h.check(w, http.StatusCreated)
+	challenge := dto[testClaim](f.t, w)
+	digest := sha256.Sum256(decodedBrowser(f.t, token))
+	proof := proofGolden{Issuer: f.h.cfg.ProofIssuer, Audience: f.h.cfg.ProofAudience, Operation: "refresh",
+		ID: challenge.ID, Nonce: challenge.Nonce, State: challenge.State, Expiry: challenge.Expiry,
+		Context: b64(digest[:]), Ed25519Public: b64(key.Public().(ed25519.PublicKey))}
+	proof.Signature = b64(ed25519.Sign(key, proofMessage(f.t, proof)))
+	return challenge, refreshWire(proof, token)
 }
 
 // rewire builds a new flow, server and handler over the fixture's current store.
@@ -358,6 +383,92 @@ func TestDurablePollWaitingPollsWriteNoRows(t *testing.T) {
 	f.h.check(f.h.request("GET", qaStart, "", "", sameSource), http.StatusTooManyRequests)
 	if f.rowCount() != before {
 		t.Fatal("quota rejection appended a durable row")
+	}
+}
+
+func TestDurableFirstSignInThenReturningRefreshAuditsClaimAndCheckpointBoundary(t *testing.T) {
+	f := newDurablePollFixture(t)
+	remember := true
+	claim := f.h.approved(&remember)
+	w := f.h.request("POST", qaPoll, jsonText(f.h.proof(claim, &remember, false)), "")
+	f.h.check(w, http.StatusCreated)
+	session := dto[svc.AuthResult](t, w)
+	if session.RefreshToken == "" || session.AccessToken == "" {
+		t.Fatal("durable first sign-in did not return remembered credentials")
+	}
+	key := qaDeviceKey(false)
+	w = f.h.request("POST", qaChallenge, jsonText(map[string]string{"operation": "refresh", "devicePublicKey": b64(key.Public().(ed25519.PublicKey))}), "")
+	f.h.check(w, http.StatusCreated)
+	challenge := dto[testClaim](t, w)
+	f.h.discord.check = func(context.Context, string) error {
+		f.requirePhase("refresh provider entry", challenge.ID, svc.DiscordTerminal)
+		if n := len(f.pollRows("refresh.claim", "spent")); n != 1 {
+			t.Errorf("refresh provider entry saw %d committed spend rows, want 1", n)
+		}
+		return nil
+	}
+	contextDigest := sha256.Sum256(decodedBrowser(t, session.RefreshToken))
+	proof := proofGolden{Issuer: f.h.cfg.ProofIssuer, Audience: f.h.cfg.ProofAudience, Operation: "refresh",
+		ID: challenge.ID, Nonce: challenge.Nonce, State: challenge.State, Expiry: challenge.Expiry,
+		Context: b64(contextDigest[:]), Ed25519Public: b64(key.Public().(ed25519.PublicKey))}
+	proof.Signature = b64(ed25519.Sign(key, proofMessage(t, proof)))
+	w = f.h.request("POST", qaRefresh, refreshWire(proof, session.RefreshToken), "")
+	checkV2Wire(t, w, 200, "", 0)
+	rotated := dto[svc.AuthResult](t, w)
+	if rotated.RefreshToken == "" || rotated.RefreshToken == session.RefreshToken || rotated.AccessToken == "" {
+		t.Fatal("durable returning refresh did not rotate credentials")
+	}
+	rows := f.g.primaryRows("durable refresh claim", "refresh.claim")
+	found := false
+	for _, row := range rows {
+		if row.Outcome == "allow" && row.Reason == "spent" && row.RequestID == w.Header().Get("X-Request-ID") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("durable refresh did not commit its correlated challenge-spend audit")
+	}
+	_, oldBody := durableRefreshRequest(f, session.RefreshToken, key)
+	checkV2Wire(t, f.h.request("POST", qaRefresh, oldBody, ""), 401, "authentication_failed", 301)
+	secondChallenge, secondBody := durableRefreshRequest(f, rotated.RefreshToken, key)
+	f.h.discord.check = func(context.Context, string) error {
+		f.requirePhase("checkpoint fault provider entry", secondChallenge.ID, svc.DiscordTerminal)
+		f.checkpoint.armed.Store(true)
+		return nil
+	}
+	w = f.h.request("POST", qaRefresh, secondBody, "")
+	checkV2Wire(t, w, 500, "refresh_outcome_unknown", 301)
+	if w.Header().Get("Retry-After") != "" {
+		t.Fatal("uncertain rotation advertised Retry-After")
+	}
+}
+
+func TestDurableRefreshClaimCheckpointFaultSpendsBeforeProvider(t *testing.T) {
+	f := newDurablePollFixture(t)
+	session := durableRememberedSession(f)
+	key := qaDeviceKey(false)
+	challenge, body := durableRefreshRequest(f, session.RefreshToken, key)
+	f.checkpoint.armed.Store(true)
+	var membershipCalls int
+	f.h.discord.check = func(context.Context, string) error {
+		membershipCalls++
+		return nil
+	}
+	w := f.h.request("POST", qaRefresh, body, "")
+	checkV2Wire(t, w, 503, "refresh_not_committed", 602)
+	if w.Header().Get("Retry-After") != "1" || membershipCalls != 0 {
+		t.Fatalf("checkpoint fault Retry-After=%q membership calls=%d", w.Header().Get("Retry-After"), membershipCalls)
+	}
+	f.requirePhase("checkpoint fault", challenge.ID, svc.DiscordTerminal)
+	rows := f.g.primaryRows("refresh claim checkpoint fault", "refresh.claim")
+	found := false
+	for _, row := range rows {
+		if row.Outcome == "allow" && row.Reason == "spent" && row.RequestID == w.Header().Get("X-Request-ID") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("checkpoint fault lost the durably committed refresh spend audit")
 	}
 }
 

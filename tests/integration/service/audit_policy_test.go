@@ -729,12 +729,9 @@ func TestDuplicatePollAndRefreshUseBoundedLaneAcrossStalledAudit(t *testing.T) {
 			stalled := &stalledJournal{DenialJournal: svc.NewMemoryDenialJournal(64), entered: make(chan struct{}), release: make(chan struct{})}
 			h.repo.audit = svc.NewMemoryAudit(128, stalled)
 			h.repo.denialJournal = stalled
-			// A failed poll reservation runs no membership work, so the poll route
-			// keeps the audit available until the first poll is inside membership.
-			// The refresh route keeps the outage from the start.
-			if route == "refresh" {
-				h.repo.audit.SetUnavailable(true)
-			}
+			// A failed poll reservation or refresh spend runs no membership work,
+			// so both routes keep the audit available until the first request is
+			// inside membership.
 			providerEntered, providerRelease := make(chan struct{}), make(chan struct{})
 			h.discord.check = func(ctx context.Context, _ string) error {
 				select {
@@ -757,11 +754,9 @@ func TestDuplicatePollAndRefreshUseBoundedLaneAcrossStalledAudit(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("first exchange did not reach provider barrier")
 			}
-			if route == "poll" {
-				// The first poll already committed its issuing reservation, so the
-				// duplicates now meet the outage on their replay audit.
-				h.repo.audit.SetUnavailable(true)
-			}
+			// The first request already committed its reservation or spend, so
+			// the duplicates now meet the outage on their replay audit.
+			h.repo.audit.SetUnavailable(true)
 			updates := make(chan struct{}, 7)
 			h.repo.updateDiscordHook = func() { updates <- struct{}{} }
 			requests := make([]*http.Request, 7)
