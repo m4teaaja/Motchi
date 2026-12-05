@@ -56,6 +56,8 @@ type repo struct {
 	beforeV2Guard                     func()
 	sessionHook                       func()
 	updateDiscordHook                 func()
+	updateDiscordAfterHook            func()
+	requireDiscordAudit               bool
 	mu                                repoLock
 	accounts                          map[string]svc.Account
 	devices                           map[string]svc.Device

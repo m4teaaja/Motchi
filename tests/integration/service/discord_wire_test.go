@@ -412,6 +412,57 @@ func TestDiscordClaimCannotIssueTwice(t *testing.T) {
 	}
 }
 
+func TestDiscordLaneRefusalCleanupCallPath(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.approved(nil)
+	tokenCalls, identityCalls, memberCalls := h.tokenCalls.Load(), h.identityCalls.Load(), h.memberCalls.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// This hook runs after the transaction visitor and is installed only for
+	// the final poll of an already approved claim.
+	h.repo.updateDiscordAfterHook = cancel
+	request, w := h.req(http.MethodPost, qaPoll, jsonText(h.proof(c, nil, false)), "", nil)
+	request = request.WithContext(ctx)
+	h.server.QAHandler().ServeHTTP(w, request)
+	h.check(w, http.StatusServiceUnavailable)
+	h.phase(c, "spent")
+	if h.tokenCalls.Load() != tokenCalls || h.identityCalls.Load() != identityCalls || h.memberCalls.Load() != memberCalls || len(h.repo.v2) != 0 {
+		t.Fatal("issuance ran after the account-scoped auth permit was refused")
+	}
+	h.repo.mu.Lock()
+	defer h.repo.mu.Unlock()
+	events := h.repo.browserLog
+	if len(events) == 0 {
+		t.Fatal("lane refusal did not record cleanup")
+	}
+	event := events[len(events)-1]
+	if event.Action != "discord.cleanup" || event.Outcome != "deny" || event.Reason != "lane_refused" || event.RequestID != w.Header().Get("X-Request-ID") {
+		t.Fatalf("lane refusal cleanup event = %+v", event)
+	}
+}
+
+func TestDiscordRequestTerminationCleanupCallPath(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.available()
+	// This QA-only guard models the durable adapter's changed-claim audit
+	// requirement so the GET path can be exercised without PostgreSQL.
+	h.repo.requireDiscordAudit = true
+	utc, mono := 121, 121
+	h.clock.set(&utc, &mono)
+	w := h.request(http.MethodGet, qaCallback, "", c.cookie)
+	h.check(w, http.StatusServiceUnavailable)
+	h.phase(c, "spent")
+	h.repo.mu.Lock()
+	defer h.repo.mu.Unlock()
+	if len(h.repo.browserLog) == 0 {
+		t.Fatal("request termination did not record cleanup")
+	}
+	event := h.repo.browserLog[len(h.repo.browserLog)-1]
+	if event.Action != "discord.cleanup" || event.Outcome != "deny" || event.Reason != "request_termination" || event.RequestID != w.Header().Get("X-Request-ID") {
+		t.Fatalf("request termination cleanup event = %+v", event)
+	}
+}
+
 func TestDiscordBrowserAndAuthAdmissionAreIndependent(t *testing.T) {
 	h := newBrowserTest(t, false)
 	c := h.create(qaStartCode, qaConfirmCode)

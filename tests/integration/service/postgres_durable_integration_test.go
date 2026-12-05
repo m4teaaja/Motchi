@@ -221,6 +221,32 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		}
 	})
 
+	t.Run("expired queryless callback attempts request termination cleanup", func(t *testing.T) {
+		h, flow, claim, advance := newDurableMutableClockFlow(t, store.V2Repository())
+		start := h.bind(claim, "56789ABCDEFG", http.StatusSeeOther)
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatal("durable browser start did not set its binding cookie")
+		}
+		advance(121 * time.Second)
+		w := h.request(http.MethodGet, qaCallback, "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, w, http.StatusServiceUnavailable, "not_ready", 602)
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
+			t.Fatalf("request termination did not commit terminal claim: phase=%d err=%v", phase, err)
+		}
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", subjectHash[:16])
+		var events int
+		var requestID string
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*),min(convert_from(event_body,'UTF8')::jsonb->>'RequestID') FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='request_termination' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&events, &requestID); err != nil || events != 1 || requestID != w.Header().Get("X-Request-ID") {
+			t.Fatalf("request termination audit count/id=%d/%q, want one event with GET id %q: %v", events, requestID, w.Header().Get("X-Request-ID"), err)
+		}
+		if err := flow.Close(ctx); err != nil {
+			t.Fatal("close request termination flow")
+		}
+	})
+
 	t.Run("cleanup sample failure still commits using last qualified time", func(t *testing.T) {
 		h, flow, claim, base := newDurableExpiringFlowWithSampleFailure(t, store.V2Repository(), true)
 		waitDurableTerminal(t, primaryDB, ctx, claim.ID)
@@ -1871,6 +1897,30 @@ func durableFlowConfig() svc.Config {
 func newDurableExpiringFlow(t *testing.T, repository svc.V2Repository) (*browserTest, *svc.DiscordV2, *testClaim) {
 	h, flow, claim, _ := newDurableExpiringFlowWithSampleFailure(t, repository, false)
 	return h, flow, claim
+}
+
+func newDurableMutableClockFlow(t *testing.T, repository svc.V2Repository) (*browserTest, *svc.DiscordV2, *testClaim, func(time.Duration)) {
+	t.Helper()
+	h := newBrowserTest(t, false)
+	if err := h.flow.Close(t.Context()); err != nil {
+		t.Fatal("close unused in-memory QA flow")
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	var elapsed atomic.Int64
+	clock := func() (time.Time, time.Time, time.Duration, bool) {
+		d := time.Duration(elapsed.Load())
+		return base.Add(d), base.Add(d), d, true
+	}
+	flow, err := svc.NewDiscordV2WithTime(h.cfg, repository, h.discord, h.transport, clock)
+	if err != nil {
+		t.Fatal("create durable DiscordV2 flow with mutable qualified clock")
+	}
+	h.flow = flow
+	h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x2a)}}
+	h.handler = h.server.Handler()
+	claim := h.create("56789ABCDEFG", "HJKMNPQRSTVW")
+	advance := func(d time.Duration) { elapsed.Store(int64(d)) }
+	return h, flow, claim, advance
 }
 
 func newDurableExpiringFlowWithSampleFailure(t *testing.T, repository svc.V2Repository, failCleanupSample bool) (*browserTest, *svc.DiscordV2, *testClaim, time.Time) {

@@ -176,6 +176,8 @@ func TestDiscordChallengeAfterFuncEmitsRuntimeCleanupReason(t *testing.T) {
 			store := &cleanupTestStore{claim: nil}
 			flow := &DiscordV2{store: store, provider: discordProvider{config: validFlowConfig()}, epoch: "epoch",
 				fences: make(map[string]struct{}), qualifiedTime: clock}
+			completed := make(chan struct{})
+			flow.cleanupAttempt = func(string, string) { close(completed) }
 			key := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 			challenge, err := flow.challenge(context.Background(), discordChallengeInput{Operation: "discord", Key: key,
 				PKCE: strPtr(key), Start: strPtr(key), Confirm: strPtr(key)})
@@ -185,13 +187,10 @@ func TestDiscordChallengeAfterFuncEmitsRuntimeCleanupReason(t *testing.T) {
 			if reason == "flow_closed" {
 				flow.closed.Store(true)
 			}
-			deadline := time.After(time.Second)
-			for len(store.audits) == 0 {
-				select {
-				case <-deadline:
-					t.Fatal("challenge AfterFunc did not commit cleanup")
-				case <-time.After(time.Millisecond):
-				}
+			select {
+			case <-completed:
+			case <-time.After(time.Second):
+				t.Fatal("challenge AfterFunc did not complete cleanup")
 			}
 			if store.claim.ID != challenge.ID || len(store.audits) != 1 {
 				t.Fatalf("timer claim/audits = %q/%d", store.claim.ID, len(store.audits))
@@ -201,6 +200,46 @@ func TestDiscordChallengeAfterFuncEmitsRuntimeCleanupReason(t *testing.T) {
 				t.Fatalf("timer cleanup tuple = %+v", e)
 			}
 		})
+	}
+}
+
+func TestDiscordChallengeTimerRearmsWhenQualifiedCutoffTightens(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	var samples int
+	clock := func() (time.Time, time.Time, time.Duration, bool) {
+		samples++
+		switch samples {
+		case 1: // challenge creation
+			return now, now, 0, true
+		case 2: // initial timer is scheduled close to the UTC cutoff
+			return now, now.Add(claimLifetime - 10*time.Millisecond), 0, true
+		case 3: // the tightened UTC bound is still ahead; monotonic time is also live
+			return now, now.Add(time.Second), claimLifetime - 5*time.Millisecond, true
+		default: // the rearmed timer reaches the original monotonic deadline
+			return now, now.Add(time.Second), claimLifetime, true
+		}
+	}
+	store := &cleanupTestStore{}
+	flow := &DiscordV2{store: store, provider: discordProvider{config: validFlowConfig()}, epoch: "epoch",
+		fences: make(map[string]struct{}), qualifiedTime: clock}
+	completed := make(chan string, 1)
+	flow.cleanupAttempt = func(_ string, reason string) { completed <- reason }
+	key := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	_, err := flow.challenge(context.Background(), discordChallengeInput{Operation: "discord", Key: key,
+		PKCE: strPtr(key), Start: strPtr(key), Confirm: strPtr(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case reason := <-completed:
+		if reason != "expired" {
+			t.Fatalf("timer cleanup reason = %q, want expired", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rearmed challenge timer did not complete cleanup")
+	}
+	if len(store.audits) != 1 || store.audits[0].Reason != "expired" {
+		t.Fatalf("cleanup audits = %+v, want one expired event", store.audits)
 	}
 }
 

@@ -64,16 +64,18 @@ The golden `discord-start-binding-v1.json` pins the tuple, no accepted-time adva
 
 ## Amendment 2026-12-05 · Cleanup audit reasons
 
-**Expiry poll tuple correction:** a successful expiry poll terminates the claim in its poll transaction and emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup tuple. If that poll transaction fails, request cleanup records the observed liveness cause.
+**Expiry poll tuple correction:** a successful expiry poll terminates the claim in its poll transaction and emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup tuple. If that poll transaction fails, the handler attempts cleanup with the observed liveness cause; a cleanup event exists only if that separate transaction terminalizes the matching nonterminal claim.
 
-The expiry timer stages `discord.cleanup` / `deny` / `expired` for a changed claim in its own flow epoch. A poll that detects expiry also emits `discord.poll` / `deny` / `spent_or_expired`. Liveness cause is `expired`, `flow_closed` or `clock_unavailable`, based on the observed cause rather than `remaining() == 0`. Error-path cleanup records the operation being terminated, without advancing accepted time:
+The expiry timer stages `discord.cleanup` / `deny` / `expired` for a changed claim in its own flow epoch. A successful expiry poll emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup event. Liveness cause is `expired`, `flow_closed` or `clock_unavailable`, based on the observed cause rather than `remaining() == 0`. Error-path cleanup attempts name the operation being terminated, without advancing accepted time:
 
-| Cleanup caller | Tuple |
+| Cleanup caller | Attempt reason |
 | --- | --- |
-| Flow closed after challenge creation | `discord.cleanup` / `deny` / `flow_closed` |
-| OAuth exchange and identity processing | `discord.cleanup` / `deny` / `exchange_processing` |
-| Authentication lane refusal | `discord.cleanup` / `deny` / `lane_refused` |
-| Session/device issuance processing | `discord.cleanup` / `deny` / `issuance_processing` |
-| Request termination | `discord.cleanup` / `deny` / `request_termination` |
+| Flow closed after challenge creation | `flow_closed` |
+| OAuth exchange and identity processing | `exchange_processing` |
+| Authentication lane refusal | `lane_refused` |
+| Session/device issuance processing | `issuance_processing` |
+| Request termination | `request_termination` |
+
+These error reasons identify cleanup attempt categories, not guaranteed audit events. The separate cleanup transaction must find and terminalize a matching nonterminal claim to emit `discord.cleanup`. A committed denial (`claimFailure` or issuance) makes a later cleanup a no-op; a committed issuance followed by checkpoint failure may fence the store before cleanup runs, so neither case emits a cleanup event. Successful cleanup and no-op outcomes do not guarantee that the flow remains open because an earlier clock failure may already have fenced it. When a timer sample still finds both cutoffs in the future, re-arm for the remaining time capped by the claim's original monotonic deadline; never pass an empty reason to cleanup.
 
 These are operation categories, not assertions about transaction outcome. `exchange_processing` includes failure to store a verified identity. `issuance_processing` can follow committed issuance whose checkpoint failed. `request_termination` covers failed unaudited GET/POST termination and uncertain request commits. Denial preservation applies only to a staged denial: failures before the visitor runs have no staged denial and no journal record. A proven pre-commit failure can retain durable credentials, but they are unusable through the fenced flow. On an uncertain commit, the claim and audit may already be durable; reconcile before reopening. Cleanup discards the local OAuth code and fences the flow; it does not bypass the durable changed-claim audit guard. Request-driven cleanup retains the initiating request ID through `context.WithoutCancel` plus a bounded timeout. The expiry golden pins the expiry poll and cleanup tuples, observed causes, preservation scope and operation categories. S07 provider review and affected consumers remain pending independent review.

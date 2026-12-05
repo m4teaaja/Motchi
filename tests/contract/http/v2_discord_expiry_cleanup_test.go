@@ -10,7 +10,9 @@ func TestV2DiscordExpiryCleanupGolden(t *testing.T) {
 		Version               int
 		CleanupEvent          discordStartAuditTuple
 		ExpiryPollDenial      discordStartAuditTuple
-		ErrorCleanupEvents    []struct{ Caller, Action, Outcome, Reason string }
+		FailedPollCleanup     string
+		ErrorCleanupSemantics struct{ Reasons, EventCondition, CommittedDenialOrIssuance, CommittedIssuanceCheckpointFailure, FlowAfterSuccessOrNoOp string }
+		ErrorCleanupAttempts  []struct{ Caller, Reason string }
 		DenialPreservation    struct{ Scope, BeforeVisitor, ProvenPreCommitFailure, UncertainCommit string }
 		AcceptedTimeAdvance   *bool
 		FailedSampleTimestamp string
@@ -27,16 +29,27 @@ func TestV2DiscordExpiryCleanupGolden(t *testing.T) {
 	if golden.ExpiryPollDenial != (discordStartAuditTuple{"discord.poll", "deny", "spent_or_expired"}) {
 		t.Fatalf("expiry poll denial = %+v", golden.ExpiryPollDenial)
 	}
-	wantErrorEvents := []struct{ Caller, Action, Outcome, Reason string }{
-		{"flow_closed", "discord.cleanup", "deny", "flow_closed"},
-		{"clock_failure", "discord.cleanup", "deny", "clock_unavailable"},
-		{"exchange_processing", "discord.cleanup", "deny", "exchange_processing"},
-		{"lane_refusal", "discord.cleanup", "deny", "lane_refused"},
-		{"issuance_processing", "discord.cleanup", "deny", "issuance_processing"},
-		{"request_termination", "discord.cleanup", "deny", "request_termination"},
+	if golden.FailedPollCleanup != "handler_attempts_cleanup_with_observed_liveness_cause_event_only_if_matching_nonterminal_claim_is_terminalized" {
+		t.Fatalf("failed poll cleanup = %q", golden.FailedPollCleanup)
 	}
-	if !reflect.DeepEqual(golden.ErrorCleanupEvents, wantErrorEvents) {
-		t.Fatalf("error cleanup events = %+v, want %+v", golden.ErrorCleanupEvents, wantErrorEvents)
+	wantSemantics := struct{ Reasons, EventCondition, CommittedDenialOrIssuance, CommittedIssuanceCheckpointFailure, FlowAfterSuccessOrNoOp string }{
+		"attempt_categories", "separate_transaction_finds_and_terminalizes_matching_nonterminal_claim",
+		"later_cleanup_noop_no_event", "may_fence_store_before_cleanup_no_event",
+		"may_be_open_or_already_fenced_by_clock_failure",
+	}
+	if golden.ErrorCleanupSemantics != wantSemantics {
+		t.Fatalf("error cleanup semantics = %+v", golden.ErrorCleanupSemantics)
+	}
+	wantAttempts := []struct{ Caller, Reason string }{
+		{"flow_closed", "flow_closed"},
+		{"clock_failure", "clock_unavailable"},
+		{"exchange_processing", "exchange_processing"},
+		{"lane_refusal", "lane_refused"},
+		{"issuance_processing", "issuance_processing"},
+		{"request_termination", "request_termination"},
+	}
+	if !reflect.DeepEqual(golden.ErrorCleanupAttempts, wantAttempts) {
+		t.Fatalf("error cleanup attempts = %+v, want %+v", golden.ErrorCleanupAttempts, wantAttempts)
 	}
 	if golden.FailedSampleTimestamp != "last_qualified_utc" {
 		t.Fatalf("failed-sample timestamp = %q", golden.FailedSampleTimestamp)
@@ -53,8 +66,8 @@ func TestV2DiscordExpiryCleanupGolden(t *testing.T) {
 		t.Fatalf("no-op claims = %v", golden.NoOpClaims)
 	}
 	want := []struct{ Name, Phase, Audit, Flow, CachedCode string }{
-		{"success", "terminal_committed", "one_cleanup_event", "open", "removed"},
-		{"no_op", "unchanged", "no_event", "open", "unchanged"},
+		{"success", "terminal_committed", "one_cleanup_event", "may_be_open_or_already_fenced", "removed"},
+		{"no_op", "unchanged", "no_event", "may_be_open_or_already_fenced", "unchanged"},
 		{"cleanup_failure", "unchanged_or_uncertain", "staged_denial_preserved_only_if_visitor_ran", "fenced_until_reconciliation", "discarded"},
 	}
 	if !reflect.DeepEqual(golden.Outcomes, want) {

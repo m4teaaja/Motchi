@@ -253,11 +253,26 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 		return Challenge{}, ErrUnavailable
 	}
 	// A helper that disappears must not leave a staged code resident indefinitely.
-	claimID := c.ID
-	time.AfterFunc(f.remaining(&claim), func() {
-		f.cleanup(context.Background(), claimID, f.livenessCause(&claim))
-	})
+	f.scheduleChallengeCleanup(claim, f.remaining(&claim))
 	return c, nil
+}
+
+func (f *DiscordV2) scheduleChallengeCleanup(claim DiscordClaim, delay time.Duration) {
+	if delay <= 0 {
+		delay = time.Nanosecond
+	}
+	time.AfterFunc(delay, func() {
+		reason, remaining := f.timerLiveness(&claim)
+		if reason == "" {
+			// A qualified bound may tighten after scheduling. Recheck at the
+			// remaining cutoff, which is already capped by MonoUntil.
+			if remaining > 0 {
+				f.scheduleChallengeCleanup(claim, remaining)
+			}
+			return
+		}
+		f.cleanup(context.Background(), claim.ID, reason)
+	})
 }
 
 func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
@@ -272,23 +287,40 @@ func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
 }
 
 func (f *DiscordV2) livenessCause(c *DiscordClaim) string {
+	cause, _ := f.timerLiveness(c)
+	return cause
+}
+
+func (f *DiscordV2) timerLiveness(c *DiscordClaim) (string, time.Duration) {
 	if f.clockUnavailable.Load() {
-		return "clock_unavailable"
+		return "clock_unavailable", 0
 	}
 	if f.closed.Load() || c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
-		return "flow_closed"
+		return "flow_closed", 0
 	}
 	now, err := f.timeSample()
 	if err != nil {
-		return "clock_unavailable"
+		return "clock_unavailable", 0
 	}
-	if min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) <= 0 {
-		return "expired"
+	// Close may race the qualified sample. Recheck it before declaring the
+	// claim live or choosing an expiry reason.
+	if f.clockUnavailable.Load() {
+		return "clock_unavailable", 0
 	}
-	return ""
+	if f.closed.Load() {
+		return "flow_closed", 0
+	}
+	remaining := min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
+	if remaining <= 0 {
+		return "expired", 0
+	}
+	return "", remaining
 }
 
 func (f *DiscordV2) cleanup(parent context.Context, id, reason string) {
+	if reason == "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
 	defer cancel()
 	if f.cleanupAttempt != nil {

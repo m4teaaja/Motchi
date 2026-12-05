@@ -10,13 +10,21 @@
     "outcome": "deny",
     "reason": "spent_or_expired"
   },
-  "errorCleanupEvents": [
-    { "caller": "flow_closed", "action": "discord.cleanup", "outcome": "deny", "reason": "flow_closed" },
-    { "caller": "clock_failure", "action": "discord.cleanup", "outcome": "deny", "reason": "clock_unavailable" },
-    { "caller": "exchange_processing", "action": "discord.cleanup", "outcome": "deny", "reason": "exchange_processing" },
-    { "caller": "lane_refusal", "action": "discord.cleanup", "outcome": "deny", "reason": "lane_refused" },
-    { "caller": "issuance_processing", "action": "discord.cleanup", "outcome": "deny", "reason": "issuance_processing" },
-    { "caller": "request_termination", "action": "discord.cleanup", "outcome": "deny", "reason": "request_termination" }
+  "failedPollCleanup": "handler_attempts_cleanup_with_observed_liveness_cause_event_only_if_matching_nonterminal_claim_is_terminalized",
+  "errorCleanupSemantics": {
+    "reasons": "attempt_categories",
+    "eventCondition": "separate_transaction_finds_and_terminalizes_matching_nonterminal_claim",
+    "committedDenialOrIssuance": "later_cleanup_noop_no_event",
+    "committedIssuanceCheckpointFailure": "may_fence_store_before_cleanup_no_event",
+    "flowAfterSuccessOrNoOp": "may_be_open_or_already_fenced_by_clock_failure"
+  },
+  "errorCleanupAttempts": [
+    { "caller": "flow_closed", "reason": "flow_closed" },
+    { "caller": "clock_failure", "reason": "clock_unavailable" },
+    { "caller": "exchange_processing", "reason": "exchange_processing" },
+    { "caller": "lane_refusal", "reason": "lane_refused" },
+    { "caller": "issuance_processing", "reason": "issuance_processing" },
+    { "caller": "request_termination", "reason": "request_termination" }
   ],
   "denialPreservation": {
     "scope": "staged_denial_only",
@@ -28,8 +36,8 @@
   "failedSampleTimestamp": "last_qualified_utc",
   "noOpClaims": ["missing", "foreign_epoch", "terminal"],
   "outcomes": [
-    { "name": "success", "phase": "terminal_committed", "audit": "one_cleanup_event", "flow": "open", "cachedCode": "removed" },
-    { "name": "no_op", "phase": "unchanged", "audit": "no_event", "flow": "open", "cachedCode": "unchanged" },
+    { "name": "success", "phase": "terminal_committed", "audit": "one_cleanup_event", "flow": "may_be_open_or_already_fenced", "cachedCode": "removed" },
+    { "name": "no_op", "phase": "unchanged", "audit": "no_event", "flow": "may_be_open_or_already_fenced", "cachedCode": "unchanged" },
     { "name": "cleanup_failure", "phase": "unchanged_or_uncertain", "audit": "staged_denial_preserved_only_if_visitor_ran", "flow": "fenced_until_reconciliation", "cachedCode": "discarded" }
   ]
 }
