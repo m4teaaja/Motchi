@@ -76,19 +76,76 @@ func raceExpectedLanding(i raceIntent) string {
 	return raceLandOfferPending
 }
 
-// Stop-once timeline, measured from the first CANCEL. The repeated CANCEL is sent
-// at raceRepeatAt, while cleanup is gated. A release before the 2,000 ms cleanup
-// deadline must yield one CANCELLED. A release after the deadline must yield no
-// CANCELLED: if the repeat had reset the deadline, CANCELLED would arrive at
-// raceLateReleaseAt and the check would fail.
+// Stop-once timeline, measured from the first CANCEL, with cleanup gated.
+//   - The gated window is watched for frames continuously, from the first CANCEL
+//     to release.
+//   - The repeated CANCEL is sent at raceRepeatAt.
+//   - Normal case: release at raceReleaseAt (before the 2,000 ms cleanup deadline).
+//     Exactly one CANCELLED must follow within raceCancelBound.
+//   - Deadline case: the provider must close the stream at the 2,000 ms deadline
+//     (between raceCloseMin and raceCloseMax) while cleanup is still gated. Only
+//     then is cleanup released. A reset deadline would move that close past
+//     raceCloseMax and fail.
 const (
-	raceRepeatAt      = 1000 * time.Millisecond
-	raceReleaseAt     = 1500 * time.Millisecond
-	raceLateReleaseAt = 2300 * time.Millisecond
+	raceRepeatAt   = 1000 * time.Millisecond
+	raceReleaseAt  = 1500 * time.Millisecond
+	raceCloseMin   = 1900 * time.Millisecond
+	raceCloseMax   = 2500 * time.Millisecond
+	raceCloseLimit = 2600 * time.Millisecond
 	// raceCancelBound is the 2,000 ms cleanup deadline plus a 500 ms allowance for
 	// pipe scheduling on the test host.
 	raceCancelBound = 2500 * time.Millisecond
 )
+
+// raceWatchGated fails on any frame, or on end of stream, that arrives before
+// until. Frames already queued are checked before the timer, so none is missed.
+func raceWatchGated(t *testing.T, rc *raceConn, until time.Time, label string) {
+	t.Helper()
+	for {
+		select {
+		case f, open := <-rc.frames:
+			if !open {
+				t.Fatalf("stream closed while cleanup was gated (%s): %v", label, rc.endErr)
+			}
+			t.Fatalf("frame %#x arrived while cleanup was gated (%s), want none", f.kind, label)
+		default:
+		}
+		left := time.Until(until)
+		if left <= 0 {
+			return
+		}
+		f, ok, err := rc.next(left)
+		if err != nil {
+			return
+		}
+		if !ok {
+			t.Fatalf("stream closed while cleanup was gated (%s): %v", label, rc.endErr)
+		}
+		t.Fatalf("frame %#x arrived while cleanup was gated (%s), want none", f.kind, label)
+	}
+}
+
+// raceAwaitDeadlineClose waits, while cleanup stays gated, for the provider to end
+// the stream by itself at the cleanup deadline. Any frame before that fails. The
+// wait ends at raceCloseLimit after the first CANCEL.
+func raceAwaitDeadlineClose(t *testing.T, rc *raceConn, cancelAt time.Time) time.Time {
+	t.Helper()
+	limit := cancelAt.Add(raceCloseLimit)
+	for {
+		left := time.Until(limit)
+		if left <= 0 {
+			t.Fatalf("provider did not end the stream within %v of the first CANCEL while cleanup was gated (deadline not enforced before release)", raceCloseLimit)
+		}
+		f, ok, err := rc.next(left)
+		if err != nil {
+			t.Fatalf("provider did not end the stream within %v of the first CANCEL while cleanup was gated: %v", raceCloseLimit, err)
+		}
+		if !ok {
+			return time.Now()
+		}
+		t.Fatalf("frame %#x arrived while cleanup was gated before the 2,000 ms deadline close, want none", f.kind)
+	}
+}
 
 // raceGoroutineSlack is the allowance above the pre-test goroutine count after
 // every subtest has closed its harness, provider and client. Shared net/http
@@ -502,21 +559,25 @@ func runRaceStartup(t *testing.T, c raceCase) raceOutcome {
 		if probe.revokeHold != nil {
 			waitRaceEntered(t, probe.revokeHold.entered, "session revoke in cleanup")
 		}
-		if f, _, err := rc.next(time.Until(cancelAt.Add(raceRepeatAt))); err == nil {
-			t.Fatalf("frame %#x arrived while cleanup was gated, before the repeated CANCEL", f.kind)
-		}
+		raceWatchGated(t, rc, cancelAt.Add(raceRepeatAt), "before the repeated CANCEL")
 		_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 		err := rc.pc.write(fCancel, cancelGen, nil)
 		_ = clientConn.SetWriteDeadline(time.Time{})
 		if err != nil {
 			t.Fatalf("repeated CANCEL while cleanup is pending: %v", err)
 		}
-		releaseAt := raceReleaseAt
 		if c.deadline {
-			releaseAt = raceLateReleaseAt
+			// Cleanup stays gated past the 2,000 ms deadline. The provider must end
+			// the stream by itself at that deadline, observed before release.
 			expectedCancelled = 0
+			closedAt := raceAwaitDeadlineClose(t, rc, cancelAt)
+			if elapsed := closedAt.Sub(cancelAt); elapsed < raceCloseMin || elapsed > raceCloseMax {
+				t.Fatalf("stream closed %v after the first CANCEL while cleanup was gated, want the 2,000 ms cleanup deadline (STARTUP_V2.md:25)", elapsed)
+			}
+		} else {
+			// Every frame in the gated window, up to release, must be absent.
+			raceWatchGated(t, rc, cancelAt.Add(raceReleaseAt), "after the repeated CANCEL, before release")
 		}
-		time.Sleep(time.Until(cancelAt.Add(releaseAt)))
 		if gate != nil {
 			close(gate.release)
 		}
