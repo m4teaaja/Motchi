@@ -178,8 +178,18 @@ func (f *DiscordV2) Close(ctx context.Context) error {
 	f.closed.Store(true)
 	f.lifecycleMu.Unlock()
 	// Timer callbacks admitted before close may finish their repository work;
-	// callbacks not yet admitted observe closed and return without starting it.
-	f.timerWG.Wait()
+	// callbacks not yet admitted observe shutdown and return without starting it.
+	// The wait is bounded by ctx: a stalled cleanup must not stall shutdown.
+	admitted := make(chan struct{})
+	go func() {
+		f.timerWG.Wait()
+		close(admitted)
+	}()
+	select {
+	case <-admitted:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	return f.store.InvalidateDiscord(ctx, f.epoch)
 }
 

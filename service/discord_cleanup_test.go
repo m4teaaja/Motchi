@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -345,6 +346,38 @@ func TestDiscordTimerRearmSamplesOriginalCutoffAtRegistration(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cutoff-past callback did not clean up immediately")
+	}
+}
+
+func TestDiscordCloseHonorsDeadlineWhileTimerCleanupStalls(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	store := &cleanupCloseStore{cleanupTestStore: &cleanupTestStore{}}
+	flow := &DiscordV2{store: store, epoch: "epoch", fences: make(map[string]struct{}),
+		qualifiedTime: func() (time.Time, time.Time, time.Duration, bool) { return now, now, 0, true }}
+	var fire func()
+	flow.timerAfterFunc = func(_ time.Duration, callback func()) { fire = callback }
+	flow.scheduleChallengeCleanup(DiscordClaim{Challenge: Challenge{ID: "claim", ExpiresAt: now.Add(time.Minute)},
+		Epoch: "epoch", Phase: DiscordStaged, MonoUntil: time.Minute})
+	entered, release := make(chan struct{}), make(chan struct{})
+	flow.timerBeforeRearm = func() { close(entered); <-release }
+	callbackDone := make(chan struct{})
+	go func() { fire(); close(callbackDone) }()
+	<-entered
+	defer func() { close(release); <-callbackDone }()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- flow.Close(ctx) }()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close = %v, want deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close ignored its deadline while a timer callback stalled")
+	}
+	if store.invalidated != 0 {
+		t.Fatalf("invalidated = %d while a cleanup was still running", store.invalidated)
 	}
 }
 
