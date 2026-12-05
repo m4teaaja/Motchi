@@ -141,6 +141,7 @@ type browserTest struct {
 	token, identity, membership                          chan providerCall
 	gated                                                bool
 	tokenOutcome                                         string
+	identityOutcome, membershipOutcome                   string
 	username                                             string
 	events                                               chan svc.RequestEvent
 }
@@ -172,6 +173,9 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 			t.Error("identity lookup did not receive the exchanged token")
 			return svc.DiscordIdentity{}, svc.ErrUnauth
 		}
+		if !h.gated && h.identityOutcome == "server_error" {
+			return svc.DiscordIdentity{}, svc.ErrUnavailable
+		}
 		reply, err := h.provider(ctx, h.identity, token)
 		if err != nil {
 			return svc.DiscordIdentity{}, err
@@ -180,6 +184,8 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 			reply.account = qaAccount
 		}
 		switch reply.outcome {
+		case "server_error":
+			return svc.DiscordIdentity{}, svc.ErrUnavailable
 		case "malformed_response":
 			return svc.DiscordIdentity{UserID: reply.account, Username: "bad\x00username"}, nil
 		case "timeout":
@@ -191,6 +197,9 @@ func newBrowserTest(t *testing.T, gated bool) *browserTest {
 	}
 	h.discord.check = func(ctx context.Context, id string) error {
 		h.memberCalls.Add(1)
+		if !h.gated && h.membershipOutcome == "server_error" {
+			return svc.ErrUnavailable
+		}
 		reply, err := h.provider(ctx, h.membership, id)
 		if err != nil {
 			return err
@@ -830,7 +839,7 @@ func TestDiscordBrowserCallbackStagesAudit(t *testing.T) {
 	})
 }
 
-func replayBrowserLifecycle(t *testing.T, steps []browserStep) {
+func replayBrowserLifecycle(t *testing.T, steps []browserStep) *browserTest {
 	h := newBrowserTest(t, true)
 	claims := map[string]*testClaim{}
 	cookies, tokens := map[string]string{}, map[string]string{}
@@ -969,7 +978,82 @@ func replayBrowserLifecycle(t *testing.T, steps []browserStep) {
 			h.phase(c, step.Phase)
 		}
 	}
+	return h
 }
+
+func TestDiscordProviderOutagesTerminalizeWithExactHint(t *testing.T) {
+	base := []browserStep{
+		{Event: "bind", Claim: "outage", Browser: "outage", LocalCode: qaStartCode, Status: 303},
+		{Event: "callback", Claim: "outage", Browser: "outage", Code: "first", Status: 303},
+		{Event: "confirm", Claim: "outage", Browser: "outage", LocalCode: qaConfirmCode, Status: 200},
+		{Event: "poll", Claim: "outage", Status: 0, Phase: "claimed", ClaimedCode: "first"},
+	}
+	assertRow := func(t *testing.T, h *browserTest) {
+		t.Helper()
+		rows := h.confirmRows("discord.provider", "deny", "provider_unavailable")
+		if len(rows) != 1 || rows[0].RequestID == "" {
+			t.Fatalf("provider outage rows = %+v, want one correlated terminal denial", rows)
+		}
+	}
+	t.Run("redemption", func(t *testing.T) {
+		steps := append(append([]browserStep(nil), base...), browserStep{Event: "redeem", Claim: "outage", ProviderOutcome: "server_error", Status: 503, RetryAfter: 10, Phase: "spent"})
+		assertRow(t, replayBrowserLifecycle(t, steps))
+	})
+	t.Run("identity", func(t *testing.T) {
+		steps := append(append([]browserStep(nil), base...), browserStep{Event: "redeem", Claim: "outage", Status: 0}, browserStep{Event: "identify", Claim: "outage", ProviderOutcome: "server_error", Status: 503, RetryAfter: 10, Phase: "spent"})
+		assertRow(t, replayBrowserLifecycle(t, steps))
+	})
+	t.Run("membership", func(t *testing.T) {
+		steps := append(append([]browserStep(nil), base...),
+			browserStep{Event: "redeem", Claim: "outage", Status: 0},
+			browserStep{Event: "identify", Claim: "outage", Status: 202, Account: qaAccount, ClaimToken: "outage-decision", Phase: "awaiting_approval"},
+			browserStep{Event: "approve", Claim: "outage", Browser: "outage", ClaimToken: "outage-decision", Account: qaAccount, Status: 204},
+			browserStep{Event: "poll", Claim: "outage", Status: 0, Phase: "issuing"},
+			browserStep{Event: "finish", Claim: "outage", ProviderOutcome: "server_error", Status: 503, RetryAfter: 10, Phase: "spent"})
+		assertRow(t, replayBrowserLifecycle(t, steps))
+	})
+}
+
+func TestDiscordProviderTerminalAuditRefusalReturnsGeneric(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.available()
+	h.tokenOutcome = "server_error"
+	h.repo.refuseAuditAction = "discord.provider"
+	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+	h.requireNotReady(w)
+	if w.Header().Get("Retry-After") == "10" {
+		t.Fatal("refused terminal audit advertised the provider retry hint")
+	}
+	if rows := h.confirmRows("discord.provider", "deny", "provider_unavailable"); len(rows) != 0 {
+		t.Fatalf("refused terminal audit committed rows: %+v", rows)
+	}
+}
+
+func TestDiscordProviderOutageExpiryEqualityTakesPrecedence(t *testing.T) {
+	for _, boundary := range []struct {
+		name      string
+		utc, mono *int
+	}{{name: "utc", utc: intPointer(120)}, {name: "monotonic", mono: intPointer(120)}} {
+		t.Run(boundary.name, func(t *testing.T) {
+			steps := []browserStep{
+				{Event: "bind", Claim: "expiry", Browser: "expiry", LocalCode: qaStartCode, Status: 303},
+				{Event: "callback", Claim: "expiry", Browser: "expiry", Code: "first", Status: 303},
+				{Event: "confirm", Claim: "expiry", Browser: "expiry", LocalCode: qaConfirmCode, Status: 200},
+				{Event: "poll", Claim: "expiry", Status: 0, Phase: "claimed", ClaimedCode: "first"},
+				{Event: "redeem", Claim: "expiry", ProviderOutcome: "server_error", Status: 401, Phase: "spent", UTC: boundary.utc, Mono: boundary.mono},
+			}
+			h := replayBrowserLifecycle(t, steps)
+			if rows := h.confirmRows("discord.provider", "deny", "provider_unavailable"); len(rows) != 0 {
+				t.Fatalf("expiry equality emitted provider outage rows: %+v", rows)
+			}
+			if rows := h.confirmRows("discord.cleanup", "deny", "expired"); len(rows) != 1 {
+				t.Fatalf("expiry equality cleanup rows = %+v, want one audited cleanup", rows)
+			}
+		})
+	}
+}
+
+func intPointer(n int) *int { return &n }
 
 func (h *browserTest) phase(c *testClaim, phase string) {
 	h.t.Helper()

@@ -605,6 +605,9 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 	token, err := f.provider.redeem(ctx, work.Code, verifier)
 	work.Code = ""
 	if err != nil {
+		if providerOutage(err) && ctx.Err() == nil {
+			return f.providerUnavailable(ctx, work.ID, DiscordExchanging)
+		}
 		return f.claimFailure(ctx, work.ID, err)
 	}
 	if f.remaining(work) <= 0 || ctx.Err() != nil {
@@ -620,6 +623,9 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 	if err != nil || !validIdentity(identity) {
 		if err == nil {
 			err = ErrUnauth
+		}
+		if providerOutage(err) && ctx.Err() == nil {
+			return f.providerUnavailable(ctx, work.ID, DiscordExchanging)
 		}
 		return f.claimFailure(ctx, work.ID, err)
 	}
@@ -672,7 +678,7 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 			}
 			result = cause
 		} else {
-			result = &APIError{Status: 503, Code: "not_ready", RetryAfter: 10}
+			result = &APIError{Status: 503, Code: "not_ready"}
 		}
 		c.Terminate()
 		return nil
@@ -681,6 +687,44 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 		return ErrUnavailable
 	}
 	return result
+}
+
+// providerUnavailable terminalizes only the phase whose provider operation
+// failed. The outage hint is returned only after the terminal state and its
+// denial row have both been committed by the repository.
+func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase DiscordPhase) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
+	defer cancel()
+	var cleanupReason string
+	var committed bool
+	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
+		if c == nil || c.Phase != phase {
+			return nil
+		}
+		now, cause := f.livenessAt(c)
+		if cause != "" {
+			cleanupReason = cause
+			return nil
+		}
+		if err := tx.Audit(f.auditAt(ctx, c, "discord.provider", "deny", "provider_unavailable", now.Lower)); err != nil {
+			return err
+		}
+		c.Terminate()
+		committed = true
+		return nil
+	})
+	if cleanupReason != "" {
+		f.cleanup(ctx, id, cleanupReason)
+		return ErrUnauth
+	}
+	if err != nil || !committed {
+		return &APIError{Status: 503, Code: "not_ready"}
+	}
+	return &APIError{Status: 503, Code: "not_ready", RetryAfter: 10}
+}
+
+func providerOutage(err error) bool {
+	return errors.Is(err, ErrUnavailable)
 }
 
 func hwidDigest(key []byte, value string) string {

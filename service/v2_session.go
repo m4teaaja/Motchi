@@ -39,6 +39,9 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, key []byte, hw
 	}
 	g, err := f.membership(ctx, work.Identity.UserID)
 	if err != nil {
+		if providerOutage(err) && ctx.Err() == nil {
+			return AuthResult{}, f.providerUnavailable(ctx, work.ID, DiscordIssuing)
+		}
 		return AuthResult{}, f.claimFailure(ctx, work.ID, err)
 	}
 	credentials, err := newV2Credentials(remember)
