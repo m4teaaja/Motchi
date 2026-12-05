@@ -11,8 +11,22 @@ namespace {
 constexpr std::string_view kCorrupt = "STATE_CORRUPT";
 constexpr std::string_view kDecode = "SECURE_OPEN_READ_DECODE_VALIDATE";
 constexpr std::string_view kBinding = "OPERATION_BINDING";
-Failure bad() { return {std::string(kCorrupt), std::string(kDecode)}; }
-Failure bindingBad() { return {"STATE_BINDING", std::string(kBinding)}; }
+Failure bad(std::string_view diagnostic = "schema") {
+    Failure result{kCorrupt, kDecode};
+#ifdef MOTCHI_CODEC_TESTING
+    result.diagnostic = diagnostic;
+#else
+    (void)diagnostic;
+#endif
+    return result;
+}
+Failure bindingBad() {
+    Failure result{"STATE_BINDING", kBinding};
+#ifdef MOTCHI_CODEC_TESTING
+    result.diagnostic = "binding";
+#endif
+    return result;
+}
 
 class DuplicateSax final : public nlohmann::json_sax<Json> {
 public:
@@ -23,22 +37,34 @@ public:
     bool number_float(number_float_t, const string_t&) override { return true; }
     bool string(string_t&) override { return true; }
     bool binary(binary_t&) override { return true; }
-    bool start_object(std::size_t) override { if (++depth_ > 8) return false; names_.emplace_back(); return true; }
-    bool key(string_t& key) override { return names_.back().insert(key).second; }
+    bool start_object(std::size_t) override { if (++depth_ > kMaxJsonDepth) { tooDeep_ = true; return false; } names_.emplace_back(); return true; }
+    bool key(string_t& key) override { if (!names_.back().insert(key).second) { duplicate_ = true; return false; } return true; }
     bool end_object() override { names_.pop_back(); --depth_; return true; }
-    bool start_array(std::size_t) override { return ++depth_ <= 8; }
+    bool start_array(std::size_t) override { if (++depth_ > kMaxJsonDepth) { tooDeep_ = true; return false; } return true; }
     bool end_array() override { --depth_; return true; }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
 private:
     unsigned depth_{};
     std::vector<std::set<std::string>> names_;
+public:
+    bool duplicate_{};
+    bool tooDeep_{};
 };
 
 bool ascii(std::string_view s) { return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c < 0x80; }); }
-bool asciiTree(const Json& j) {
-    if(j.is_string()) return ascii(j.get_ref<const Json::string_t&>());
-    if(j.is_array()) { for(const auto& v:j) if(!asciiTree(v)) return false; }
-    if(j.is_object()) { for(auto it=j.begin();it!=j.end();++it) if(!ascii(it.key())||!asciiTree(it.value())) return false; }
+bool boundedAsciiTree(const Json& root) {
+    std::vector<std::pair<const Json*, unsigned>> pending{{&root, 1}};
+    while (!pending.empty()) {
+        const auto [value, depth] = pending.back();
+        pending.pop_back();
+        if (depth > kMaxJsonDepth) return false;
+        if (value->is_string() && !ascii(value->get_ref<const Json::string_t&>())) return false;
+        if (value->is_array()) for (const auto& child : *value) pending.emplace_back(&child, depth + 1);
+        if (value->is_object()) for (auto it = value->begin(); it != value->end(); ++it) {
+            if (!ascii(it.key())) return false;
+            pending.emplace_back(&it.value(), depth + 1);
+        }
+    }
     return true;
 }
 bool hasOnly(const Json& j, std::initializer_list<std::string_view> names) {
@@ -60,8 +86,9 @@ bool validTarget(const Json& j) {
     const auto n=j["name"].get<std::string>(); if(n.size()<66 || n[64]!='.') return false;
     if(!std::all_of(n.begin(),n.begin()+64,[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})) return false;
     if(n.substr(0,64)!=j["sha256"].get<std::string>()) return false;
-    const auto suffix=std::string_view(n).substr(65); if(suffix.empty()||suffix.size()>96||suffix.back()=='.') return false;
+    const auto suffix=std::string_view(n).substr(65); if(suffix.empty()||suffix.size()>96) return false;
     if(!((suffix[0]>='a'&&suffix[0]<='z')||(suffix[0]>='0'&&suffix[0]<='9'))) return false;
+    if(!((suffix.back()>='a'&&suffix.back()<='z')||(suffix.back()>='0'&&suffix.back()<='9'))) return false;
     return std::all_of(suffix.begin(),suffix.end(),[](char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='.'||c=='-';});
 }
 bool validExpiry(const Json& j) {
@@ -103,15 +130,103 @@ bool validateRecord(const Json& j,const ClockPolicy& clock) {
 }
 bool validMarker(const Json& j){return hasOnly(j,{"schema","environment","initialRoot"})&&number(j["schema"],1,1)&&j["environment"]=="test"&&identity(j["initialRoot"],512000);}
 std::vector<std::uint8_t> bytesOf(std::string s){return {s.begin(),s.end()};}
-Result<Json> parse(const std::vector<std::uint8_t>& b,std::size_t limit){if(b.size()>limit)return {{},bad()};if(b.size()>=3&&b[0]==0xef&&b[1]==0xbb&&b[2]==0xbf)return {{},bad()};DuplicateSax sax;if(!Json::sax_parse(b.begin(),b.end(),&sax))return {{},bad()};Json j;try{j=Json::parse(b.begin(),b.end());}catch(...){return {{},bad()};}return {std::move(j),{}};}
+Result<Json> parse(const std::vector<std::uint8_t>& b,std::size_t limit){if(b.size()>limit)return {{},bad("size")};if(b.size()>=3&&b[0]==0xef&&b[1]==0xbb&&b[2]==0xbf)return {{},bad("parse")};DuplicateSax sax;if(!Json::sax_parse(b.begin(),b.end(),&sax))return {{},bad(sax.tooDeep_?"depth":sax.duplicate_?"duplicate":"parse")};Json j=Json::parse(b.begin(),b.end());return {std::move(j),{}};}
 std::string canonical(const Json& j){return j.dump(-1,' ',false,Json::error_handler_t::strict);}
 bool validClock(const ClockPolicy& c){return c.earliest>=1&&c.latest>c.earliest&&c.maxRegression>=0&&c.latest<=std::numeric_limits<std::int64_t>::max()&&c.maxRegression<c.latest-c.earliest;}
 Identity toIdentity(const Json& j){return {j["version"].get<std::int64_t>(),j["sha256"].get<std::string>(),j["length"].get<std::int64_t>()};}
 bool sameIdentity(const Identity& a,const Identity& b){return a.version==b.version&&a.sha256==b.sha256&&a.length==b.length;}
 } // namespace
 
-Result<Json> ParseRecord(const std::vector<std::uint8_t>& bytes,const ClockPolicy& clock,const Binding& binding){if(!validClock(clock))return {{},Failure{"CLOCK_UNTRUSTED","REQUEST_VALIDATION"}};auto r=parse(bytes,kMaxRecordBytes);if(!r.value)return r;const auto& j=*r.value;if(!asciiTree(j)||!validateRecord(j,clock))return {{},bad()};try{if(canonical(j)!=std::string(bytes.begin(),bytes.end()))return {{},bad()};}catch(...){return {{},bad()};}if(j["environment"].get<std::string>()!=binding.environment)return {{},bindingBad()};const auto current=toIdentity(j["root"]);if(!sameIdentity(current,binding.recordRoot))return {{},bindingBad()};std::size_t currentIndex=binding.authenticatedRootChain.size();for(std::size_t i=0;i<binding.authenticatedRootChain.size();++i)if(sameIdentity(current,binding.authenticatedRootChain[i])){currentIndex=i;break;}if(currentIndex==binding.authenticatedRootChain.size())return {{},bindingBad()};for(auto it=j["accepted"].begin();it!=j["accepted"].end();++it){const auto historical=toIdentity(it.value()["roles"]["root"]);bool found=false;for(std::size_t i=0;i<=currentIndex;++i)if(sameIdentity(historical,binding.authenticatedRootChain[i])){found=true;break;}if(!found)return {{},bad()};}return r;}
-Result<Json> ParseEnrollmentMarker(const std::vector<std::uint8_t>& bytes){auto r=parse(bytes,kMaxMarkerBytes);if(!r.value)return r;if(!asciiTree(*r.value)||!validMarker(*r.value))return {{},bad()};try{if(canonical(*r.value)!=std::string(bytes.begin(),bytes.end()))return {{},bad()};}catch(...){return {{},bad()};}return r;}
-Result<std::vector<std::uint8_t>> SerializeRecord(const Json& value,const ClockPolicy& clock){if(!validClock(clock))return {{},Failure{"CLOCK_UNTRUSTED","REQUEST_VALIDATION"}};if(!asciiTree(value)||!validateRecord(value,clock))return {{},bad()};try{auto out=bytesOf(canonical(value));if(out.size()>kMaxRecordBytes)return {{},bad()};return {std::move(out),{}};}catch(...){return {{},bad()};}}
-Result<std::vector<std::uint8_t>> SerializeEnrollmentMarker(const Json& value){if(!asciiTree(value)||!validMarker(value))return {{},bad()};try{auto out=bytesOf(canonical(value));if(out.size()>kMaxMarkerBytes)return {{},bad()};return {std::move(out),{}};}catch(...){return {{},bad()};}}
+Result<LoadedState> LoadState(const std::vector<std::uint8_t>& markerBytes,
+                              const std::vector<std::uint8_t>& recordBytes,
+                              const ClockPolicy& clock,
+                              std::string_view requestedEnvironment,
+                              const std::vector<Identity>& authenticatedRootChain) {
+    try {
+        if (!validClock(clock)) return {{}, Failure{"CLOCK_UNTRUSTED", "REQUEST_VALIDATION"}};
+
+        // Contract order: marker bytes first, then record bytes and all record relationships.
+        auto marker = parse(markerBytes, kMaxMarkerBytes);
+        if (!marker.value) return {{}, marker.failure};
+        if (!boundedAsciiTree(*marker.value) || !validMarker(*marker.value) ||
+            canonical(*marker.value) != std::string(markerBytes.begin(), markerBytes.end())) return {{}, bad()};
+
+        auto record = parse(recordBytes, kMaxRecordBytes);
+        if (!record.value) return {{}, record.failure};
+        const auto& j = *record.value;
+        if (!boundedAsciiTree(j) || !validateRecord(j, clock) ||
+            canonical(j) != std::string(recordBytes.begin(), recordBytes.end())) return {{}, bad()};
+
+        // Historical accepted roots are record relationships and therefore corrupt
+        // before any request, anchor, environment, or current-root binding is considered.
+        for (auto it = j["accepted"].begin(); it != j["accepted"].end(); ++it) {
+            const auto historical = toIdentity(it.value()["roles"]["root"]);
+            bool found = false;
+            for (const auto& root : authenticatedRootChain) if (sameIdentity(historical, root)) { found = true; break; }
+            if (!found) return {{}, bad("historical-root")};
+        }
+
+        // The authenticated chain must be anchored by the marker and consecutive.
+        if (authenticatedRootChain.empty() || !sameIdentity(toIdentity((*marker.value)["initialRoot"]), authenticatedRootChain.front()))
+            return {{}, bindingBad()};
+
+        const auto markerEnvironment = (*marker.value)["environment"].get<std::string>();
+        if (markerEnvironment != requestedEnvironment || j["environment"].get<std::string>() != requestedEnvironment ||
+            j["environment"].get<std::string>() != markerEnvironment) return {{}, bindingBad()};
+
+        for (std::size_t i = 1; i < authenticatedRootChain.size(); ++i) {
+            const auto& previous = authenticatedRootChain[i - 1];
+            const auto& next = authenticatedRootChain[i];
+            if (previous.version == std::numeric_limits<std::int64_t>::max() || next.version != previous.version + 1 || sameIdentity(previous, next))
+                return {{}, bindingBad()};
+        }
+
+        const auto current = toIdentity(j["root"]);
+        std::size_t currentIndex = authenticatedRootChain.size();
+        for (std::size_t i = 0; i < authenticatedRootChain.size(); ++i)
+            if (sameIdentity(current, authenticatedRootChain[i])) { currentIndex = i; break; }
+        if (currentIndex == authenticatedRootChain.size()) return {{}, bindingBad()};
+
+        OperationRestriction restriction{NormalOperations{}};
+        if (currentIndex + 1 < authenticatedRootChain.size()) {
+            restriction = RotateRootOnly{authenticatedRootChain[currentIndex + 1]};
+        }
+        return {LoadedState{*record.value, std::move(restriction)}, {}};
+    } catch (...) {
+        return {{}, bad("exception")};
+    }
+}
+
+Result<Json> ParseEnrollmentMarker(const std::vector<std::uint8_t>& bytes) {
+    try {
+        auto result = parse(bytes, kMaxMarkerBytes);
+        if (!result.value) return result;
+        if (!boundedAsciiTree(*result.value) || !validMarker(*result.value) ||
+            canonical(*result.value) != std::string(bytes.begin(), bytes.end())) return {{}, bad()};
+        return result;
+    } catch (...) { return {{}, bad("exception")}; }
+}
+
+Result<std::vector<std::uint8_t>> SerializeRecord(const Json& value, const ClockPolicy& clock) {
+    try {
+        if (!validClock(clock)) return {{}, Failure{"CLOCK_UNTRUSTED", "REQUEST_VALIDATION"}};
+        if (!boundedAsciiTree(value) || !validateRecord(value, clock)) return {{}, bad("shape-depth")};
+        auto out = bytesOf(canonical(value));
+        if (out.size() > kMaxRecordBytes) return {{}, bad("size")};
+        return {std::move(out), {}};
+    } catch (...) { return {{}, bad("exception")}; }
+}
+
+Result<std::vector<std::uint8_t>> SerializeEnrollmentMarker(const Json& value) {
+    try {
+        if (!boundedAsciiTree(value) || !validMarker(value)) return {{}, bad("shape-depth")};
+        auto out = bytesOf(canonical(value));
+        if (out.size() > kMaxMarkerBytes) return {{}, bad("size")};
+        return {std::move(out), {}};
+    } catch (...) { return {{}, bad("exception")}; }
+}
+
+#ifdef MOTCHI_CODEC_TESTING
+std::string_view DiagnosticForTest(const Failure& failure) noexcept { return failure.diagnostic; }
+#endif
 } // namespace motchi::native_tuf::codec

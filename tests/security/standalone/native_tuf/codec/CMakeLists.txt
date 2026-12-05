@@ -37,3 +37,4 @@ FetchContent_MakeAvailable(nlohmann_json)
 
 add_executable(native_tuf_codec_test codec.cpp codec_test.cpp)
 target_link_libraries(native_tuf_codec_test PRIVATE motchi_hardening nlohmann_json::nlohmann_json)
+target_compile_definitions(native_tuf_codec_test PRIVATE MOTCHI_CODEC_TESTING=1)
