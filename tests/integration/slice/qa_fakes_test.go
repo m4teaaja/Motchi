@@ -31,6 +31,8 @@ type fakeDiscord struct {
 	members       map[string]bool
 	identityCalls atomic.Int32
 	memberCalls   atomic.Int32
+	identityErr   error
+	membershipErr error
 }
 
 func newFakeDiscord() *fakeDiscord {
@@ -42,11 +44,17 @@ func newFakeDiscord() *fakeDiscord {
 
 func (d *fakeDiscord) Identity(context.Context, string) (svc.DiscordIdentity, error) {
 	d.identityCalls.Add(1)
+	if d.identityErr != nil {
+		return svc.DiscordIdentity{}, d.identityErr
+	}
 	return svc.DiscordIdentity{UserID: qaAccount, Username: qaUsername}, nil
 }
 
 func (d *fakeDiscord) Membership(_ context.Context, id string) (svc.DiscordMembership, error) {
 	d.memberCalls.Add(1)
+	if d.membershipErr != nil {
+		return svc.DiscordMembership{}, d.membershipErr
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return svc.DiscordMembership{InGuild: d.members[id], RoleIDs: append([]string(nil), d.roles[id]...)}, nil
