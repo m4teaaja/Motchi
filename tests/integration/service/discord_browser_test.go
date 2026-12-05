@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -17,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,18 +56,45 @@ type browserClock struct {
 	utc, mono          int
 	samples, regressAt int
 	regressed          bool
+	// jumpIn counts down the samples of the goroutine jumpBy; the last one reports
+	// jumpUTC and jumpMono. Background samplers cannot consume the jump.
+	jumpIn, jumpUTC, jumpMono int
+	jumpBy                    string
+}
+
+func callerGoroutine() string {
+	buf := make([]byte, 64)
+	fields := strings.Fields(string(buf[:runtime.Stack(buf, false)]))
+	if len(fields) < 2 {
+		return ""
+	}
+	return fields[1]
 }
 
 func (c *browserClock) now() (time.Time, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.samples++
-	utc := qaUTC.Add(time.Duration(c.utc) * time.Second)
+	utc, mono := qaUTC.Add(time.Duration(c.utc)*time.Second), time.Duration(c.mono)*time.Second
+	if c.jumpIn != 0 && callerGoroutine() == c.jumpBy {
+		if c.jumpIn--; c.jumpIn == 0 {
+			utc, mono = qaUTC.Add(time.Duration(c.jumpUTC)*time.Second), time.Duration(c.jumpMono)*time.Second
+		}
+	}
 	if c.regressAt != 0 && c.samples == c.regressAt {
 		c.regressed = true
 		utc = utc.Add(-time.Second)
 	}
-	return utc, time.Duration(c.mono) * time.Second
+	return utc, mono
+}
+
+// pastExpiryOnSample makes only the calling goroutine's n-th qualified sample from now report a time
+// past the claim cutoff (120 seconds UTC and monotonic), so the sample taken for
+// an allow row can land after expiry while the liveness sample before it does not.
+func (c *browserClock) pastExpiryOnSample(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.jumpIn, c.jumpUTC, c.jumpMono, c.jumpBy = n, 121, 121, callerGoroutine()
 }
 
 func (c *browserClock) set(utc, mono *int) {
@@ -677,6 +706,130 @@ func TestDiscordBrowserStartClockRegressionDoesNotBind(t *testing.T) {
 	}
 }
 
+func TestDiscordBrowserCallbackStagesAudit(t *testing.T) {
+	golden := loadBrowserGolden[struct {
+		AllowEvent   struct{ Action, Outcome, Reason string }
+		ReplayDenial struct{ Action, Outcome, Reason string }
+	}](t, "discord-callback-staging-v1")
+	t.Run("success stages code and exactly one correlated allow", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		acceptedBefore := h.repo.v2Floor
+		h.repo.mu.Unlock()
+		h.clock.mu.Lock()
+		samplesBefore := h.clock.samples
+		h.clock.mu.Unlock()
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(callback, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		acceptedAfter := h.repo.v2Floor
+		h.repo.mu.Unlock()
+		h.clock.mu.Lock()
+		samplesAfter := h.clock.samples
+		h.clock.mu.Unlock()
+		digest := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", digest[:16])
+		if stored.Phase != svc.DiscordStaged || stored.Code != "oauth-code-never-audited" || len(audits) != 2 {
+			t.Fatal("valid callback did not stage its code and one callback audit")
+		}
+		event := audits[1]
+		if event.Action != golden.AllowEvent.Action || event.Outcome != golden.AllowEvent.Outcome || event.Reason != golden.AllowEvent.Reason ||
+			event.Actor != subject || event.Subject != subject || event.RequestID != callback.Header().Get("X-Request-ID") || !event.At.Equal(qaUTC) ||
+			strings.Contains(fmt.Sprint(event), stored.Code) {
+			t.Fatal("callback allow audit tuple, timestamp or code secrecy differs from the golden")
+		}
+		if !acceptedAfter.Equal(acceptedBefore) {
+			t.Fatal("callback staging advanced accepted time")
+		}
+		if samplesAfter != samplesBefore+1 {
+			t.Fatalf("valid callback took %d qualified time samples, want exactly one", samplesAfter-samplesBefore)
+		}
+		before := len(audits)
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "replayed-code", ""), "", claim.cookie)
+		h.check(w, http.StatusSeeOther)
+		h.repo.mu.Lock()
+		stored = h.repo.browser[claim.ID]
+		audits = append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		if stored.Phase != svc.DiscordStaged || stored.Code != "oauth-code-never-audited" || len(audits) != before+1 ||
+			audits[before].Action != golden.ReplayDenial.Action || audits[before].Outcome != golden.ReplayDenial.Outcome ||
+			audits[before].Reason != golden.ReplayDenial.Reason || audits[before].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatal("callback replay changed staged code or altered its existing denial audit")
+		}
+	})
+	t.Run("sample failure terminates with existing denial", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.clock.regressOnSample(1)
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(w, http.StatusSeeOther)
+		if w.Header().Get("Location") != qaCallback {
+			t.Fatal("failed callback time sample did not strip the query")
+		}
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		if !h.clock.regressionFired() || stored.Phase != svc.DiscordTerminal || stored.Code != "" || stored.Browser != ([32]byte{}) ||
+			stored.Confirm != ([32]byte{}) || len(audits) != 2 || audits[1].Action != golden.ReplayDenial.Action ||
+			audits[1].Outcome != golden.ReplayDenial.Outcome || audits[1].Reason != golden.ReplayDenial.Reason ||
+			audits[1].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatal("failed callback time sample did not terminate with exactly one correlated existing denial")
+		}
+	})
+	for _, cutoff := range []struct {
+		name      string
+		utc, mono int
+	}{
+		{name: "UTC cutoff", utc: 120, mono: 119},
+		{name: "monotonic cutoff", utc: 119, mono: 120},
+	} {
+		t.Run("expiry boundary "+cutoff.name, func(t *testing.T) {
+			h := newBrowserTest(t, false)
+			claim := h.create(qaStartCode, qaConfirmCode)
+			h.bind(claim, qaStartCode, http.StatusSeeOther)
+			h.clock.set(&cutoff.utc, &cutoff.mono)
+			w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+			h.check(w, http.StatusSeeOther)
+			h.repo.mu.Lock()
+			stored := h.repo.browser[claim.ID]
+			audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+			h.repo.mu.Unlock()
+			if stored.Phase != svc.DiscordTerminal || stored.Code != "" || stored.Identity != (svc.DiscordIdentity{}) || stored.Browser != ([32]byte{}) || len(audits) != 2 ||
+				audits[1].Action != golden.ReplayDenial.Action || audits[1].Outcome != golden.ReplayDenial.Outcome ||
+				audits[1].Reason != golden.ReplayDenial.Reason || audits[1].RequestID != w.Header().Get("X-Request-ID") {
+				t.Fatalf("%s did not independently expire, terminate and audit the claim", cutoff.name)
+			}
+		})
+	}
+	t.Run("audit failure rolls back staged code and phase", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		claim := h.create(qaStartCode, qaConfirmCode)
+		h.bind(claim, qaStartCode, http.StatusSeeOther)
+		h.repo.setAuditUnavailable(t, true)
+		h.clock.mu.Lock()
+		samplesBefore := h.clock.samples
+		h.clock.mu.Unlock()
+		w := h.request(http.MethodGet, callbackTarget(claim.State, "oauth-code-never-audited", ""), "", claim.cookie)
+		h.check(w, http.StatusServiceUnavailable)
+		h.repo.mu.Lock()
+		stored := h.repo.browser[claim.ID]
+		audits := append([]svc.DiscordAudit(nil), h.repo.browserLog...)
+		h.repo.mu.Unlock()
+		h.clock.mu.Lock()
+		samplesAfter := h.clock.samples
+		h.clock.mu.Unlock()
+		if stored.Phase != svc.DiscordBound || stored.Code != "" || len(audits) != 1 || h.clock.regressionFired() || samplesAfter != samplesBefore+1 {
+			t.Fatal("audit failure after the single valid callback sample retained the code or committed the staged phase")
+		}
+	})
+}
+
 func replayBrowserLifecycle(t *testing.T, steps []browserStep) {
 	h := newBrowserTest(t, true)
 	claims := map[string]*testClaim{}
@@ -858,4 +1011,222 @@ func (h *browserTest) issued(w *httptest.ResponseRecorder, c *testClaim, account
 	if h.repo.browser[c.ID].Phase != svc.DiscordTerminal {
 		h.t.Fatal("201 did not spend the claim")
 	}
+}
+
+// confirmRows returns the committed browser audit rows with one exact tuple.
+func (h *browserTest) confirmRows(action, outcome, reason string) []svc.DiscordAudit {
+	h.repo.mu.Lock()
+	defer h.repo.mu.Unlock()
+	var rows []svc.DiscordAudit
+	for _, e := range h.repo.browserLog {
+		if e.Action == action && e.Outcome == outcome && e.Reason == reason {
+			rows = append(rows, e)
+		}
+	}
+	return rows
+}
+
+// claimSubjectHex is the C pseudonym: the first 16 bytes of SHA-256 over the challenge ID.
+func claimSubjectHex(id string) string {
+	digest := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("%x", digest[:16])
+}
+
+// decisionActorHex is the D pseudonym: the first 16 bytes of HMAC-SHA-256 keyed by
+// the flow epoch over "discord:" plus the verified Discord ID.
+func (h *browserTest) decisionActorHex(c *testClaim, account string) string {
+	h.repo.mu.Lock()
+	epoch := h.repo.browser[c.ID].Epoch
+	h.repo.mu.Unlock()
+	mac := hmac.New(sha256.New, []byte(epoch))
+	_, _ = mac.Write([]byte("discord:" + account))
+	return fmt.Sprintf("%x", mac.Sum(nil)[:16])
+}
+
+// requireNotReady checks the generic interactive failure: no success content and no cookie clearing.
+func (h *browserTest) requireNotReady(w *httptest.ResponseRecorder) {
+	h.t.Helper()
+	h.check(w, http.StatusServiceUnavailable)
+	var body map[string]string
+	if json.Unmarshal(w.Body.Bytes(), &body) != nil || len(body) != 2 || body["error"] != "not_ready" || body["requestId"] != w.Header().Get("X-Request-ID") {
+		h.t.Fatalf("503 body differs from generic not_ready: %q", w.Body.String())
+	}
+	if w.Header().Get("Set-Cookie") != "" || w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "Waiting for Discord") {
+		h.t.Fatal("failed confirmation returned success content, redirect or cookie clearing")
+	}
+}
+
+func TestDiscordBrowserConfirmCommitsOneAuditRowPerTransition(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.create(qaStartCode, qaConfirmCode)
+	h.bind(c, c.start, http.StatusSeeOther)
+	h.callback(c, "first", c.cookie)
+
+	local := h.request("POST", qaConfirm, "code="+c.confirm, c.cookie)
+	h.check(local, http.StatusOK)
+	if !strings.Contains(local.Body.String(), "Waiting for Discord account verification") {
+		t.Fatal("successful local confirmation did not render the waiting page")
+	}
+	rows := h.confirmRows("discord.confirm", "allow", "confirmed")
+	if len(rows) != 1 || rows[0].RequestID != local.Header().Get("X-Request-ID") || rows[0].Actor != claimSubjectHex(c.ID) || rows[0].Subject != claimSubjectHex(c.ID) || !rows[0].At.Equal(qaUTC) {
+		t.Fatalf("local confirmation audit rows = %+v, want one C->C row joined to request %q", rows, local.Header().Get("X-Request-ID"))
+	}
+	h.phase(c, "available")
+
+	replay := h.request("POST", qaConfirm, "code="+c.confirm, c.cookie)
+	h.check(replay, http.StatusUnauthorized)
+	if n := len(h.confirmRows("discord.confirm", "allow", "confirmed")); n != 1 {
+		t.Fatalf("replayed local confirmation committed %d success rows, want 1", n)
+	}
+	if denials := h.confirmRows("discord.confirm", "deny", "wrong_phase"); len(denials) != 1 || denials[0].RequestID != replay.Header().Get("X-Request-ID") {
+		t.Fatalf("replayed local confirmation denials = %+v, want one existing wrong_phase denial", denials)
+	}
+	h.phase(c, "available")
+
+	// The identity write in the poll is still unaudited (package 3), so this step
+	// proves only the decision confirmation that follows it.
+	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), http.StatusAccepted)
+	c.token = h.view(c.cookie, qaAccount)
+	decisionID := h.decisionActorHex(c, qaAccount)
+	approve := h.request("POST", qaConfirm, "claimToken="+c.token+"&approve="+qaAccount, c.cookie)
+	h.check(approve, http.StatusNoContent)
+	if !strings.Contains(approve.Header().Get("Set-Cookie"), "Max-Age=0") {
+		t.Fatal("approval did not clear the browser binding cookie")
+	}
+	approved := h.confirmRows("discord.confirm", "allow", "approved")
+	if len(approved) != 1 || approved[0].RequestID != approve.Header().Get("X-Request-ID") || approved[0].Actor != decisionID || approved[0].Subject != claimSubjectHex(c.ID) || !approved[0].At.Equal(qaUTC) {
+		t.Fatalf("approval audit rows = %+v, want one D->C row joined to request %q", approved, approve.Header().Get("X-Request-ID"))
+	}
+	h.phase(c, "approved")
+
+	again := h.request("POST", qaConfirm, "claimToken="+c.token+"&approve="+qaAccount, c.cookie)
+	h.check(again, http.StatusUnauthorized)
+	if n := len(h.confirmRows("discord.confirm", "allow", "approved")); n != 1 {
+		t.Fatalf("replayed approval committed %d success rows, want 1", n)
+	}
+	h.phase(c, "approved")
+}
+
+func TestDiscordBrowserOverlappingConfirmCommitsOnce(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.create(qaStartCode, qaConfirmCode)
+	h.bind(c, c.start, http.StatusSeeOther)
+	h.callback(c, "first", c.cookie)
+
+	const attempts = 4
+	results := make(chan *httptest.ResponseRecorder, attempts)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			results <- h.request("POST", qaConfirm, "code="+c.confirm, c.cookie)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	ok, denied := 0, 0
+	for w := range results {
+		switch w.Code {
+		case http.StatusOK:
+			ok++
+		case http.StatusUnauthorized:
+			denied++
+		default:
+			t.Fatalf("overlapping local confirmation returned status %d", w.Code)
+		}
+	}
+	if ok != 1 || denied != attempts-1 {
+		t.Fatalf("overlapping local confirmations: %d succeeded and %d were denied, want 1 and %d", ok, denied, attempts-1)
+	}
+	if n := len(h.confirmRows("discord.confirm", "allow", "confirmed")); n != 1 {
+		t.Fatalf("overlapping local confirmations committed %d success rows, want 1", n)
+	}
+	if n := len(h.confirmRows("discord.confirm", "deny", "wrong_phase")); n != attempts-1 {
+		t.Fatalf("overlapping local confirmations kept %d wrong_phase denials, want %d", n, attempts-1)
+	}
+	h.phase(c, "available")
+}
+
+func TestDiscordBrowserConfirmAuditFailureRollsBackPhase(t *testing.T) {
+	t.Run("local code", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		c := h.create(qaStartCode, qaConfirmCode)
+		h.bind(c, c.start, http.StatusSeeOther)
+		h.callback(c, "first", c.cookie)
+		h.repo.setAuditUnavailable(t, true)
+		h.requireNotReady(h.request("POST", qaConfirm, "code="+c.confirm, c.cookie))
+		h.phase(c, "staged")
+		if n := len(h.confirmRows("discord.confirm", "allow", "confirmed")); n != 0 {
+			t.Fatalf("failed local confirmation committed %d success rows", n)
+		}
+		h.repo.setAuditUnavailable(t, false)
+		retry := h.request("POST", qaConfirm, "code="+c.confirm, c.cookie)
+		h.check(retry, http.StatusOK)
+		if n := len(h.confirmRows("discord.confirm", "allow", "confirmed")); n != 1 {
+			t.Fatalf("recovered local confirmation committed %d success rows, want 1", n)
+		}
+		h.phase(c, "available")
+	})
+
+	t.Run("decision", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		c := h.create(qaStartCode, qaConfirmCode)
+		h.bind(c, c.start, http.StatusSeeOther)
+		h.callback(c, "first", c.cookie)
+		h.check(h.request("POST", qaConfirm, "code="+c.confirm, c.cookie), http.StatusOK)
+		h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), http.StatusAccepted)
+		c.token = h.view(c.cookie, qaAccount)
+		h.repo.setAuditUnavailable(t, true)
+		h.requireNotReady(h.request("POST", qaConfirm, "claimToken="+c.token+"&approve="+qaAccount, c.cookie))
+		h.phase(c, "awaiting_approval")
+		h.repo.mu.Lock()
+		spent := h.repo.browser[c.ID].Decision == ([32]byte{})
+		h.repo.mu.Unlock()
+		if spent {
+			t.Fatal("failed approval spent the decision token")
+		}
+		h.repo.setAuditUnavailable(t, false)
+		h.check(h.request("POST", qaConfirm, "claimToken="+c.token+"&approve="+qaAccount, c.cookie), http.StatusNoContent)
+		if n := len(h.confirmRows("discord.confirm", "allow", "approved")); n != 1 {
+			t.Fatalf("recovered approval committed %d success rows, want 1", n)
+		}
+		h.phase(c, "approved")
+	})
+}
+
+func TestDiscordBrowserConfirmRejectionCategoriesUnchanged(t *testing.T) {
+	t.Run("wrong local code", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		c := h.create(qaStartCode, qaConfirmCode)
+		h.bind(c, c.start, http.StatusSeeOther)
+		h.callback(c, "first", c.cookie)
+		w := h.request("POST", qaConfirm, "code=ZZZZZZZZZZZZ", c.cookie)
+		h.check(w, http.StatusUnauthorized)
+		denials := h.confirmRows("discord.confirm", "deny", "local_confirmation")
+		if len(denials) != 1 || denials[0].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatalf("wrong local code denials = %+v, want one local_confirmation denial", denials)
+		}
+		h.phase(c, "spent")
+	})
+
+	t.Run("rejected account", func(t *testing.T) {
+		h := newBrowserTest(t, false)
+		c := h.create(qaStartCode, qaConfirmCode)
+		h.bind(c, c.start, http.StatusSeeOther)
+		h.callback(c, "first", c.cookie)
+		h.check(h.request("POST", qaConfirm, "code="+c.confirm, c.cookie), http.StatusOK)
+		h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), http.StatusAccepted)
+		c.token = h.view(c.cookie, qaAccount)
+		w := h.request("POST", qaConfirm, "claimToken="+c.token+"&reject="+qaAccount, c.cookie)
+		h.check(w, http.StatusNoContent)
+		denials := h.confirmRows("discord.confirm", "deny", "account_rejected")
+		if len(denials) != 1 || denials[0].RequestID != w.Header().Get("X-Request-ID") {
+			t.Fatalf("rejected account denials = %+v, want one account_rejected denial", denials)
+		}
+		h.phase(c, "spent")
+	})
 }

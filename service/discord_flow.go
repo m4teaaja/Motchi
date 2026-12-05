@@ -31,20 +31,27 @@ var (
 type DiscordClock func() (time.Time, time.Duration)
 
 type DiscordV2 struct {
-	store         V2Repository
-	provider      discordProvider
-	rest          DiscordREST
-	timeMu        sync.Mutex
-	lastMono      time.Duration
-	lastUTC       time.Time
-	qualifiedTime V2Clock
-	crossEpoch    bool
-	observation   atomic.Uint64
-	epoch         string
-	closed        atomic.Bool
-	production    bool
-	fenceMu       sync.Mutex
-	fences        map[string]struct{}
+	store            V2Repository
+	provider         discordProvider
+	rest             DiscordREST
+	timeMu           sync.Mutex
+	lastMono         time.Duration
+	lastUTC          time.Time
+	qualifiedTime    V2Clock
+	crossEpoch       bool
+	observation      atomic.Uint64
+	epoch            string
+	closed           atomic.Bool
+	lifecycleMu      sync.Mutex
+	timerWG          sync.WaitGroup
+	shutdown         bool // guarded by lifecycleMu; set only by Close
+	timerBeforeRearm func()
+	timerAfterFunc   func(time.Duration, func())
+	clockUnavailable atomic.Bool
+	production       bool
+	fenceMu          sync.Mutex
+	fences           map[string]struct{}
+	cleanupAttempt   func(string, string)
 }
 
 // NewDiscordV2 wires the enrolled Discord profile for the production origin.
@@ -166,7 +173,23 @@ func (f *DiscordV2) RepositoryAuthorized(qa bool) bool {
 // Close fences the clock epoch and erases all its browser claims. The caller
 // stops HTTP admission first and calls Close on service shutdown/clock reset.
 func (f *DiscordV2) Close(ctx context.Context) error {
+	f.lifecycleMu.Lock()
+	f.shutdown = true
 	f.closed.Store(true)
+	f.lifecycleMu.Unlock()
+	// Timer callbacks admitted before close may finish their repository work;
+	// callbacks not yet admitted observe shutdown and return without starting it.
+	// The wait is bounded by ctx: a stalled cleanup must not stall shutdown.
+	admitted := make(chan struct{})
+	go func() {
+		f.timerWG.Wait()
+		close(admitted)
+	}()
+	select {
+	case <-admitted:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	return f.store.InvalidateDiscord(ctx, f.epoch)
 }
 
@@ -247,13 +270,64 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 		return Challenge{}, err
 	}
 	if f.closed.Load() {
-		f.cleanup(c.ID)
+		f.cleanup(ctx, c.ID, "flow_closed")
 		return Challenge{}, ErrUnavailable
 	}
 	// A helper that disappears must not leave a staged code resident indefinitely.
-	claimID := c.ID
-	time.AfterFunc(f.remaining(&claim), func() { f.cleanup(claimID) })
+	f.scheduleChallengeCleanup(claim)
 	return c, nil
+}
+
+func (f *DiscordV2) scheduleChallengeCleanup(claim DiscordClaim) {
+	f.lifecycleMu.Lock()
+	// A fenced flow still cleans its claims up; only Close stops timer work.
+	if f.shutdown {
+		f.lifecycleMu.Unlock()
+		return
+	}
+	now, err := f.timeSample()
+	if err != nil {
+		f.lifecycleMu.Unlock()
+		reason := "flow_closed"
+		if f.clockUnavailable.Load() {
+			reason = "clock_unavailable"
+		}
+		f.cleanup(context.Background(), claim.ID, reason)
+		return
+	}
+	remaining := min(claim.ExpiresAt.Sub(now.Upper), claim.MonoUntil-now.Mono)
+	if remaining <= 0 {
+		f.lifecycleMu.Unlock()
+		f.cleanup(context.Background(), claim.ID, "expired")
+		return
+	}
+	afterFunc := f.timerAfterFunc
+	if afterFunc == nil {
+		afterFunc = func(delay time.Duration, callback func()) { time.AfterFunc(delay, callback) }
+	}
+	afterFunc(remaining, func() {
+		f.lifecycleMu.Lock()
+		if f.shutdown {
+			f.lifecycleMu.Unlock()
+			return
+		}
+		f.timerWG.Add(1)
+		f.lifecycleMu.Unlock()
+		defer f.timerWG.Done()
+
+		reason, _ := f.timerLiveness(&claim)
+		if reason != "" {
+			f.cleanup(context.Background(), claim.ID, reason)
+			return
+		}
+		if f.timerBeforeRearm != nil {
+			f.timerBeforeRearm()
+		}
+		// Re-sample from the original claim cutoffs at registration time. A
+		// delayed callback cannot push the timer past either cutoff.
+		f.scheduleChallengeCleanup(claim)
+	})
+	f.lifecycleMu.Unlock()
 }
 
 func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
@@ -267,31 +341,119 @@ func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
 	return min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
 }
 
-func (f *DiscordV2) cleanup(id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+func (f *DiscordV2) livenessCause(c *DiscordClaim) string {
+	cause, _ := f.timerLiveness(c)
+	return cause
+}
+
+func (f *DiscordV2) timerLiveness(c *DiscordClaim) (string, time.Duration) {
+	now, cause := f.livenessAt(c)
+	if cause != "" {
+		return cause, 0
+	}
+	return "", min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
+}
+
+// livenessAt decides liveness from one qualified sample and returns that sample.
+// A caller that stamps an event time must stamp it from this sample, so the
+// stamp is never after the instant that decided liveness. The cause matches
+// timerLiveness exactly.
+func (f *DiscordV2) livenessAt(c *DiscordClaim) (V2Time, string) {
+	if f.clockUnavailable.Load() {
+		return V2Time{}, "clock_unavailable"
+	}
+	if f.closed.Load() || c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+		return V2Time{}, "flow_closed"
+	}
+	now, err := f.timeSample()
+	if err != nil {
+		return V2Time{}, "clock_unavailable"
+	}
+	// Close may race the qualified sample. Recheck it before declaring the
+	// claim live or choosing an expiry reason.
+	if f.clockUnavailable.Load() {
+		return V2Time{}, "clock_unavailable"
+	}
+	if f.closed.Load() {
+		return V2Time{}, "flow_closed"
+	}
+	if min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) <= 0 {
+		return V2Time{}, "expired"
+	}
+	return now, ""
+}
+
+func (f *DiscordV2) cleanup(parent context.Context, id, reason string) {
+	if reason == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
 	defer cancel()
-	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, _ DiscordTransaction) error {
-		if c != nil && c.Epoch == f.epoch {
-			c.Terminate()
+	if f.cleanupAttempt != nil {
+		defer f.cleanupAttempt(id, reason)
+	}
+	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
+		if c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+			return nil
 		}
-		return nil
+		now, sampleErr := f.timeSample()
+		at := now.Lower
+		if sampleErr != nil {
+			// Use the last qualified UTC sample; never substitute an unqualified wall clock.
+			f.timeMu.Lock()
+			at = f.lastUTC
+			f.timeMu.Unlock()
+		}
+		audit := f.auditAt(ctx, c, "discord.cleanup", "deny", reason, at)
+		c.Terminate()
+		auditErr := tx.Audit(audit)
+		if auditErr != nil && !packageDurableV2(f.store) {
+			// The in-memory QA adapter is not authoritative. Preserve credential
+			// erasure if its optional audit sink is unavailable; the durable
+			// repository must reject this mutation without its mandatory audit.
+			return nil
+		}
+		return auditErr
 	})
 	if err != nil {
 		// An unconfirmed cleanup fences all claims in this epoch.
+		f.lifecycleMu.Lock()
 		f.closed.Store(true)
+		f.lifecycleMu.Unlock()
+		if !packageDurableV2(f.store) {
+			// The in-memory QA adapter has no durable guard or authority. Keep
+			// the historical best-effort credential erasure when its audit sink
+			// fails; durable stores never take this path.
+			_ = f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, _ DiscordTransaction) error {
+				if c != nil && c.Epoch == f.epoch && c.Phase != DiscordTerminal {
+					c.Terminate()
+				}
+				return nil
+			})
+		}
+		if discarder, ok := f.store.(interface{ discardDiscordCode(string) }); ok {
+			discarder.discardDiscordCode(id)
+		}
 	}
 }
 
 // Inspect liveness at the serialization point. Expiration erases all retained
 // credentials even when the client is asking only for a static page.
 func (f *DiscordV2) live(c *DiscordClaim) bool {
-	if f.remaining(c) > 0 {
+	if f.livenessCause(c) == "" {
 		return true
 	}
 	if c != nil {
 		c.Terminate()
 	}
 	return false
+}
+
+func (f *DiscordV2) liveAt(c *DiscordClaim, now V2Time) bool {
+	if c == nil || f.closed.Load() || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+		return false
+	}
+	return min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) > 0
 }
 
 func (f *DiscordV2) audit(ctx context.Context, c *DiscordClaim, action, outcome, reason string) DiscordAudit {
@@ -375,16 +537,20 @@ func (f *DiscordV2) fence(id string) (func(), error) {
 func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (DiscordClaim, error) {
 	var work DiscordClaim
 	var outcome error
-	var expired bool
+	var cleanupReason string
 	submission := sha256.Sum256([]byte(strconv.FormatBool(p.Remember) + ":" + hwid))
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: p.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
 		outcome = ErrUnauth
 		if c == nil {
 			return nil
 		}
-		wasActive := c.Phase != DiscordTerminal
-		if !f.live(c) {
-			expired = wasActive
+		now, cause := f.livenessAt(c)
+		if cause != "" {
+			// A spent claim has nothing left to clean up after a failed audit.
+			if c.Phase != DiscordTerminal {
+				cleanupReason = cause
+			}
+			c.Terminate()
 			return tx.Audit(f.audit(ctx, c, "discord.poll", "deny", "spent_or_expired"))
 		}
 		if c.Phase == DiscordExchanging || c.Phase == DiscordIssuing {
@@ -396,18 +562,22 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 		outcome = nil
 		switch c.Phase {
 		case DiscordAvailable:
+			// The reservation and its audit row commit before any provider work.
 			c.Phase, c.Submission = DiscordExchanging, submission
 			work = *c
 			c.Code = ""
+			return f.auditAllow(ctx, c, tx, "discord.poll", "claimed", now)
 		case DiscordApproved:
+			// The issuance reservation and its audit row commit before membership work.
 			c.Phase = DiscordIssuing
 			work = *c
+			return f.auditAllow(ctx, c, tx, "discord.poll", "issuing", now)
 		}
 		return nil
 	})
 	if err != nil {
-		if expired {
-			f.cleanup(p.ID)
+		if cleanupReason != "" {
+			f.cleanup(ctx, p.ID, cleanupReason)
 		}
 		return DiscordClaim{}, err
 	}
@@ -458,10 +628,20 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 		return ErrUnavailable
 	}
 	var stored bool
-	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, _ DiscordTransaction) error {
-		if f.live(c) && c.Phase == DiscordExchanging && ctx.Err() == nil {
+	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
+		now, cause := f.livenessAt(c)
+		if cause != "" {
+			if c != nil {
+				c.Terminate()
+			}
+			return nil
+		}
+		if c.Phase == DiscordExchanging && ctx.Err() == nil {
 			c.Phase, c.Identity, c.Decision = DiscordAwaitingApproval, identity, [32]byte(decision)
 			stored = true
+			// The verified identity commits with its audit row; the actor is the D
+			// pseudonym derived from the identity just stored. Both use one sample.
+			return f.auditAllow(ctx, c, tx, "discord.provider", "identity_verified", now)
 		}
 		return nil
 	})
@@ -469,6 +649,13 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 		return f.claimFailure(ctx, work.ID, ErrUnavailable)
 	}
 	return nil
+}
+
+// auditAllow stages a pinned success row. Its event time is the lower bound of
+// the sample that the caller used for its liveness decision, so the row can never
+// be stamped after the cutoff that admitted the transition.
+func (f *DiscordV2) auditAllow(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, action, reason string, now V2Time) error {
+	return tx.Audit(f.auditAt(ctx, c, action, "allow", reason, now.Lower))
 }
 
 func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) error {

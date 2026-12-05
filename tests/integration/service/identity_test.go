@@ -56,6 +56,8 @@ type repo struct {
 	beforeV2Guard                     func()
 	sessionHook                       func()
 	updateDiscordHook                 func()
+	updateDiscordAfterHook            func()
+	requireDiscordAudit               bool
 	mu                                repoLock
 	accounts                          map[string]svc.Account
 	devices                           map[string]svc.Device
@@ -70,6 +72,7 @@ type repo struct {
 	audit                             *svc.MemoryAudit
 	denialJournal                     svc.DenialJournal
 	browserFault                      error
+	refuseAuditAction                 string
 	v2                                map[string]svc.V2Account
 	v2AccessHistory, v2RefreshHistory map[[32]byte]v2History
 	v2Floor                           time.Time

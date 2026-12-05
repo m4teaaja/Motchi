@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -181,6 +183,249 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		t.Log("svc serve command startup/health/shutdown: NOT_RUN; set MOTCHI_SVC_TEST_EXE")
 	}
 
+	t.Run("expiry cleanup commits once and preserves the flow", func(t *testing.T) {
+		h, flow, claim := newDurableExpiringFlow(t, store.V2Repository())
+		start := h.bind(claim, "56789ABCDEFG", http.StatusSeeOther)
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatal("durable browser start did not set its binding cookie")
+		}
+		callbackCode := "qa-oauth-code-expiry-cleanup"
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, callbackCode, ""), "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, callback, http.StatusSeeOther, "", 0)
+		var acceptedBefore time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedBefore); err != nil {
+			t.Fatal("read accepted-time floor before cleanup")
+		}
+		waitDurableTerminal(t, primaryDB, ctx, claim.ID)
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
+			t.Fatalf("expiry cleanup did not commit a terminal claim: phase=%d err=%v", phase, err)
+		}
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", subjectHash[:16])
+		var events int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='expired' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&events); err != nil || events != 1 {
+			t.Fatalf("cleanup audit count=%d, want exactly one: %v", events, err)
+		}
+		var acceptedAfter time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedAfter); err != nil || !acceptedAfter.Equal(acceptedBefore) {
+			t.Fatalf("cleanup advanced accepted time: before=%s after=%s err=%v", acceptedBefore, acceptedAfter, err)
+		}
+		unrelated := h.create("23456789ABCD", "DEFGHJKMNPQR")
+		if unrelated.ID == claim.ID {
+			t.Fatal("unrelated challenge reused the expired claim ID")
+		}
+		if err := flow.Close(ctx); err != nil {
+			t.Fatal("close durable cleanup flow")
+		}
+	})
+
+	t.Run("expired queryless callback attempts request termination cleanup", func(t *testing.T) {
+		h, flow, claim, advance := newDurableMutableClockFlow(t, store.V2Repository())
+		start := h.bind(claim, "56789ABCDEFG", http.StatusSeeOther)
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatal("durable browser start did not set its binding cookie")
+		}
+		advance(121 * time.Second)
+		w := h.request(http.MethodGet, qaCallback, "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, w, http.StatusServiceUnavailable, "not_ready", 602)
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
+			t.Fatalf("request termination did not commit terminal claim: phase=%d err=%v", phase, err)
+		}
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", subjectHash[:16])
+		var events int
+		var requestID string
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*),min(convert_from(event_body,'UTF8')::jsonb->>'RequestID') FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='request_termination' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&events, &requestID); err != nil || events != 1 || requestID != w.Header().Get("X-Request-ID") {
+			t.Fatalf("request termination audit count/id=%d/%q, want one event with GET id %q: %v", events, requestID, w.Header().Get("X-Request-ID"), err)
+		}
+		if err := flow.Close(ctx); err != nil {
+			t.Fatal("close request termination flow")
+		}
+	})
+
+	t.Run("cleanup sample failure still commits using last qualified time", func(t *testing.T) {
+		h, flow, claim, base := newDurableExpiringFlowWithSampleFailure(t, store.V2Repository(), true)
+		waitDurableTerminal(t, primaryDB, ctx, claim.ID)
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase != int(svc.DiscordTerminal) {
+			t.Fatalf("failed cleanup sample did not commit terminal claim: phase=%d err=%v", phase, err)
+		}
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		var eventAt time.Time
+		var events int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*),min((convert_from(event_body,'UTF8')::jsonb->>'At')::timestamptz) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, fmt.Sprintf("%x", subjectHash[:16])).Scan(&events, &eventAt); err != nil || events != 1 {
+			t.Fatalf("failed-sample cleanup event count=%d, want one: %v", events, err)
+		}
+		wantAt := base.Add(117 * time.Second)
+		if !eventAt.Equal(wantAt) {
+			t.Fatalf("failed-sample denial timestamp=%s, want last qualified UTC %s", eventAt, wantAt)
+		}
+		unrelated := h.request(http.MethodPost, qaChallenge, jsonText(map[string]string{
+			"operation": "discord", "devicePublicKey": b64(claim.key.Public().(ed25519.PublicKey)),
+			"pkceChallenge": sha64(qaVerifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:23456789ABCD"),
+			"browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:DEFGHJKMNPQR"),
+		}), "")
+		checkV2Wire(t, unrelated, http.StatusServiceUnavailable, "not_ready", 602)
+		originalPoll := h.request(http.MethodPost, qaPoll, jsonText(h.proof(claim, nil, false)), "")
+		checkV2Wire(t, originalPoll, http.StatusUnauthorized, "authentication_failed", 301)
+		if err := flow.Close(ctx); err != nil {
+			t.Fatal("close failed-sample cleanup flow")
+		}
+	})
+
+	t.Run("missing foreign-epoch and terminal cleanup are no-ops", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*testing.T, *testClaim)
+		}{
+			{name: "missing", mutate: func(t *testing.T, claim *testClaim) {
+				if _, err := primaryDB.ExecContext(ctx, `DELETE FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID); err != nil {
+					t.Fatal("remove claim before its expiry timer")
+				}
+			}},
+			{name: "foreign epoch", mutate: func(t *testing.T, claim *testClaim) {
+				_, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_discord_claims SET epoch='foreign',payload=jsonb_set(convert_from(payload,'UTF8')::jsonb,'{Epoch}',to_jsonb('foreign'::text))::text::bytea WHERE claim_id=$1`, claim.ID)
+				if err != nil {
+					t.Fatal("change claim epoch before its expiry timer")
+				}
+			}},
+			{name: "terminal", mutate: func(t *testing.T, claim *testClaim) {
+				_, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_discord_claims SET phase=$2::int,payload=jsonb_set(convert_from(payload,'UTF8')::jsonb,'{Phase}',to_jsonb($2::int))::text::bytea WHERE claim_id=$1`, claim.ID, int(svc.DiscordTerminal))
+				if err != nil {
+					t.Fatalf("make claim terminal before its expiry timer: %v", err)
+				}
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, flow, claim := newDurableExpiringFlow(t, store.V2Repository())
+				tc.mutate(t, claim)
+				var beforePhase int
+				var beforePayload []byte
+				if tc.name != "missing" {
+					if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&beforePhase, &beforePayload); err != nil {
+						t.Fatal("read unchanged-row baseline before no-op cleanup")
+					}
+				}
+				lock, err := primaryDB.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal("begin no-op timer synchronization lock")
+				}
+				if _, err := lock.ExecContext(ctx, `LOCK TABLE public.v2_discord_claims IN ACCESS EXCLUSIVE MODE`); err != nil {
+					t.Fatal("lock claim table to observe no-op timer attempt")
+				}
+				waitDurableCleanupBlocked(t, primaryDB, ctx)
+				if err := lock.Commit(); err != nil {
+					t.Fatal("release no-op timer synchronization lock")
+				}
+				waitDurableCleanupFinished(t, primaryDB, ctx)
+				subjectHash := sha256.Sum256([]byte(claim.ID))
+				var events int
+				if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, fmt.Sprintf("%x", subjectHash[:16])).Scan(&events); err != nil || events != 0 {
+					t.Fatalf("no-op cleanup audit count=%d, want 0: %v", events, err)
+				}
+				if tc.name == "missing" {
+					var rows int
+					if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&rows); err != nil || rows != 0 {
+						t.Fatalf("missing claim reappeared after cleanup: rows=%d err=%v", rows, err)
+					}
+				} else {
+					var afterPhase int
+					var afterPayload []byte
+					if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&afterPhase, &afterPayload); err != nil || afterPhase != beforePhase || !bytes.Equal(afterPayload, beforePayload) {
+						t.Fatalf("no-op cleanup changed claim row: phase %d -> %d, err=%v", beforePhase, afterPhase, err)
+					}
+				}
+				if tc.name != "missing" {
+					if _, err := primaryDB.ExecContext(ctx, `DELETE FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID); err != nil {
+						t.Fatal("remove no-op test claim after assertions")
+					}
+				}
+				if err := flow.Close(ctx); err != nil {
+					t.Fatal("close no-op cleanup flow")
+				}
+			})
+		}
+	})
+
+	t.Run("cleanup audit failure fences the flow and preserves the claim", func(t *testing.T) {
+		h, _, claim := newDurableExpiringFlow(t, store.V2Repository())
+		start := h.bind(claim, "56789ABCDEFG", http.StatusSeeOther)
+		cookies := start.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatal("durable browser start did not set its binding cookie before cleanup failure")
+		}
+		callbackCode := "qa-oauth-code-cleanup-audit-failure"
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, callbackCode, ""), "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, callback, http.StatusSeeOther, "", 0)
+		subjectHash := sha256.Sum256([]byte(claim.ID))
+		subject := fmt.Sprintf("%x", subjectHash[:16])
+		if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.cleanup_audit_attempt_seq`); err != nil {
+			t.Fatal("create cleanup audit attempt sentinel")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.reject_cleanup_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN IF convert_from(NEW.event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(NEW.event_body,'UTF8')::jsonb->>'Subject'='`+subject+`' THEN PERFORM nextval('public.cleanup_audit_attempt_seq'); RAISE EXCEPTION 'injected cleanup audit failure'; END IF; RETURN NEW; END $$`); err != nil {
+			t.Fatal("create cleanup audit failure trigger function")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER reject_cleanup_audit BEFORE INSERT ON public.v2_audit_events FOR EACH ROW EXECUTE FUNCTION public.reject_cleanup_audit()`); err != nil {
+			t.Fatal("create cleanup audit failure trigger")
+		}
+		waitCleanupSequence(t, primaryDB, ctx)
+		var called bool
+		var attempts int64
+		if err := primaryDB.QueryRowContext(ctx, `SELECT is_called,last_value FROM public.cleanup_audit_attempt_seq`).Scan(&called, &attempts); err != nil || !called || attempts != 1 {
+			t.Fatalf("injected failure did not reach cleanup audit INSERT: is_called=%t last_value=%d err=%v", called, attempts, err)
+		}
+		var phase int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&phase); err != nil || phase == int(svc.DiscordTerminal) {
+			t.Fatalf("failed cleanup changed the durable claim: phase=%d err=%v", phase, err)
+		}
+		failedChallenge := h.request(http.MethodPost, qaChallenge, jsonText(map[string]string{
+			"operation": "discord", "devicePublicKey": b64(claim.key.Public().(ed25519.PublicKey)),
+			"pkceChallenge": sha64(qaVerifier), "browserStartCommitment": sha64("MOTCHI-DISCORD-START-V2:456789ABCDEF"),
+			"browserConfirmCommitment": sha64("MOTCHI-DISCORD-CONFIRM-V2:FGHJKMNPQRST"),
+		}), "")
+		checkV2Wire(t, failedChallenge, http.StatusServiceUnavailable, "not_ready", 602)
+		var events int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&events); err != nil || events != 0 {
+			t.Fatalf("rolled-back cleanup audit count=%d, want 0 before journal recovery: %v", events, err)
+		}
+		if _, err := primaryDB.ExecContext(ctx, `DROP TRIGGER reject_cleanup_audit ON public.v2_audit_events`); err != nil {
+			t.Fatal("drop cleanup audit failure trigger")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `DROP FUNCTION public.reject_cleanup_audit()`); err != nil {
+			t.Fatal("drop cleanup audit failure function")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `DROP SEQUENCE public.cleanup_audit_attempt_seq`); err != nil {
+			t.Fatal("drop cleanup audit failure sequence")
+		}
+		if err := store.Initialize(ctx); err != nil || !store.Ready(ctx) {
+			t.Fatalf("reconcile cleanup denial journal before store close: %v", err)
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal("close durable store before cleanup audit recovery")
+		}
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatal("reopen denial journal after cleanup audit failure")
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatal("durable store did not recover after cleanup audit failure")
+		}
+		var recovered int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.cleanup' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='expired' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, subject).Scan(&recovered); err != nil || recovered != 1 {
+			t.Fatalf("recovered journal denial count=%d, want exact expiry denial: %v", recovered, err)
+		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after cleanup audit recovery")
+		}
+	})
+
 	t.Run("durable browser start commits its binding and audit", func(t *testing.T) {
 		// Reuse the bounded loopback Discord/provider fixtures, but bind this
 		// handler to the already-reconciled disposable PostgreSQL repository.
@@ -313,6 +558,116 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.start' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='deny' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='spent_or_expired' AND `+auditSubject+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$2`, claimSubject, replay.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
 			t.Fatal("durable browser replay did not commit its existing denial audit")
 		}
+
+		callbackCode := "qa-oauth-code-durable-callback"
+		callback := h.request(http.MethodGet, callbackTarget(claim.State, callbackCode, ""), "", cookies[0].Name+"="+cookies[0].Value)
+		checkV2Wire(t, callback, http.StatusSeeOther, "", 0)
+		if callback.Header().Get("Location") != qaCallback {
+			t.Fatal("successful durable callback did not strip its query")
+		}
+		var callbackAccepted time.Time
+		if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&callbackAccepted); err != nil || !callbackAccepted.Equal(acceptedBefore) {
+			t.Fatal("durable callback staging advanced the accepted-time floor")
+		}
+		var callbackPhase int
+		var callbackPayload []byte
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, claim.ID).Scan(&callbackPhase, &callbackPayload); err != nil || callbackPhase != int(svc.DiscordStaged) || bytes.Contains(callbackPayload, []byte(callbackCode)) {
+			t.Fatal("durable callback did not stage its phase without persisting the OAuth code")
+		}
+		callbackMatch := `convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.callback' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='staged'`
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+callbackMatch+` AND `+auditSubject+` AND convert_from(event_body,'UTF8')::jsonb->>'RequestID'=$2`, claimSubject, callback.Header().Get("X-Request-ID")).Scan(&rows); err != nil || rows != 1 {
+			t.Fatal("durable callback allow tuple was not committed exactly once with the production subject and request ID")
+		}
+
+		const failedCallbackStart, failedCallbackConfirm = "3456789ABCDE", "FGHJKMNPQRST"
+		failedCallbackClaim := h.create(failedCallbackStart, failedCallbackConfirm)
+		failedCallbackStartResponse := h.bind(failedCallbackClaim, failedCallbackStart, http.StatusSeeOther)
+		failedCallbackSubjectHash := sha256.Sum256([]byte(failedCallbackClaim.ID))
+		failedCallbackSubject := fmt.Sprintf("%x", failedCallbackSubjectHash[:16])
+		if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.callback_audit_attempt_seq`); err != nil {
+			t.Fatal("create callback audit attempt sentinel")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.reject_callback_audit() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN IF convert_from(NEW.event_body,'UTF8')::jsonb->>'Action'='discord.callback' AND convert_from(NEW.event_body,'UTF8')::jsonb->>'Subject'='`+failedCallbackSubject+`' THEN PERFORM nextval('public.callback_audit_attempt_seq'); RAISE EXCEPTION 'injected callback audit failure'; END IF; RETURN NEW; END $$`); err != nil {
+			t.Fatal("create callback audit failure trigger function")
+		}
+		if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER reject_callback_audit BEFORE INSERT ON public.v2_audit_events FOR EACH ROW EXECUTE FUNCTION public.reject_callback_audit()`); err != nil {
+			t.Fatal("create callback audit failure trigger")
+		}
+		dropCallbackAuditFailure := func() error {
+			dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS reject_callback_audit ON public.v2_audit_events`); err != nil {
+				return err
+			}
+			if _, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.reject_callback_audit()`); err != nil {
+				return err
+			}
+			_, err := primaryDB.ExecContext(dropCtx, `DROP SEQUENCE IF EXISTS public.callback_audit_attempt_seq`)
+			return err
+		}
+		t.Cleanup(func() {
+			if err := dropCallbackAuditFailure(); err != nil {
+				t.Errorf("drop callback audit failure trigger: %v", err)
+			}
+		})
+		failedCallbackCode := "qa-oauth-code-rollback-callback"
+		failedCallback := h.request(http.MethodGet, callbackTarget(failedCallbackClaim.State, failedCallbackCode, ""), "", failedCallbackStartResponse.Result().Cookies()[0].Name+"="+failedCallbackStartResponse.Result().Cookies()[0].Value)
+		checkV2Wire(t, failedCallback, http.StatusServiceUnavailable, "not_ready", 602)
+		if failedCallback.Header().Get("Location") != "" || bytes.Contains(failedCallback.Body.Bytes(), []byte(failedCallbackCode)) {
+			t.Fatal("failed durable callback exposed a redirect or its OAuth code")
+		}
+		var callbackSequenceCalled bool
+		var callbackAttempts int64
+		if err := primaryDB.QueryRowContext(ctx, `SELECT is_called,last_value FROM public.callback_audit_attempt_seq`).Scan(&callbackSequenceCalled, &callbackAttempts); err != nil || !callbackSequenceCalled || callbackAttempts != 1 {
+			t.Fatalf("forced failure did not reach the callback audit insert: is_called=%t last_value=%d err=%v", callbackSequenceCalled, callbackAttempts, err)
+		}
+		var failedPhase int
+		var failedPayload []byte
+		if err := primaryDB.QueryRowContext(ctx, `SELECT phase,payload FROM public.v2_discord_claims WHERE claim_id=$1`, failedCallbackClaim.ID).Scan(&failedPhase, &failedPayload); err != nil || failedPhase != int(svc.DiscordBound) || bytes.Contains(failedPayload, []byte(failedCallbackCode)) {
+			t.Fatal("pre-commit callback audit failure did not leave the claim bound without persisting the code")
+		}
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE `+callbackMatch+` AND `+auditSubject, failedCallbackSubject).Scan(&rows); err != nil || rows != 0 {
+			t.Fatal("pre-commit callback audit failure left a committed allow event")
+		}
+		if !store.AdmissionClosed() || store.Ready(ctx) {
+			t.Fatal("durable callback audit failure did not close store admission")
+		}
+		journalEntries, err := journal.EntriesContext(ctx)
+		if err != nil || len(journalEntries) != 0 {
+			t.Fatalf("allow-only callback audit batch was not excluded from the denial journal: entries=%v err=%v", journalEntries, err)
+		}
+		if err := dropCallbackAuditFailure(); err != nil {
+			t.Fatal("drop callback audit failure trigger")
+		}
+		if err := h.flow.Close(ctx); err == nil {
+			t.Fatal("expected close of the fail-closed durable callback flow to fail")
+		}
+		if err := store.Close(ctx); err != nil {
+			t.Fatal("close fail-closed durable store before callback recovery")
+		}
+		journal, err = svc.OpenDenialJournal(journalPath, 32, checkpointStore)
+		if err != nil {
+			t.Fatal("reopen denial journal after callback audit failure")
+		}
+		journals = append(journals, journal)
+		store, err = svc.NewPostgresV2Store(primaryRuntimeDB, checkpointStore, journal)
+		if err != nil || store.RequireInventoryPin(pin) != nil || store.Initialize(ctx) != nil || !store.Ready(ctx) {
+			t.Fatal("durable store did not recover after callback audit failure")
+		}
+		inventory, err = svc.NewSignedInventory(host, root, func() time.Time { return fixtureNow }, store)
+		if err != nil || inventory.Activate(ctx, inputs) != nil {
+			t.Fatal("signed QA inventory did not rebind after callback audit failure")
+		}
+		flow, err = svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
+			now := time.Now()
+			return now.UTC(), 0
+		})
+		if err != nil {
+			t.Fatal("recreate durable DiscordV2 browser flow after callback audit failure")
+		}
+		h.flow = flow
+		h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x28)}}
+		h.handler = h.server.Handler()
 	})
 
 	t.Run("disabled account protected artifact denial is durably audited", func(t *testing.T) {
@@ -515,6 +870,208 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 			t.Fatalf("%s: restart did not reconcile the staged denial", label)
 		}
 	}
+	const tokenReplaceAccount = "123456789012345678"
+	tokenReplaceSubjectHash := sha256.Sum256([]byte("motchi.v2.internal:" + tokenReplaceAccount))
+	tokenReplaceSubject := fmt.Sprintf("%x", tokenReplaceSubjectHash[:16])
+	const tokenReplaceAction = "qa.token_replacement"
+	queryTokenReplaceAudit := func(reason string) int {
+		t.Helper()
+		var count int
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1 AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'=$2 AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$3`, tokenReplaceAction, reason, tokenReplaceSubject).Scan(&count); err != nil {
+			t.Fatalf("query token replacement audit %q: %v", reason, err)
+		}
+		return count
+	}
+	positiveTokenAudit := svc.DiscordAudit{At: time.Now().UTC(), Actor: fmt.Sprintf("%x", sha256.Sum256([]byte("motchi.v2.internal:"+tokenReplaceAction)))[:32], Subject: tokenReplaceSubject,
+		Action: tokenReplaceAction, Outcome: "allow", Reason: "positive_control"}
+	if err := store.UpdateV2(ctx, func(tx svc.V2Transaction) error { return tx.Audit(positiveTokenAudit) }); err != nil {
+		t.Fatalf("commit token replacement audit positive control: %v", err)
+	}
+	if count := queryTokenReplaceAudit("positive_control"); count != 1 {
+		t.Fatalf("production subject hash audit query matched %d positive controls, want 1", count)
+	}
+
+	var tokenStateBefore []byte
+	if err := primaryDB.QueryRowContext(ctx, `SELECT state FROM public.v2_accounts WHERE account_id=$1`, tokenReplaceAccount).Scan(&tokenStateBefore); err != nil {
+		t.Fatalf("snapshot token account state: %v", err)
+	}
+	var disabledBefore bool
+	var accountEpochBefore, deviceEpochBefore int64
+	if err := primaryDB.QueryRowContext(ctx, `SELECT disabled,epoch,device_epoch FROM public.accounts WHERE discord_id=$1`, tokenReplaceAccount).Scan(&disabledBefore, &accountEpochBefore, &deviceEpochBefore); err != nil {
+		t.Fatalf("snapshot token account row: %v", err)
+	}
+	readTokenRows := func() []string {
+		t.Helper()
+		rows, err := primaryDB.QueryContext(ctx, `SELECT encode(token_digest,'hex'),kind,slot,expires_at FROM public.v2_tokens WHERE account_id=$1 ORDER BY token_digest`, tokenReplaceAccount)
+		if err != nil {
+			t.Fatalf("query token index snapshot: %v", err)
+		}
+		defer rows.Close()
+		var digests []string
+		for rows.Next() {
+			var digest string
+			var kind, slot int16
+			var expires time.Time
+			if err := rows.Scan(&digest, &kind, &slot, &expires); err != nil {
+				t.Fatalf("read token index snapshot: %v", err)
+			}
+			digests = append(digests, fmt.Sprintf("%s:%d:%d:%s", digest, kind, slot, expires.UTC().Format(time.RFC3339Nano)))
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("finish token index snapshot: %v", err)
+		}
+		return digests
+	}
+	tokenRowsBefore := readTokenRows()
+	if len(tokenRowsBefore) != 2 {
+		t.Fatalf("token replacement fixture has %d index rows, want access and refresh", len(tokenRowsBefore))
+	}
+	var oldAccessDigest string
+	if err := primaryDB.QueryRowContext(ctx, `SELECT encode(token_digest,'hex') FROM public.v2_tokens WHERE account_id=$1 AND kind=1 ORDER BY slot LIMIT 1`, tokenReplaceAccount).Scan(&oldAccessDigest); err != nil {
+		t.Fatalf("read token digest for scoped delete trigger: %v", err)
+	}
+	const tokenDeleteSequence = "motchi_test_v2_token_delete_reached"
+	const tokenDeleteTrigger = "motchi_test_skip_v2_token_delete"
+	dropTokenDeleteTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+tokenDeleteTrigger+` ON public.v2_tokens`); err != nil {
+			return err
+		}
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_v2_token_delete()`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP SEQUENCE IF EXISTS public.`+tokenDeleteSequence)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropTokenDeleteTrigger(); err != nil {
+			t.Errorf("drop scoped token DELETE trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.`+tokenDeleteSequence); err != nil {
+		t.Fatal("create token DELETE reached sentinel sequence")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.motchi_test_skip_v2_token_delete() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN IF encode(OLD.token_digest,'hex')=TG_ARGV[0] THEN PERFORM nextval('public.`+tokenDeleteSequence+`'); RETURN NULL; END IF; RETURN OLD; END $$`); err != nil {
+		t.Fatal("create digest-scoped token DELETE trigger function")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+tokenDeleteTrigger+` BEFORE DELETE ON public.v2_tokens FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_v2_token_delete('`+oldAccessDigest+`')`); err != nil {
+		t.Fatal("create digest-scoped token DELETE trigger")
+	}
+	tokenReplaceAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: positiveTokenAudit.Actor, Subject: tokenReplaceSubject,
+		Action: tokenReplaceAction, Outcome: "allow", Reason: "trigger_suppressed_delete"}
+	err = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+		account, err := tx.Account(tokenReplaceAccount, false)
+		if err != nil || account == nil {
+			return errors.New("token replacement account could not be loaded")
+		}
+		// Retire every token without a replacement: a same-slot replacement would
+		// already collide with the stale row on the unique slot constraint.
+		for i := range account.Access {
+			account.Access[i] = svc.V2Token{}
+		}
+		account.Refresh = svc.V2Refresh{}
+		return tx.Audit(tokenReplaceAllow)
+	})
+	if !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("suppressed token DELETE did not use the durable-write failure category: %v", err)
+	}
+	var deleteReached bool
+	if err := primaryDB.QueryRowContext(ctx, `SELECT is_called FROM public.`+tokenDeleteSequence).Scan(&deleteReached); err != nil || !deleteReached {
+		t.Fatalf("token DELETE trigger was not reached: is_called=%t err=%v", deleteReached, err)
+	}
+	if store.Ready(ctx) || !store.AdmissionClosed() {
+		t.Fatal("token DELETE mismatch did not leave admission in the existing closed failure state")
+	}
+	var tokenStateAfter []byte
+	if err := primaryDB.QueryRowContext(ctx, `SELECT state FROM public.v2_accounts WHERE account_id=$1`, tokenReplaceAccount).Scan(&tokenStateAfter); err != nil || !bytes.Equal(tokenStateBefore, tokenStateAfter) {
+		t.Fatalf("failed token replacement changed account state: err=%v", err)
+	}
+	var disabledAfter bool
+	var accountEpochAfter, deviceEpochAfter int64
+	if err := primaryDB.QueryRowContext(ctx, `SELECT disabled,epoch,device_epoch FROM public.accounts WHERE discord_id=$1`, tokenReplaceAccount).Scan(&disabledAfter, &accountEpochAfter, &deviceEpochAfter); err != nil || disabledAfter != disabledBefore || accountEpochAfter != accountEpochBefore || deviceEpochAfter != deviceEpochBefore {
+		t.Fatalf("failed token replacement changed account row: before=(%t,%d,%d) after=(%t,%d,%d) err=%v", disabledBefore, accountEpochBefore, deviceEpochBefore, disabledAfter, accountEpochAfter, deviceEpochAfter, err)
+	}
+	if got := readTokenRows(); fmt.Sprint(got) != fmt.Sprint(tokenRowsBefore) {
+		t.Fatalf("failed token replacement changed token index rows: before=%v after=%v", tokenRowsBefore, got)
+	}
+	if count := queryTokenReplaceAudit("trigger_suppressed_delete"); count != 0 {
+		t.Fatalf("failed token replacement committed its allow audit: count=%d", count)
+	}
+	if err := dropTokenDeleteTrigger(); err != nil {
+		t.Fatal("drop token DELETE trigger before restart")
+	}
+	restartStoreWithJournal("token DELETE returned-set mismatch")
+
+	// An admin update on v2_tokens does not conflict with UpdateV2's row locks
+	// (accounts, v2_accounts and devices). It commits before saveAccount issues
+	// DELETE, so this deterministically changes one returned row without changing
+	// the row count or blocking on a lock held by the service transaction.
+	var originalExpiry time.Time
+	if err := primaryDB.QueryRowContext(ctx, `SELECT expires_at FROM public.v2_tokens WHERE account_id=$1 AND kind=1 ORDER BY slot LIMIT 1`, tokenReplaceAccount).Scan(&originalExpiry); err != nil {
+		t.Fatalf("read token expiry before concurrent-change regression: %v", err)
+	}
+	// Sentinel: a sequence advance survives the rollback and proves that this
+	// case reached the DELETE rather than failing on an earlier write.
+	if _, err := primaryDB.ExecContext(ctx, `CREATE SEQUENCE public.`+tokenDeleteSequence); err != nil {
+		t.Fatal("create content-mismatch DELETE sentinel sequence")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE FUNCTION public.motchi_test_skip_v2_token_delete() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$ BEGIN PERFORM nextval('public.`+tokenDeleteSequence+`'); RETURN OLD; END $$`); err != nil {
+		t.Fatal("create content-mismatch DELETE sentinel function")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+tokenDeleteTrigger+` BEFORE DELETE ON public.v2_tokens FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_v2_token_delete()`); err != nil {
+		t.Fatal("create content-mismatch DELETE sentinel trigger")
+	}
+	contentMismatchAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: positiveTokenAudit.Actor, Subject: tokenReplaceSubject,
+		Action: tokenReplaceAction, Outcome: "allow", Reason: "changed_delete_content"}
+	var callbackReached, adminUpdateCommitted bool
+	err = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+		account, err := tx.Account(tokenReplaceAccount, false)
+		if err != nil || account == nil {
+			return errors.New("token replacement account could not be loaded")
+		}
+		callbackReached = true
+		result, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_tokens SET expires_at=expires_at+INTERVAL '1 microsecond' WHERE account_id=$1 AND token_digest=decode($2,'hex')`, tokenReplaceAccount, oldAccessDigest)
+		if err != nil {
+			return fmt.Errorf("change token expiry during UpdateV2 callback: %w", err)
+		}
+		updated, err := result.RowsAffected()
+		if err != nil || updated != 1 {
+			return fmt.Errorf("change token expiry updated %d rows: %v", updated, err)
+		}
+		adminUpdateCommitted = true
+		for i := range account.Access {
+			account.Access[i] = svc.V2Token{}
+		}
+		account.Refresh = svc.V2Refresh{}
+		return tx.Audit(contentMismatchAllow)
+	})
+	if !callbackReached || !adminUpdateCommitted {
+		t.Fatalf("content mismatch path did not reach token deletion: callback=%t admin_update=%t err=%v", callbackReached, adminUpdateCommitted, err)
+	}
+	if !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("same-count token DELETE content change was not rejected: %v", err)
+	}
+	deleteReached = false
+	if err := primaryDB.QueryRowContext(ctx, `SELECT is_called FROM public.`+tokenDeleteSequence).Scan(&deleteReached); err != nil || !deleteReached {
+		t.Fatalf("content-mismatch case did not reach token DELETE: is_called=%t err=%v", deleteReached, err)
+	}
+	if err := dropTokenDeleteTrigger(); err != nil {
+		t.Fatal("drop content-mismatch DELETE sentinel")
+	}
+	if got := queryTokenReplaceAudit("changed_delete_content"); got != 0 {
+		t.Fatalf("content-mismatch token replacement committed its allow audit: count=%d", got)
+	}
+	if got := readTokenRows(); len(got) != len(tokenRowsBefore) || fmt.Sprint(got) == fmt.Sprint(tokenRowsBefore) {
+		t.Fatalf("concurrent expiry change was not retained outside the rolled-back service transaction: before=%v after=%v", tokenRowsBefore, got)
+	}
+	if _, err := primaryDB.ExecContext(ctx, `UPDATE public.v2_tokens SET expires_at=$3 WHERE account_id=$1 AND token_digest=decode($2,'hex')`, tokenReplaceAccount, oldAccessDigest, originalExpiry); err != nil {
+		t.Fatalf("restore token expiry after content-mismatch regression: %v", err)
+	}
+	if got := readTokenRows(); fmt.Sprint(got) != fmt.Sprint(tokenRowsBefore) {
+		t.Fatalf("restore token index after content-mismatch regression: before=%v after=%v", tokenRowsBefore, got)
+	}
+	restartStoreWithJournal("token DELETE content mismatch")
 	assertPanicDenial := func(label string, expected svc.DiscordAudit) {
 		t.Helper()
 		var committed int
@@ -624,6 +1181,135 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	discordNilDenial.At = discordNilDenial.At.UTC().Truncate(time.Microsecond)
 	assertPanicDenial("UpdateDiscord panic(nil)", discordNilDenial)
 	restartStoreWithJournal("UpdateDiscord panic(nil)")
+
+	makeDiscordClaim := func(id, state string) svc.DiscordClaim {
+		t.Helper()
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		claim := svc.DiscordClaim{Challenge: svc.Challenge{ID: id, State: state, ExpiresAt: now.Add(time.Minute)},
+			Epoch: "qa-update-discord", Phase: svc.DiscordUnbound, MonoUntil: time.Hour}
+		if err := store.CreateDiscord(ctx, claim, now, 0); err != nil {
+			t.Fatalf("create disposable UpdateDiscord claim: %v", err)
+		}
+		return claim
+	}
+	claimWriteFailure := makeDiscordClaim(strings.Repeat("a", 32), "qa-update-write-failure")
+	claimWriteDenial := svc.DiscordAudit{At: time.Now().UTC(), Actor: strings.Repeat("1", 32), Subject: strings.Repeat("2", 32),
+		Action: "qa.claim_update", Outcome: "deny", Reason: "write_failure"}
+	const claimUpdateFailureFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_fail_discord_claim_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.claim_id = TG_ARGV[0] THEN
+		RAISE EXCEPTION 'injected claim UPDATE failure' USING ERRCODE = 'P0001';
+	END IF;
+	RETURN NEW;
+END
+$$`
+	const claimUpdateFailureTrigger = `motchi_test_fail_discord_claim_update`
+	dropClaimUpdateFailureTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+claimUpdateFailureTrigger+` ON public.v2_discord_claims`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_fail_discord_claim_update()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropClaimUpdateFailureTrigger(); err != nil {
+			t.Errorf("drop claim UPDATE failure trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, claimUpdateFailureFunction); err != nil {
+		t.Fatal("create disposable claim UPDATE failure function")
+	}
+	createClaimUpdateFailureTrigger := `CREATE TRIGGER ` + claimUpdateFailureTrigger + ` BEFORE UPDATE ON public.v2_discord_claims FOR EACH ROW EXECUTE FUNCTION public.motchi_test_fail_discord_claim_update('` + claimWriteFailure.ID + `')`
+	if _, err := primaryDB.ExecContext(ctx, createClaimUpdateFailureTrigger); err != nil {
+		t.Fatal("create claim-scoped UPDATE failure trigger")
+	}
+	if err := store.UpdateDiscord(ctx, svc.DiscordSelector{ID: claimWriteFailure.ID}, func(claim *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+		claim.Phase = svc.DiscordTerminal
+		return tx.Audit(claimWriteDenial)
+	}); !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("claim UPDATE failure did not report proven rollback: %v", err)
+	}
+	claimWriteDenial.At = claimWriteDenial.At.UTC().Truncate(time.Microsecond)
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 1 || got[0].DiscordAudit != claimWriteDenial || got[0].ID == 0 {
+		t.Fatalf("claim UPDATE failure did not preserve its staged denial: entries=%+v err=%v", got, err)
+	}
+	if store.Ready(ctx) {
+		t.Fatal("claim UPDATE failure left durable admission open")
+	}
+	var deniedRows int
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, claimWriteDenial.Action).Scan(&deniedRows); err != nil || deniedRows != 0 {
+		t.Fatalf("rolled-back claim UPDATE wrote the denial to primary audit: count=%d err=%v", deniedRows, err)
+	}
+	if err := dropClaimUpdateFailureTrigger(); err != nil {
+		t.Fatal("drop claim UPDATE failure trigger before restart")
+	}
+	restartStoreWithJournal("UpdateDiscord claim UPDATE failure")
+
+	claimZeroRows := makeDiscordClaim(strings.Repeat("b", 32), "qa-update-zero-rows")
+	const zeroRowsFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_skip_discord_claim_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.claim_id = TG_ARGV[0] THEN
+		RETURN NULL;
+	END IF;
+	RETURN NEW;
+END
+$$`
+	const zeroRowsTrigger = `motchi_test_skip_discord_claim_update`
+	dropZeroRowsTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+zeroRowsTrigger+` ON public.v2_discord_claims`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_discord_claim_update()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropZeroRowsTrigger(); err != nil {
+			t.Errorf("drop zero-row claim UPDATE trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, zeroRowsFunction); err != nil {
+		t.Fatal("create disposable zero-row claim UPDATE function")
+	}
+	createZeroRowsTrigger := `CREATE TRIGGER ` + zeroRowsTrigger + ` BEFORE UPDATE ON public.v2_discord_claims FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_discord_claim_update('` + claimZeroRows.ID + `')`
+	if _, err := primaryDB.ExecContext(ctx, createZeroRowsTrigger); err != nil {
+		t.Fatal("create claim-scoped zero-row UPDATE trigger")
+	}
+	zeroRowsDenial := svc.DiscordAudit{At: time.Now().UTC(), Actor: strings.Repeat("3", 32), Subject: strings.Repeat("4", 32),
+		Action: "qa.claim_zero_rows", Outcome: "deny", Reason: "must_preserve"}
+	zeroRowsAllow := svc.DiscordAudit{At: time.Now().UTC(), Actor: strings.Repeat("3", 32), Subject: strings.Repeat("4", 32),
+		Action: "qa.claim_zero_rows_allow", Outcome: "allow", Reason: "must_rollback"}
+	if err := store.UpdateDiscord(ctx, svc.DiscordSelector{ID: claimZeroRows.ID}, func(claim *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+		claim.Phase = svc.DiscordTerminal
+		if err := tx.Audit(zeroRowsDenial); err != nil {
+			return err
+		}
+		return tx.Audit(zeroRowsAllow)
+	}); !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("zero-row claim UPDATE did not fail closed: %v", err)
+	}
+	zeroRowsDenial.At = zeroRowsDenial.At.UTC().Truncate(time.Microsecond)
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 1 || got[0].DiscordAudit != zeroRowsDenial || got[0].ID == 0 {
+		t.Fatalf("zero-row claim UPDATE did not journal only its staged denial: entries=%+v err=%v", got, err)
+	}
+	if store.Ready(ctx) {
+		t.Fatal("zero-row claim UPDATE left durable admission open")
+	}
+	for _, record := range []svc.DiscordAudit{zeroRowsDenial, zeroRowsAllow} {
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, record.Action).Scan(&deniedRows); err != nil || deniedRows != 0 {
+			t.Fatalf("zero-row claim UPDATE committed staged audit %q: count=%d err=%v", record.Action, deniedRows, err)
+		}
+	}
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 1 || got[0].DiscordAudit.Action != zeroRowsDenial.Action {
+		t.Fatalf("zero-row claim UPDATE journal contains a non-denial or unexpected event: entries=%+v err=%v", got, err)
+	}
+	if err := dropZeroRowsTrigger(); err != nil {
+		t.Fatal("drop zero-row claim UPDATE trigger before restart")
+	}
+	restartStoreWithJournal("UpdateDiscord zero-row claim UPDATE")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close durable service before restart")
 	}
@@ -678,6 +1364,129 @@ func TestDurableV2PostgresRestartRecoveryAndPrimaryOnlyRestore(t *testing.T) {
 	if err != nil || protected.InventoryPin != pin || protected.Audit.Head.Sequence < 3 || protected.Journal.Generation < 1 {
 		t.Fatal("separate checkpoint did not retain the release pin and recovered audit floor")
 	}
+
+	claimInsertNow := time.Now().UTC().Truncate(time.Microsecond)
+	claimInsert := svc.DiscordClaim{Challenge: svc.Challenge{ID: strings.Repeat("c", 32), State: "qa-insert-zero-rows", ExpiresAt: claimInsertNow.Add(time.Minute)},
+		Epoch: "qa-insert-zero-rows", Phase: svc.DiscordUnbound, MonoUntil: time.Hour}
+	const claimInsertFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_skip_discord_claim_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF NEW.claim_id = TG_ARGV[0] THEN
+		RETURN NULL;
+	END IF;
+	RETURN NEW;
+END
+$$`
+	const claimInsertTrigger = `motchi_test_skip_discord_claim_insert`
+	dropClaimInsertTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+claimInsertTrigger+` ON public.v2_discord_claims`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_discord_claim_insert()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropClaimInsertTrigger(); err != nil {
+			t.Errorf("drop zero-row claim INSERT trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, claimInsertFunction); err != nil {
+		t.Fatal("create zero-row claim INSERT function")
+	}
+	createClaimInsertTrigger := `CREATE TRIGGER ` + claimInsertTrigger + ` BEFORE INSERT ON public.v2_discord_claims FOR EACH ROW EXECUTE FUNCTION public.motchi_test_skip_discord_claim_insert('` + claimInsert.ID + `')`
+	if _, err := primaryDB.ExecContext(ctx, createClaimInsertTrigger); err != nil {
+		t.Fatal("create claim-scoped zero-row INSERT trigger")
+	}
+	if err := store.CreateDiscord(ctx, claimInsert, claimInsertNow, 0); !errors.Is(err, svc.ErrConflict) {
+		t.Fatalf("zero-row claim INSERT did not return the existing conflict category: %v", err)
+	}
+	var rows int
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE claim_id=$1`, claimInsert.ID).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("zero-row claim INSERT unexpectedly created a claim: count=%d err=%v", rows, err)
+	}
+	claimInsertHash := sha256.Sum256([]byte("motchi.v2.internal:" + claimInsert.ID))
+	claimInsertSubject := fmt.Sprintf("%x", claimInsertHash[:16])
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.challenge' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='created' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, claimInsertSubject).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("zero-row claim INSERT committed its success audit: count=%d err=%v", rows, err)
+	}
+	if !store.Ready(ctx) {
+		t.Fatal("claim INSERT failure changed its existing admission behavior")
+	}
+	if err := dropClaimInsertTrigger(); err != nil {
+		t.Fatal("drop zero-row claim INSERT trigger before restart")
+	}
+	// Positive control: the same audit query must find the row of an unsuppressed creation.
+	if err := store.CreateDiscord(ctx, claimInsert, claimInsertNow, 0); err != nil {
+		t.Fatalf("claim INSERT after trigger removal failed: %v", err)
+	}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'='discord.challenge' AND convert_from(event_body,'UTF8')::jsonb->>'Outcome'='allow' AND convert_from(event_body,'UTF8')::jsonb->>'Reason'='created' AND convert_from(event_body,'UTF8')::jsonb->>'Subject'=$1`, claimInsertSubject).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("claim success audit query does not match a committed creation: count=%d err=%v", rows, err)
+	}
+
+	acceptedBefore := time.Time{}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedBefore); err != nil {
+		t.Fatal("read accepted-time floor before zero-row accepted-time UPDATE")
+	}
+	const acceptedUpdateFunction = `CREATE OR REPLACE FUNCTION public.motchi_test_skip_accepted_time_update() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	RETURN NULL;
+END
+$$`
+	const acceptedUpdateTrigger = `motchi_test_skip_accepted_time_update`
+	dropAcceptedUpdateTrigger := func() error {
+		dropCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := primaryDB.ExecContext(dropCtx, `DROP TRIGGER IF EXISTS `+acceptedUpdateTrigger+` ON public.v2_service_state`); err != nil {
+			return err
+		}
+		_, err := primaryDB.ExecContext(dropCtx, `DROP FUNCTION IF EXISTS public.motchi_test_skip_accepted_time_update()`)
+		return err
+	}
+	t.Cleanup(func() {
+		if err := dropAcceptedUpdateTrigger(); err != nil {
+			t.Errorf("drop zero-row accepted-time UPDATE trigger during cleanup: %v", err)
+		}
+	})
+	if _, err := primaryDB.ExecContext(ctx, acceptedUpdateFunction); err != nil {
+		t.Fatal("create zero-row accepted-time UPDATE function")
+	}
+	if _, err := primaryDB.ExecContext(ctx, `CREATE TRIGGER `+acceptedUpdateTrigger+` BEFORE UPDATE ON public.v2_service_state FOR EACH ROW WHEN (OLD.singleton IS TRUE) EXECUTE FUNCTION public.motchi_test_skip_accepted_time_update()`); err != nil {
+		t.Fatal("create row-scoped accepted-time UPDATE trigger")
+	}
+	acceptedAt := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
+	acceptedDenial := svc.DiscordAudit{At: acceptedAt, Actor: strings.Repeat("5", 32), Subject: strings.Repeat("6", 32),
+		Action: "qa.accepted_time_zero_rows", Outcome: "deny", Reason: "preserve"}
+	acceptedAllow := svc.DiscordAudit{At: acceptedAt, Actor: strings.Repeat("5", 32), Subject: strings.Repeat("6", 32),
+		Action: "qa.accepted_time_zero_rows_allow", Outcome: "allow", Reason: "must_rollback"}
+	err = store.UpdateV2(ctx, func(tx svc.V2Transaction) error {
+		if err := tx.AcceptTime(svc.V2Time{Lower: acceptedAt, Upper: acceptedAt, Epoch: "qa-s07c"}); err != nil {
+			return err
+		}
+		if err := tx.Audit(acceptedDenial); err != nil {
+			return err
+		}
+		return tx.Audit(acceptedAllow)
+	})
+	if !errors.Is(err, svc.ErrV2NotCommitted) || store.Ready(ctx) {
+		t.Fatalf("zero-row accepted-time UPDATE did not fail closed: err=%v ready=%t", err, store.Ready(ctx))
+	}
+	acceptedDenial.At = acceptedDenial.At.UTC().Truncate(time.Microsecond)
+	if got, err := journal.EntriesContext(ctx); err != nil || len(got) != 1 || got[0].DiscordAudit != acceptedDenial || got[0].ID == 0 {
+		t.Fatalf("zero-row accepted-time UPDATE did not preserve only its denial: entries=%+v err=%v", got, err)
+	}
+	if err := primaryDB.QueryRowContext(ctx, `SELECT accepted_at FROM public.v2_service_state WHERE singleton`).Scan(&acceptedAt); err != nil || !acceptedAt.Equal(acceptedBefore) {
+		t.Fatalf("zero-row accepted-time UPDATE changed the durable floor: before=%s after=%s err=%v", acceptedBefore, acceptedAt, err)
+	}
+	for _, record := range []svc.DiscordAudit{acceptedDenial, acceptedAllow} {
+		if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_audit_events WHERE convert_from(event_body,'UTF8')::jsonb->>'Action'=$1`, record.Action).Scan(&rows); err != nil || rows != 0 {
+			t.Fatalf("zero-row accepted-time UPDATE committed audit %q: count=%d err=%v", record.Action, rows, err)
+		}
+	}
+	if err := dropAcceptedUpdateTrigger(); err != nil {
+		t.Fatal("drop zero-row accepted-time UPDATE trigger before restart")
+	}
+	restartStoreWithJournal("UpdateV2 zero-row accepted-time UPDATE")
 	if err := store.Close(ctx); err != nil {
 		t.Fatal("close service before simulated restore")
 	}
@@ -1083,6 +1892,122 @@ func durableFlowConfig() svc.Config {
 		DiscordRoleDeveloper: "5", DiscordRoleAdmin: "6", PublicURL: "https://motchi.example",
 		DiscordRedirectURI: "https://motchi.example/v2/sessions/discord/callback",
 		ProofIssuer:        "qa.motchi", ProofAudience: "qa.native.client", Environment: "test"}
+}
+
+func newDurableExpiringFlow(t *testing.T, repository svc.V2Repository) (*browserTest, *svc.DiscordV2, *testClaim) {
+	h, flow, claim, _ := newDurableExpiringFlowWithSampleFailure(t, repository, false)
+	return h, flow, claim
+}
+
+func newDurableMutableClockFlow(t *testing.T, repository svc.V2Repository) (*browserTest, *svc.DiscordV2, *testClaim, func(time.Duration)) {
+	t.Helper()
+	h := newBrowserTest(t, false)
+	if err := h.flow.Close(t.Context()); err != nil {
+		t.Fatal("close unused in-memory QA flow")
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	var elapsed atomic.Int64
+	clock := func() (time.Time, time.Time, time.Duration, bool) {
+		d := time.Duration(elapsed.Load())
+		return base.Add(d), base.Add(d), d, true
+	}
+	flow, err := svc.NewDiscordV2WithTime(h.cfg, repository, h.discord, h.transport, clock)
+	if err != nil {
+		t.Fatal("create durable DiscordV2 flow with mutable qualified clock")
+	}
+	h.flow = flow
+	h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x2a)}}
+	h.handler = h.server.Handler()
+	claim := h.create("56789ABCDEFG", "HJKMNPQRSTVW")
+	advance := func(d time.Duration) { elapsed.Store(int64(d)) }
+	return h, flow, claim, advance
+}
+
+func newDurableExpiringFlowWithSampleFailure(t *testing.T, repository svc.V2Repository, failCleanupSample bool) (*browserTest, *svc.DiscordV2, *testClaim, time.Time) {
+	t.Helper()
+	h := newBrowserTest(t, false)
+	if err := h.flow.Close(t.Context()); err != nil {
+		t.Fatal("close unused in-memory QA flow")
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	clockStart := time.Now()
+	var samples atomic.Int32
+	var nearExpiryNanos atomic.Int64
+	clock := func() (time.Time, time.Time, time.Duration, bool) {
+		n := samples.Add(1)
+		elapsed := time.Duration(0)
+		if n == 2 {
+			nearExpiryNanos.Store(time.Since(clockStart).Nanoseconds())
+			elapsed = 117 * time.Second
+		} else if n > 2 {
+			elapsed = 117*time.Second + time.Since(clockStart) - time.Duration(nearExpiryNanos.Load())
+		}
+		now := base.Add(elapsed)
+		return now, now, elapsed, !(failCleanupSample && n == 3)
+	}
+	flow, err := svc.NewDiscordV2WithTime(h.cfg, repository, h.discord, h.transport, clock)
+	if err != nil {
+		t.Fatal("create durable DiscordV2 flow with injected qualified clock")
+	}
+	h.flow = flow
+	h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x2a)}}
+	h.handler = h.server.Handler()
+	claim := h.create("56789ABCDEFG", "HJKMNPQRSTVW")
+	return h, flow, claim, base
+}
+
+func waitDurableTerminal(t *testing.T, db *sql.DB, ctx context.Context, id string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var phase int
+		if err := db.QueryRowContext(ctx, `SELECT phase FROM public.v2_discord_claims WHERE claim_id=$1`, id).Scan(&phase); err == nil && phase == int(svc.DiscordTerminal) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expiry timer did not commit the terminal claim before the deadline")
+}
+
+func waitCleanupSequence(t *testing.T, db *sql.DB, ctx context.Context) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var called bool
+		if err := db.QueryRowContext(ctx, `SELECT is_called FROM public.cleanup_audit_attempt_seq`).Scan(&called); err == nil && called {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expiry cleanup did not reach the injected audit failure")
+}
+
+func waitDurableCleanupBlocked(t *testing.T, db *sql.DB, ctx context.Context) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var blocked bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND datname=current_database() AND state='active' AND wait_event_type='Lock' AND query LIKE '%v2_discord_claims%')`).Scan(&blocked)
+		if err == nil && blocked {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expiry timer did not attempt the no-op claim lookup before the deadline")
+}
+
+func waitDurableCleanupFinished(t *testing.T, db *sql.DB, ctx context.Context) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var active bool
+		err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND datname=current_database() AND state='active' AND query LIKE '%v2_discord_claims%')`).Scan(&active)
+		if err == nil && !active {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("observed no-op timer attempt did not finish before the deadline")
 }
 
 func randomQAPassword(t *testing.T) string {

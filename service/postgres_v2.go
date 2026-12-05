@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -24,6 +26,17 @@ const (
 	v2RefreshKind  int16 = 2
 	v2AuditLimit         = 1000
 )
+
+func requireExactlyOneRow(result sql.Result) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("statement affected %d rows, want exactly one", affected)
+	}
+	return nil
+}
 
 // ProtectedCheckpoint is the monotonic state held outside the primary service
 // database. Its store exposes only compare-and-swap operations to the service.
@@ -63,6 +76,8 @@ type PostgresV2Store struct {
 	ready     atomic.Bool
 	protected ProtectedCheckpoint
 	codes     map[string]string // single-process, short-lived OAuth codes; never persisted
+	// reservedAuditID is the highest event ID any preserved batch may occupy.
+	reservedAuditID uint64
 }
 
 func NewPostgresV2Store(db *sql.DB, checkpoint protectedCheckpointStore, journal DenialJournal) (*PostgresV2Store, error) {
@@ -98,6 +113,63 @@ func (p *PostgresV2Store) failClosed() {
 	p.ready.Store(false)
 }
 
+func (p *PostgresV2Store) discardDiscordCode(id string) {
+	if p == nil || id == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.codes, id)
+	p.mu.Unlock()
+}
+
+func commitDiscordCodeCache(codes map[string]string, claim DiscordClaim) {
+	if claim.Code == "" || claim.Phase == DiscordTerminal {
+		delete(codes, claim.ID)
+		return
+	}
+	codes[claim.ID] = claim.Code
+}
+
+// scanDeletedClaimIDs reads the claim_id values returned by a DELETE ... RETURNING
+// statement and closes the result set, so the transaction may run its next statement.
+func scanDeletedClaimIDs(rows *sql.Rows) ([]string, error) {
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// evictDiscordCodes drops the cached codes of rows whose deletion has committed.
+// The caller holds p.mu, which guards p.codes. The cache key is the row key, the
+// same claim ID that commitDiscordCodeCache and UpdateDiscord use.
+func evictDiscordCodes(codes map[string]string, ids []string) {
+	for _, id := range ids {
+		delete(codes, id)
+	}
+}
+
+func discordClaimChanged(before, after DiscordClaim) bool {
+	if before.Code != after.Code {
+		return true
+	}
+	oldPayload, oldErr := encodeDiscordClaim(before)
+	newPayload, newErr := encodeDiscordClaim(after)
+	return oldErr != nil || newErr != nil || !bytes.Equal(oldPayload, newPayload)
+}
+
 // RequireInventoryPin binds this QA service instance to the exact export
 // digest configured by its operator. The independent checkpoint makes the
 // first accepted digest write-once across service restarts.
@@ -125,6 +197,9 @@ func (p *PostgresV2Store) Initialize(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.failClosed()
+	// An earlier commit with an unknown outcome may have deleted or ended rows
+	// whose codes are still cached. Reopening starts without them, like a restart.
+	clear(p.codes)
 	protected, err := p.checkpoint.LoadProtected(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: protected checkpoint read failed", ErrUnavailable)
@@ -281,13 +356,19 @@ func (p *PostgresV2Store) reconcileJournal(ctx context.Context, image AuditImage
 			if marshalErr != nil {
 				return image, protected, ErrUnavailable
 			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
-				anchor.Sequence+1, event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC().Truncate(time.Microsecond)); err != nil {
+			res, execErr := tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
+				anchor.Sequence+1, event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC().Truncate(time.Microsecond))
+			if execErr != nil {
+				return image, protected, execErr
+			} else if err := requireExactlyOneRow(res); err != nil {
 				return image, protected, err
 			}
 			anchor = AuditAnchor{Sequence: anchor.Sequence + 1, EventID: event.ID, Digest: record.Hash}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:]); err != nil {
+		res, execErr := tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:])
+		if execErr != nil {
+			return image, protected, execErr
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return image, protected, err
 		}
 		if err = tx.Commit(); err != nil {
@@ -389,6 +470,30 @@ func (p *PostgresV2Store) loadAuditImage(ctx context.Context) (AuditImage, time.
 	return image, accepted.UTC(), tx.Commit()
 }
 
+// guardV2Call runs caller code inside a V2 or Discord transaction. A panic or
+// Goexit rolls back, preserves staged denials, closes admission and continues
+// unwinding with its original value. An error return passes through unchanged.
+// The staged denials are read when the unwind starts, so records staged before
+// the failure are preserved.
+func (p *PostgresV2Store) guardV2Call(ctx context.Context, tx *sql.Tx, work *postgresV2Tx, call func() error) error {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		_ = tx.Rollback()
+		p.failClosed()
+		func() {
+			defer func() { _ = recover() }()
+			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		}()
+		p.failClosed()
+	}()
+	err := call()
+	returned = true
+	return err
+}
+
 func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction) error) error {
 	if p == nil || visit == nil || p.AdmissionClosed() || ctx.Err() != nil {
 		return ErrUnavailable
@@ -412,24 +517,7 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		return ErrUnavailable
 	}
 	work := newPostgresV2Tx(ctx, p, tx, state.accepted)
-	var callbackErr error
-	var callbackPanic any
-	callbackReturned := false
-	func() {
-		defer func() { callbackPanic = recover() }()
-		callbackErr = visit(work)
-		callbackReturned = true
-	}()
-	if !callbackReturned {
-		_ = tx.Rollback()
-		p.failClosed()
-		func() {
-			defer func() { _ = recover() }()
-			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-		}()
-		p.failClosed()
-		panic(callbackPanic)
-	}
+	callbackErr := p.guardV2Call(ctx, tx, work, func() error { return visit(work) })
 	if callbackErr == nil {
 		callbackErr = ctx.Err()
 	}
@@ -438,12 +526,17 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
 	}
-	for _, before := range work.before {
-		if err := before(); err != nil {
-			_ = tx.Rollback()
-			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			return fmt.Errorf("%w: %w", ErrV2NotCommitted, err)
+	if err := p.guardV2Call(ctx, tx, work, func() error {
+		for _, before := range work.before {
+			if err := before(); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		_ = tx.Rollback()
+		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		return fmt.Errorf("%w: %w", ErrV2NotCommitted, err)
 	}
 	if work.hasAccountChanges() && len(work.audits) == 0 && !work.accepted.After(state.accepted) {
 		_ = tx.Rollback()
@@ -464,7 +557,12 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		}
 	}
 	if work.accepted.After(state.accepted) {
-		if _, err = tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted); err != nil {
+		res, execErr := tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted)
+		if execErr != nil {
+			_ = tx.Rollback()
+			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			return ErrV2NotCommitted
+		} else if err := requireExactlyOneRow(res); err != nil {
 			_ = tx.Rollback()
 			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 			return ErrV2NotCommitted
@@ -552,8 +650,11 @@ func (p *PostgresV2Store) GuardV2(ctx context.Context, digest [32]byte, visit fu
 
 func (p *PostgresV2Store) Commit(ctx context.Context, records []DiscordAudit, apply, releaseSerialization func()) error {
 	if p == nil || p.AdmissionClosed() || ctx.Err() != nil || len(records) > v2AuditLimit {
+		// Preserve staged denials before releasing serialization, so a
+		// panicking release callback cannot drop them. The release is deferred
+		// so a panicking preservation cannot keep serialization held.
 		if releaseSerialization != nil {
-			releaseSerialization()
+			defer releaseSerialization()
 		}
 		if p != nil {
 			p.failClosed()
@@ -565,8 +666,9 @@ func (p *PostgresV2Store) Commit(ctx context.Context, records []DiscordAudit, ap
 	defer p.mu.Unlock()
 	if p.AdmissionClosed() {
 		if releaseSerialization != nil {
-			releaseSerialization()
+			defer releaseSerialization()
 		}
+		p.preserveDenialsLocked(ctx, records, p.protected.Audit.LastEventID)
 		return ErrUnavailable
 	}
 	tx, err := p.DB.BeginTx(ctx, nil)
@@ -639,13 +741,41 @@ func (p *PostgresV2Store) PreserveDenialsContext(ctx context.Context, records []
 	return p.preserveDenialsLocked(ctx, records, p.protected.Audit.LastEventID)
 }
 
+// preserveDenialsLocked journals staged denials during a primary outage. The
+// failed batch may already have committed in primary, so every position it holds
+// (allowed records included) is reserved before anything can fail: later IDs
+// start above the protected checkpoint, every reservation and every journaled
+// entry. Each call is its own batch; equal payloads are separate events.
+// The caller holds p.mu.
 func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []DiscordAudit, last uint64) error {
+	last = max(last, p.reservedAuditID)
+	count := uint64(len(records))
+	if count > math.MaxUint64-last {
+		p.failClosed()
+		return ErrUnavailable
+	}
+	p.reservedAuditID = last + count
+	if slices.ContainsFunc(records, func(record DiscordAudit) bool { return record.Outcome == "deny" }) {
+		// The caller may already be canceled (Commit's early-return path). The
+		// read is bounded on its own, so cancellation cannot drop a denial.
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalOperationTimeout)
+		entries, err := p.journal.EntriesContext(readCtx)
+		cancel()
+		if err != nil {
+			p.failClosed()
+			return ErrUnavailable
+		}
+		for _, entry := range entries {
+			last = max(last, entry.ID)
+		}
+		if count > math.MaxUint64-last {
+			p.failClosed()
+			return ErrUnavailable
+		}
+		p.reservedAuditID = last + count
+	}
 	var first error
 	for _, record := range records {
-		if last == math.MaxUint64 {
-			first = ErrUnavailable
-			break
-		}
 		last++
 		if record.Outcome != "deny" {
 			continue
@@ -663,7 +793,6 @@ func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []D
 	p.failClosed()
 	return first
 }
-
 func (p *PostgresV2Store) Close(ctx context.Context) error {
 	if p == nil {
 		return nil
@@ -1000,7 +1129,10 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 	if a.DiscordID != id || a.AccountEpoch == 0 || a.AccountEpoch > math.MaxInt64 || a.DeviceEpoch == 0 || a.DeviceEpoch > math.MaxInt64 || !validPersistedV2Account(a) {
 		return ErrInvalid
 	}
-	if _, err := t.tx.ExecContext(ctx, `UPDATE public.accounts SET disabled=$2,epoch=$3,device_epoch=$4 WHERE discord_id=$1`, id, a.Disabled, a.AccountEpoch, a.DeviceEpoch); err != nil {
+	res, err := t.tx.ExecContext(ctx, `UPDATE public.accounts SET disabled=$2,epoch=$3,device_epoch=$4 WHERE discord_id=$1`, id, a.Disabled, a.AccountEpoch, a.DeviceEpoch)
+	if err != nil {
+		return err
+	} else if err := requireExactlyOneRow(res); err != nil {
 		return err
 	}
 	old := t.original[id]
@@ -1015,9 +1147,11 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			return ErrInvalid
 		}
 		if old == nil || old.Device.ID == "" {
-			_, err := t.tx.ExecContext(ctx, `INSERT INTO public.devices(device_id,account_id,public_key,hwid_signal,hwid_reset_pending,revoked,registered_at) VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7)`,
+			res, err := t.tx.ExecContext(ctx, `INSERT INTO public.devices(device_id,account_id,public_key,hwid_signal,hwid_reset_pending,revoked,registered_at) VALUES($1,$2,$3,NULLIF($4,''),$5,$6,$7)`,
 				d.ID, id, d.PublicKey, d.HWIDSignal, d.HWIDResetPending, d.Revoked, d.RegisteredAt.UTC())
 			if err != nil {
+				return err
+			} else if err := requireExactlyOneRow(res); err != nil {
 				return err
 			}
 		} else {
@@ -1028,7 +1162,11 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			if err != nil {
 				return err
 			}
-			if n, _ := res.RowsAffected(); n != 1 {
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
 				return ErrConflict
 			}
 		}
@@ -1038,7 +1176,10 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 	if err != nil {
 		return err
 	}
-	if _, err := t.tx.ExecContext(ctx, `INSERT INTO public.v2_accounts(account_id,state) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET state=EXCLUDED.state,updated_at=statement_timestamp()`, id, body); err != nil {
+	res, err = t.tx.ExecContext(ctx, `INSERT INTO public.v2_accounts(account_id,state) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET state=EXCLUDED.state,updated_at=statement_timestamp()`, id, body)
+	if err != nil {
+		return err
+	} else if err := requireExactlyOneRow(res); err != nil {
 		return err
 	}
 	oldTokens := accountTokens(old)
@@ -1050,15 +1191,51 @@ func (t *postgresV2Tx) saveAccount(ctx context.Context, id string, a *V2Account)
 			}
 		}
 	}
-	if _, err := t.tx.ExecContext(ctx, `DELETE FROM public.v2_tokens WHERE account_id=$1`, id); err != nil {
+	rows, err := t.tx.QueryContext(ctx, `DELETE FROM public.v2_tokens WHERE account_id=$1 RETURNING token_digest,kind,slot,expires_at`, id)
+	if err != nil {
 		return err
+	}
+	seen := make(map[string]bool, len(oldTokens))
+	for rows.Next() {
+		var digest []byte
+		var kind, slot int16
+		var expires time.Time
+		if err := rows.Scan(&digest, &kind, &slot, &expires); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if len(digest) != 32 {
+			_ = rows.Close()
+			return fmt.Errorf("token index delete returned a digest with %d bytes, want 32", len(digest))
+		}
+		key := hex.EncodeToString(digest)
+		item, ok := oldTokens[key]
+		if !ok || seen[key] || item.kind != kind || item.slot != slot || !item.expires.Equal(expires.UTC()) {
+			_ = rows.Close()
+			return fmt.Errorf("token index delete returned an unexpected row")
+		}
+		seen[key] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(seen) != len(oldTokens) {
+		return fmt.Errorf("token index delete returned %d rows, want %d", len(seen), len(oldTokens))
 	}
 	for _, item := range newTokens {
 		res, err := t.tx.ExecContext(ctx, `INSERT INTO public.v2_tokens(token_digest,account_id,kind,slot,expires_at) VALUES($1,$2,$3,$4,$5)`, item.digest[:], id, item.kind, item.slot, item.expires)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != 1 {
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
 			return ErrConflict
 		}
 		if _, err := t.tx.ExecContext(ctx, `DELETE FROM public.v2_token_tombstones WHERE token_digest=$1`, item.digest[:]); err != nil {
@@ -1126,14 +1303,20 @@ func appendV2Audit(ctx context.Context, tx *sql.Tx, current AuditCheckpoint, eve
 		if err != nil || len(body) > 4096 {
 			return current, ErrUnavailable
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
-			recordSeq(anchor), event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC()); err != nil {
+		res, err := tx.ExecContext(ctx, `INSERT INTO public.v2_audit_events(sequence,event_id,event_body,previous_hash,event_hash,created_at) VALUES($1,$2,$3,$4,$5,$6)`,
+			recordSeq(anchor), event.ID, body, record.Previous[:], record.Hash[:], event.At.UTC())
+		if err != nil {
+			return current, err
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return current, err
 		}
 		anchor = AuditAnchor{Sequence: anchor.Sequence + 1, EventID: event.ID, Digest: record.Hash}
 	}
 	if len(events) != 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:]); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE public.v2_audit_checkpoint SET sequence=$1,event_id=$2,event_hash=$3 WHERE singleton`, anchor.Sequence, anchor.EventID, anchor.Digest[:])
+		if err != nil {
+			return current, err
+		} else if err := requireExactlyOneRow(res); err != nil {
 			return current, err
 		}
 	}
@@ -1145,6 +1328,11 @@ func recordSeq(anchor AuditAnchor) uint64 { return anchor.Sequence + 1 }
 func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim, now time.Time, mono time.Duration) error {
 	if p == nil || p.AdmissionClosed() || ctx.Err() != nil || claim.ID == "" || claim.State == "" || claim.Epoch == "" || claim.ExpiresAt.IsZero() || claim.MonoUntil <= mono {
 		return ErrUnavailable
+	}
+	// The key columns are varchar(64), which silently drops excess trailing
+	// spaces: a longer value would be stored under a key its payload does not name.
+	if utf8.RuneCountInString(claim.ID) > 64 || utf8.RuneCountInString(claim.State) > 64 || utf8.RuneCountInString(claim.Epoch) > 64 {
+		return ErrInvalid
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1164,7 +1352,12 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 		p.failClosed()
 		return ErrUnavailable
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM public.v2_discord_claims WHERE expires_at<=$1`, now.UTC()); err != nil {
+	rows, err := tx.QueryContext(ctx, `DELETE FROM public.v2_discord_claims WHERE expires_at<=$1 RETURNING claim_id`, now.UTC())
+	if err != nil {
+		return ErrUnavailable
+	}
+	swept, err := scanDeletedClaimIDs(rows)
+	if err != nil {
 		return ErrUnavailable
 	}
 	payload, err := encodeDiscordClaim(claim)
@@ -1172,9 +1365,11 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 		return ErrInvalid
 	}
 	start, browser := nullableDigest(claim.Start), nullableDigest(claim.Browser)
-	_, err = tx.ExecContext(ctx, `INSERT INTO public.v2_discord_claims(claim_id,state,epoch,expires_at,phase,start_digest,browser_digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+	res, err := tx.ExecContext(ctx, `INSERT INTO public.v2_discord_claims(claim_id,state,epoch,expires_at,phase,start_digest,browser_digest,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
 		claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload)
 	if err != nil {
+		return ErrConflict
+	} else if err := requireExactlyOneRow(res); err != nil {
 		return ErrConflict
 	}
 	event := v2InternalAudit(now, "discord.challenge", "allow", "created", claim.ID)
@@ -1187,6 +1382,9 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 		p.failClosed()
 		return ErrUnavailable
 	}
+	// The sweep is committed, so its rows' cached codes go now. A failed commit
+	// keeps the cache, because the sweep may not have been committed.
+	evictDiscordCodes(p.codes, swept)
 	if err := p.checkpoint.AdvanceProtected(ctx, p.protected, next); err != nil {
 		p.failClosed()
 		return ErrUnavailable
@@ -1218,12 +1416,15 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		return ErrUnavailable
 	}
 	work := newPostgresV2Tx(ctx, p, tx, state.accepted)
-	claim, found, err := p.loadDiscordClaim(ctx, tx, selector)
+	claimKey, claim, found, err := p.loadDiscordClaim(ctx, tx, selector)
 	if err != nil {
+		if errors.Is(err, errDiscordClaimKeyMismatch) {
+			p.failClosed()
+		}
 		return ErrUnavailable
 	}
 	if found {
-		if code := p.codes[claim.ID]; code != "" {
+		if code := p.codes[claimKey]; code != "" {
 			claim.Code = code
 		}
 	}
@@ -1232,69 +1433,73 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 	if found {
 		ptr = &claim
 	}
-	var callbackErr error
-	var callbackPanic any
-	callbackReturned := false
-	func() {
-		defer func() { callbackPanic = recover() }()
-		callbackErr = visit(ptr, work)
-		callbackReturned = true
-	}()
-	if !callbackReturned {
-		_ = tx.Rollback()
-		p.failClosed()
-		func() {
-			defer func() { _ = recover() }()
-			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-		}()
-		p.failClosed()
-		panic(callbackPanic)
+	// claimWriteFailure rolls back the claim transaction and preserves staged
+	// denials. ErrV2NotCommitted is returned only when both steps are proven.
+	claimWriteFailure := func() error {
+		rollbackErr := tx.Rollback()
+		preserveErr := p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		if rollbackErr != nil || preserveErr != nil {
+			return ErrUnavailable
+		}
+		return ErrV2NotCommitted
 	}
-	if callbackErr != nil {
+	if callbackErr := p.guardV2Call(ctx, tx, work, func() error { return visit(ptr, work) }); callbackErr != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
+	}
+	// The visitor may not rebind the transaction to another claim. This check
+	// precedes every early return so a rebind always preserves denials and fences.
+	if found && claim.ID != claimKey {
+		return claimWriteFailure()
 	}
 	if err := ctx.Err(); err != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return ErrV2NotCommitted
 	}
-	claimChanged := false
-	if found {
-		oldPayload, oldErr := encodeDiscordClaim(priorClaim)
-		newPayload, newErr := encodeDiscordClaim(claim)
-		claimChanged = oldErr != nil || newErr != nil || !bytes.Equal(oldPayload, newPayload)
-	}
+	claimChanged := found && discordClaimChanged(priorClaim, claim)
 	if (claimChanged || work.hasAccountChanges()) && len(work.audits) == 0 && !work.accepted.After(state.accepted) {
 		_ = tx.Rollback()
 		return ErrV2NotCommitted
 	}
-	for _, before := range work.before {
-		if err := before(); err != nil {
-			_ = tx.Rollback()
-			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			return ErrV2NotCommitted
+	if err := p.guardV2Call(ctx, tx, work, func() error {
+		for _, before := range work.before {
+			if err := before(); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		_ = tx.Rollback()
+		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		return ErrV2NotCommitted
 	}
 	if err := work.save(ctx); err != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return ErrV2NotCommitted
 	}
+	// Commit hooks may not rebind it either. No caller code runs after this check,
+	// so the row write and the code cache below can only use the locked row key.
+	if found && claim.ID != claimKey {
+		return claimWriteFailure()
+	}
 	var next ProtectedCheckpoint = p.protected
-	if found {
+	if found && claimChanged {
 		newCode := claim.Code
 		claim.Code = ""
 		payload, err := encodeDiscordClaim(claim)
 		claim.Code = newCode
 		if err != nil {
-			return ErrV2NotCommitted
+			return claimWriteFailure()
 		}
 		start, browser := nullableDigest(claim.Start), nullableDigest(claim.Browser)
-		if _, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
-			claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
-			return ErrV2NotCommitted
+		if res, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
+			claimKey, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
+			return claimWriteFailure()
+		} else if err := requireExactlyOneRow(res); err != nil {
+			return claimWriteFailure()
 		}
 	}
 	if len(work.audits) != 0 {
@@ -1306,7 +1511,12 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 	}
 	if work.accepted.After(state.accepted) {
-		if _, err := tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE public.v2_service_state SET accepted_at=$1 WHERE singleton`, work.accepted)
+		if err != nil {
+			_ = tx.Rollback()
+			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			return ErrV2NotCommitted
+		} else if err := requireExactlyOneRow(res); err != nil {
 			_ = tx.Rollback()
 			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 			return ErrV2NotCommitted
@@ -1326,44 +1536,50 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 		p.protected = next
 	}
-	if found {
-		if claim.Code == "" || claim.Phase == DiscordTerminal {
-			delete(p.codes, claim.ID)
-		} else {
-			p.codes[claim.ID] = claim.Code
-		}
+	if found && claimChanged {
+		commitDiscordCodeCache(p.codes, claim)
 	}
 	return nil
 }
 
-func (p *PostgresV2Store) loadDiscordClaim(ctx context.Context, tx *sql.Tx, selector DiscordSelector) (DiscordClaim, bool, error) {
+// errDiscordClaimKeyMismatch reports a locked row whose payload names another
+// claim. The caller must fail closed rather than trust either key.
+var errDiscordClaimKeyMismatch = errors.New("discord claim payload ID differs from row key")
+
+// loadDiscordClaim returns the locked row key together with its decoded claim.
+// Writes are keyed by that row key, never by a payload field.
+func (p *PostgresV2Store) loadDiscordClaim(ctx context.Context, tx *sql.Tx, selector DiscordSelector) (string, DiscordClaim, bool, error) {
 	var query string
 	var arg any
 	switch {
 	case selector.ID != "" && selector.State == "" && selector.Browser == ([32]byte{}) && selector.Start == ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE claim_id=$1 FOR UPDATE`, selector.ID
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE claim_id=$1 FOR UPDATE`, selector.ID
 	case selector.ID == "" && selector.State != "" && selector.Browser == ([32]byte{}) && selector.Start == ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE state=$1 FOR UPDATE`, selector.State
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE state=$1 FOR UPDATE`, selector.State
 	case selector.ID == "" && selector.State == "" && selector.Browser != ([32]byte{}) && selector.Start == ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE browser_digest=$1 FOR UPDATE`, selector.Browser[:]
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE browser_digest=$1 FOR UPDATE`, selector.Browser[:]
 	case selector.ID == "" && selector.State == "" && selector.Browser == ([32]byte{}) && selector.Start != ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE start_digest=$1 FOR UPDATE`, selector.Start[:]
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE start_digest=$1 FOR UPDATE`, selector.Start[:]
 	default:
-		return DiscordClaim{}, false, ErrInvalid
+		return "", DiscordClaim{}, false, ErrInvalid
 	}
+	var key string
 	var raw []byte
-	err := tx.QueryRowContext(ctx, query, arg).Scan(&raw)
+	err := tx.QueryRowContext(ctx, query, arg).Scan(&key, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DiscordClaim{}, false, nil
+		return "", DiscordClaim{}, false, nil
 	}
 	if err != nil {
-		return DiscordClaim{}, false, err
+		return "", DiscordClaim{}, false, err
 	}
 	var claim DiscordClaim
 	if json.Unmarshal(raw, &claim) != nil || claim.ID == "" || claim.Epoch == "" || claim.State == "" {
-		return DiscordClaim{}, false, ErrUnavailable
+		return "", DiscordClaim{}, false, ErrUnavailable
 	}
-	return claim, true, nil
+	if claim.ID != key {
+		return "", DiscordClaim{}, false, errDiscordClaimKeyMismatch
+	}
+	return key, claim, true, nil
 }
 
 func encodeDiscordClaim(claim DiscordClaim) ([]byte, error) {
@@ -1408,24 +1624,11 @@ func (p *PostgresV2Store) InvalidateDiscord(ctx context.Context, epoch string) e
 	if err != nil {
 		return ErrUnavailable
 	}
-	deleted := 0
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return ErrUnavailable
-		}
-		delete(p.codes, id)
-		deleted++
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+	deletedIDs, err := scanDeletedClaimIDs(rows)
+	if err != nil {
 		return ErrUnavailable
 	}
-	if err := rows.Close(); err != nil {
-		return ErrUnavailable
-	}
-	if deleted == 0 {
+	if len(deletedIDs) == 0 {
 		return tx.Commit()
 	}
 	when := time.Now().UTC().Truncate(time.Microsecond)
@@ -1443,6 +1646,8 @@ func (p *PostgresV2Store) InvalidateDiscord(ctx context.Context, epoch string) e
 		p.failClosed()
 		return ErrUnavailable
 	}
+	// Only now is the epoch DELETE committed, so only now are its codes evicted.
+	evictDiscordCodes(p.codes, deletedIDs)
 	if err := p.checkpoint.AdvanceProtected(ctx, p.protected, next); err != nil {
 		p.failClosed()
 		return ErrUnavailable

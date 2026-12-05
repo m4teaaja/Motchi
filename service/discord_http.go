@@ -257,13 +257,40 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 			c = nil
 		}
 		wasActive := c != nil && c.Phase != DiscordTerminal
-		live := f.live(c)
+		var callbackTime, confirmAt V2Time
+		var live bool
+		validCodeCallback := hasQuery && c != nil && c.Phase == DiscordBound && callback.Error == "" &&
+			selector.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], selector.Browser[:])
+		if validCodeCallback {
+			var sampleErr error
+			callbackTime, sampleErr = f.timeSample()
+			if sampleErr != nil {
+				// A failed qualified sample makes this callback non-live. Keep
+				// processing it through the existing terminal denial transaction.
+				live = false
+			} else {
+				live = f.liveAt(c, callbackTime)
+			}
+		} else {
+			// One sample decides liveness and stamps any confirmation it admits.
+			var cause string
+			confirmAt, cause = f.livenessAt(c)
+			live = cause == ""
+			if !live && c != nil {
+				c.Terminate()
+			}
+		}
 		if wasActive {
 			defer func() {
 				if c.Phase == DiscordTerminal {
 					terminalID = c.ID
 				}
 			}()
+		}
+		if validCodeCallback && !live {
+			// Preserve live()'s expiry semantics while reusing the qualified
+			// sample used for the callback decision and audit timestamp.
+			c.Terminate()
 		}
 		bound := !hasQuery || live && selector.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], selector.Browser[:])
 		if live && bound && c.Identity.UserID != "" && c.Identity.UserID != allowedAccount {
@@ -273,7 +300,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 		switch {
 		case hasQuery:
 			status = http.StatusSeeOther
-			return f.stageCallback(ctx, c, tx, live, selector.Browser, callback)
+			return f.stageCallback(ctx, c, tx, live, selector.Browser, callback, callbackTime)
 		case r.Method == http.MethodGet:
 			if live && c.Phase == DiscordAwaitingApproval {
 				i := c.Identity
@@ -286,7 +313,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 				outcome = ErrUnauth
 				return nil
 			}
-			status, outcome = f.confirmBrowser(ctx, c, tx, in)
+			status, outcome = f.confirmBrowser(ctx, c, tx, in, confirmAt)
 			page = waitingPage
 			if outcome != nil && !errors.Is(outcome, ErrUnauth) {
 				return outcome
@@ -302,7 +329,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 		_ = visit(nil, nil)
 	} else if err := f.store.UpdateDiscord(ctx, lookup, visit); err != nil {
 		if terminalID != "" {
-			f.cleanup(terminalID)
+			f.cleanup(ctx, terminalID, "request_termination")
 		}
 		return "", ErrUnavailable
 	}
@@ -363,7 +390,7 @@ func (f *DiscordV2) bindBrowser(w http.ResponseWriter, ctx context.Context, code
 	return nil
 }
 
-func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, live bool, binding [32]byte, in discordCallbackInput) error {
+func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, live bool, binding [32]byte, in discordCallbackInput, now V2Time) error {
 	if c == nil {
 		return nil
 	}
@@ -377,13 +404,14 @@ func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx Disco
 		audit := f.audit(ctx, c, "discord.callback", "deny", "access_denied")
 		c.Terminate()
 		return tx.Audit(audit)
-	} else {
-		c.Phase, c.Code = DiscordStaged, in.Code
 	}
-	return nil
+	c.Phase, c.Code = DiscordStaged, in.Code
+	return tx.Audit(f.auditAt(ctx, c, "discord.callback", "allow", "staged", now.Lower))
 }
 
-func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, in confirmInput) (int, error) {
+// confirmBrowser applies a browser confirmation. now is the qualified sample that
+// decided the claim was live; any allow row it stages is stamped from that sample.
+func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, in confirmInput, now V2Time) (int, error) {
 	deny := func(reason string, terminal bool) (int, error) {
 		audit := f.audit(ctx, c, "discord.confirm", "deny", reason)
 		if terminal {
@@ -403,6 +431,9 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 			return deny("local_confirmation", true)
 		}
 		c.Phase, c.Confirm = DiscordAvailable, [32]byte{}
+		if err := f.allowConfirm(ctx, c, tx, "confirmed", now); err != nil {
+			return 0, err
+		}
 		return 200, nil
 	}
 	if c.Phase != DiscordAwaitingApproval || !hmac.Equal(c.Decision[:], in.Token[:]) {
@@ -420,8 +451,23 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 	} else {
 		c.Phase, c.Browser, c.Decision = DiscordApproved, [32]byte{}, [32]byte{}
 		c.Identity.Username = ""
+		if err := f.allowConfirm(ctx, c, tx, "approved", now); err != nil {
+			return 0, err
+		}
 	}
 	return 204, nil
+}
+
+// allowConfirm stages the durable success row for a browser confirmation in the
+// same transaction as its phase change. Its event time is the lower bound of the
+// sample that decided liveness, so it is never after the cutoff that admitted the
+// confirmation. A failed audit stage rolls the phase change back. Accepted time
+// does not advance.
+func (f *DiscordV2) allowConfirm(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, reason string, now V2Time) error {
+	if err := tx.Audit(f.auditAt(ctx, c, "discord.confirm", "allow", reason, now.Lower)); err != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 func (s *Server) discordChallenge(w http.ResponseWriter, r *http.Request) {
@@ -494,7 +540,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 		if work.Phase == DiscordExchanging {
 			err := f.exchange(workCtx, &work, in.Verifier)
 			if err != nil {
-				f.cleanup(work.ID)
+				f.cleanup(ctx, work.ID, "exchange_processing")
 				discordError(w, err)
 				return
 			}
@@ -502,7 +548,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 			releaseLane()
 			releaseLane = func() {}
 			if !s.authLane.Acquire(workCtx, LaneRequest{ID: laneID, Source: source, Account: work.Identity.UserID}) {
-				f.cleanup(work.ID)
+				f.cleanup(ctx, work.ID, "lane_refused")
 				if f.remaining(&work) <= 0 {
 					discordError(w, ErrUnauth)
 				} else {
@@ -513,7 +559,7 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 			releaseLane = func() { s.authLane.ReleaseAndDispatch(laneID) }
 			out, err := f.issue(workCtx, work, s.Config.V2BindingKey, digest, in.Remember)
 			if err != nil {
-				f.cleanup(work.ID)
+				f.cleanup(ctx, work.ID, "issuance_processing")
 				discordError(w, err)
 				return
 			}

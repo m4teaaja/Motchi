@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -81,10 +82,12 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 		return svc.ErrUnavailable
 	}
 	var selected *svc.DiscordClaim
+	var prior svc.DiscordClaim
 	for _, c := range r.browser {
 		if s.ID != "" && c.ID == s.ID || s.State != "" && c.State == s.State ||
 			c.Operation == "discord" && (s.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], s.Browser[:]) || s.Start != ([32]byte{}) && hmac.Equal(c.Start[:], s.Start[:])) {
 			selected = &c
+			prior = c
 			break
 		}
 	}
@@ -94,7 +97,12 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 		locked = false
 		return tx.rollback(ctx, err)
 	}
-	return tx.finish(ctx, func() {
+	if r.requireDiscordAudit && selected != nil && !reflect.DeepEqual(*selected, prior) && len(tx.audit) == 0 {
+		r.mu.Unlock()
+		locked = false
+		return tx.rollback(ctx, svc.ErrUnavailable)
+	}
+	err := tx.finish(ctx, func() {
 		if selected != nil {
 			prior := r.browser[selected.ID]
 			r.browser[selected.ID] = *selected
@@ -108,6 +116,10 @@ func (r *repo) UpdateDiscord(ctx context.Context, s svc.DiscordSelector, update 
 			locked = false
 		}
 	})
+	if r.updateDiscordAfterHook != nil {
+		r.updateDiscordAfterHook()
+	}
+	return err
 }
 
 type v2History struct {
@@ -304,6 +316,14 @@ func (tx *browserTx) finish(ctx context.Context, publishClaim, releaseSerializat
 	if len(tx.audit) == 0 {
 		publish()
 		return nil
+	}
+	for _, e := range tx.audit {
+		if r.refuseAuditAction != "" && e.Action == r.refuseAuditAction {
+			// Test-only seam: refuse this one commit as a down journal would.
+			r.audit.SetUnavailable(true)
+			defer r.audit.SetUnavailable(false)
+			break
+		}
 	}
 	return r.audit.Commit(ctx, tx.audit, publish, releaseSerialization)
 }

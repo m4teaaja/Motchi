@@ -470,6 +470,11 @@ func auditAction(action string, primary, journal bool) auditResult {
 		}
 		return r
 	}
+	if action == "provider-denial" {
+		// The denial follows a winning post-approval poll, which commits its
+		// discord.poll/allow/issuing row first (HTTP V2 audit transitions).
+		return auditResult{status: denialStatus, events: 2}
+	}
 	if denial {
 		return auditResult{status: denialStatus, events: 1}
 	}

@@ -42,3 +42,30 @@ func TestEmbeddedDurabilityMarkerIsNotProductionProvenance(t *testing.T) {
 		t.Fatalf("embedded exported marker authorized production V2: %v", err)
 	}
 }
+
+func TestDiscordCleanupCodeCacheIsClearedOnCommitOrFailure(t *testing.T) {
+	codes := map[string]string{"claim": "disposable-oauth-code"}
+	commitDiscordCodeCache(codes, DiscordClaim{Challenge: Challenge{ID: "claim"}, Phase: DiscordTerminal})
+	if _, ok := codes["claim"]; ok {
+		t.Fatal("terminal cleanup commit retained the process-local OAuth code")
+	}
+	codes["claim"] = "disposable-oauth-code"
+	store := &PostgresV2Store{codes: codes}
+	store.discardDiscordCode("claim")
+	if _, ok := codes["claim"]; ok {
+		t.Fatal("failed cleanup left the process-local OAuth code reachable")
+	}
+}
+
+func TestDiscordClaimChangeIncludesCodeOnlyMutation(t *testing.T) {
+	before := DiscordClaim{Challenge: Challenge{ID: "claim"}, Phase: DiscordStaged, Code: "first"}
+	after := before
+	after.Code = "second"
+	if !discordClaimChanged(before, after) {
+		t.Fatal("OAuth code-only mutation was not recognized")
+	}
+	after.Code = before.Code
+	if discordClaimChanged(before, after) {
+		t.Fatal("unchanged claim was recognized as mutated")
+	}
+}

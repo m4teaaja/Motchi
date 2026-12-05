@@ -357,14 +357,54 @@ func TestDiscordIssuanceAuditRollbackAndSubmissionBinding(t *testing.T) {
 		t.Fatal("changed submission reached membership")
 	}
 	h.repo.audit.SetUnavailable(true)
-	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
-	h.check(w, 503)
-	h.phase(c, "spent")
-	if len(h.repo.v2) != 0 {
-		t.Fatal("audit failure leaked an issuance mutation")
+	// A failed issuing reservation rolls the phase back to Approved, runs no
+	// membership work and returns the generic not_ready response.
+	h.requireNotReady(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""))
+	h.phase(c, "approved")
+	if len(h.repo.v2) != 0 || h.memberCalls.Load() != 0 {
+		t.Fatal("audit failure leaked an issuance mutation or ran membership")
 	}
 	h.repo.setAuditUnavailable(h.t, false)
+	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+	h.check(w, 201)
+	h.issued(w, c, qaAccount, false)
+	if h.memberCalls.Load() != 1 {
+		t.Fatalf("recovered issuance made %d membership calls, want 1", h.memberCalls.Load())
+	}
+	// The retry issued once; a replay of the same submission is refused.
 	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
+	if h.memberCalls.Load() != 1 {
+		t.Fatal("replay after issuance reached membership again")
+	}
+}
+
+// TestDiscordFinalIssuanceAuditRefusalCommitsNothing covers the second mandatory
+// audit: the issuing reservation and the membership check succeed, then the
+// discord.issue audit is refused. The session transaction must publish nothing,
+// the 503 must carry no credentials, and a replay must be refused before membership.
+func TestDiscordFinalIssuanceAuditRefusalCommitsNothing(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.approved(nil)
+	h.repo.refuseAuditAction = "discord.issue"
+	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+	// requireNotReady also asserts the closed generic body: no token fields and no cookie.
+	h.requireNotReady(w)
+	if h.memberCalls.Load() != 1 {
+		t.Fatalf("refused issuance made %d membership calls, want 1", h.memberCalls.Load())
+	}
+	if len(h.repo.v2) != 0 {
+		t.Fatal("refused issuance published a device or session mutation")
+	}
+	if rows := h.confirmRows("discord.issue", "allow", "approved"); len(rows) != 0 {
+		t.Fatalf("refused discord.issue audit was committed: %+v", rows)
+	}
+	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
+	if h.memberCalls.Load() != 1 {
+		t.Fatal("replay after refused issuance reached membership again")
+	}
+	if len(h.repo.v2) != 0 {
+		t.Fatal("replay after refused issuance published a session")
+	}
 }
 
 func TestDiscordRejectsRedirectBeforeSecondRequest(t *testing.T) {
@@ -409,6 +449,57 @@ func TestDiscordClaimCannotIssueTwice(t *testing.T) {
 	h.check(h.request("POST", qaPoll, body, ""), 401)
 	if h.tokenCalls.Load() != 1 || h.memberCalls.Load() != 1 || len(h.repo.v2) != 1 {
 		t.Fatal("single-use claim repeated exchange, membership or session issuance")
+	}
+}
+
+func TestDiscordLaneRefusalCleanupCallPath(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.approved(nil)
+	tokenCalls, identityCalls, memberCalls := h.tokenCalls.Load(), h.identityCalls.Load(), h.memberCalls.Load()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// This hook runs after the transaction visitor and is installed only for
+	// the final poll of an already approved claim.
+	h.repo.updateDiscordAfterHook = cancel
+	request, w := h.req(http.MethodPost, qaPoll, jsonText(h.proof(c, nil, false)), "", nil)
+	request = request.WithContext(ctx)
+	h.server.QAHandler().ServeHTTP(w, request)
+	h.check(w, http.StatusServiceUnavailable)
+	h.phase(c, "spent")
+	if h.tokenCalls.Load() != tokenCalls || h.identityCalls.Load() != identityCalls || h.memberCalls.Load() != memberCalls || len(h.repo.v2) != 0 {
+		t.Fatal("issuance ran after the account-scoped auth permit was refused")
+	}
+	h.repo.mu.Lock()
+	defer h.repo.mu.Unlock()
+	events := h.repo.browserLog
+	if len(events) == 0 {
+		t.Fatal("lane refusal did not record cleanup")
+	}
+	event := events[len(events)-1]
+	if event.Action != "discord.cleanup" || event.Outcome != "deny" || event.Reason != "lane_refused" || event.RequestID != w.Header().Get("X-Request-ID") {
+		t.Fatalf("lane refusal cleanup event = %+v", event)
+	}
+}
+
+func TestDiscordRequestTerminationCleanupCallPath(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.available()
+	// This QA-only guard models the durable adapter's changed-claim audit
+	// requirement so the GET path can be exercised without PostgreSQL.
+	h.repo.requireDiscordAudit = true
+	utc, mono := 121, 121
+	h.clock.set(&utc, &mono)
+	w := h.request(http.MethodGet, qaCallback, "", c.cookie)
+	h.check(w, http.StatusServiceUnavailable)
+	h.phase(c, "spent")
+	h.repo.mu.Lock()
+	defer h.repo.mu.Unlock()
+	if len(h.repo.browserLog) == 0 {
+		t.Fatal("request termination did not record cleanup")
+	}
+	event := h.repo.browserLog[len(h.repo.browserLog)-1]
+	if event.Action != "discord.cleanup" || event.Outcome != "deny" || event.Reason != "request_termination" || event.RequestID != w.Header().Get("X-Request-ID") {
+		t.Fatalf("request termination cleanup event = %+v", event)
 	}
 }
 
