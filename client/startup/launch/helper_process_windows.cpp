@@ -366,12 +366,13 @@ bool HelperProcess::writeAll(std::span<const uint8_t> bytes, uint64_t deadline) 
 bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
                                std::span<const uint8_t> payload) noexcept {
     uint64_t writeDeadline = deadline_;
-    if (type == MOTCHI_SP_V2_CANCEL || cancelSent_) {
+    if (type == MOTCHI_SP_V2_CANCEL || type == MOTCHI_SP_V2_SHUTDOWN || cancelSent_) {
         if (!cancellation_) return false;
         const uint32_t cleanupGeneration = generation != 0 ? generation : generation_;
-        const uint64_t cleanupDeadline = cancellation_->retirementDeadline(cleanupGeneration);
-        if (cleanupDeadline == 0) return false;
-        writeDeadline = std::min(writeDeadline, cleanupDeadline);
+        const uint64_t reportedDeadline = cancellation_->retirementDeadline(cleanupGeneration);
+        if (cleanupDeadline_ == 0 && reportedDeadline != 0) cleanupDeadline_ = reportedDeadline;
+        if (type == MOTCHI_SP_V2_CANCEL && cleanupDeadline_ == 0) return false;
+        if (cleanupDeadline_ != 0) writeDeadline = std::min(writeDeadline, cleanupDeadline_);
     }
     if (payload.size() > MOTCHI_SP_V2_MAX_PAYLOAD || outputSequence_ == UINT32_MAX ||
         (cancellation_ ? cancellation_->monotonicNowMs() : GetTickCount64()) >= writeDeadline)
@@ -397,6 +398,7 @@ bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
 
 bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
                                  std::span<const uint8_t> payload) noexcept {
+    if (type == MOTCHI_SP_V2_CANCEL) cancelAttempted_ = true;
     if (type == MOTCHI_SP_V2_SHUTDOWN) shutdownAttempted_ = true;
     const bool result = writeFrame(type, generation, payload);
     if (!result && !cleanupMayBeActive()) (void)terminate();
@@ -453,6 +455,8 @@ void HelperProcess::quarantine() noexcept {
     image_ = VerifiedImagePin{};
     processId_ = generation_ = outputSequence_ = 0;
     deadline_ = 0;
+    cleanupDeadline_ = 0;
+    cancelAttempted_ = false;
     cancelSent_ = false;
     shutdownAttempted_ = false;
     quarantined_ = true;
@@ -473,6 +477,8 @@ void HelperProcess::reset() noexcept {
     image_ = VerifiedImagePin{};
     processId_ = generation_ = outputSequence_ = 0;
     deadline_ = 0;
+    cleanupDeadline_ = 0;
+    cancelAttempted_ = false;
     cancelSent_ = false;
     shutdownAttempted_ = false;
     quarantined_ = false;

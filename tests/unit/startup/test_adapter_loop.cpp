@@ -32,6 +32,7 @@ struct StandaloneAdapterTestAccess {
         bool stagingPinHeld = false;
         bool failedOutcomeWhilePinned = false;
         bool failWrites = false;
+        bool partialCancelWrite = false;
         bool outcomeOnPoll = false;
         bool outcomeQueued = false;
         bool holdRead = false;
@@ -74,6 +75,12 @@ struct StandaloneAdapterTestAccess {
             bytes[MOTCHI_SP_V2_OFFSET_TYPE] == static_cast<uint8_t>(MOTCHI_SP_V2_LAUNCH_OUTCOME) &&
             bytes[MOTCHI_SP_V2_OFFSET_TYPE + 1] == 0 && p.stagingPinHeld)
             p.failedOutcomeWhilePinned = true;
+        if (p.partialCancelWrite && bytes.size() >= MOTCHI_SP_V2_HEADER_SIZE &&
+            bytes[MOTCHI_SP_V2_OFFSET_TYPE] == static_cast<uint8_t>(MOTCHI_SP_V2_CANCEL)) {
+            p.output.insert(p.output.end(), bytes.begin(), bytes.begin() + 7);
+            syntheticNowMs = p.cancellation->retirementDeadline(1);
+            return false;
+        }
         p.output.insert(p.output.end(), bytes.begin(), bytes.end());
         return !p.failWrites;
     }
@@ -173,6 +180,9 @@ struct StandaloneAdapterTestAccess {
     static uint64_t cleanupDeadline(const Pipe& pipe) noexcept {
         return pipe.cancellation->retirementDeadline(1);
     }
+    static void advanceToCleanupDeadline(const Pipe& pipe) noexcept {
+        syntheticNowMs = cleanupDeadline(pipe);
+    }
     static void shortenHostReadDeadline(StandaloneAdapter& adapter, uint64_t milliseconds) noexcept {
         adapter.helper_.deadline_ = GetTickCount64() + milliseconds;
     }
@@ -216,6 +226,18 @@ struct StandaloneAdapterTestAccess {
     }
     static void terminateActiveHelper(StandaloneAdapter& adapter) noexcept {
         (void)adapter.helper_.terminate();
+    }
+    static void finishPair(StandaloneAdapter& adapter, uint32_t generation) noexcept {
+        adapter.finishPair(generation, true);
+    }
+    static bool sendCancelThenShutdown(StandaloneAdapter& adapter) noexcept {
+        const HandoffNonce nonce{};
+        if (!adapter.helper_.writeNonce(MOTCHI_SP_V2_CANCEL, 1, nonce)) return false;
+        const std::array<uint8_t, 4> payload{};
+        return adapter.helper_.writePayload(MOTCHI_SP_V2_SHUTDOWN, 1, payload);
+    }
+    static void setHelperTerminateHook(StandaloneAdapter& adapter) noexcept {
+        adapter.helper_.testTerminate_ = helperProcessTerminate;
     }
     static bool stopHelper(StandaloneAdapter& adapter, uint32_t generation, uint32_t& code) noexcept {
         return adapter.stopHelperBounded(generation, code);
@@ -606,6 +628,9 @@ TEST_CASE("final adapter stop bounds and quarantines a helper with active cleanu
     CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) <= 1'000);
     CHECK(pipe.terminateCalls == 0);
     CHECK(StandaloneAdapterTestAccess::quarantined(adapter));
+    const unsigned waitsBeforeRepeat = StandaloneAdapterTestAccess::helperWaitCalls(pipe);
+    CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 0, exitCode));
+    CHECK(StandaloneAdapterTestAccess::helperWaitCalls(pipe) == waitsBeforeRepeat);
 }
 
 TEST_CASE("a quarantined helper never counts as exited") {
@@ -614,6 +639,44 @@ TEST_CASE("a quarantined helper never counts as exited") {
     StandaloneAdapterTestAccess::quarantineActiveHelper(adapter);
     // Retirement polling reads running(); false would be taken as proof of exit.
     CHECK(StandaloneAdapterTestAccess::realHelperRunning(adapter));
+}
+
+TEST_CASE("cleanup deadline remains latched after pair teardown") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    pipe.helperExited = false;
+    StandaloneAdapterTestAccess::bind(adapter, 93, pipe, cancellation);
+    StandaloneAdapterTestAccess::shortCleanup(pipe);
+    CHECK(StandaloneAdapterTestAccess::sendCancelThenShutdown(adapter));
+    const uint64_t deadline = StandaloneAdapterTestAccess::cleanupDeadline(pipe);
+    StandaloneAdapterTestAccess::advanceToCleanupDeadline(pipe);
+    CHECK(StandaloneAdapterTestAccess::syntheticNow() == deadline);
+    StandaloneAdapterTestAccess::finishPair(adapter, 1);
+    uint32_t exitCode = UINT32_MAX;
+    CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 0, exitCode));
+    CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) == 0);
+}
+
+TEST_CASE("partially delivered CANCEL crossing deadline cannot terminate helper") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    StandaloneAdapterTestAccess::bind(adapter, 94, pipe, cancellation);
+    std::array<uint8_t, 8> hello{};
+    pipe.input = frame(MOTCHI_SP_V2_HELLO_ACK, 1, 0, hello);
+    StandaloneAdapterTestAccess::hello(adapter);
+    pipe.input.clear(); pipe.cursor = 0;
+    CHECK(StandaloneAdapterTestAccess::beginAuth(adapter));
+    StandaloneAdapterTestAccess::shortCleanup(pipe);
+    pipe.partialCancelWrite = true;
+    StandaloneAdapterTestAccess::setHelperTerminateHook(adapter);
+    StandaloneAdapterTestAccess::serviceCancel(adapter);
+    CHECK(pipe.output.size() >= 7);
+    CHECK(!StandaloneAdapterTestAccess::cancelSent(adapter));
+    CHECK(StandaloneAdapterTestAccess::terminateCalls(pipe) == 0);
 }
 
 MOTCHI_TEST_MAIN()

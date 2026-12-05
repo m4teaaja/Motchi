@@ -88,6 +88,7 @@ private:
     [[nodiscard]] bool acquireProfileLease() noexcept;
     [[nodiscard]] bool helperRunning() const noexcept;
     [[nodiscard]] bool waitHelper(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
+    [[nodiscard]] uint32_t cleanupWaitMs(uint32_t maximumMs) const noexcept;
     [[nodiscard]] uint32_t cleanupWaitMs(uint32_t generation, uint32_t maximumMs) const noexcept;
     [[nodiscard]] bool stopHelperBounded(uint32_t generation, uint32_t& exitCode) noexcept;
     [[nodiscard]] bool terminateHelper() noexcept;

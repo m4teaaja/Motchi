@@ -46,6 +46,7 @@ public:
     void requestStop() noexcept { stopRequested_.request(); }
     // A quarantined helper was never seen to exit, so it still counts as running.
     [[nodiscard]] bool running() const noexcept { return quarantined_ || static_cast<bool>(process_); }
+    [[nodiscard]] bool quarantined() const noexcept { return quarantined_; }
     [[nodiscard]] bool cancelSent() const noexcept { return cancelSent_; }
     [[nodiscard]] uint32_t processId() const noexcept { return processId_; }
     [[nodiscard]] bool readExact(std::span<uint8_t> bytes) noexcept;
@@ -57,8 +58,9 @@ public:
     [[nodiscard]] bool terminate() noexcept;
     void quarantine() noexcept;
     [[nodiscard]] bool cleanupMayBeActive() const noexcept {
-        return cancelSent_ || shutdownAttempted_ || quarantined_;
+        return cancelAttempted_ || cancelSent_ || shutdownAttempted_ || quarantined_;
     }
+    [[nodiscard]] uint64_t cleanupDeadline() const noexcept { return cleanupDeadline_; }
 
     [[nodiscard]] static bool readCallback(void* context, std::span<uint8_t> bytes) noexcept;
     [[nodiscard]] static bool writePayloadCallback(void* context, uint16_t type, uint32_t generation,
@@ -87,6 +89,8 @@ private:
     uint32_t generation_ = 0;
     uint32_t outputSequence_ = 0;
     uint64_t deadline_ = 0;
+    uint64_t cleanupDeadline_ = 0;
+    bool cancelAttempted_ = false;
     bool cancelSent_ = false;
     bool shutdownAttempted_ = false;
     bool quarantined_ = false;

@@ -521,14 +521,7 @@ void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired, 
     bool helperExited = helperAlreadyExited;
     if (helperAlreadyExited) exitCode = helperExitCode;
     else {
-        uint32_t waitMs = kPairCleanupMs;
-        if (helper_.cancelSent() && cancellation_ && controllerGeneration != 0) {
-            const uint64_t deadline = cancellation_->retirementDeadline(controllerGeneration);
-            const uint64_t now = GetTickCount64();
-            waitMs = deadline > now ? static_cast<uint32_t>(std::min<uint64_t>(waitMs, deadline - now)) : 0;
-        }
-        if (controllerGeneration != 0 && cancellation_)
-            waitMs = cleanupWaitMs(controllerGeneration, waitMs);
+        const uint32_t waitMs = cleanupWaitMs(controllerGeneration, kPairCleanupMs);
         helperExited = waitHelper(waitMs, exitCode);
     }
     if (!helperExited && !helper_.cleanupMayBeActive() &&
@@ -653,15 +646,23 @@ bool StandaloneAdapter::waitHelper(uint32_t timeoutMs, uint32_t& exitCode) noexc
                                           helper_.waitForExit(timeoutMs, exitCode);
 }
 uint32_t StandaloneAdapter::cleanupWaitMs(uint32_t generation, uint32_t maximumMs) const noexcept {
+    uint32_t waitMs = cleanupWaitMs(maximumMs);
     if (!cancellation_ || generation == 0 || cancellation_->requestedGeneration() != generation)
-        return maximumMs;
+        return waitMs;
     const uint64_t deadline = cancellation_->retirementDeadline(generation);
     if (deadline == 0) return 0;
+    const uint64_t now = cancellation_->monotonicNowMs();
+    return static_cast<uint32_t>(std::min<uint64_t>(waitMs, deadline > now ? deadline - now : 0));
+}
+uint32_t StandaloneAdapter::cleanupWaitMs(uint32_t maximumMs) const noexcept {
+    const uint64_t deadline = helper_.cleanupDeadline();
+    if (deadline == 0 || !cancellation_) return maximumMs;
     const uint64_t now = cancellation_->monotonicNowMs();
     return static_cast<uint32_t>(std::min<uint64_t>(maximumMs, deadline > now ? deadline - now : 0));
 }
 bool StandaloneAdapter::stopHelperBounded(uint32_t generation, uint32_t& exitCode) noexcept {
-    const uint32_t waitMs = generation != 0 ? cleanupWaitMs(generation, kPairCleanupMs) : kPairCleanupMs;
+    if (helper_.quarantined()) return false;
+    const uint32_t waitMs = cleanupWaitMs(generation, kPairCleanupMs);
     bool exited = waitHelper(waitMs, exitCode);
     const bool cleanupMayBeActive = helper_.cleanupMayBeActive() ||
         (cancellation_ && generation != 0 && cancellation_->requestedGeneration() == generation);
