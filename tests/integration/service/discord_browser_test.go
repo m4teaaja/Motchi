@@ -55,18 +55,34 @@ type browserClock struct {
 	utc, mono          int
 	samples, regressAt int
 	regressed          bool
+	// jumpAt names one sample index that reports jumpUTC and jumpMono instead of
+	// the normal values. Later samples are unaffected.
+	jumpAt, jumpUTC, jumpMono int
 }
 
 func (c *browserClock) now() (time.Time, time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.samples++
-	utc := qaUTC.Add(time.Duration(c.utc) * time.Second)
+	utc, mono := qaUTC.Add(time.Duration(c.utc)*time.Second), time.Duration(c.mono)*time.Second
+	if c.jumpAt != 0 && c.samples == c.jumpAt {
+		c.jumpAt = 0
+		utc, mono = qaUTC.Add(time.Duration(c.jumpUTC)*time.Second), time.Duration(c.jumpMono)*time.Second
+	}
 	if c.regressAt != 0 && c.samples == c.regressAt {
 		c.regressed = true
 		utc = utc.Add(-time.Second)
 	}
-	return utc, time.Duration(c.mono) * time.Second
+	return utc, mono
+}
+
+// pastExpiryOnSample makes only the n-th qualified sample from now report a time
+// past the claim cutoff (120 seconds UTC and monotonic), so the sample taken for
+// an allow row can land after expiry while the liveness sample before it does not.
+func (c *browserClock) pastExpiryOnSample(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.jumpAt, c.jumpUTC, c.jumpMono = c.samples+n, 121, 121
 }
 
 func (c *browserClock) set(utc, mono *int) {

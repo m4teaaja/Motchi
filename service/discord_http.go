@@ -257,7 +257,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 			c = nil
 		}
 		wasActive := c != nil && c.Phase != DiscordTerminal
-		var callbackTime V2Time
+		var callbackTime, confirmAt V2Time
 		var live bool
 		validCodeCallback := hasQuery && c != nil && c.Phase == DiscordBound && callback.Error == "" &&
 			selector.Browser != ([32]byte{}) && hmac.Equal(c.Browser[:], selector.Browser[:])
@@ -272,7 +272,13 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 				live = f.liveAt(c, callbackTime)
 			}
 		} else {
-			live = f.live(c)
+			// One sample decides liveness and stamps any confirmation it admits.
+			var cause string
+			confirmAt, cause = f.livenessAt(c)
+			live = cause == ""
+			if !live && c != nil {
+				c.Terminate()
+			}
 		}
 		if wasActive {
 			defer func() {
@@ -307,7 +313,7 @@ func (s *Server) browserStep(w http.ResponseWriter, r *http.Request, selector Di
 				outcome = ErrUnauth
 				return nil
 			}
-			status, outcome = f.confirmBrowser(ctx, c, tx, in)
+			status, outcome = f.confirmBrowser(ctx, c, tx, in, confirmAt)
 			page = waitingPage
 			if outcome != nil && !errors.Is(outcome, ErrUnauth) {
 				return outcome
@@ -403,7 +409,9 @@ func (f *DiscordV2) stageCallback(ctx context.Context, c *DiscordClaim, tx Disco
 	return tx.Audit(f.auditAt(ctx, c, "discord.callback", "allow", "staged", now.Lower))
 }
 
-func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, in confirmInput) (int, error) {
+// confirmBrowser applies a browser confirmation. now is the qualified sample that
+// decided the claim was live; any allow row it stages is stamped from that sample.
+func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, in confirmInput, now V2Time) (int, error) {
 	deny := func(reason string, terminal bool) (int, error) {
 		audit := f.audit(ctx, c, "discord.confirm", "deny", reason)
 		if terminal {
@@ -423,7 +431,7 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 			return deny("local_confirmation", true)
 		}
 		c.Phase, c.Confirm = DiscordAvailable, [32]byte{}
-		if err := f.allowConfirm(ctx, c, tx, "confirmed"); err != nil {
+		if err := f.allowConfirm(ctx, c, tx, "confirmed", now); err != nil {
 			return 0, err
 		}
 		return 200, nil
@@ -443,7 +451,7 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 	} else {
 		c.Phase, c.Browser, c.Decision = DiscordApproved, [32]byte{}, [32]byte{}
 		c.Identity.Username = ""
-		if err := f.allowConfirm(ctx, c, tx, "approved"); err != nil {
+		if err := f.allowConfirm(ctx, c, tx, "approved", now); err != nil {
 			return 0, err
 		}
 	}
@@ -451,14 +459,11 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 }
 
 // allowConfirm stages the durable success row for a browser confirmation in the
-// same transaction as its phase change. Its event time is one qualified sample.
-// A failed sample or audit stage rolls the phase change back. Accepted time does
-// not advance.
-func (f *DiscordV2) allowConfirm(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, reason string) error {
-	now, err := f.timeSample()
-	if err != nil {
-		return ErrUnavailable
-	}
+// same transaction as its phase change. Its event time is the lower bound of the
+// sample that decided liveness, so it is never after the cutoff that admitted the
+// confirmation. A failed audit stage rolls the phase change back. Accepted time
+// does not advance.
+func (f *DiscordV2) allowConfirm(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, reason string, now V2Time) error {
 	if err := tx.Audit(f.auditAt(ctx, c, "discord.confirm", "allow", reason, now.Lower)); err != nil {
 		return ErrUnavailable
 	}

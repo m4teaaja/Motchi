@@ -347,29 +347,40 @@ func (f *DiscordV2) livenessCause(c *DiscordClaim) string {
 }
 
 func (f *DiscordV2) timerLiveness(c *DiscordClaim) (string, time.Duration) {
+	now, cause := f.livenessAt(c)
+	if cause != "" {
+		return cause, 0
+	}
+	return "", min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
+}
+
+// livenessAt decides liveness from one qualified sample and returns that sample.
+// A caller that stamps an event time must stamp it from this sample, so the
+// stamp is never after the instant that decided liveness. The cause matches
+// timerLiveness exactly.
+func (f *DiscordV2) livenessAt(c *DiscordClaim) (V2Time, string) {
 	if f.clockUnavailable.Load() {
-		return "clock_unavailable", 0
+		return V2Time{}, "clock_unavailable"
 	}
 	if f.closed.Load() || c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
-		return "flow_closed", 0
+		return V2Time{}, "flow_closed"
 	}
 	now, err := f.timeSample()
 	if err != nil {
-		return "clock_unavailable", 0
+		return V2Time{}, "clock_unavailable"
 	}
 	// Close may race the qualified sample. Recheck it before declaring the
 	// claim live or choosing an expiry reason.
 	if f.clockUnavailable.Load() {
-		return "clock_unavailable", 0
+		return V2Time{}, "clock_unavailable"
 	}
 	if f.closed.Load() {
-		return "flow_closed", 0
+		return V2Time{}, "flow_closed"
 	}
-	remaining := min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono)
-	if remaining <= 0 {
-		return "expired", 0
+	if min(c.ExpiresAt.Sub(now.Upper), c.MonoUntil-now.Mono) <= 0 {
+		return V2Time{}, "expired"
 	}
-	return "", remaining
+	return now, ""
 }
 
 func (f *DiscordV2) cleanup(parent context.Context, id, reason string) {
@@ -533,7 +544,8 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 		if c == nil {
 			return nil
 		}
-		if cause := f.livenessCause(c); cause != "" {
+		now, cause := f.livenessAt(c)
+		if cause != "" {
 			// A spent claim has nothing left to clean up after a failed audit.
 			if c.Phase != DiscordTerminal {
 				cleanupReason = cause
@@ -554,7 +566,7 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 			c.Phase, c.Submission = DiscordExchanging, submission
 			work = *c
 			c.Code = ""
-			return f.auditAllow(ctx, c, tx, "discord.poll", "claimed")
+			return f.auditAllow(ctx, c, tx, "discord.poll", "claimed", now)
 		case DiscordApproved:
 			c.Phase = DiscordIssuing
 			work = *c
@@ -615,12 +627,19 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 	}
 	var stored bool
 	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if f.live(c) && c.Phase == DiscordExchanging && ctx.Err() == nil {
+		now, cause := f.livenessAt(c)
+		if cause != "" {
+			if c != nil {
+				c.Terminate()
+			}
+			return nil
+		}
+		if c.Phase == DiscordExchanging && ctx.Err() == nil {
 			c.Phase, c.Identity, c.Decision = DiscordAwaitingApproval, identity, [32]byte(decision)
 			stored = true
 			// The verified identity commits with its audit row; the actor is the D
-			// pseudonym derived from the identity just stored.
-			return f.auditAllow(ctx, c, tx, "discord.provider", "identity_verified")
+			// pseudonym derived from the identity just stored. Both use one sample.
+			return f.auditAllow(ctx, c, tx, "discord.provider", "identity_verified", now)
 		}
 		return nil
 	})
@@ -630,13 +649,10 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 	return nil
 }
 
-// auditAllow stages a pinned success row. Its event time is a fresh qualified
-// lower bound; without one the phase change must not commit.
-func (f *DiscordV2) auditAllow(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, action, reason string) error {
-	now, err := f.timeSample()
-	if err != nil {
-		return ErrUnavailable
-	}
+// auditAllow stages a pinned success row. Its event time is the lower bound of
+// the sample that the caller used for its liveness decision, so the row can never
+// be stamped after the cutoff that admitted the transition.
+func (f *DiscordV2) auditAllow(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, action, reason string, now V2Time) error {
 	return tx.Audit(f.auditAt(ctx, c, action, "allow", reason, now.Lower))
 }
 

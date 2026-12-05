@@ -38,16 +38,25 @@ func newDurablePollFixture(t *testing.T) *durablePollFixture {
 		}
 		return inner.RoundTrip(r)
 	})
-	flow, err := svc.NewDiscordV2(h.cfg, store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
+	fx.rewire()
+	return fx
+}
+
+// rewire builds a new flow, server and handler over the fixture's current store.
+// A test calls it after restartStore so that later requests reach the reopened
+// repository, not the fenced one the earlier handler was built over.
+func (f *durablePollFixture) rewire() {
+	f.t.Helper()
+	h := f.h
+	flow, err := svc.NewDiscordV2(h.cfg, f.store.V2Repository(), h.discord, h.transport, func() (time.Time, time.Duration) {
 		return time.Now().UTC(), 0
 	})
 	if err != nil {
-		t.Fatal("create durable DiscordV2 poll flow")
+		f.t.Fatal("create durable DiscordV2 poll flow")
 	}
 	h.flow = flow
 	h.server = &svc.Server{DiscordV2: flow, Config: svc.ServerConfig{ListenerMode: svc.PublicListenerV2, V2BindingKey: bytes32(0x2b)}}
 	h.handler = h.server.Handler()
-	return fx
 }
 
 // rowCount counts every committed durable audit row.
@@ -213,15 +222,53 @@ func TestDurablePollIdentityFailureNeverRedeemsTwice(t *testing.T) {
 		t.Fatalf("refused identity write left %d committed identity rows", n)
 	}
 	f.restartStore("identity failure")
+	f.rewire()
 	f.requirePhase("restarted identity failure", c.ID, svc.DiscordExchanging)
 
+	// The retry runs through the reopened repository and a flow built over it. The
+	// claim keeps the epoch of the flow that exchanged it, so the new flow refuses
+	// it as spent and terminates it. That terminal phase is what blocks a second
+	// redemption.
 	again := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
-	if again.Code == http.StatusAccepted || again.Code == http.StatusCreated {
-		t.Fatalf("poll after identity failure returned success status %d", again.Code)
-	}
+	f.h.check(again, http.StatusUnauthorized)
 	if f.h.tokenCalls.Load() != 1 || f.h.identityCalls.Load() != 1 {
-		t.Fatalf("later poll repeated provider work: %d redemptions, %d lookups", f.h.tokenCalls.Load(), f.h.identityCalls.Load())
+		t.Fatalf("retry after restart repeated provider work: %d redemptions, %d lookups", f.h.tokenCalls.Load(), f.h.identityCalls.Load())
 	}
+	f.requirePhase("retry after restart", c.ID, svc.DiscordTerminal)
+}
+
+// TestDurablePollCheckpointFaultRunsNoProviderWork: a protected-checkpoint fault
+// after the claimed row's SQL commit fails the winning poll before any redemption.
+// The committed reservation and its one claimed row remain, the code is never
+// redeemed, and a retry after restart cannot redeem it either.
+func TestDurablePollCheckpointFaultRunsNoProviderWork(t *testing.T) {
+	f := newDurablePollFixture(t)
+	c := f.availableClaim("qa-durable-poll-checkpoint")
+	f.probe = func() { f.t.Error("provider reached after a protected-checkpoint fault") }
+
+	f.checkpoint.armed.Store(true)
+	failed := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
+	f.checkpoint.armed.Store(false)
+	f.h.requireNotReady(failed)
+	if f.h.tokenCalls.Load() != 0 || f.h.identityCalls.Load() != 0 {
+		t.Fatalf("checkpoint fault reached the provider: %d redemptions, %d identity lookups", f.h.tokenCalls.Load(), f.h.identityCalls.Load())
+	}
+	f.requirePhase("checkpoint fault after claimed commit", c.ID, svc.DiscordExchanging)
+	if n := len(f.pollRows("discord.poll", "claimed")); n != 1 {
+		t.Fatalf("checkpoint fault left %d committed claimed rows, want 1", n)
+	}
+	if f.store.Ready(f.ctx) {
+		t.Fatal("protected-checkpoint fault left durable admission open")
+	}
+
+	f.restartStore("checkpoint fault")
+	f.rewire()
+	again := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
+	f.h.check(again, http.StatusUnauthorized)
+	if f.h.tokenCalls.Load() != 0 || f.h.identityCalls.Load() != 0 {
+		t.Fatalf("retry after checkpoint fault redeemed the code: %d redemptions, %d identity lookups", f.h.tokenCalls.Load(), f.h.identityCalls.Load())
+	}
+	f.requirePhase("retry after checkpoint fault", c.ID, svc.DiscordTerminal)
 }
 
 // TestDurablePollIssuingFailureRunsNoMembershipOrCredentials: a refused issuing
