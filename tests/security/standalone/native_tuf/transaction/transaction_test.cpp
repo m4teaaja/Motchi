@@ -108,6 +108,34 @@ int main() {
     if(!writePair(expiring,marker,populated)) return 2;
     auto atExpiry=options(); atExpiry.trustedNowUnixNano=[]{return std::optional<std::int64_t>{1798547400000000000LL};};
     if(!unchangedFailure(expiring,atExpiry,Category::expired,Phase::clock_evaluation)) { std::cerr<<"applicability expiry equality accepted\n"; return 1; }
+    // An expiry far outside the nanosecond range is expired, not wrapped into the future.
+    const auto ancient=caseDir(root,++id); auto ancientBytes=populated;
+    {
+        std::string text(ancientBytes.begin(),ancientBytes.end());
+        const std::string key="\"applicabilityExpiresAt\":\"";
+        const auto at=text.find(key);
+        if(at==std::string::npos) { std::cerr<<"fixture has no applicability expiry\n"; return 1; }
+        for(auto next=at;next!=std::string::npos;next=text.find(key,next+1)) text.replace(next+key.size(),20,"1500-01-01T00:00:00Z");
+        ancientBytes.assign(text.begin(),text.end());
+    }
+    if(!writePair(ancient,marker,ancientBytes)) return 2;
+    if(!unchangedFailure(ancient,options(),Category::expired,Phase::clock_evaluation)) { std::cerr<<"expiry outside the nanosecond range was not EXPIRED\n"; return 1; }
+    // Caller code must not run after the final identity checks: replace the marker on the last
+    // cancellation call and require refusal.
+    const auto lateSwap=caseDir(root,++id); if(!writePair(lateSwap,marker,record)) return 2;
+    unsigned calls=0; auto counting=options(); counting.cancelled=[&]{ ++calls; return false; };
+    if(!Load(lateSwap,counting).value||calls==0) { std::cerr<<"counting load failed\n"; return 1; }
+    const unsigned lastCall=calls; unsigned seen=0; bool swappedLate=false; auto swapping=options();
+    swapping.cancelled=[&]{
+        if(++seen==lastCall) {
+            std::error_code moved;
+            std::filesystem::rename(lateSwap/L"enrollment-v1.json",lateSwap/L"marker-old.json",moved);
+            swappedLate=!moved&&protectedFile(lateSwap/L"enrollment-v1.json",marker);
+        }
+        return false;
+    };
+    const auto lateResult=Load(lateSwap,swapping);
+    if(!swappedLate||!failure(lateResult,Category::state_corrupt,Phase::secure_open_read_decode_validate)) { std::cerr<<"marker replaced by the last caller callback was accepted\n"; return 1; }
     const auto cancelled=caseDir(root,++id); if(!protectedDirectory(cancelled)) return 2; auto cancelOptions=options(); cancelOptions.cancelled=[]{return true;};
     if(!unchangedFailure(cancelled,cancelOptions,Category::state_timeout,Phase::locked_read)||std::filesystem::exists(cancelled/L"state-v1.lock")) { std::cerr<<"pre-admission cancellation created lock or was not STATE_TIMEOUT/LOCKED_READ\n"; return 1; }
     auto elapsed=options(); elapsed.deadline=std::chrono::steady_clock::now()-std::chrono::milliseconds(1);

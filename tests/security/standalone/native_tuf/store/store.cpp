@@ -149,7 +149,8 @@ bool directoryPathMatchesHandle(const std::filesystem::path& path,HANDLE directo
 bool deadlinePassed(const LoadOptions& options,std::chrono::steady_clock::time_point deadline) {
     return (options.cancelled&&options.cancelled())||std::chrono::steady_clock::now()>=deadline;
 }
-std::optional<std::int64_t> expiryUnixNano(std::string_view value) {
+// Whole seconds: nanoseconds overflow int64 for years outside 1678..2262.
+std::optional<std::int64_t> expiryUnixSeconds(std::string_view value) {
     if(value.size()!=20||value[4]!='-'||value[7]!='-'||value[10]!='T'||value[13]!=':'||value[16]!=':'||value[19]!='Z') return std::nullopt;
     const auto number=[&](std::size_t at,std::size_t size)->int { int n=0; for(std::size_t i=0;i<size;++i) { const char c=value[at+i]; if(c<'0'||c>'9') return -1; n=n*10+c-'0'; } return n; };
     using namespace std::chrono;
@@ -157,8 +158,7 @@ std::optional<std::int64_t> expiryUnixNano(std::string_view value) {
     const int hour=number(11,2),minute=number(14,2),second=number(17,2);
     if(!date.ok()||hour>23||minute>59||second>59||hour<0||minute<0||second<0) return std::nullopt;
     const auto time=sys_days{date}+hours{hour}+minutes{minute}+seconds{second};
-    const auto nano=duration_cast<nanoseconds>(time.time_since_epoch()).count();
-    return nano>0?std::optional<std::int64_t>{nano}:std::nullopt;
+    return std::optional<std::int64_t>{duration_cast<seconds>(time.time_since_epoch()).count()};
 }
 bool checkpoint(const PublishOptions& o, Boundary b) { return o.injectFailure && o.injectFailure(b); }
 bool cancelledOrExpired(const PublishOptions& o, std::chrono::steady_clock::time_point deadline) { return (o.cancelled && o.cancelled()) || std::chrono::steady_clock::now()>=deadline; }
@@ -473,9 +473,10 @@ Result<Loaded> Load(const std::filesystem::path& directory,const LoadOptions& op
     const auto effectiveNow=(std::max)(*liveNow,persisted);
     for(const auto& [channel,entry]:validated.value->record["applicability"].items()) {
         (void)channel;
-        const auto expiry=expiryUnixNano(entry["applicabilityExpiresAt"].get<std::string>());
+        const auto expiry=expiryUnixSeconds(entry["applicabilityExpiresAt"].get<std::string>());
         if(!expiry) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-        if(*expiry<=effectiveNow) return {{},failure(Category::expired,Phase::clock_evaluation)};
+        // effectiveNow is positive, so this equals expiry*1e9 <= effectiveNow without overflow.
+        if(*expiry<=effectiveNow/1000000000) return {{},failure(Category::expired,Phase::clock_evaluation)};
     }
     const auto recheckName=[&](const wchar_t* name,const std::optional<Identity>& expected)->bool {
         Handle check=openPath(directory/name,FILE_READ_ATTRIBUTES|READ_CONTROL,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -487,11 +488,14 @@ Result<Loaded> Load(const std::filesystem::path& directory,const LoadOptions& op
         const auto actual=check?identity(check.value):std::nullopt;
         return check&&actual&&sameId(*expected,*actual)&&noReparse(check.value,false)&&singleLink(check.value)&&exactAcl(check.value);
     };
+    // The cancellation callback is caller code: it runs before the final identity checks, and only
+    // the monotonic deadline is read after them.
+    if(deadlinePassed(options,deadline)) return {{},failure(Category::state_timeout,Phase::locked_read)};
     const auto finalDirectory=identity(dir.value);
     if(!finalDirectory||!sameId(*pinnedDirectory,*finalDirectory)||!directoryPathMatchesHandle(directory,dir.value)||
        !recheckName(L"enrollment-v1.json",markerId)||!recheckName(L"state-v1.json",recordId))
         return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-    if(deadlinePassed(options,deadline)) return {{},failure(Category::state_timeout,Phase::locked_read)};
+    if(std::chrono::steady_clock::now()>=deadline) return {{},failure(Category::state_timeout,Phase::locked_read)};
     return {Loaded{std::move(*validated.value)}, {}};
 }
 } // namespace motchi::native_tuf::store
