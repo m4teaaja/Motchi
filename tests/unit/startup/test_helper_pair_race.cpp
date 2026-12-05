@@ -69,6 +69,7 @@ struct Tally {
 };
 
 struct StopOutcome {
+    bool enumerationFailed = false;  // the gated stopper could not enumerate children
     bool issued = false;    // the stopper called requestStop()
     bool inFlight = false;  // a helper child was observed, and start() had not returned before or after the stop
 };
@@ -203,7 +204,11 @@ void startWithStop(const StartupLaunchContext& context, PipeV2Reader& reader, Ca
             bool childSeen = false;
             while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
                 std::vector<DWORD> children;
-                if (listHelperChildren(children) && !children.empty()) {
+                if (!listHelperChildren(children)) {
+                    stop.enumerationFailed = true;  // never read an error as "no child yet"
+                    return;
+                }
+                if (!children.empty()) {
                     childSeen = true;
                     break;
                 }
@@ -265,6 +270,7 @@ bool runIteration(uint32_t index, Category category, uint32_t variant, uint64_t 
         StopOutcome stop;
         uint64_t elapsed = 0;
         startWithStop(context, reader, cancellation, helper, midDelayMs, gated, started, stop, elapsed);
+        if (stop.enumerationFailed) return fail(index, name, "helper child enumeration failed in the gated stopper");
         if (stop.inFlight) ++tally.inFlightStops;
         if (elapsed >= kHangLimitMs) return fail(index, name, "start exceeded the hang bound");
         if (!started) {
