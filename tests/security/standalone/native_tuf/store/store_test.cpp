@@ -10,6 +10,7 @@
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace motchi::native_tuf::store;
@@ -52,9 +53,100 @@ PublishOptions optionsFor(std::function<bool(Boundary)> inject={}) {
 bool expectedFailure(const Result<Published>& result,Category category) {
     return result.failure && result.failure->category==category && !result.value;
 }
+constexpr std::string_view oldRecord="ordinary-record-v1\npayload=old-complete\noffer=disabled\nactivation=disabled\n";
+constexpr std::string_view newRecord="ordinary-record-v1\npayload=new-complete\noffer=disabled\nactivation=disabled\n";
+struct Process final {
+    HANDLE process{INVALID_HANDLE_VALUE};
+    HANDLE thread{INVALID_HANDLE_VALUE};
+    ~Process() { stop(); if(thread!=INVALID_HANDLE_VALUE) CloseHandle(thread); if(process!=INVALID_HANDLE_VALUE) CloseHandle(process); }
+    Process()=default; Process(const Process&)=delete; Process& operator=(const Process&)=delete;
+    bool start(const std::wstring& command) {
+        STARTUPINFOW startup{}; startup.cb=sizeof(startup); startup.dwFlags=STARTF_USESHOWWINDOW; startup.wShowWindow=SW_HIDE;
+        PROCESS_INFORMATION info{}; std::vector<wchar_t> mutableCommand(command.begin(),command.end()); mutableCommand.push_back(L'\0');
+        if(!CreateProcessW(nullptr,mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&info)) return false;
+        process=info.hProcess; thread=info.hThread; return true;
+    }
+    bool stop(DWORD code=91) {
+        if(process==INVALID_HANDLE_VALUE) return true;
+        DWORD wait=WaitForSingleObject(process,0);
+        if(wait!=WAIT_OBJECT_0) { if(!TerminateProcess(process,code)) return false; wait=WaitForSingleObject(process,5000); }
+        return wait==WAIT_OBJECT_0;
+    }
+};
+struct DirectoryCleanup final {
+    std::filesystem::path path;
+    ~DirectoryCleanup() { std::error_code ignored; std::filesystem::remove_all(path,ignored); }
+};
+std::wstring quote(const std::wstring& value) { return L"\""+value+L"\""; }
+std::wstring executablePath() { std::vector<wchar_t> path(32768); const DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size())); return n&&n<path.size()?std::wstring(path.data(),n):std::wstring{}; }
+int childMain(int argc,wchar_t** argv) {
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    if(argc==6&&std::wstring_view(argv[1])==L"--crash-writer") {
+        HANDLE barrier=OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[3]);
+        HANDLE release=OpenEventW(SYNCHRONIZE,FALSE,argv[4]);
+        if(!barrier||!release) { if(barrier) CloseHandle(barrier); if(release) CloseHandle(release); return 20; }
+        const Boundary target=std::wstring_view(argv[5])==L"before"?Boundary::before_replace_boundary:Boundary::after_replace;
+        auto options=optionsFor([&](Boundary at){
+            if(at!=target) return false;
+            if(!SetEvent(barrier)) return true;
+            WaitForSingleObject(release,INFINITE);
+            return false;
+        });
+        const auto result=Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(newRecord.begin(),newRecord.end()),options);
+        CloseHandle(release); CloseHandle(barrier); return result.failure?21:22;
+    }
+    if(argc==4&&std::wstring_view(argv[1])==L"--fresh-reader") {
+        const std::wstring_view choice=argv[3];
+        bool loaded=false,offerPossible=false,activationPossible=false,stopped=false;
+        auto options=optionsFor([&](Boundary at){ if(at==Boundary::before_replace_checks) stopped=true; return at==Boundary::before_replace_checks; });
+        options.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& bytes) {
+            const std::string_view record=bytes?std::string_view(reinterpret_cast<const char*>(bytes->data()),bytes->size()):std::string_view{};
+            loaded=bytes&&(choice==L"either"?(record==oldRecord||record==newRecord):record==(choice==L"old"?oldRecord:newRecord));
+            if(loaded) {
+                offerPossible=record.find("offer=enabled")!=std::string_view::npos;
+                activationPossible=record.find("activation=enabled")!=std::string_view::npos;
+            }
+            return std::optional<Failure>{};
+        };
+        const auto result=Publish(argv[2],L"state-v1.json",std::vector<std::uint8_t>(oldRecord.begin(),oldRecord.end()),options);
+        if(!loaded||offerPossible||activationPossible||!stopped||!expectedFailure(result,Category::state_io)) return 30;
+        return 0;
+    }
+    return 19;
+}
+std::wstring writerCommand(const std::filesystem::path& directory,const std::wstring& event,const wchar_t* boundary) {
+    return quote(executablePath())+L" --crash-writer "+quote(directory.wstring())+L" "+quote(event)+L" "+quote(event+L"-release")+L" "+boundary;
+}
+std::wstring readerCommand(const std::filesystem::path& directory,const wchar_t* expected) {
+    return quote(executablePath())+L" --fresh-reader "+quote(directory.wstring())+L" "+expected;
+}
+bool runCrashCase(const std::filesystem::path& directory,unsigned serial,const wchar_t* boundary,const wchar_t* expected,bool expectReaderSuccess) {
+    DirectoryCleanup cleanup{directory};
+    if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json",std::string(oldRecord))) { std::cerr<<"crash fixture setup failed; serial="<<serial<<"\n"; return false; }
+    const std::wstring event=L"Local\\MotchiNativeTufStoreCrash-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(serial);
+    HANDLE barrier=CreateEventW(nullptr,TRUE,FALSE,event.c_str()); if(!barrier) { std::cerr<<"barrier creation failed; win32="<<GetLastError()<<"\n"; return false; }
+    HANDLE release=CreateEventW(nullptr,TRUE,FALSE,(event+L"-release").c_str());
+    if(!release) { std::cerr<<"release event creation failed; win32="<<GetLastError()<<"\n"; CloseHandle(barrier); return false; }
+    Process writer; bool ok=writer.start(writerCommand(directory,event,boundary));
+    if(!ok) std::cerr<<"writer launch failed; win32="<<GetLastError()<<"\n";
+    DWORD barrierWait=WAIT_FAILED;
+    if(ok) { barrierWait=WaitForSingleObject(barrier,10000); ok=barrierWait==WAIT_OBJECT_0; }
+    // Always reap the writer, including timeout and assertion-failure paths.
+    const bool reaped=writer.stop(); CloseHandle(release); CloseHandle(barrier);
+    if(!ok||!reaped) { std::cerr<<"writer barrier/reap failed; serial="<<serial<<" wait="<<barrierWait<<" reaped="<<reaped<<"\n"; return false; }
+    Process reader; if(!reader.start(readerCommand(directory,expected))) { std::cerr<<"reader launch failed; win32="<<GetLastError()<<"\n"; return false; }
+    const DWORD readerWait=WaitForSingleObject(reader.process,10000);
+    DWORD exitCode=DWORD(-1); if(readerWait==WAIT_OBJECT_0) GetExitCodeProcess(reader.process,&exitCode);
+    const bool readerReaped=reader.stop();
+    if(!readerReaped) { std::cerr<<"reader process did not reap; serial="<<serial<<" wait="<<readerWait<<"\n"; return false; }
+    if(readerWait!=WAIT_OBJECT_0||(expectReaderSuccess?exitCode!=0:exitCode!=30)) std::cerr<<"reader assertion failed; serial="<<serial<<" wait="<<readerWait<<" exit="<<exitCode<<" expected-success="<<expectReaderSuccess<<"\n";
+    return readerWait==WAIT_OBJECT_0&&(expectReaderSuccess?exitCode==0:exitCode==30);
+}
 }
 
-int main() {
+int wmain(int argc,wchar_t** argv) {
+    if(argc>1) return childMain(argc,argv);
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     unsigned failedAssertions=0;
     const auto now=std::chrono::steady_clock::now();
     PublishOptions options{now+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
@@ -62,6 +154,28 @@ int main() {
     const auto invalid=Publish({},L"state-v1.json",{1},options);
     if(!invalid.failure || invalid.failure->category!=Category::invalid_input || invalid.failure->phase!=Phase::request_validation) {
         std::cerr<<"invalid request did not map to INVALID_INPUT / REQUEST_VALIDATION\n"; return 1;
+    }
+    {
+        const auto pre=newDirectory(9001), post=newDirectory(9002), moved=newDirectory(9003);
+        if(!runCrashCase(pre,9001,L"before",L"old",true)) {
+            std::cerr<<"FAIL: killed at pre-replacement barrier did not restart with exactly the old record and disabled offer/activation\n"; return 1;
+        }
+        std::cout<<"PASS: pre-replacement kill preserved exact old record; offer/activation disabled\n";
+        if(!runCrashCase(post,9002,L"after",L"either",true)) {
+            std::cerr<<"FAIL: post-replacement kill did not restart with one complete old or new record and disabled offer/activation\n"; return 1;
+        }
+        std::cout<<"PASS: post-replacement kill loaded one complete old/new record; offer/activation disabled\n";
+        // Mutation control: moving the case-1 barrier after rename must violate its old-record assertion.
+        if(!runCrashCase(moved,9003,L"after",L"old",false)) {
+            std::cerr<<"FAIL: regression control did not reproduce case-1 failure with the barrier after rename\n"; return 1;
+        }
+        std::cout<<"PASS: regression control reproduced case-1 failure after rename\n";
+        const auto restored=newDirectory(9004);
+        if(!runCrashCase(restored,9004,L"before",L"old",true)) {
+            std::cerr<<"FAIL: restored pre-replacement barrier no longer preserves the old record\n"; return 1;
+        }
+        std::cout<<"PASS: restored pre-replacement barrier preserves case 1\n";
+        std::filesystem::remove_all(pre); std::filesystem::remove_all(post); std::filesystem::remove_all(moved); std::filesystem::remove_all(restored);
     }
     const auto badName=Publish(std::filesystem::path(L"."),L"other.json",{1},options);
     if(!badName.failure || badName.failure->category!=Category::invalid_input) {
