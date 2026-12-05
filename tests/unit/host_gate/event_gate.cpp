@@ -27,9 +27,9 @@ void check(bool value, const char* expression, int line) {
 
 // Records every window-port call in order.
 struct Window final : motchi::host::WindowPort {
-    bool acquireCapture() noexcept override { calls.push_back("acquire"); if (onAcquire) onAcquire(); return true; }
-    void restoreCapture() noexcept override { calls.push_back("restore"); if (onRestore) onRestore(); }
-    void closeWindow() noexcept override { calls.push_back("window-close"); if (onClose) onClose(); }
+    bool acquireCapture() noexcept override { calls.push_back("acquire"); if (onAcquire) { const auto run = onAcquire; run(); } return true; }
+    void restoreCapture() noexcept override { calls.push_back("restore"); if (onRestore) { const auto run = onRestore; run(); } }
+    void closeWindow() noexcept override { calls.push_back("window-close"); if (onClose) { const auto run = onClose; run(); } }
     void wakeDispatch() noexcept override { calls.push_back("wake"); }
     std::vector<std::string> calls;
     std::function<void()> onRestore;
@@ -86,7 +86,7 @@ struct Runtime {
         self.surfaceGeneration = info->generation;
         self.calls.push_back("surface:" + std::to_string(info->client_width) + ":" +
                              std::to_string(info->flags));
-        if (self.duringSurface) self.duringSurface();
+        if (self.duringSurface) { const auto run = self.duringSurface; run(); }
         if (std::exchange(self.closeInSurface, false)) self.gate->close();
         return MOTCHI_RT_OK;
     }
@@ -94,13 +94,13 @@ struct Runtime {
         auto& self = get(instance);
         CHECK(surface == self.surfaceGeneration);
         self.calls.push_back("frame");
-        if (self.duringFrame) self.duringFrame();
+        if (self.duringFrame) { const auto run = self.duringFrame; run(); }
         return MOTCHI_RT_OK;
     }
     static motchi_rt_status MOTCHI_RT_CALL input(motchi_rt_instance* instance, const motchi_rt_input_batch* batch) {
         auto& self = get(instance);
         self.calls.push_back(batch->events[0].kind == MOTCHI_RT_INPUT_CANCEL ? "input:cancel" : "input");
-        if (self.duringInput) self.duringInput();
+        if (self.duringInput) { const auto run = self.duringInput; run(); }
         batch->dispositions[0] = MOTCHI_RT_DISPOSITION_CONSUMED;
         return MOTCHI_RT_OK;
     }
