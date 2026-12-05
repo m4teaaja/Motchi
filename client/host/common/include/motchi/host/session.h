@@ -85,6 +85,9 @@ public:
     motchi_rt_status frame(uint64_t nowNs, uint64_t syntheticIntervalNs = 0);
     motchi_rt_status sample(uint64_t nowNs, uint64_t syntheticIntervalNs);
     uint8_t input(motchi_rt_input_event event);
+    // Records a fresh make that the host applies without the runtime (e.g. a
+    // native shortcut passed to the system), so it supersedes any stale slot.
+    void supersede(motchi_rt_input_event event) noexcept;
     void cancel();
     void close();
     void pump();

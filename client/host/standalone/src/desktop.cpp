@@ -41,7 +41,10 @@ bool Desktop::event(UINT message, WPARAM wparam, LPARAM lparam) {
         event.value = (bits & (1u << 31)) ? 0 : (bits & (1u << 30)) ? 2 : 1;
         // Keep the native close shortcut. Repeats and breaks still go through
         // the ledger in case the key was already held when Alt was pressed.
-        if (wparam == VK_F4 && event.value == 1 && (event.modifiers & MOTCHI_RT_MOD_ALT)) return false;
+        if (wparam == VK_F4 && event.value == 1 && (event.modifiers & MOTCHI_RT_MOD_ALT)) {
+            session.supersede(event);
+            return false;
+        }
         break;
     }
     case WM_CHAR: case WM_UNICHAR: {
@@ -89,6 +92,8 @@ bool Desktop::event(UINT message, WPARAM wparam, LPARAM lparam) {
             event.x = std::clamp(static_cast<float>(position.x) / static_cast<float>(rect.right), 0.0f, 1.0f);
             event.y = std::clamp(static_cast<float>(position.y) / static_cast<float>(rect.bottom), 0.0f, 1.0f);
         } else if (event.kind != MOTCHI_RT_INPUT_MOUSE_BUTTON || event.value != 0) {
+            // The host passes this make to the system, so it must supersede any stale slot.
+            session.supersede(event);
             return false;
         }
     }

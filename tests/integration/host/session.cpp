@@ -188,7 +188,7 @@ struct Window final : motchi::host::WindowPort {
     void restoreCapture() noexcept override {
         ++restores;
         if (nestedBreak) {
-            const auto release = event(MOTCHI_RT_INPUT_KEY, nestedCode, 0);
+            const auto release = event(MOTCHI_RT_INPUT_KEY, nestedCode, nestedValue);
             CHECK(session->input(release) == nestedDisposition);
         }
     }
@@ -206,6 +206,7 @@ struct Window final : motchi::host::WindowPort {
     bool deny = false;
     bool nestedBreak = false;
     uint32_t nestedCode = 0xe01d;
+    int32_t nestedValue = 0;
     uint8_t nestedDisposition = MOTCHI_RT_DISPOSITION_CONSUMED;
 };
 
@@ -410,6 +411,59 @@ void samples() {
     test.finish();
 }
 
+// The ledger belongs to the host input stream, so a consumed make's break still
+// matches after the runtime stops and restarts.
+void pairingSurvivesRestart() {
+    Fixture test;
+    test.start();
+    test.ready();
+    test.capture();
+    auto& session = test.session;
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 1)) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    test.finish();
+    test.start();
+    test.ready();
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    test.finish();
+}
+
+// A fresh make dropped by a re-entrant operation supersedes the stale consumed slot.
+void droppedMakeSupersedes() {
+    Fixture test;
+    test.start();
+    test.ready();
+    test.capture();
+    auto& session = test.session;
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 1)) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    test.window.nestedBreak = true;
+    test.window.nestedCode = 0x1e;
+    test.window.nestedValue = 1;
+    test.window.nestedDisposition = MOTCHI_RT_DISPOSITION_DROPPED;
+    CHECK(session.surface(facts(false)) == MOTCHI_RT_OK);
+    test.window.nestedBreak = false;
+    test.window.nestedValue = 0;
+    CHECK(session.surface(facts()) == MOTCHI_RT_OK);
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    test.finish();
+}
+
+// Alt+F4 is passed to the system outside the runtime after a consumed F4 make lost its release.
+void bypassMakeSupersedes() {
+    Fixture test;
+    test.start();
+    test.ready();
+    test.capture();
+    auto& session = test.session;
+    const auto f4 = event(MOTCHI_RT_INPUT_KEY, 0x3e, 1);
+    CHECK(session.input(f4) == MOTCHI_RT_DISPOSITION_CONSUMED);
+    CHECK(session.surface(facts(false)) == MOTCHI_RT_OK);
+    CHECK(session.surface(facts()) == MOTCHI_RT_OK);
+    session.supersede(f4);
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x3e, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    test.finish();
+}
+
 void reviewPairing() {
     Fixture test;
     test.start();
@@ -444,6 +498,9 @@ void reviewPairing() {
     CHECK(test.runtime.breaks == breaksBefore + 1 && test.runtime.breakEpoch != 0);
     CHECK(session.surface(facts()) == MOTCHI_RT_OK);
     test.finish();
+    pairingSurvivesRestart();
+    droppedMakeSupersedes();
+    bypassMakeSupersedes();
 }
 
 void reviewRelease() {

@@ -103,7 +103,7 @@ motchi_rt_status Session::start(uint64_t handle, std::string_view root, uint32_t
     focused_ = false;
     closePending_ = false;
     cancelPending_ = false;
-    pairs_ = {};
+    // The pairing ledger follows the host input stream, so it survives stop/start.
     ready_.store(MOTCHI_RT_PENDING);
     intent_.store(0);
     const motchi_rt_query_info query{sizeof(query), MOTCHI_RT_PROFILE_STANDALONE_DEV, MOTCHI_RT_PLATFORM_WINDOWS_X64,
@@ -217,12 +217,20 @@ uint8_t Session::input(motchi_rt_input_event event) {
             haveDeferredBreaks_ = true;
             return pairs_.route(event, MOTCHI_RT_DISPOSITION_PASS);
         }
+        // A fresh make supersedes its slot with the disposition actually applied.
+        if (event.value == 1) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
         cancelPending_ = true;
         return MOTCHI_RT_DISPOSITION_DROPPED;
     }
     ++depth_;
     ScopeExit leave([this] { leaveDispatch(); });
     return pairs_.route(event, send(event));
+}
+
+void Session::supersede(motchi_rt_input_event event) noexcept {
+    if (event.value != 1) return;
+    event.capture_epoch = epoch_;
+    (void)pairs_.route(event, MOTCHI_RT_DISPOSITION_PASS);
 }
 
 void Session::flushBreaks() {
