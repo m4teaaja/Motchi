@@ -29,18 +29,18 @@ FrameGate::FrameGate(const motchi_rt_api_v1& api, WindowPort& window, uint64_t a
     : window_(window), approvedWindow_(approvedWindow), session_(api, window) {}
 
 FrameGate::CallScope::CallScope(FrameGate& gate) noexcept : gate_(gate) { ++gate_.callDepth_; }
-FrameGate::CallScope::~CallScope() noexcept { --gate_.callDepth_; }
-FrameGate::SessionScope::SessionScope(FrameGate& gate) noexcept : gate_(gate) { ++gate_.sessionCallDepth_; }
-FrameGate::SessionScope::~SessionScope() noexcept {
-    --gate_.sessionCallDepth_;
-    gate_.idleTransition();
+FrameGate::CallScope::~CallScope() noexcept {
+    if (--gate_.callDepth_ == 0) gate_.leftOutermostCall();
 }
+FrameGate::SessionScope::SessionScope(FrameGate& gate) noexcept : gate_(gate) { ++gate_.sessionCallDepth_; }
+FrameGate::SessionScope::~SessionScope() noexcept { --gate_.sessionCallDepth_; }
 
 FrameGate::BlockingScope::BlockingScope(FrameGate& gate) noexcept : gate_(&gate) { ++gate_->blockingDepth_; }
 FrameGate::BlockingScope::~BlockingScope() noexcept {
     if (gate_) {
         --gate_->blockingDepth_;
-        gate_->idleTransition();
+        // Always settles when idle: the scope may have swallowed a posted wake.
+        if (!gate_->busy() && !gate_->settling_) (void)gate_->settle();
     }
 }
 
@@ -77,21 +77,19 @@ SurfaceResult FrameGate::surface(const SurfaceFacts& facts) noexcept {
     if (!validate(facts, checked)) {
         return facts.window != approvedWindow_ ? SurfaceResult::RestartRequired : SurfaceResult::Rejected;
     }
-    if (closeLatched_) return SurfaceResult::Rejected;
     CallScope call(*this);
+    // A loss reaches Session even while a close is latched, so capture is not held until it runs.
+    if (busy() && lost(facts)) {
+        SessionScope dispatch(*this);
+        session_.cancel();
+    }
+    if (closeLatched_) return SurfaceResult::Rejected;
     // Newest wins.
     pendingSurface_ = facts;
     havePendingSurface_ = true;
     surfaceResult_ = SurfaceResult::Deferred;
-    if (busy() || settling_) {
-        if (busy() && lost(facts)) {
-            SessionScope dispatch(*this);
-            session_.cancel();
-        }
-        return SurfaceResult::Deferred;
-    }
-    settle();
-    return surfaceResult_;
+    if (busy() || settling_) return SurfaceResult::Deferred;
+    return settle();
 }
 
 bool FrameGate::frame(uint64_t nowNs, uint64_t syntheticIntervalNs) noexcept {
@@ -123,13 +121,13 @@ void FrameGate::cancel() noexcept {
 void FrameGate::close() noexcept {
     CallScope call(*this);
     closeLatched_ = true;
-    idleTransition();
 }
 
 void FrameGate::pump() noexcept {
     // The wake is consumed here. A busy gate delivers nothing until it goes idle.
     CallScope call(*this);
-    if (!busy() && !settling_) settle();
+    wakePosted_ = false;
+    if (!busy() && !settling_) (void)settle();
 }
 
 void FrameGate::deliver(const SurfaceFacts& facts) noexcept {
@@ -159,32 +157,53 @@ void FrameGate::deliver(const SurfaceFacts& facts) noexcept {
     }
 }
 
-void FrameGate::idleTransition() noexcept {
-    if (!busy() && !settling_ && (havePendingSurface_ || closeLatched_)) settle();
+// Three triggers only: an explicit idle entry (surface, pump), the end of a blocking
+// scope, and a latched close when the outermost gate call returns. A Session call that
+// returns inside input, cancel or frame never delivers a surface by itself.
+void FrameGate::leftOutermostCall() noexcept {
+    if (busy() || settling_) return;
+    if (closeLatched_) (void)settle();
+    else if (havePendingSurface_) postWake();
 }
 
-void FrameGate::settle() noexcept {
+void FrameGate::postWake() noexcept {
+    if (wakePosted_) return;
+    wakePosted_ = true;
+    // Posted, never run here.
+    window_.wakeDispatch();
+}
+
+void FrameGate::runLatchedClose() noexcept {
+    if (!closeLatched_ || busy()) return;
+    closeLatched_ = false;
+    havePendingSurface_ = false;
+    SessionScope dispatch(*this);
+    session_.close();
+}
+
+SurfaceResult FrameGate::settle() noexcept {
     // While settling, nested transitions do not re-enter; their facts wait for the wake below.
     settling_ = true;
+    SurfaceResult delivered = SurfaceResult::Deferred;
     if (closeLatched_) {
-        closeLatched_ = false;
-        havePendingSurface_ = false;
-        SessionScope dispatch(*this);
-        session_.close();
+        runLatchedClose();
     } else if (havePendingSurface_) {
         havePendingSurface_ = false;
         const SurfaceFacts next = pendingSurface_;
         deliver(next);
+        delivered = surfaceResult_;
     }
+    // Close has priority over the trailing pump, also when the delivery or the pump asked for it.
+    runLatchedClose();
     if (!busy()) {
         SessionScope dispatch(*this);
         session_.pump();
     }
+    runLatchedClose();
     settling_ = false;
-    // Posted, never run here. A busy gate consumes it in pump() and settles at scope exit.
-    if (havePendingSurface_ || closeLatched_) window_.wakeDispatch();
+    if (havePendingSurface_ || closeLatched_) postWake();
+    return delivered;
 }
-
 bool FrameGate::teardownPermitted() const noexcept {
     return lifetimeStarted_ && session_.state() == MOTCHI_RT_STATE_STOPPED && callDepth_ == 0 && !busy() &&
            !settling_;

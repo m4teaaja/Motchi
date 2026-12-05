@@ -37,9 +37,11 @@ enum class SurfaceResult : uint8_t {
 // - While busy, only the newest surface fact is kept. A fact that shows lost
 //   focus, lost visibility or minimization calls Session::cancel() at once.
 //   A 0x0 framebuffer is unknown, not lost.
-// - When the gate becomes idle it executes a latched close, or else delivers
-//   the newest surface once, then always pumps. Facts that arrive during that
-//   delivery wait for a posted wake; wakeDispatch() is never run synchronously.
+// - surface(), pump() and the end of a blocking scope settle an idle gate: execute
+//   a latched close, or else deliver the newest surface once, then pump. A latched
+//   close has priority and also runs when the outermost gate call returns. Facts that
+//   arrive during a delivery or another Session call wait for a posted wake;
+//   wakeDispatch() is never run synchronously.
 // - Frames are dropped while busy, while a close is latched or while a surface
 //   is pending.
 // - Teardown is permitted only when the lifetime has started, Session reports
@@ -107,9 +109,10 @@ private:
     };
 
     friend class BlockingScope;
-    // Settles only on a busy-to-idle transition that has work to do, never while settling.
-    void idleTransition() noexcept;
-    void settle() noexcept;
+    void leftOutermostCall() noexcept;
+    void postWake() noexcept;
+    void runLatchedClose() noexcept;
+    SurfaceResult settle() noexcept;
     void deliver(const SurfaceFacts& facts) noexcept;
     [[nodiscard]] bool busy() const noexcept { return blockingDepth_ != 0 || sessionCallDepth_ != 0; }
     [[nodiscard]] bool validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept;
@@ -127,6 +130,7 @@ private:
     uint32_t sessionCallDepth_ = 0;
     uint32_t callDepth_ = 0;
     bool settling_ = false;
+    bool wakePosted_ = false;
     bool havePendingSurface_ = false;
     bool havePublishedSurface_ = false;
     bool closeLatched_ = false;

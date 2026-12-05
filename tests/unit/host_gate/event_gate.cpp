@@ -342,21 +342,20 @@ void closeLatchedInBlockingScope() {
     CHECK(f.gate.teardownPermitted() && f.gate.unloadPermitted());
 }
 
-// Requirement: close requested inside a Session call latches until the gate is idle, then wakes.
+// Requirement: close requested inside a Session call runs once that call has returned.
 void closeRequestedInsideSessionCall() {
     Fixture f; f.start(); f.runtime.calls.clear();
     f.runtime.closeInSurface = true;
     CHECK(f.gate.surface(Fixture::facts(1300)) == SurfaceResult::Published);
-    exact(f.runtime.calls, {"surface:1300:3"});
-    exact(f.window.calls, {"wake"});
-    f.window.calls.clear();
+    // Close has priority at idle: the stop request follows the delivery in the same settle.
+    exact(f.runtime.calls, {"surface:1300:3", "stop", "poll", "poll"});
+    exact(f.window.calls, {});
     f.runtime.stopState = MOTCHI_RT_STATE_STOPPED;
     f.gate.pump();
-    exact(f.runtime.calls, {"surface:1300:3", "stop", "poll", "destroy"});
+    exact(f.runtime.calls, {"surface:1300:3", "stop", "poll", "poll", "poll", "destroy"});
     CHECK(f.gate.teardownPermitted());
     exact(f.window.calls, {"window-close"});
 }
-
 // Point 6: teardown is refused while a gate call is on the stack, even when Session reports stopped.
 void teardownRefusedDuringStartFailure() {
     Fixture f;
@@ -431,9 +430,78 @@ void retainedPairingSurvivesClose() {
     CHECK(f.gate.input(brk) == MOTCHI_RT_DISPOSITION_CONSUMED);
     exact(f.runtime.calls, {"stop", "poll", "destroy"});
 }
+// A wake consumed under a scope with nothing pending is replayed by the scope's end.
+void consumedWakeWithNothingPending() {
+    Fixture f;
+    CHECK(f.gate.start("root", 1000) == MOTCHI_RT_PENDING);
+    {
+        auto blocked = f.gate.blockingScope();
+        f.runtime.ready();
+        f.gate.pump();
+        CHECK(f.gate.state() != MOTCHI_RT_STATE_READY);
+    }
+    CHECK(f.gate.state() == MOTCHI_RT_STATE_READY);
+}
+
+// An input call between a delivery and its posted wake must not deliver the waiting fact.
+void inputDoesNotDeliverBeforeWake() {
+    Fixture f; f.start(); f.runtime.calls.clear();
+    bool armed = true;
+    f.runtime.duringSurface = [&] {
+        if (!armed) return;
+        armed = false;
+        CHECK(f.gate.surface(Fixture::facts(1200)) == SurfaceResult::Deferred);
+    };
+    CHECK(f.gate.surface(Fixture::facts(1100)) == SurfaceResult::Published);
+    motchi_rt_input_event event{};
+    event.kind = MOTCHI_RT_INPUT_KEY; event.code = 65; event.value = 1;
+    (void)f.gate.input(event);
+    f.gate.cancel();
+    exact(f.runtime.calls, {"surface:1100:3", "input", "input:cancel", "capture"});
+    exact(f.window.calls, {"wake"});
+    f.gate.pump();
+    exact(f.runtime.calls, {"surface:1100:3", "input", "input:cancel", "capture", "surface:1200:3"});
+}
+
+// Close requested by a capture restore during a delivery runs before the trailing pump returns.
+void closeDuringDeliveryHasPriority() {
+    Fixture f; f.holdCapture();
+    f.runtime.stopState = MOTCHI_RT_STATE_STOPPED;
+    f.window.onRestore = [&] { f.window.onRestore = {}; f.gate.close(); };
+    CHECK(f.gate.surface(Fixture::facts(1400, false)) == SurfaceResult::Published);
+    CHECK(f.gate.teardownPermitted());
+    exact(f.window.calls, {"restore", "window-close"});
+}
+
+// A loss reported after close was latched still releases capture at once.
+void lossAfterLatchedCloseReleasesCapture() {
+    Fixture f; f.holdCapture();
+    auto blocked = f.gate.blockingScope();
+    f.gate.close();
+    CHECK(f.gate.surface(Fixture::facts(1400, false)) == SurfaceResult::Rejected);
+    exact(f.window.calls, {"restore"});
+}
+
+// The caller gets the result of its own facts, not of facts queued during the trailing pump.
+void surfaceReturnsItsOwnResult() {
+    Fixture f; f.start();
+    CHECK(f.gate.surface(Fixture::facts(1100)) == SurfaceResult::Published);
+    bool armed = true;
+    f.runtime.duringSurface = [&] {
+        if (!armed) return;
+        armed = false;
+        CHECK(f.gate.surface(Fixture::facts(1300)) == SurfaceResult::Deferred);
+    };
+    CHECK(f.gate.surface(Fixture::facts(1200)) == SurfaceResult::Published);
+}
 }  // namespace
 
 int main() {
+    consumedWakeWithNothingPending();
+    inputDoesNotDeliverBeforeWake();
+    closeDuringDeliveryHasPriority();
+    lossAfterLatchedCloseReleasesCapture();
+    surfaceReturnsItsOwnResult();
     ownershipAndHandle();
     inputAndCancelForwarded();
     busyDefersAndDropsFrames();
