@@ -189,6 +189,13 @@ func (p refreshInput) decode() ([32]byte, bool) {
 	return sha256.Sum256(raw), token && id && state && proof
 }
 
+// elapsed reports that an original cutoff of the claim has really passed, as
+// opposed to a fenced clock or a closed flow.
+func (f *DiscordV2) elapsed(work *DiscordClaim) bool {
+	_, cause := f.livenessAt(work)
+	return cause == "expired"
+}
+
 func refundRefresh() error {
 	return &APIError{Status: 503, Code: "refresh_not_committed", RetryAfter: 1}
 }
@@ -268,8 +275,12 @@ func (f *DiscordV2) claimRefresh(ctx context.Context, in refreshInput, digest [3
 
 func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account string, digest [32]byte, key []byte) (AuthResult, error) {
 	g, err := f.membership(ctx, account)
-	if f.remaining(&work) <= 0 {
+	if f.elapsed(&work) {
 		return AuthResult{}, ErrUnauth
+	}
+	if f.remaining(&work) <= 0 {
+		// A fenced clock or closed flow is not expiry: nothing committed.
+		return AuthResult{}, refundRefresh()
 	}
 	if err != nil {
 		if !errors.Is(err, ErrUnauth) {
@@ -359,7 +370,7 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 	if !visited || errors.Is(err, ErrV2NotCommitted) {
 		// Nothing committed. An elapsed cutoff, including one consumed by the
 		// repository lock wait, or a refusal at commit stays a definitive 401.
-		if f.remaining(&work) <= 0 || errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
+		if f.elapsed(&work) || errors.Is(err, ErrUnauth) && !errors.Is(err, ErrUnavailable) {
 			return AuthResult{}, ErrUnauth
 		}
 		return AuthResult{}, refundRefresh()

@@ -697,3 +697,19 @@ func TestV2CurrentSessionRevocationKeepsUnrelatedAccessAndRefresh(t *testing.T) 
 	checkV2Wire(t, h.protected("GET", qaMe, "", second.AccessToken), 200, "", 0)
 	checkV2Wire(t, h.refresh(current.RefreshToken), 200, "", 0)
 }
+
+// A clock that steps backwards while rotation waits for the repository rolls
+// back; neither cutoff elapsed, so the helper must keep its predecessor.
+func TestV2RefreshClockRegressionDuringRotationIsNotExpiry(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	h.clock.set(ptrInt(5), ptrInt(5))
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.repo.updateV2BeforeHook = func(context.Context) error {
+		h.clock.set(ptrInt(1), ptrInt(5))
+		return nil
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+}

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -579,6 +580,34 @@ func TestDurableRefreshNewerFloorPrecedesRotationAndRegressionIsRejected(t *test
 		afterPrimary, afterProtected := f.acceptedFloors("after rejected regression")
 		if !afterPrimary.Equal(newer) || !afterProtected.Equal(newer) {
 			t.Fatalf("regression changed primary=%s protected=%s floors", afterPrimary, afterProtected)
+		}
+	})
+	t.Run("refresh request below the durable floors", func(t *testing.T) {
+		f := newDurablePollFixture(t)
+		session := durableRememberedSession(f)
+		challenge, body := durableRefreshRequest(f, session.RefreshToken, qaDeviceKey(false))
+		primary, _ := f.acceptedFloors("before raising the floor")
+		floor := primary.Add(30 * time.Second)
+		if err := f.store.V2Repository().UpdateV2(f.ctx, func(tx svc.V2Transaction) error {
+			return tx.AcceptTime(svc.V2Time{Lower: floor, Upper: floor, Epoch: "durable-floor-test"})
+		}); err != nil {
+			t.Fatalf("raise durable floor: %v", err)
+		}
+		var calls atomic.Int32
+		f.h.discord.check = func(context.Context, string) error { calls.Add(1); return nil }
+		checkV2Wire(t, f.h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+		if calls.Load() != 0 {
+			t.Fatalf("membership ran %d times below the durable floor", calls.Load())
+		}
+		// Unspent and unadvanced. As for every refused visit, the durable store
+		// also closes admission until it is reconciled.
+		f.requirePhase("below the floor", challenge.ID, svc.DiscordPhase(0))
+		afterPrimary, afterProtected := f.acceptedFloors("after the refused refresh")
+		if !afterPrimary.Equal(floor) || !afterProtected.Equal(floor) {
+			t.Fatalf("floors primary=%s protected=%s, want %s", afterPrimary, afterProtected, floor)
+		}
+		if !f.store.AdmissionClosed() {
+			t.Fatal("admission stayed open after a refresh below the durable floor")
 		}
 	})
 }
