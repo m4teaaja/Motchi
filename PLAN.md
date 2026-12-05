@@ -160,7 +160,7 @@ Preparatory and independent S13 work runs in parallel with S09–S12. S09 stays 
 
 | Package | Implementation | Scope and location | State |
 | --- | --- | --- | --- |
-| S13-A host input translation | Allowed now | SDL3 key, button, pointer, wheel and text facts to Runtime V1 events; pure code in `client/host/common/`, tests in `tests/unit/host_input/` | IN_PROGRESS 2026-12-05 |
+| S13-A host input translation | Allowed now | SDL3 key, button, pointer, wheel and text facts to Runtime V1 events; pure code in `client/host/common/`, tests in `tests/unit/host_input/` | DONE 2026-12-05 (`c92e4c6`, independent review SIGN-OFF); not exercised with SDL3 or a game |
 | S13-B host event gate and surface tracking | Allowed now | Non-reentrant frame and surface delivery during nested frames (world load, save, disconnect), surface identity and generation, framebuffer tolerance, minimize, DPI and focus, stop before window destruction, no unload while active; synthetic game-host tests; builds on `host.common` | NOT_STARTED, next for the primary implementer |
 | S13-C host timing and activity facts | Allowed now, after S13-B | Host-supplied (not synthetic) frame samples and an activity signal when the UI consumes input (RUN-NEW-2), as host-neutral ports | NOT_STARTED |
 | S13-D compatibility and evidence matrix | Allowed now | OD-07 matrix as data with a checker that claims support only with exact-artifact evidence; `tests/game-qa/approved-host/` | NOT_STARTED |
