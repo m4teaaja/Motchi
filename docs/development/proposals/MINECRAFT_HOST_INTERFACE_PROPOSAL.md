@@ -2,6 +2,8 @@
 
 **Date** · 2026-12-05. **Status** · PROPOSAL, not approved. It implements nothing, changes no contract, policy, profile or gate, and does not solve OD-01 first entry ([bootstrap record](../../research/OD01_FINAL_DECISION.md)). `client/host/minecraft/` stays blocked until the owner approves a game profile and an independent review accepts it.
 
+> **Owner decision 2026-12-05:** H2 is the preferred target for further specification and independent review, not H1 as recommended here. H1 is acceptable for synthetic tests only. D2 and D4 are answered with no residual process and no accepted faulty input forwarding. See [owner decisions](../../OWNER_DECISIONS.md). This approves no hook and no bootstrap mechanism.
+
 ## Question
 
 How does a Runtime V1 host get surface, input, timing and shutdown facts for Minecraft 26.3 using only supported interfaces?

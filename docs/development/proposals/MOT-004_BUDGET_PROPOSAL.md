@@ -1,6 +1,6 @@
 # MOT-004 · native verifier work budget proposal
 
-**Date** · 2026-12-05. **Status** · PROPOSAL, not approved. No cap is enforced or changed by this document. MOT-004 stays **BLOCKED** until boundary measurements and independent review exist.
+**Date** · 2026-12-05. **Status** · Approved by the owner on 2026-12-05 as a **provisional qualification target** only; contract steward review pending. CPU time, repeatability, boundary cases and reserve are still unproven. No cap is enforced or changed by this document. MOT-004 stays **BLOCKED** until boundary measurements and independent review exist.
 
 Source of measured values: [aggregate work run](../../quality/runs/standalone/native-tuf-aggregate-work.md) (Windows x64, synthetic graph, one run each; CPU model and OS build not recorded).
 
@@ -18,6 +18,6 @@ Arithmetic: 352 = (2 rotations × 3 root checks + 5 final role checks) × 32 key
 
 **Not measured:** CPU time, worst-case wall time, peak memory, the Go verifier's work counts, a representative real signed inventory, the minimum supported host.
 
-**Decision requested:** approve the table as the **qualification target** and let the contract steward review the limits before any enforcement? Yes or no. A yes changes no schema. Enforcing key, rotation or work limits as rejection rules later changes acceptance policy and needs the steward's approval.
+**Decision (answered yes, see status):** approve the table as the **qualification target** and let the contract steward review the limits before any enforcement? Yes or no. A yes changes no schema. Enforcing key, rotation or work limits as rejection rules later changes acceptance policy and needs the steward's approval.
 
 **After approval:** measure the exact candidate on the declared minimum Windows host, repeated at the limit and just over it, with late success, both rotation threshold failures and the noncanonical-key rejection; confirm over-limit rejection happens before target fetch, state change and activation; check that a representative signed inventory fits; then independent review.

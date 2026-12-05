@@ -120,3 +120,13 @@ Treat these decisions as binding, reconcile conflicting documents, continue ever
 ## 2026-12-05 · Blocker and defect resolution campaign
 
 Priorities, rules and the live list of the ten problems: [blocker campaign](BLOCKER_CAMPAIGN.md). OD-01 stays deferred as recorded in the README; distribution gates are unchanged.
+
+## 2026-12-05 · Minecraft host model and MOT-004
+
+- **D1:** H2 (in-process adapter) is the preferred target architecture, for further specification and independent review. H1 does not meet Motchi's long-term product requirements. H3 stays unwanted because of the additional mod installation.
+- **D2:** No Motchi process may intentionally keep running after Minecraft has ended.
+- **D3:** The H1 limitations are acceptable for synthetic tests only, not for the final product.
+- **D4:** No. Faulty input forwarding is not accepted as final product behaviour.
+- Choosing H2 is not a blanket approval of unreviewed game hooks or unsafe bootstrap mechanisms. Concrete interfaces are specified separately and independently reviewed.
+- **MOT-004:** the [proposed values](development/proposals/MOT-004_BUDGET_PROPOSAL.md) are approved as a provisional qualification target. The contract steward reviews them. CPU time, repeatability, boundary cases and sufficient reserve still have to be proven.
+- OD-01 and the documented README risk decision are unchanged.
