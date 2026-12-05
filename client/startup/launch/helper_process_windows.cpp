@@ -412,6 +412,9 @@ bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
         wireGeneration_ = generation;
     if (type == MOTCHI_SP_V2_SHUTDOWN) shutdownAttempted_ = true;
     const bool result = writeFrame(type, generation, payload);
+    // A failed cleanup-capable outcome write leaves the helper possibly cleaning.
+    // Latch the host cutoff so no later wait starts a fresh window past it.
+    if (!result && outcomeMayClean_ && cleanupDeadline_ == 0) cleanupDeadline_ = deadline_;
     if (!result && !cleanupMayBeActive()) (void)terminate();
     return result;
 }

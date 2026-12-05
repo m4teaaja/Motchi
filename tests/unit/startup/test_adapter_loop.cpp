@@ -512,6 +512,12 @@ TEST_CASE("failed launch outcome crossing host cutoff retains cleanup custody") 
     CHECK(StandaloneAdapterTestAccess::terminateCalls(pipe) == 0);
     CHECK(!StandaloneAdapterTestAccess::settledError(adapter));
     CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
+    // The late write latches the passed host cutoff: no later wait gets a fresh window.
+    pipe.helperExited = false;
+    StandaloneAdapterTestAccess::finishPair(adapter, pipe.controllerGeneration);
+    uint32_t exitCode = UINT32_MAX;
+    CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 0, exitCode));
+    CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) == 0);
 }
 
 TEST_CASE("ordinary ERROR racing an already written CANCEL settles by clean shutdown") {
