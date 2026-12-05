@@ -5,7 +5,7 @@ Resume point for a lead architect taking over the autonomous campaign. Read [AGE
 ## Operating rules
 
 - The owner resumed the campaign on 2026-11-30 with the same Claude Sonnet 5.5 lead model in a new lead session. Minimize Claude token use (weekly limit about 89% used; reset 2026-12-04) and delegate reviews, debugging, verification and documentation maintenance to Codex.
-- **Team model (owner, 2026-11-30).** Up to five concurrent Codex `gpt-6-luna`; exactly one concurrent `gpt-6.2-sol`. Astra models are forbidden. Keep agent reports compact (at most 250 words) and include evidence file paths. Run targeted verification during development and full verification at integration boundaries. Update the dashboard after every accepted session. Agents do not delegate further. Each order carries session ID, base SHA, allowed paths, file references and acceptance criteria. Pattern: Luna draft/fix, Sol read-only review or hard fix, lead verifies, atomic commits, push, CI on exact SHA, merge. Resume interrupted Codex work when it reports a usage limit.
+- **Team model (owner decision, 2026-12-05; supersedes the 2026-11-30 staffing counts and any one-agent rule).** Claude Sonnet 5.5 is lead orchestrator. Codex `gpt-6-luna` is the primary developer for complex, critical-path implementation. Claude Haiku 5.5 is the secondary developer for independent work packages, tests, small bug fixes, Python and CI, and is kept busy without further owner approval. `gpt-6.2-sol` is the independent reviewer. At most two implementing agents run at once; reviews may run in parallel when they do not disturb running implementations. Separate worktrees and non-overlapping file ownership; agents do not delegate; no competing edits to shared contracts; no documentation-only orders while implementable work is available; security and release requirements unchanged; Astra models forbidden. Each order carries session ID, base SHA, allowed paths and acceptance criteria. Pattern: implement, Sol read-only review, lead verification, atomic commits.
 - **Owner limit handling:** the owner resets the Codex limit only when it is EMPTY. When a run reports "hit your usage limit", ping with `-Important`, then continue the interrupted session through `codex exec resume`. Never ask for a reset otherwise.
 - Codex binary: the desktop app bundles `codex.exe` under `%ProgramFiles%\WindowsApps\OpenAI.Codex_*\app\resources\`. It is not on PATH. Its login lives in `%USERPROFILE%\.codex`, whose `auth.json` the lead never reads or copies. Prompt files are written to the scratchpad, not the repo.
 - Each session works in its own worktree under `%USERPROFILE%\Documents\Motchi-worktrees\<branch-slug>` and branches from the current `integration/autonomous-dev` head.
@@ -120,7 +120,7 @@ Worktrees are under `%USERPROFILE%\Documents\Motchi-worktrees\`. These checkpoin
 
 ## Next action
 
-The owner resumed the campaign on 2026-11-30. Continue in this order, with exactly one Sol task at a time:
+The owner resumed the campaign on 2026-11-30. Continue in this order (staffing per the operating rules above):
 
 1. Complete S07 A3 (browser login provider side; handed to Sol).
 2. Complete S07 A4 (sessions, refresh, `/me` and admin routes).

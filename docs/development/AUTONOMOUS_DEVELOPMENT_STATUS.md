@@ -10,7 +10,7 @@ Live dashboard for the campaign resumed by the owner on 2026-11-30. The reposito
 | Integration base | `origin/main` `ceef719` + Session 02G + S00 + S03 + S02 + S01 merges |
 | Current sessions | **RESUMED 2026-11-30.** Local WIP checkpoint commits for S06, S07, S08 and OD-09 are not accepted, merged or pushed; fix and review loops continue |
 | Lead | Claude Sonnet 5.5 (same lead session model; new lead session, 2026-11-30) |
-| Active agents | Owner staffing rule: up to five concurrent Codex `gpt-6-luna` and exactly one concurrent `gpt-6.2-sol`; Astra forbidden. Minimize Claude token use (weekly limit about 89% used; reset 2026-12-04); delegate reviews, debugging, verification and docs to Codex. See [operating rules](ORCHESTRATOR_HANDOFF.md#operating-rules) |
+| Active agents | Owner decision 2026-12-05: Luna (primary) and Haiku 5.5 (secondary) implement, at most two implementers; Sol reviews; Astra forbidden. See [operating rules](ORCHESTRATOR_HANDOFF.md#operating-rules) |
 | Active researcher | none |
 | Main branch | `ceef719`, unchanged; final merge is already authorized after PLAN completion and acceptance gates pass (owner decision A) |
 
