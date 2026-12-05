@@ -713,3 +713,25 @@ func TestV2RefreshClockRegressionDuringRotationIsNotExpiry(t *testing.T) {
 	}
 	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
 }
+
+// A clock fence detected inside the rotation visit is not expiry: neither
+// cutoff elapsed, nothing may commit and the helper keeps its predecessor.
+func TestV2RefreshClockFenceInsideRotationIsNotExpiry(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	h.clock.set(ptrInt(5), ptrInt(5))
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	inRotation := false
+	h.discord.check = func(context.Context, string) error {
+		inRotation = true
+		return nil
+	}
+	h.repo.predecessorHook = func() {
+		if inRotation {
+			h.clock.set(ptrInt(1), ptrInt(5))
+		}
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+}

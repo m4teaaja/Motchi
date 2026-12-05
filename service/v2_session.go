@@ -196,6 +196,15 @@ func (f *DiscordV2) elapsed(work *DiscordClaim) bool {
 	return cause == "expired"
 }
 
+// refreshWaitRefusal answers a refresh that could not obtain its lane again.
+func (f *DiscordV2) refreshWaitRefusal(work *DiscordClaim) error {
+	// Only an elapsed cutoff is expiry; a fenced clock stays retryable.
+	if f.elapsed(work) {
+		return ErrUnauth
+	}
+	return refundRefresh()
+}
+
 func refundRefresh() error {
 	return &APIError{Status: 503, Code: "refresh_not_committed", RetryAfter: 1}
 }
@@ -322,7 +331,12 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 			return nil
 		}
 		event := v2Audit(ctx, now, key, account, account, "refresh.rotate", "allow", "current")
-		if f.remaining(&work) <= 0 || a.Refresh.Digest != digest || !a.Refresh.live(now, a, true) {
+		expired := f.elapsed(&work)
+		if !expired && f.remaining(&work) <= 0 {
+			// Fenced clock or closed flow: roll back, nothing is decided.
+			return ErrUnavailable
+		}
+		if expired || a.Refresh.Digest != digest || !a.Refresh.live(now, a, true) {
 			event.Outcome, event.Reason = "deny", "expired_or_replayed"
 			return tx.Audit(event)
 		}
@@ -357,8 +371,11 @@ func (f *DiscordV2) rotate(ctx context.Context, work DiscordClaim, account strin
 			return err
 		}
 		tx.BeforeCommit(func() error {
-			if f.remaining(&work) <= 0 {
+			if f.elapsed(&work) {
 				return ErrUnauth
+			}
+			if f.remaining(&work) <= 0 {
+				return ErrUnavailable
 			}
 			return f.fenceV2Token(now, &before, prior, true)
 		})

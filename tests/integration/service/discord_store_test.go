@@ -221,6 +221,9 @@ func (tx *browserTx) Access(digest [32]byte) (*svc.V2Account, error) {
 }
 
 func (tx *browserTx) Predecessor(digest [32]byte) (*svc.V2Account, error) {
+	if tx.repo.predecessorHook != nil {
+		tx.repo.predecessorHook()
+	}
 	for id, a := range tx.repo.v2 {
 		if a.Refresh.Digest == digest && !a.Refresh.IssuedAt.IsZero() {
 			return tx.Account(id, false)
