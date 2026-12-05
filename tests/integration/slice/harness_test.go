@@ -166,6 +166,7 @@ type harness struct {
 	requestClosed   chan error
 	cancelTarget    *atomic.Bool
 	releaseRequests atomic.Int64
+	tokenOutages    atomic.Int64
 	tokenCaptures   atomic.Int64
 	secretMu        sync.Mutex
 	capturedSecrets []string
@@ -184,6 +185,21 @@ func newHarness(t *testing.T, wrappers ...func(http.Handler) http.Handler) *harn
 	return newHarnessWithFixture(t, newSignedFixture(t, slicePayload), repo, repo.audit, wrappers...)
 }
 
+type discordFault uint8
+
+const (
+	discordFaultNone discordFault = iota
+	discordFaultOAuth
+	discordFaultMembership
+)
+
+// newHarnessWithDiscordFault is the sole outage injection seam; default
+// scenarios continue through the identical successful fake provider path.
+func newHarnessWithDiscordFault(t *testing.T, fault discordFault) *harness {
+	repo := newQARepo()
+	return newHarnessWithFixtureAndDiscordFault(t, newSignedFixture(t, slicePayload), repo, repo.audit, fault)
+}
+
 // newHarnessWithRepository keeps the slice composition identical while letting
 // integration tests select an explicitly prepared repository and audit writer.
 func newHarnessWithRepository(t *testing.T, repo svc.V2Repository, audit svc.AuditWriter, wrappers ...func(http.Handler) http.Handler) *harness {
@@ -192,6 +208,10 @@ func newHarnessWithRepository(t *testing.T, repo svc.V2Repository, audit svc.Aud
 }
 
 func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repository, audit svc.AuditWriter, wrappers ...func(http.Handler) http.Handler) *harness {
+	return newHarnessWithFixtureAndDiscordFault(t, fixture, repo, audit, discordFaultNone, wrappers...)
+}
+
+func newHarnessWithFixtureAndDiscordFault(t *testing.T, fixture *signedFixture, repo svc.V2Repository, audit svc.AuditWriter, fault discordFault, wrappers ...func(http.Handler) http.Handler) *harness {
 	t.Helper()
 	h := &harness{t: t, events: make(chan svc.RequestEvent, 256), keyStore: &memKeyStore{}}
 	if repo == nil || audit == nil {
@@ -214,6 +234,11 @@ func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repo
 			w.WriteHeader(400)
 			return
 		}
+		if fault == discordFaultOAuth {
+			h.tokenOutages.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = io.WriteString(w, `{"access_token":"`+qaOAuthTok+`","token_type":"Bearer","scope":"identify"}`)
 	}))
 	t.Cleanup(h.tokenSrv.Close)
@@ -229,6 +254,9 @@ func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repo
 		Environment:        "development", V2QARepository: true, PublicURL: h.origin, ProofIssuer: qaIssuer, ProofAudience: qaAudience,
 	}
 	h.discord = newFakeDiscord()
+	if fault == discordFaultMembership {
+		h.discord.membershipErr = svc.ErrUnavailable
+	}
 	transport := h.tokenTransport()
 	anchor := time.Now()
 	flow, err := svc.NewDiscordV2QA(cfg, repo, h.discord, transport, func() (time.Time, time.Duration) {
@@ -401,6 +429,27 @@ func (h *harness) secretsForAudit() []string {
 // newHelper builds a fresh S06 helper composition sharing the service trust.
 // Launch stays disabled; custody and readiness are the fake launcher seams.
 func (h *harness) newHelper(host policy.Host) *helperSide {
+	return h.newHelperWithTrust(host, h.stagingRoot, h.store, h.keyStore)
+}
+
+func (h *harness) newIsolatedHelper(host policy.Host) (*helperSide, string) {
+	root, err := os.MkdirTemp("", "motchi-slice-isolated-")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	store := policy.Store{Path: filepath.Join(resolved, "trust", "state.json"), Clock: policy.SystemClock{}, ClockPolicy: policy.ClockPolicy{Earliest: time.Now().Add(-time.Hour), Latest: time.Now().Add(72 * time.Hour), MaxRegression: 5 * time.Minute}, Timeout: 20 * time.Second}
+	if err := store.Enroll(context.Background(), policy.Test, h.fixture.rootID); err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { _ = os.RemoveAll(resolved) })
+	return h.newHelperWithTrust(host, resolved, store, &memKeyStore{}), resolved
+}
+
+func (h *harness) newHelperWithTrust(host policy.Host, stagingRoot string, store policy.Store, keyStore *memKeyStore) *helperSide {
 	httpClient, err := provisioner.NewHTTPClient(provisioner.HTTPConfig{Origin: h.origin, RootCAs: h.caPool})
 	if err != nil {
 		h.t.Fatalf("NewHTTPClient: %v", err)
@@ -409,14 +458,14 @@ func (h *harness) newHelper(host policy.Host) *helperSide {
 	httpAuth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{
 		HTTP: httpClient, Issuer: qaIssuer, Audience: qaAudience,
 		DiscordClientID: qaAccount, RedirectURI: h.origin + "/v2/sessions/discord/callback",
-		KeyStore: h.keyStore, Remembered: memRemembered{}, Presenter: presenter,
+		KeyStore: keyStore, Remembered: memRemembered{}, Presenter: presenter,
 		HWID: func(context.Context) ([]byte, error) { return []byte("qa-disposable-hwid"), nil },
 	})
 	if err != nil {
 		h.t.Fatalf("NewHTTPV2Authenticator: %v", err)
 	}
 	coordinator, err := provisioner.New(httpClient, httpAuth, provisioner.ShellTrust{
-		StagingRoot: h.stagingRoot, Root: h.fixture.rootID, RootBytes: h.fixture.root, Host: host, Store: h.store,
+		StagingRoot: stagingRoot, Root: h.fixture.rootID, RootBytes: h.fixture.root, Host: host, Store: store,
 	})
 	if err != nil {
 		h.t.Fatalf("New coordinator: %v", err)
