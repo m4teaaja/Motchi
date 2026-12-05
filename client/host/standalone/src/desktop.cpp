@@ -82,7 +82,9 @@ bool Desktop::event(UINT message, WPARAM wparam, LPARAM lparam) {
             session.supersede(event);
             return false;
         }
-        return session.input(event) != MOTCHI_RT_DISPOSITION_PASS;
+        // Non-client messages carry screen coordinates.
+        hasPosition = ScreenToClient(window, &position) != FALSE;
+        break;
     }
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
         event.kind = MOTCHI_RT_INPUT_WHEEL;

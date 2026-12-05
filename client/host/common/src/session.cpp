@@ -27,7 +27,7 @@ uint8_t InputPairs::route(const motchi_rt_input_event& event, uint8_t proposed) 
     if (event.value == 1) {
         // The host suppresses every make that is not PASS (consumed or dropped), so
         // the system never saw it and must not see its break either.
-        owner = {proposed != MOTCHI_RT_DISPOSITION_PASS};
+        owner = {true, proposed != MOTCHI_RT_DISPOSITION_PASS};
         return proposed;
     }
     // CE-10: the runtime pairs a consumed make with its break across CANCEL and
@@ -222,8 +222,9 @@ uint8_t Session::input(motchi_rt_input_event event) {
         }
         cancelPending_ = true;
         // A dropped make supersedes its slot. A repeat follows its make: consumed stays
-        // consumed, passed stays passed. Other input has no slot and is dropped.
-        if (slot != InputPairs::kSlots) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
+        // consumed, passed stays passed. A repeat without a recorded make, and input
+        // without a slot, is dropped.
+        if (slot != InputPairs::kSlots && (event.value == 1 || pairs_.recorded(slot))) return pairs_.route(event, MOTCHI_RT_DISPOSITION_DROPPED);
         return MOTCHI_RT_DISPOSITION_DROPPED;
     }
     ++depth_;

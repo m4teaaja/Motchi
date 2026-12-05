@@ -37,6 +37,7 @@ struct Runtime {
     uint32_t readyCalls = 0;
     uint32_t breaks = 0;
     uint32_t mouseBreaks = 0;
+    float mouseBreakX = 0, mouseBreakY = 0;
     uint32_t breakEpoch = 0;
     uint32_t escapeMakes = 0;
     bool escapeCloses = false;
@@ -105,7 +106,11 @@ struct Runtime {
             ++r.breaks;
             r.breakEpoch = event.capture_epoch;
         }
-        if (event.kind == MOTCHI_RT_INPUT_MOUSE_BUTTON && event.value == 0) ++r.mouseBreaks;
+        if (event.kind == MOTCHI_RT_INPUT_MOUSE_BUTTON && event.value == 0) {
+            ++r.mouseBreaks;
+            r.mouseBreakX = event.x;
+            r.mouseBreakY = event.y;
+        }
         if (event.kind == MOTCHI_RT_INPUT_KEY && event.code == 1 && event.value == 1) {
             ++r.escapeMakes;
             if (r.escapeCloses) r.intent(MOTCHI_RT_CAPTURE_INTENT_RELEASE, r.epoch);
@@ -521,6 +526,16 @@ void reentrantRepeatFollowsMake() {
     test.window.nestedValue = 0;
     CHECK(session.surface(facts()) == MOTCHI_RT_OK);
     CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    // A repeat whose make was never recorded must not reach the game on its own.
+    test.capture();
+    test.window.nestedBreak = true;
+    test.window.nestedCode = 0x2c;
+    test.window.nestedValue = 2;
+    test.window.nestedDisposition = MOTCHI_RT_DISPOSITION_DROPPED;
+    CHECK(session.surface(facts(false)) == MOTCHI_RT_OK);
+    test.window.nestedBreak = false;
+    test.window.nestedValue = 0;
+    CHECK(session.surface(facts()) == MOTCHI_RT_OK);
     test.finish();
 }
 
@@ -678,8 +693,11 @@ void reviewWindow() {
     CHECK(platform.lease == nullptr && platform.restores == 2 && runtime.cancels == 1);
     // CE-10 through the non-client path: the consumed make's release reaches the runtime and is swallowed.
     const auto mouseBreaks = runtime.mouseBreaks;
-    SendMessageW(hwnd, WM_NCLBUTTONUP, HTCAPTION, 0);
+    // The window sits at (-10000, -10000), 300x200; the release is at its centre in screen coordinates.
+    SendMessageW(hwnd, WM_NCLBUTTONUP, HTCAPTION,
+                 MAKELPARAM(static_cast<WORD>(-9850), static_cast<WORD>(-9900)));
     CHECK(runtime.mouseBreaks == mouseBreaks + 1);
+    CHECK(runtime.mouseBreakX == 0.5f && runtime.mouseBreakY == 0.5f);
     CHECK(desktop.timerInterval == 0);
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
     tick();
