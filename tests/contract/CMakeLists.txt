@@ -58,6 +58,14 @@ if(MSVC)
                 -Directory "${MOTCHI_TEST_DIR}/bin")
     set_tests_properties(foundation_pe_hardening PROPERTIES TIMEOUT 120 LABELS "foundation")
 
+    # The images that would ship are scanned directly. Without this, a shipped image is only covered
+    # when some test target happens to copy it into the test directory.
+    add_test(NAME foundation_pe_hardening_ship
+        COMMAND "${MOTCHI_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                -File "${CMAKE_SOURCE_DIR}/build/ci/foundation/check-pe-hardening.ps1"
+                -Directory "${MOTCHI_SHIP_DIR}/bin")
+    set_tests_properties(foundation_pe_hardening_ship PROPERTIES TIMEOUT 120 LABELS "foundation")
+
     # Deliberately unhardened fixture image (no CFG, no CET, dynamic CRT) in its own directory. The check
     # must reject it and name each missing property; an unrelated failure does not satisfy the regex.
     add_executable(contract_pe_rejected_fixture startup/headers_c.c)

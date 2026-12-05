@@ -6,10 +6,10 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 
 | # | Problem | Priority | Status | Responsible | Next step |
 | --- | --- | --- | --- | --- | --- |
-| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL** | Sol (breakdown), then Luna | Start the first two native qualification packages |
+| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**; the gate now scans the shipped images too | Luna, then Haiku | Native packages: (a) verifier callable and in parity with the Go policy, (b) native helper Pipe V2 lifecycle |
 | 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN** | Luna; Sol (budget); owner approves | Accept the ordinary startup load; owner decides the [budget proposal](development/proposals/MOT-004_BUDGET_PROPOSAL.md) |
 | 8 | DS-08 crash coverage | 2 | **PARTIAL**, in candidate | Lead | Add restart-load and failed-replacement kill cases after item 4 |
-| 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **FIXED** in candidate (Sol sign-off) | Lead | Close when hosted CI confirms the candidate |
+| 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **CLOSED**: in candidate, Sol sign-off, hosted CI run 90 Windows job 96 of 97 (only the CFG/CET test failed) | Lead | none |
 | 7 | S13-B host event gate | 3 | **REDESIGN** | Haiku; Sol reviews | Implement the narrowed design below |
 | 9 | D3D12 device removal (R-S02-1) | 4 | **OPEN** | Haiku | Repeated device-removal stress test |
 | 5 | BLD-01: two PDBs differ between builds | 5 | **FAIL** | Owner decision, then Haiku | Decide PDB treatment; confirm or dismiss the one-time executable difference |
