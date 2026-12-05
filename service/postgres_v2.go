@@ -130,6 +130,37 @@ func commitDiscordCodeCache(codes map[string]string, claim DiscordClaim) {
 	codes[claim.ID] = claim.Code
 }
 
+// scanDeletedClaimIDs reads the claim_id values returned by a DELETE ... RETURNING
+// statement and closes the result set, so the transaction may run its next statement.
+func scanDeletedClaimIDs(rows *sql.Rows) ([]string, error) {
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// evictDiscordCodes drops the cached codes of rows whose deletion has committed.
+// The caller holds p.mu, which guards p.codes. The cache key is the row key, the
+// same claim ID that commitDiscordCodeCache and UpdateDiscord use.
+func evictDiscordCodes(codes map[string]string, ids []string) {
+	for _, id := range ids {
+		delete(codes, id)
+	}
+}
+
 func discordClaimChanged(before, after DiscordClaim) bool {
 	if before.Code != after.Code {
 		return true
@@ -1318,7 +1349,12 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 		p.failClosed()
 		return ErrUnavailable
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM public.v2_discord_claims WHERE expires_at<=$1`, now.UTC()); err != nil {
+	rows, err := tx.QueryContext(ctx, `DELETE FROM public.v2_discord_claims WHERE expires_at<=$1 RETURNING claim_id`, now.UTC())
+	if err != nil {
+		return ErrUnavailable
+	}
+	swept, err := scanDeletedClaimIDs(rows)
+	if err != nil {
 		return ErrUnavailable
 	}
 	payload, err := encodeDiscordClaim(claim)
@@ -1343,6 +1379,9 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 		p.failClosed()
 		return ErrUnavailable
 	}
+	// The sweep is committed, so its rows' cached codes go now. A failed commit
+	// keeps the cache, because the sweep may not have been committed.
+	evictDiscordCodes(p.codes, swept)
 	if err := p.checkpoint.AdvanceProtected(ctx, p.protected, next); err != nil {
 		p.failClosed()
 		return ErrUnavailable
@@ -1582,24 +1621,11 @@ func (p *PostgresV2Store) InvalidateDiscord(ctx context.Context, epoch string) e
 	if err != nil {
 		return ErrUnavailable
 	}
-	deleted := 0
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return ErrUnavailable
-		}
-		delete(p.codes, id)
-		deleted++
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+	deletedIDs, err := scanDeletedClaimIDs(rows)
+	if err != nil {
 		return ErrUnavailable
 	}
-	if err := rows.Close(); err != nil {
-		return ErrUnavailable
-	}
-	if deleted == 0 {
+	if len(deletedIDs) == 0 {
 		return tx.Commit()
 	}
 	when := time.Now().UTC().Truncate(time.Microsecond)
@@ -1617,6 +1643,8 @@ func (p *PostgresV2Store) InvalidateDiscord(ctx context.Context, epoch string) e
 		p.failClosed()
 		return ErrUnavailable
 	}
+	// Only now is the epoch DELETE committed, so only now are its codes evicted.
+	evictDiscordCodes(p.codes, deletedIDs)
 	if err := p.checkpoint.AdvanceProtected(ctx, p.protected, next); err != nil {
 		p.failClosed()
 		return ErrUnavailable
