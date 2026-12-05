@@ -281,8 +281,13 @@ bool HelperProcess::readExactBefore(uint8_t* bytes, size_t size, uint64_t deadli
         DWORD available = 0;
         if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr)) return false;
         if (available == 0) {
-            if (process_ && WaitForSingleObject(process_.get(), 0) == WAIT_OBJECT_0) return false;
-            Sleep(4); continue;
+            if (process_ && WaitForSingleObject(process_.get(), 0) == WAIT_OBJECT_0) {
+                // Same exit race as readExact: drain a last frame written before exit.
+                if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr) ||
+                    available == 0) return false;
+            } else {
+                Sleep(4); continue;
+            }
         }
         const DWORD wanted = static_cast<DWORD>(std::min<size_t>(size - done, available));
         DWORD count = 0;
@@ -328,8 +333,16 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
         DWORD available = 0;
         if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr)) return false;
         if (available == 0) {
-            if (process_ && WaitForSingleObject(process_.get(), 0) == WAIT_OBJECT_0) return false;
-            Sleep(static_cast<DWORD>(std::min<uint64_t>(4, readDeadline - now))); continue;
+            if (testBeforeExitObserve_) testBeforeExitObserve_(testBeforeExitContext_);
+            if (process_ && WaitForSingleObject(process_.get(), 0) == WAIT_OBJECT_0) {
+                // The helper may write its last frame after the peek above and exit
+                // before this observation. Peek again and drain it; an empty pipe
+                // after exit is the only failure here.
+                if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr) ||
+                    available == 0) return false;
+            } else {
+                Sleep(static_cast<DWORD>(std::min<uint64_t>(4, readDeadline - now))); continue;
+            }
         }
         const DWORD wanted = static_cast<DWORD>(std::min<size_t>(bytes.size() - done, available));
         DWORD count = 0;
@@ -507,6 +520,8 @@ void HelperProcess::reset() noexcept {
     testWrite_ = nullptr;
     testTerminate_ = nullptr;
     testIoContext_ = nullptr;
+    testBeforeExitObserve_ = nullptr;
+    testBeforeExitContext_ = nullptr;
 }
 
 bool HelperProcess::readCallback(void* context, std::span<uint8_t> bytes) noexcept {
