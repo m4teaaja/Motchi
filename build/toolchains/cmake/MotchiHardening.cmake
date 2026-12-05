@@ -8,14 +8,21 @@
 add_library(motchi_hardening INTERFACE)
 
 if(MSVC)
+    # Object and PDB paths embed the build directory. Map it to a fixed name so the same sources built in two
+    # directories produce the same bytes. /pathmap requires /experimental:deterministic.
+    file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" _motchi_build_dir)
     target_compile_options(motchi_hardening INTERFACE
         /W4 /WX /utf-8 /Zc:preprocessor
+        /experimental:deterministic
+        "/pathmap:${_motchi_build_dir}=motchi-build"
         $<$<COMPILE_LANGUAGE:CXX>:/permissive- /Zc:__cplusplus /EHsc>
         /GS            # stack buffer security cookies
         /sdl           # additional SDL checks; security warnings are errors
         /guard:cf      # Control Flow Guard
-        /Zi            # PDBs for diagnosis (never packaged)
+        /Z7            # debug records in the object files; /Zi shares type indices through mspdbsrv, whose
+                       # numbering depends on parallel compile order. The linker still writes the full PDB.
         /ZH:SHA_256    # SHA-256 source checksums in PDBs
+        /Brepro        # reproducible object files (no time-based or random identity)
         $<$<CONFIG:Release,RelWithDebInfo>:/O2 /Gy /Gw>
     )
     target_compile_definitions(motchi_hardening INTERFACE
@@ -29,8 +36,15 @@ if(MSVC)
         /CETCOMPAT      # CET shadow stack compatible
         /DEBUG:FULL
         /INCREMENTAL:NO
+        /Brepro         # PE timestamp, debug directory and PDB GUID derived from content
+        /PDBALTPATH:%_PDB%  # record only the PDB file name, not the build directory
         $<$<CONFIG:Release,RelWithDebInfo>:/OPT:REF /OPT:ICF>
     )
+    # CMake adds /Zi to Debug and RelWithDebInfo itself; "Embedded" makes it /Z7 so no D9025 override warning.
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded")
+    # Static libraries are written by lib.exe, which takes link-time flags only from CMAKE_STATIC_LINKER_FLAGS.
+    # /Brepro gives archive members zero timestamps so the .lib bytes are reproducible.
+    string(APPEND CMAKE_STATIC_LINKER_FLAGS " /Brepro")
     # CMake's default Debug/RelWithDebInfo linker flags request incremental linking, which conflicts with
     # /INCREMENTAL:NO and /GUARD:CF. Remove it once, globally.
     foreach(kind EXE SHARED MODULE)
