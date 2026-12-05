@@ -9,11 +9,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,9 +44,14 @@ import (
 // Existing coverage (before this file): slice_test.go covers the allowed startup,
 // the zero-grant denial (401 at stage 4), mid-download cancellation with one staged
 // byte, and a second fresh download. No other test injects the faults below.
+//
+// Replacement writers act only on an otherwise valid 200 target response: the
+// signed octet-stream Content-Type and the signed Content-Length. A case is
+// "fired" only when its replacement actually changes that response.
 const (
 	faultTargetPrefix = "/v1/releases/targets/"
 	faultTimestampURL = "/v1/releases/metadata/timestamp.json"
+	faultReadTimeout  = 10 * time.Second
 )
 
 var errFaultStalled = errors.New("fault fixture: stalled target write")
@@ -57,17 +64,26 @@ type faultExpect struct {
 
 type faultOutcome struct {
 	offered   bool
+	consumed  bool
 	code      uint16
 	retryable byte
 	stage     byte
+	custody   int
+}
+
+// faultEvidence is written by handler wrappers and read by the case checks.
+type faultEvidence struct {
+	applied atomic.Bool  // a replacement actually changed a valid target response
+	reached atomic.Int64 // requests that reached the real service handler
 }
 
 type faultCase struct {
 	name        string
 	expect      faultExpect
 	withBrowser bool
-	wrapped     bool // a replacement writer must fire, or the case proves nothing
-	setup       func(t *testing.T, applied *atomic.Bool) *harness
+	wrapped     bool // a replacement must fire, or the case proves nothing
+	setup       func(t *testing.T, ev *faultEvidence) *harness
+	verify      func(t *testing.T, h *harness, ev *faultEvidence) // extra evidence and controls
 }
 
 // TestSliceFaultMatrix runs each fault against a fresh composed harness.
@@ -80,9 +96,9 @@ func TestSliceFaultMatrix(t *testing.T) {
 			expect:      faultExpect{code: 506, retryable: true, stage: 5},
 			withBrowser: true,
 			wrapped:     true,
-			setup: func(t *testing.T, applied *atomic.Bool) *harness {
+			setup: func(t *testing.T, ev *faultEvidence) *harness {
 				return newHarness(t, targetFault(func(w http.ResponseWriter, _ *http.Request) http.ResponseWriter {
-					return &truncatingWriter{ResponseWriter: w, limit: int64(len(slicePayload) / 2), applied: applied}
+					return &truncatingWriter{targetGate: targetGate{ResponseWriter: w}, limit: int64(len(slicePayload) / 2), applied: &ev.applied}
 				}))
 			},
 		},
@@ -92,9 +108,9 @@ func TestSliceFaultMatrix(t *testing.T) {
 			expect:      faultExpect{code: 802, retryable: true, stage: 6},
 			withBrowser: true,
 			wrapped:     true,
-			setup: func(t *testing.T, applied *atomic.Bool) *harness {
+			setup: func(t *testing.T, ev *faultEvidence) *harness {
 				return newHarness(t, targetFault(func(w http.ResponseWriter, _ *http.Request) http.ResponseWriter {
-					return &flipWriter{ResponseWriter: w, at: 0, applied: applied}
+					return &flipWriter{targetGate: targetGate{ResponseWriter: w}, at: 0, applied: &ev.applied}
 				}))
 			},
 		},
@@ -104,8 +120,8 @@ func TestSliceFaultMatrix(t *testing.T) {
 			expect:      faultExpect{code: 701, retryable: false, stage: 4},
 			withBrowser: true,
 			wrapped:     true,
-			setup: func(t *testing.T, applied *atomic.Bool) *harness {
-				return newHarness(t, timestampFault(applied))
+			setup: func(t *testing.T, ev *faultEvidence) *harness {
+				return newHarness(t, timestampFault(&ev.applied))
 			},
 		},
 		{
@@ -115,9 +131,9 @@ func TestSliceFaultMatrix(t *testing.T) {
 			expect:      faultExpect{code: 503, retryable: true, stage: 5},
 			withBrowser: true,
 			wrapped:     true,
-			setup: func(t *testing.T, applied *atomic.Bool) *harness {
+			setup: func(t *testing.T, ev *faultEvidence) *harness {
 				h := newHarness(t, targetFault(func(w http.ResponseWriter, r *http.Request) http.ResponseWriter {
-					return &stallWriter{ResponseWriter: w, ctx: r.Context(), applied: applied}
+					return &stallWriter{targetGate: targetGate{ResponseWriter: w}, ctx: r.Context(), applied: &ev.applied}
 				}))
 				h.helper = h.newFaultHelper(h.caPool, 5*time.Second, h.fixture.root, h.fixture.rootID, h.store)
 				return h
@@ -128,52 +144,83 @@ func TestSliceFaultMatrix(t *testing.T) {
 			expect:      faultExpect{code: 101, retryable: false, stage: 5},
 			withBrowser: true,
 			wrapped:     true,
-			setup: func(t *testing.T, applied *atomic.Bool) *harness {
+			setup: func(t *testing.T, ev *faultEvidence) *harness {
 				return newHarness(t, targetFault(func(w http.ResponseWriter, _ *http.Request) http.ResponseWriter {
-					return &mediaTypeWriter{ResponseWriter: w, value: "text/plain; charset=utf-8", applied: applied}
+					return &mediaTypeWriter{targetGate: targetGate{ResponseWriter: w}, value: "text/plain; charset=utf-8", applied: &ev.applied}
 				}))
 			},
 		},
 		{
-			// The helper trusts an unrelated CA, so the service certificate fails identity.
+			// The helper trusts an unrelated CA. The TLS identity failure must stop
+			// every helper request before the service handler; a control with the
+			// correct CA then completes the same startup.
 			name:        "helper_trusts_different_tls_ca",
 			expect:      faultExpect{code: 502, retryable: false, stage: 2},
 			withBrowser: false,
-			setup: func(t *testing.T, _ *atomic.Bool) *harness {
-				h := newHarness(t)
+			setup: func(t *testing.T, ev *faultEvidence) *harness {
+				h := newHarness(t, countRequests(ev))
 				h.helper = h.newFaultHelper(unrelatedCAPool(t), 0, h.fixture.root, h.fixture.rootID, h.store)
 				return h
 			},
+			verify: func(t *testing.T, h *harness, ev *faultEvidence) {
+				if n := ev.reached.Load(); n != 0 {
+					t.Fatalf("%d request(s) reached the service handler; a TLS identity failure must stop before it", n)
+				}
+				h.helper = h.newFaultHelper(h.caPool, 0, h.fixture.root, h.fixture.rootID, h.store)
+				ctl := runFaultPipe(t, h, true, true)
+				if !ctl.offered || !ctl.consumed || ctl.custody != 1 {
+					t.Fatalf("control with the correct CA: offered=%t consumed=%t custody=%d, want a full startup",
+						ctl.offered, ctl.consumed, ctl.custody)
+				}
+			},
 		},
 		{
-			// The helper is enrolled with another TUF root; the service metadata chains to the original.
+			// The helper is enrolled with another TUF root. Metadata must be fetched
+			// and rejected, with no target request; a control with the correct root
+			// and a fresh enrolled store then completes the same startup.
 			name:        "helper_enrolled_with_different_tuf_root",
 			expect:      faultExpect{code: 701, retryable: false, stage: 4},
 			withBrowser: true,
-			setup: func(t *testing.T, _ *atomic.Bool) *harness {
+			setup: func(t *testing.T, _ *faultEvidence) *harness {
 				h := newHarness(t)
 				other := newSignedFixture(t, slicePayload)
-				h.helper = h.newFaultHelper(h.caPool, 0, other.root, other.rootID, h.enrolledStore(other.rootID))
+				h.helper = h.newFaultHelper(h.caPool, 0, other.root, other.rootID, h.enrolledStore("trust-other", other.rootID))
 				return h
+			},
+			verify: func(t *testing.T, h *harness, _ *faultEvidence) {
+				targets, metadata := h.countRoutes()
+				if metadata == 0 || targets != 0 {
+					t.Fatalf("metadata requests=%d target requests=%d; want metadata fetched and no target requested", metadata, targets)
+				}
+				h.helper = h.newFaultHelper(h.caPool, 0, h.fixture.root, h.fixture.rootID, h.enrolledStore("trust-control", h.fixture.rootID))
+				ctl := runFaultPipe(t, h, true, true)
+				if !ctl.offered || !ctl.consumed || ctl.custody != 1 {
+					t.Fatalf("control with the correct root: offered=%t consumed=%t custody=%d, want a full startup",
+						ctl.offered, ctl.consumed, ctl.custody)
+				}
 			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			applied := &atomic.Bool{}
-			h := tc.setup(t, applied)
-			got := runFaultPipe(t, h, tc.withBrowser)
-			if tc.wrapped && !applied.Load() {
-				t.Fatal("injected fault never fired; this case proves nothing")
+			ev := &faultEvidence{}
+			h := tc.setup(t, ev)
+			got := runFaultPipe(t, h, tc.withBrowser, false)
+			if tc.wrapped && !ev.applied.Load() {
+				t.Fatal("injected fault never fired on a valid 200 target response; this case proves nothing")
+			}
+			if tc.verify != nil {
+				tc.verify(t, h, ev)
 			}
 			assertFault(t, got, tc.expect)
 		})
 	}
 }
 
-// runFaultPipe drives one Pipe V2 startup up to the first ERROR or offer. It
-// never sends CONSUME_READY, so no custody confirmation can occur.
-func runFaultPipe(t *testing.T, h *harness, withBrowser bool) faultOutcome {
+// runFaultPipe drives one Pipe V2 startup. With consume=false it stops at the first
+// ERROR (fault runs). With consume=true it confirms an offer and expects the full
+// handoff (control runs).
+func runFaultPipe(t *testing.T, h *harness, withBrowser, consume bool) faultOutcome {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -212,6 +259,31 @@ func runFaultPipe(t *testing.T, h *harness, withBrowser bool) faultOutcome {
 	switch {
 	case offer.kind == fArtifactReady:
 		out.offered = true
+		if !consume {
+			// A fault run must end in ERROR; assertFault reports the offer.
+			return out
+		}
+		if len(offer.payload) != 96 {
+			t.Fatalf("offer length %d, want 96", len(offer.payload))
+		}
+		nonce := append([]byte(nil), offer.payload[48:64]...)
+		if err := pc.write(fConsumeReady, 2, nonce); err != nil {
+			t.Fatalf("consume: %v", err)
+		}
+		consumed, err := pc.readUntil(fReadyConsumed)
+		if err != nil {
+			t.Fatalf("consumed: %v", err)
+		}
+		if string(consumed.payload) != string(nonce) {
+			t.Fatal("READY_CONSUMED nonce mismatch")
+		}
+		out.consumed = true
+		if err := pc.write(fShutdown, 0, nil); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		if err := waitSlicePipe(t, pipeErr); err != nil {
+			t.Fatalf("provider: %v", err)
+		}
 	case errFrame.kind == fError:
 		if len(errFrame.payload) != 24 {
 			t.Fatalf("ERROR payload length %d, want 24", len(errFrame.payload))
@@ -219,27 +291,77 @@ func runFaultPipe(t *testing.T, h *harness, withBrowser bool) faultOutcome {
 		out.code = errorCode(errFrame)
 		out.retryable = errFrame.payload[2]
 		out.stage = errFrame.payload[3]
+		teardownAfterError(t, pc, pipeErr)
 	default:
 		t.Fatal("neither ERROR nor ARTIFACT_READY observed")
 	}
-	if err := pc.write(fShutdown, 0, nil); err != nil {
-		t.Errorf("shutdown after provider frame: %v", err)
-		_ = clientConn.Close()
-	}
-	if err := waitSlicePipe(t, pipeErr); err != nil {
-		t.Logf("provider returned after fault: %v", err)
-	}
-	if h.helper.custody.calls != 0 {
-		t.Errorf("custody confirmations = %d, want 0", h.helper.custody.calls)
-	}
+	out.custody = helper.custody.calls
 	assertStagingEmpty(t, h.stagingRoot)
 	return out
+}
+
+// teardownAfterError sends SHUTDOWN and reads the provider until it closes the
+// pipe. A concurrent reader keeps provider writes from blocking. Any frame after
+// ERROR fails the case; ARTIFACT_READY is named separately because it is the
+// unsafe outcome. A silent provider fails on timeout.
+func teardownAfterError(t *testing.T, pc *pipeController, pipeErr <-chan error) {
+	t.Helper()
+	type drained struct {
+		kinds []uint16
+		err   error
+	}
+	done := make(chan drained, 1)
+	go func() {
+		var d drained
+		for {
+			f, err := pc.read()
+			if err != nil {
+				d.err = err
+				break
+			}
+			d.kinds = append(d.kinds, f.kind)
+		}
+		done <- d
+	}()
+	if err := pc.write(fShutdown, 0, nil); err != nil {
+		t.Fatalf("shutdown after ERROR: %v", err)
+	}
+	var d drained
+	select {
+	case d = <-done:
+	case <-time.After(faultReadTimeout):
+		t.Fatal("provider did not close the pipe within the bound after ERROR and SHUTDOWN")
+	}
+	for _, kind := range d.kinds {
+		if kind == fArtifactReady {
+			t.Errorf("ARTIFACT_READY sent after ERROR")
+		} else {
+			t.Errorf("unexpected provider frame kind=0x%04x after ERROR", kind)
+		}
+	}
+	if !errors.Is(d.err, io.EOF) && !errors.Is(d.err, net.ErrClosed) {
+		t.Errorf("unexpected read error after ERROR: %v", d.err)
+	}
+	select {
+	case err := <-pipeErr:
+		if err != nil {
+			t.Errorf("unexpected provider error after ERROR: %v", err)
+		}
+	case <-time.After(faultReadTimeout):
+		t.Fatal("provider did not return after the pipe closed")
+	}
 }
 
 func assertFault(t *testing.T, got faultOutcome, want faultExpect) {
 	t.Helper()
 	if got.offered {
 		t.Fatalf("artifact offered for execution; want ERROR code %d stage %d", want.code, want.stage)
+	}
+	if got.consumed {
+		t.Fatal("fault run reached READY_CONSUMED")
+	}
+	if got.custody != 0 {
+		t.Errorf("custody confirmations = %d, want 0", got.custody)
 	}
 	if got.code != want.code {
 		t.Errorf("startup code = %d, want %d", got.code, want.code)
@@ -249,6 +371,16 @@ func assertFault(t *testing.T, got faultOutcome, want faultExpect) {
 	}
 	if got.retryable > 1 || (got.retryable == 1) != want.retryable {
 		t.Errorf("retryable byte = %d, want retryable=%t", got.retryable, want.retryable)
+	}
+}
+
+// countRequests counts every request that reaches the real service handler.
+func countRequests(ev *faultEvidence) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ev.reached.Add(1)
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 
@@ -264,14 +396,42 @@ func targetFault(build func(http.ResponseWriter, *http.Request) http.ResponseWri
 	}
 }
 
-// truncatingWriter forwards at most limit body bytes, then aborts the connection.
-type truncatingWriter struct {
+// targetGate decides from the real handler's first header write whether the
+// response is an otherwise valid target: 200, signed octet-stream type and
+// signed Content-Length. Replacement behaviour applies only when valid.
+type targetGate struct {
 	http.ResponseWriter
+	seen  bool
+	valid bool
+}
+
+func (g *targetGate) observe(code int) {
+	if g.seen {
+		return
+	}
+	g.seen = true
+	g.valid = code == http.StatusOK &&
+		g.Header().Get("Content-Type") == "application/octet-stream" &&
+		g.Header().Get("Content-Length") == strconv.Itoa(len(slicePayload))
+}
+
+func (g *targetGate) WriteHeader(code int) {
+	g.observe(code)
+	g.ResponseWriter.WriteHeader(code)
+}
+
+// truncatingWriter forwards at most limit body bytes of a valid target, then aborts.
+type truncatingWriter struct {
+	targetGate
 	limit, off int64
 	applied    *atomic.Bool
 }
 
 func (w *truncatingWriter) Write(p []byte) (int, error) {
+	w.observe(http.StatusOK)
+	if !w.valid {
+		return w.ResponseWriter.Write(p)
+	}
 	if keep := w.limit - w.off; int64(len(p)) > keep {
 		if keep > 0 {
 			n, _ := w.ResponseWriter.Write(p[:keep])
@@ -279,6 +439,7 @@ func (w *truncatingWriter) Write(p []byte) (int, error) {
 		}
 		w.applied.Store(true)
 		flushFaultResponse(w.ResponseWriter)
+		// Same abort the service uses for a short stream after headers.
 		panic(http.ErrAbortHandler)
 	}
 	n, err := w.ResponseWriter.Write(p)
@@ -286,16 +447,17 @@ func (w *truncatingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// flipWriter flips one bit of the body byte at offset at; the length is unchanged.
+// flipWriter flips one bit of the body byte at offset at of a valid target.
 type flipWriter struct {
-	http.ResponseWriter
+	targetGate
 	at, off int64
 	applied *atomic.Bool
 	done    bool
 }
 
 func (w *flipWriter) Write(p []byte) (int, error) {
-	if !w.done && w.at >= w.off && w.at < w.off+int64(len(p)) {
+	w.observe(http.StatusOK)
+	if w.valid && !w.done && w.at >= w.off && w.at < w.off+int64(len(p)) {
 		q := append([]byte(nil), p...)
 		q[w.at-w.off] ^= 0x01
 		p = q
@@ -307,16 +469,20 @@ func (w *flipWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// stallWriter sends headers and one body byte, then holds the body until the
-// helper cancels the request (or a 20s safety cap elapses).
+// stallWriter sends headers and one body byte of a valid target, then holds the
+// body until the helper cancels the request (or a 20s safety cap elapses).
 type stallWriter struct {
-	http.ResponseWriter
+	targetGate
 	ctx     context.Context
 	applied *atomic.Bool
 	started bool
 }
 
 func (w *stallWriter) Write(p []byte) (int, error) {
+	w.observe(http.StatusOK)
+	if !w.valid {
+		return w.ResponseWriter.Write(p)
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -337,31 +503,37 @@ func (w *stallWriter) Write(p []byte) (int, error) {
 	return n, errFaultStalled
 }
 
-// mediaTypeWriter replaces the Content-Type the real handler set.
+// mediaTypeWriter replaces the Content-Type of a valid target only. A response
+// whose original type is already wrong is passed through untouched.
 type mediaTypeWriter struct {
-	http.ResponseWriter
-	value   string
-	wrote   bool
-	applied *atomic.Bool
+	targetGate
+	value      string
+	overridden bool
+	applied    *atomic.Bool
 }
 
 func (w *mediaTypeWriter) WriteHeader(code int) {
-	if !w.wrote {
-		w.wrote = true
-		w.applied.Store(true)
-		w.Header().Set("Content-Type", w.value)
-	}
+	w.observe(code)
+	w.override()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *mediaTypeWriter) Write(p []byte) (int, error) {
-	if !w.wrote {
-		w.WriteHeader(http.StatusOK)
-	}
+	w.observe(http.StatusOK)
+	w.override()
 	return w.ResponseWriter.Write(p)
 }
 
+func (w *mediaTypeWriter) override() {
+	if w.valid && !w.overridden {
+		w.overridden = true
+		w.applied.Store(true)
+		w.Header().Set("Content-Type", w.value)
+	}
+}
+
 // timestampFault buffers the real timestamp response and flips one signed byte.
+// Only a 200 response is changed.
 func timestampFault(applied *atomic.Bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -445,12 +617,12 @@ func (h *harness) newFaultHelper(caPool *x509.CertPool, timeout time.Duration, r
 	return &helperSide{coordinator: coordinator, httpAuth: httpAuth, presenter: presenter, custody: custody, pipeClock: newPipeClock(), authFunc: authFunc}
 }
 
-// enrolledStore enrolls a separate trust store under the staging root. Its name
-// starts with "trust", so assertStagingEmpty skips it as the harness store does.
-func (h *harness) enrolledStore(root policy.MetadataIdentity) policy.Store {
+// enrolledStore enrolls a separate trust store under the staging root. The name
+// starts with "trust", so assertStagingEmpty skips it as it skips the harness store.
+func (h *harness) enrolledStore(name string, root policy.MetadataIdentity) policy.Store {
 	h.t.Helper()
 	store := policy.Store{
-		Path:  filepath.Join(h.stagingRoot, "trust-other", "state.json"),
+		Path:  filepath.Join(h.stagingRoot, name, "state.json"),
 		Clock: policy.SystemClock{},
 		ClockPolicy: policy.ClockPolicy{
 			Earliest: time.Now().Add(-time.Hour), Latest: time.Now().Add(72 * time.Hour), MaxRegression: 5 * time.Minute,
