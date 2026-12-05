@@ -704,7 +704,26 @@ func (p *PostgresV2Store) PreserveDenialsContext(ctx context.Context, records []
 	return p.preserveDenialsLocked(ctx, records, p.protected.Audit.LastEventID)
 }
 
+// preserveDenialsLocked journals staged denials during a primary outage. IDs
+// start above the protected checkpoint and above every entry already journaled,
+// so repeated batches in one outage never reuse an ID. Each record consumes one
+// ID in batch order, as the primary numbering does. A denial whose exact record
+// is already journaled is skipped. The caller holds p.mu.
 func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []DiscordAudit, last uint64) error {
+	// The caller may already be canceled (Commit's early-return path). The read
+	// is bounded on its own, so cancellation cannot drop a staged denial.
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalOperationTimeout)
+	journaled, err := p.journal.EntriesContext(readCtx)
+	cancel()
+	if err != nil {
+		p.failClosed()
+		return ErrUnavailable
+	}
+	for _, entry := range journaled {
+		if entry.ID > last {
+			last = entry.ID
+		}
+	}
 	var first error
 	for _, record := range records {
 		if last == math.MaxUint64 {
@@ -720,13 +739,28 @@ func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []D
 			first = ErrUnavailable
 			break
 		}
-		if err := p.journal.Append(AuditEvent{ID: last, DiscordAudit: record}); err != nil {
+		if journaledDenial(journaled, record) {
+			continue
+		}
+		event := AuditEvent{ID: last, DiscordAudit: record}
+		if err := p.journal.Append(event); err != nil {
 			first = ErrUnavailable
 			break
 		}
+		journaled = append(journaled, event)
 	}
 	p.failClosed()
 	return first
+}
+
+// journaledDenial reports whether entries already hold record exactly.
+func journaledDenial(entries []AuditEvent, record DiscordAudit) bool {
+	for _, entry := range entries {
+		if entry.DiscordAudit == record {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *PostgresV2Store) Close(ctx context.Context) error {
