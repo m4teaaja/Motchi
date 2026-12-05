@@ -1599,9 +1599,18 @@ void verifyParserBounds() {
     const std::string tooDeep = std::string(kMaxJsonDepth + 1U, '[') + "0"
         + std::string(kMaxJsonDepth + 1U, ']');
     const std::string tooLarge = R"({"pad":")" + std::string(kMaxTimestampBytes, 'x') + R"("})";
+    std::string tooManyEvents;
+    tooManyEvents.reserve(kMaxJsonEvents * 2U + 3U);
+    tooManyEvents.push_back('[');
+    for (std::size_t i = 0; i <= kMaxJsonEvents; ++i) {
+        if (i != 0U) tooManyEvents.push_back(',');
+        tooManyEvents.push_back('0');
+    }
+    tooManyEvents.push_back(']');
     if (!rejectsMetadata(duplicate, kMaxTimestampBytes)
         || !rejectsMetadata(tooDeep, kMaxTimestampBytes)
-        || !rejectsMetadata(tooLarge, kMaxTimestampBytes)) {
+        || !rejectsMetadata(tooLarge, kMaxTimestampBytes)
+        || !rejectsMetadata(tooManyEvents, kMaxTargetsBytes)) {
         throw std::runtime_error("bounded metadata parser self-check failed");
     }
     const std::string unicodeKey{"\xC3\xA9", 2U};
