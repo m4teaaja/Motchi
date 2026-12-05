@@ -133,13 +133,15 @@ func TestSignInStalledDialogKeepsBuffersUntilNativeCallReturns(t *testing.T) {
 	entered := make(chan struct{})
 	presenterReturned := make(chan struct{})
 	seen := make(chan string, 1)
+	var heldText, heldCaption []uint16
 	release := make(chan struct{})
 	wiped := make(chan bool, 4)
 	var calls atomic.Int32
 	returnedOnce := sync.OnceFunc(func() { close(presenterReturned) })
 	releaseOnce := sync.OnceFunc(func() { close(release) })
-	stubSignInNativeCall(t, func(text, caption []uint16, _ uint32) (uintptr, error) {
+	presenter := &ownedSignInPresenter{messageBox: func(text, caption []uint16, _ uint32) (uintptr, error) {
 		calls.Add(1)
+		heldText, heldCaption = text, caption
 		close(entered)
 		// Ignores cancellation: blocks until the presenter has returned, then reads
 		// the buffers it was given and waits for the test to release it.
@@ -147,16 +149,16 @@ func TestSignInStalledDialogKeepsBuffersUntilNativeCallReturns(t *testing.T) {
 		seen <- decodeUTF16(text) + "|" + decodeUTF16(caption)
 		<-release
 		return 1, nil
-	}, func(text, caption []uint16) {
+	}, wiped: func(text, caption []uint16) {
 		wiped <- allZeroUTF16(text) && allZeroUTF16(caption)
-	})
+	}}
 	t.Cleanup(func() { returnedOnce(); releaseOnce() })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() {
-		errc <- (&ownedSignInPresenter{}).PresentCodes(ctx, []byte(startCode), []byte(confirmCode))
+		errc <- presenter.PresentCodes(ctx, []byte(startCode), []byte(confirmCode))
 	}()
 	select {
 	case <-entered:
@@ -174,7 +176,12 @@ func TestSignInStalledDialogKeepsBuffersUntilNativeCallReturns(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "did not close promptly") {
 		t.Fatalf("expected stalled dialog error, got %v", err)
 	}
-	got := <-seen
+	var got string
+	select {
+	case got = <-seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("native dialog call did not report its buffers")
+	}
 	if !strings.Contains(got, "Start: "+startCode) || !strings.Contains(got, "Confirm: "+confirmCode) ||
 		!strings.Contains(got, "Motchi device authorization") {
 		t.Fatalf("buffers lost their content while the native call still held them: %q", got)
@@ -193,6 +200,10 @@ func TestSignInStalledDialogKeepsBuffersUntilNativeCallReturns(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("dialog goroutine did not wipe its buffers after the native call returned")
 	}
+	// The wiped signal orders these reads after the wipe of the slices the call held.
+	if len(heldText) == 0 || !allZeroUTF16(heldText) || len(heldCaption) == 0 || !allZeroUTF16(heldCaption) {
+		t.Fatal("the buffers the native call held were not the ones wiped")
+	}
 	if calls.Load() != 1 {
 		t.Fatalf("native call entered %d times, want 1", calls.Load())
 	}
@@ -203,15 +214,15 @@ func TestSignInStalledDialogKeepsBuffersUntilNativeCallReturns(t *testing.T) {
 func TestSignInCodeBuffersWipedWhenDialogNeverStarted(t *testing.T) {
 	var calls atomic.Int32
 	wiped := make(chan bool, 4)
-	stubSignInNativeCall(t, func([]uint16, []uint16, uint32) (uintptr, error) {
+	presenter := &ownedSignInPresenter{messageBox: func([]uint16, []uint16, uint32) (uintptr, error) {
 		calls.Add(1)
 		return 1, nil
-	}, func(text, caption []uint16) {
+	}, wiped: func(text, caption []uint16) {
 		wiped <- allZeroUTF16(text) && allZeroUTF16(caption)
-	})
+	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	cancel()
-	err := (&ownedSignInPresenter{}).PresentCodes(ctx, []byte("Q7ZK2M9A"), []byte("B3X8WP41"))
+	err := presenter.PresentCodes(ctx, []byte("Q7ZK2M9A"), []byte("B3X8WP41"))
 	if err != context.Canceled {
 		t.Fatalf("expected cancellation before the dialog started, got %v", err)
 	}
@@ -226,14 +237,6 @@ func TestSignInCodeBuffersWipedWhenDialogNeverStarted(t *testing.T) {
 	default:
 		t.Fatal("presenter did not wipe buffers when the dialog never started")
 	}
-}
-
-func stubSignInNativeCall(t *testing.T, call func(text, caption []uint16, millis uint32) (uintptr, error), wiped func(text, caption []uint16)) {
-	t.Helper()
-	prevCall, prevWiped := messageBoxTimeout, signInBuffersWiped
-	messageBoxTimeout = call
-	signInBuffersWiped = wiped
-	t.Cleanup(func() { messageBoxTimeout = prevCall; signInBuffersWiped = prevWiped })
 }
 
 func decodeUTF16(value []uint16) string {
