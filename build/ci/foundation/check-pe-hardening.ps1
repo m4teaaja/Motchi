@@ -9,7 +9,9 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string] $Directory
+    [Parameter(Mandatory = $true)][string] $Directory,
+    # Comma-separated image names that must be present, so a partial build cannot pass.
+    [string] $Require = ''
 )
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
@@ -39,6 +41,12 @@ $required = [ordered]@{
 $dynamicCrt = '^(vcruntime\d+.*|msvcp\d+.*|ucrtbase.*|api-ms-win-crt-.*|concrt\d+.*|vccorlib\d+.*)\.dll$'
 
 $failures = 0
+foreach ($name in @($Require -split ',' | Where-Object { $_ })) {
+    if (@($images | Where-Object { $_.Name -ieq $name }).Count -eq 0) {
+        $failures++
+        Write-Output ("FAIL {0}: required image is missing" -f $name)
+    }
+}
 foreach ($img in $images) {
     $headers = (& $dumpbin.Source /nologo /headers /loadconfig $img.FullName) -join "`n"
     if ($LASTEXITCODE -ne 0) { Write-Error "dumpbin failed on $($img.Name)"; exit 2 }

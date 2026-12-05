@@ -63,7 +63,8 @@ if(MSVC)
     add_test(NAME foundation_pe_hardening_ship
         COMMAND "${MOTCHI_POWERSHELL}" -NoProfile -NonInteractive -ExecutionPolicy Bypass
                 -File "${CMAKE_SOURCE_DIR}/build/ci/foundation/check-pe-hardening.ps1"
-                -Directory "${MOTCHI_SHIP_DIR}/bin")
+                -Directory "${MOTCHI_SHIP_DIR}/bin"
+                -Require "motchi_standalone.exe,motchi_standalone_startup.exe,motchi_provisioner.exe")
     set_tests_properties(foundation_pe_hardening_ship PROPERTIES TIMEOUT 120 LABELS "foundation")
 
     # Deliberately unhardened fixture image (no CFG, no CET, dynamic CRT) in its own directory. The check
