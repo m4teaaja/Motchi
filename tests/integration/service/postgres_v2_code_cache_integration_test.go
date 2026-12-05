@@ -224,3 +224,22 @@ func TestPostgresV2InvalidateDiscordCodeCacheFollowsCommittedDelete(t *testing.T
 		t.Fatalf("reused claim ID inherited a code after a committed invalidation: found=%t code=%q", found, code)
 	}
 }
+
+// TestPostgresV2ReopenDropsCachedCodes: a commit with an unknown outcome may
+// have deleted or ended rows whose codes are still cached, so reopening the same
+// store starts with no cached codes, like a restart.
+func TestPostgresV2ReopenDropsCachedCodes(t *testing.T) {
+	f := newCodeCacheFixture(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := f.claim(strings.Repeat("r", 32), "qa-code-cache-reopen", "qa-code-cache-reopen", now)
+	if err := f.store.CreateDiscord(f.ctx, row, now, 0); err != nil {
+		t.Fatalf("create claim: %v", err)
+	}
+	f.cacheCode(row.ID, "qa-code-cache-before-reopen")
+	if err := f.store.Initialize(f.ctx); err != nil {
+		t.Fatalf("reopen the same store: %v", err)
+	}
+	if code, found := f.visibleCode(row.ID); !found || code != "" {
+		t.Fatalf("reopened store kept a cached code: found=%t code=%q", found, code)
+	}
+}

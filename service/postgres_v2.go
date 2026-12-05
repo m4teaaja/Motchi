@@ -197,6 +197,9 @@ func (p *PostgresV2Store) Initialize(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.failClosed()
+	// An earlier commit with an unknown outcome may have deleted or ended rows
+	// whose codes are still cached. Reopening starts without them, like a restart.
+	clear(p.codes)
 	protected, err := p.checkpoint.LoadProtected(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: protected checkpoint read failed", ErrUnavailable)
