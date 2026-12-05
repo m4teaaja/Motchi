@@ -1322,12 +1322,15 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		return ErrUnavailable
 	}
 	work := newPostgresV2Tx(ctx, p, tx, state.accepted)
-	claim, found, err := p.loadDiscordClaim(ctx, tx, selector)
+	claimKey, claim, found, err := p.loadDiscordClaim(ctx, tx, selector)
 	if err != nil {
+		if errors.Is(err, errDiscordClaimKeyMismatch) {
+			p.failClosed()
+		}
 		return ErrUnavailable
 	}
 	if found {
-		if code := p.codes[claim.ID]; code != "" {
+		if code := p.codes[claimKey]; code != "" {
 			claim.Code = code
 		}
 	}
@@ -1335,6 +1338,16 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 	var ptr *DiscordClaim
 	if found {
 		ptr = &claim
+	}
+	// claimWriteFailure rolls back the claim transaction and preserves staged
+	// denials. ErrV2NotCommitted is returned only when both steps are proven.
+	claimWriteFailure := func() error {
+		rollbackErr := tx.Rollback()
+		preserveErr := p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		if rollbackErr != nil || preserveErr != nil {
+			return ErrUnavailable
+		}
+		return ErrV2NotCommitted
 	}
 	var callbackErr error
 	var callbackPanic any
@@ -1359,6 +1372,12 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
 	}
+	// The visitor may not rebind the transaction to another claim: every write
+	// below is keyed by the locked row, so a changed ID is refused as a claim
+	// write failure.
+	if found && claim.ID != claimKey {
+		return claimWriteFailure()
+	}
 	if err := ctx.Err(); err != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
@@ -1382,25 +1401,17 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		return ErrV2NotCommitted
 	}
 	var next ProtectedCheckpoint = p.protected
-	claimWriteFailure := func() error {
-		rollbackErr := tx.Rollback()
-		preserveErr := p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-		if rollbackErr != nil || preserveErr != nil {
-			return ErrUnavailable
-		}
-		return ErrV2NotCommitted
-	}
 	if found && claimChanged {
 		newCode := claim.Code
 		claim.Code = ""
 		payload, err := encodeDiscordClaim(claim)
 		claim.Code = newCode
 		if err != nil {
-			return ErrV2NotCommitted
+			return claimWriteFailure()
 		}
 		start, browser := nullableDigest(claim.Start), nullableDigest(claim.Browser)
 		if res, err := tx.ExecContext(ctx, `UPDATE public.v2_discord_claims SET state=$2,epoch=$3,expires_at=$4,phase=$5,start_digest=$6,browser_digest=$7,payload=$8 WHERE claim_id=$1`,
-			claim.ID, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
+			claimKey, claim.State, claim.Epoch, claim.ExpiresAt.UTC(), claim.Phase, start, browser, payload); err != nil {
 			return claimWriteFailure()
 		} else if err := requireExactlyOneRow(res); err != nil {
 			return claimWriteFailure()
@@ -1446,34 +1457,44 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 	return nil
 }
 
-func (p *PostgresV2Store) loadDiscordClaim(ctx context.Context, tx *sql.Tx, selector DiscordSelector) (DiscordClaim, bool, error) {
+// errDiscordClaimKeyMismatch reports a locked row whose payload names another
+// claim. The caller must fail closed rather than trust either key.
+var errDiscordClaimKeyMismatch = errors.New("discord claim payload ID differs from row key")
+
+// loadDiscordClaim returns the locked row key together with its decoded claim.
+// Writes are keyed by that row key, never by a payload field.
+func (p *PostgresV2Store) loadDiscordClaim(ctx context.Context, tx *sql.Tx, selector DiscordSelector) (string, DiscordClaim, bool, error) {
 	var query string
 	var arg any
 	switch {
 	case selector.ID != "" && selector.State == "" && selector.Browser == ([32]byte{}) && selector.Start == ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE claim_id=$1 FOR UPDATE`, selector.ID
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE claim_id=$1 FOR UPDATE`, selector.ID
 	case selector.ID == "" && selector.State != "" && selector.Browser == ([32]byte{}) && selector.Start == ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE state=$1 FOR UPDATE`, selector.State
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE state=$1 FOR UPDATE`, selector.State
 	case selector.ID == "" && selector.State == "" && selector.Browser != ([32]byte{}) && selector.Start == ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE browser_digest=$1 FOR UPDATE`, selector.Browser[:]
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE browser_digest=$1 FOR UPDATE`, selector.Browser[:]
 	case selector.ID == "" && selector.State == "" && selector.Browser == ([32]byte{}) && selector.Start != ([32]byte{}):
-		query, arg = `SELECT payload FROM public.v2_discord_claims WHERE start_digest=$1 FOR UPDATE`, selector.Start[:]
+		query, arg = `SELECT claim_id,payload FROM public.v2_discord_claims WHERE start_digest=$1 FOR UPDATE`, selector.Start[:]
 	default:
-		return DiscordClaim{}, false, ErrInvalid
+		return "", DiscordClaim{}, false, ErrInvalid
 	}
+	var key string
 	var raw []byte
-	err := tx.QueryRowContext(ctx, query, arg).Scan(&raw)
+	err := tx.QueryRowContext(ctx, query, arg).Scan(&key, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return DiscordClaim{}, false, nil
+		return "", DiscordClaim{}, false, nil
 	}
 	if err != nil {
-		return DiscordClaim{}, false, err
+		return "", DiscordClaim{}, false, err
 	}
 	var claim DiscordClaim
 	if json.Unmarshal(raw, &claim) != nil || claim.ID == "" || claim.Epoch == "" || claim.State == "" {
-		return DiscordClaim{}, false, ErrUnavailable
+		return "", DiscordClaim{}, false, ErrUnavailable
 	}
-	return claim, true, nil
+	if claim.ID != key {
+		return "", DiscordClaim{}, false, errDiscordClaimKeyMismatch
+	}
+	return key, claim, true, nil
 }
 
 func encodeDiscordClaim(claim DiscordClaim) ([]byte, error) {
