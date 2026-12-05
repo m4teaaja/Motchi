@@ -305,6 +305,11 @@ func s06Root(t *testing.T, keys s06Keyring) []byte {
 	return s06Encode(t, root, keys["root"][:2]...)
 }
 
+// Current rejection: the shared-role identity loop in checkApplicableFloor
+// (release/policy/state.go, around line 365) fires first, because the changed
+// timestamp and snapshot bytes keep version 2. This test therefore does not
+// isolate the applicability comparison. TestSameOrdinalApplicabilityReplayRejectedWithRoleFloorsIntact
+// in release/policy does, with identical role identities.
 func TestReleaseVerifierPreflightsAssignmentBeforeRuntimeFetch(t *testing.T) {
 	keys := s06NewKeyring(t)
 	base := s06Repository(t, keys, 2, 2, s06Now.Add(30*time.Minute))
