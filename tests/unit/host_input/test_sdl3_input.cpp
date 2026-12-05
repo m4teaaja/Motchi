@@ -399,6 +399,90 @@ TEST_CASE("host_input: empty and oversized text") {
     CHECK(silent(translateText(TextFact{over, 0, kStamp}, out), Outcome::Invalid));
 }
 
+// Regression (review REWORK item 1): a zero-delta axis must stay silent, whatever residue the other events left.
+TEST_CASE("host_input: zero-delta wheel axis stays silent and keeps its residue") {
+    const auto at = pointerAt(400.0f, 300.0f);
+    WheelAccumulator acc;
+    // Positive: 0.0625 notch is 7.5 units, a tie that rounds to 8 and leaves -0.5.
+    const auto first = translateWheel(WheelFact{at, 0.0f, 0.0625f, false, 0, kStamp}, acc);
+    CHECK(first.outcome == Outcome::Emitted && first.count == 1 && first.events[0].code == 0);
+    CHECK(first.events[0].value == 8);
+    // Horizontal-only events must not emit a vertical correction from the residue.
+    const auto horizontal = translateWheel(WheelFact{at, 1.0f, 0.0f, false, 0, kStamp}, acc);
+    CHECK(horizontal.count == 1 && horizontal.events[0].code == 1 && horizontal.events[0].value == 120);
+    const auto horizontalAgain = translateWheel(WheelFact{at, 1.0f, 0.0f, false, 0, kStamp}, acc);
+    CHECK(horizontalAgain.count == 1 && horizontalAgain.events[0].code == 1);
+    // Next vertical delta: -0.5 + 7.5 = 7 units, so the pair totals exactly 15 units.
+    const auto second = translateWheel(WheelFact{at, 0.0f, 0.0625f, false, 0, kStamp}, acc);
+    CHECK(second.count == 1 && second.events[0].code == 0 && second.events[0].value == 7);
+
+    // Negative mirror: -7.5 ties to -8, residue +0.5, then -7.
+    WheelAccumulator neg;
+    const auto negFirst = translateWheel(WheelFact{at, 0.0f, -0.0625f, false, 0, kStamp}, neg);
+    CHECK(negFirst.count == 1 && negFirst.events[0].code == 0 && negFirst.events[0].value == -8);
+    const auto negHorizontal = translateWheel(WheelFact{at, -1.0f, 0.0f, false, 0, kStamp}, neg);
+    CHECK(negHorizontal.count == 1 && negHorizontal.events[0].code == 1 && negHorizontal.events[0].value == -120);
+    const auto negSecond = translateWheel(WheelFact{at, 0.0f, -0.0625f, false, 0, kStamp}, neg);
+    CHECK(negSecond.count == 1 && negSecond.events[0].code == 0 && negSecond.events[0].value == -7);
+
+    // A fully idle fact emits nothing and does not touch either residue.
+    WheelAccumulator idle;
+    CHECK(translateWheel(WheelFact{at, 0.0f, 0.0625f, false, 0, kStamp}, idle).events[0].value == 8);
+    const auto none = translateWheel(WheelFact{at, 0.0f, 0.0f, false, 0, kStamp}, idle);
+    CHECK(silent(none, Outcome::Pending));
+    CHECK(idle.add(WheelAccumulator::kVertical, 0.0) == 0);
+}
+
+// Regression (review REWORK item 1): many fractional steps interleaved with idle-axis events neither drift nor leak.
+TEST_CASE("host_input: no wheel drift across interleaved zero-delta events") {
+    const auto at = pointerAt(400.0f, 300.0f);
+    for (float sign : {1.0f, -1.0f}) {
+        WheelAccumulator acc;
+        int64_t vertical = 0;
+        int64_t horizontal = 0;
+        for (int i = 0; i < 1000; ++i) {
+            const auto v = translateWheel(WheelFact{at, 0.0f, sign * 0.0625f, false, 0, kStamp}, acc);
+            for (uint8_t k = 0; k < v.count; ++k) vertical += v.events[k].value;
+            const auto h = translateWheel(WheelFact{at, sign * 0.5f, 0.0f, false, 0, kStamp}, acc);
+            for (uint8_t k = 0; k < h.count; ++k) {
+                CHECK(h.events[k].code == 1);  // never a vertical correction
+                horizontal += h.events[k].value;
+            }
+        }
+        // 1000 * 0.0625 notch = 62.5 notch = 7500 units. 1000 * 0.5 notch = 500 notch = 60000 units.
+        CHECK(vertical == 7500 * static_cast<int64_t>(sign));
+        CHECK(horizontal == 60000 * static_cast<int64_t>(sign));
+    }
+}
+
+// Regression (review REWORK item 2): a release with unusable geometry must still reach the runtime (CE-10).
+TEST_CASE("host_input: release with unusable geometry is emitted at the fallback origin") {
+    const PointerFact bad[] = {
+        pointerAt(400.0f, 300.0f, 0, 600),    // zero width
+        pointerAt(400.0f, 300.0f, 800, 0),    // zero height
+        pointerAt(400.0f, 300.0f, -800, 600), // negative width
+        pointerAt(kNaN, 300.0f),              // non-finite x
+        pointerAt(400.0f, kInf, 800, 600),    // non-finite y
+        pointerAt(-kInf, kNaN, 0, 0),         // everything wrong
+    };
+    for (const PointerFact& pointer : bad) {
+        // A make with the same unusable geometry is rejected, so no consumed make exists to pair.
+        CHECK(silent(translateButton(ButtonFact{pointer, kSdlButtonLeft, true, 0, kStamp}), Outcome::Invalid));
+        // The release is still emitted, at (0, 0), like desktop.cpp's fallback.
+        const auto up = translateButton(ButtonFact{pointer, kSdlButtonLeft, false, 0, kStamp});
+        CHECK(up.outcome == Outcome::Emitted && up.count == 1);
+        CHECK(up.events[0].kind == MOTCHI_RT_INPUT_MOUSE_BUTTON && up.events[0].code == 1);
+        CHECK(up.events[0].value == 0);
+        CHECK(up.events[0].x == 0.0f && up.events[0].y == 0.0f);
+    }
+    // A valid release is unchanged: normalized coordinates, not the fallback.
+    const auto valid = translateButton(ButtonFact{pointerAt(200.0f, 150.0f), kSdlButtonRight, false, 0, kStamp});
+    CHECK(valid.count == 1 && valid.events[0].code == 2 && valid.events[0].value == 0);
+    CHECK(nearly(valid.events[0].x, 0.25f) && nearly(valid.events[0].y, 0.25f));
+    // Motion with unusable geometry is still rejected (no fallback for motion).
+    CHECK(silent(translateMotion(MotionFact{pointerAt(kNaN, 1.0f), 0, kStamp}), Outcome::Invalid));
+}
+
 TEST_CASE("host_input: translation leaves capture epoch at zero") {
     // Capture epoch is stamped by Session::input. The translation leaves it at 0.
     CHECK(keyOf(0x04).events[0].capture_epoch == 0);
