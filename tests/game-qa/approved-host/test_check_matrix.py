@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -182,7 +183,8 @@ class CommittedMatrixTests(unittest.TestCase):
             check_matrix.parse_matrix(platform, pinned=True)
         check_matrix.parse_matrix(weaker, pinned=False)
 
-    def test_declared_blocked_never_claimable_even_with_complete_valid_evidence(self):
+    def test_committed_placeholder_profile_passes_are_unbacked_and_not_claimable(self):
+        # The committed rows use UNRECORDED launcher placeholders, so no PASS can be backed.
         raw = json.loads(check_matrix.DEFAULT_MATRIX.read_text(encoding="utf-8"))
         matrix = check_matrix.parse_matrix(raw, pinned=True)
         fixture = FixtureCase()
@@ -197,7 +199,10 @@ class CommittedMatrixTests(unittest.TestCase):
             fixture.write_results(entries)
             code, summary = self.run_committed(fixture.results_path)
             self.assertEqual(summary["claimable"], [])
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 1)
+            self.assertEqual(len(summary["unbacked_passes"]), len(entries))
+            for item in summary["unbacked_passes"]:
+                self.assertIn("placeholder", item["reason"])
         finally:
             fixture._tmp.cleanup()
 
@@ -362,6 +367,8 @@ class ClaimTests(FixtureCase):
         code, summary = self.check()
         self.assertEqual(code, 1)
         self.assertEqual(summary["claimable"], [])
+        self.assertEqual(summary["unbacked_claims"], ["c-win"])
+        self.assertIn("placeholder", summary["unbacked_passes"][0]["reason"])
         combo = {item["id"]: item for item in summary["combinations"]}["c-win"]
         self.assertEqual(combo["placeholder_dimensions"], ["launcher"])
 
@@ -773,6 +780,15 @@ class ProfileBindingTests(FixtureCase):
         self.assert_unbacked([self.result("c-win", "s-one", evidence_over={"profile": profile})],
                              "exactly the matrix dimensions")
 
+    def test_placeholder_launcher_pass_is_unbacked(self):
+        for lane in ("UNRECORDED-LANE-A", "UNRECORDED-LANE-B"):
+            with self.subTest(lane=lane):
+                doc = minimal_matrix()
+                doc["combinations"][0]["launcher"] = lane
+                doc["dimensions"]["launcher"].append(lane)
+                self.set_matrix(doc)
+                self.assert_unbacked([self.result("c-win", "s-one")], "placeholder")
+
     def test_exact_matrix_profile_is_backed(self):
         doc = minimal_matrix()
         doc["combinations"][0]["claimed"] = True
@@ -815,6 +831,26 @@ class BoundedRecordReadTests(FixtureCase):
         entry = self.result("c-win", "s-one")
         entry["evidence"] = {"path": "edge.json", "sha256": sha}
         self.assert_unbacked([entry], "evidence: malformed JSON")
+
+
+class BoundedMatrixAndResultsReadTests(FixtureCase):
+    """Finding 2: matrix and results reads are bounded even when the size check lies."""
+
+    def test_read_limited_never_reads_past_the_limit(self):
+        big = self.root / "big.json"
+        with big.open("wb") as handle:
+            handle.seek(check_matrix.MAX_RESULTS_BYTES * 2)
+            handle.write(b"x")
+        stale = types.SimpleNamespace(st_size=1)
+        with mock.patch.object(Path, "stat", lambda path: stale):
+            with self.assertRaises(check_matrix.InvalidInput) as raised:
+                check_matrix.read_limited(big, "results", check_matrix.MAX_RESULTS_BYTES)
+        self.assertIn("too large", str(raised.exception))
+
+    def test_read_limited_returns_a_file_exactly_at_the_limit(self):
+        path = self.root / "edge.json"
+        path.write_bytes(b"x" * 64)
+        self.assertEqual(check_matrix.read_limited(path, "results", 64), b"x" * 64)
 
 
 class OutputTests(FixtureCase):

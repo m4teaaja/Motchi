@@ -159,11 +159,14 @@ def parse_json_bytes(data: bytes, label: str):
 
 def read_limited(path: Path, label: str, limit: int) -> bytes:
     try:
-        if path.stat().st_size > limit:
-            raise InvalidInput(label + " file is too large")
-        return path.read_bytes()
+        # Read at most one byte past the limit; the size is never trusted to bound the read.
+        with path.open("rb") as handle:
+            data = handle.read(limit + 1)
     except OSError:
         raise InvalidInput("cannot read " + label + " file") from None
+    if len(data) > limit:
+        raise InvalidInput(label + " file is too large")
+    return data
 
 
 # ------------------------------------------------------------ field validators
@@ -414,6 +417,8 @@ def _profile_reason(profile, combination):
     for dim in DIMENSIONS:
         if profile[dim] != combination[dim]:
             return "evidence profile " + dim + " differs from the matrix combination"
+        if combination[dim].startswith(PLACEHOLDER_PREFIX):
+            return "evidence profile " + dim + " is a placeholder (profile data missing)"
     return None
 
 
