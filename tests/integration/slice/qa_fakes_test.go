@@ -33,6 +33,8 @@ type fakeDiscord struct {
 	memberCalls   atomic.Int32
 	identityErr   error
 	membershipErr error
+	// Calls that returned the injected membership outage.
+	membershipOutages atomic.Int32
 }
 
 func newFakeDiscord() *fakeDiscord {
@@ -53,6 +55,7 @@ func (d *fakeDiscord) Identity(context.Context, string) (svc.DiscordIdentity, er
 func (d *fakeDiscord) Membership(_ context.Context, id string) (svc.DiscordMembership, error) {
 	d.memberCalls.Add(1)
 	if d.membershipErr != nil {
+		d.membershipOutages.Add(1)
 		return svc.DiscordMembership{}, d.membershipErr
 	}
 	d.mu.Lock()

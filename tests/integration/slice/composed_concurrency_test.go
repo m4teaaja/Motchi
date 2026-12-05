@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"testing"
 	"time"
 
@@ -77,7 +78,7 @@ func TestSliceDiscordProviderOutagesMapFromContracts(t *testing.T) {
 				close(h.helper.presenter.confirmDone)
 			}
 			frame, err := pc.readMeaningful()
-			if err != nil || frame.kind != fError {
+			if err != nil || frame.kind != fError || frame.generation != 1 || len(frame.payload) != 24 {
 				t.Fatalf("provider failure frame=%+v err=%v", frame, err)
 			}
 			// HTTP_V2.md provider outcome table: provider 5xx or unavailable at
@@ -89,6 +90,13 @@ func TestSliceDiscordProviderOutagesMapFromContracts(t *testing.T) {
 			_ = pc.write(fShutdown, 0, nil)
 			if err := waitSlicePipe(t, done); err != nil {
 				t.Fatal(err)
+			}
+			// The same 602 could come from another temporary failure.
+			if tc.oauth && h.tokenOutages.Load() == 0 {
+				t.Fatal("injected token endpoint outage never fired")
+			}
+			if !tc.oauth && h.discord.membershipOutages.Load() == 0 {
+				t.Fatal("injected membership outage never fired")
 			}
 			if h.releaseRequests.Load() != 0 {
 				t.Fatalf("provider outage issued %d protected release requests", h.releaseRequests.Load())
@@ -103,6 +111,9 @@ func TestSliceDiscordProviderOutagesMapFromContracts(t *testing.T) {
 // keyed by user SID, client/provisioner/stage_windows.go acquireLease), and that
 // cancelling the owner releases it for a later startup.
 func TestSliceSingleOwnerHandsOverAfterCancel(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("the per-user lease is Windows behaviour; other platforms lock the staging directory")
+	}
 	h := newHarness(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -119,7 +130,7 @@ func TestSliceSingleOwnerHandsOverAfterCancel(t *testing.T) {
 	pc2, done2 := startSlicePipe(h, ctx)
 	// STARTUP_V1.md code table: 902 already_running, not retryable.
 	refused, err := pc2.readMeaningful()
-	if err != nil || refused.kind != fError || errorCode(refused) != 902 || refused.payload[2] != 0 || refused.payload[3] != 2 {
+	if err != nil || refused.kind != fError || refused.generation != 1 || len(refused.payload) != 24 || errorCode(refused) != 902 || refused.payload[2] != 0 || refused.payload[3] != 2 {
 		t.Fatalf("second owner result=%+v err=%v; want 902 nonretryable stage 2", refused, err)
 	}
 	_ = pc2.write(fShutdown, 0, nil)
@@ -135,16 +146,8 @@ func TestSliceSingleOwnerHandsOverAfterCancel(t *testing.T) {
 	if err != nil || ack.kind != fCancelled || ack.generation != 1 || len(ack.payload) != 0 {
 		t.Fatalf("first terminal result kind=%x generation=%d length=%d err=%v; want one correlated CANCELLED", ack.kind, ack.generation, len(ack.payload), err)
 	}
-	if err := pc1.write(fShutdown, 0, nil); err != nil {
-		t.Fatalf("first SHUTDOWN: %v", err)
-	}
-	if err := waitSlicePipe(t, done1); err != nil {
-		t.Fatalf("cancelled helper did not stop cleanly: %v", err)
-	}
-	if frame, err := pc1.read(); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("first helper emitted frame %x after CANCELLED: %v", frame.kind, err)
-	}
-
+	// The cancelled owner's pipe stays open: shutdown alone would also release
+	// the lease and hide a CANCEL that kept it.
 	third := h.newHelper(hostForSlice())
 	h.helper = third
 	pc3, done3 := startSlicePipe(h, ctx)
@@ -156,14 +159,14 @@ func TestSliceSingleOwnerHandsOverAfterCancel(t *testing.T) {
 		t.Fatalf("handover SELECT: %v", err)
 	}
 	offer, terminal, err := readOffer(pc3)
-	if err != nil || terminal.kind == fError || offer.kind != fArtifactReady {
+	if err != nil || terminal.kind == fError || offer.kind != fArtifactReady || offer.generation != 2 || len(offer.payload) != 96 {
 		t.Fatalf("handover startup failed: offer=%x error=%x err=%v", offer.kind, terminal.kind, err)
 	}
 	nonce := append([]byte(nil), offer.payload[48:64]...)
 	if err := pc3.write(fConsumeReady, 2, nonce); err != nil {
 		t.Fatalf("handover CONSUME_READY: %v", err)
 	}
-	if ready, err := pc3.readUntil(fReadyConsumed); err != nil || string(ready.payload) != string(nonce) {
+	if ready, err := pc3.readUntil(fReadyConsumed); err != nil || ready.generation != 2 || string(ready.payload) != string(nonce) {
 		t.Fatalf("handover READY_CONSUMED: frame=%+v err=%v", ready, err)
 	}
 	if err := pc3.write(fShutdown, 0, nil); err != nil {
@@ -172,6 +175,16 @@ func TestSliceSingleOwnerHandsOverAfterCancel(t *testing.T) {
 	if err := waitSlicePipe(t, done3); err != nil {
 		t.Fatalf("handover shutdown: %v", err)
 	}
+	if err := pc1.write(fShutdown, 0, nil); err != nil {
+		t.Fatalf("first SHUTDOWN: %v", err)
+	}
+	if err := waitSlicePipe(t, done1); err != nil {
+		t.Fatalf("cancelled helper did not stop cleanly: %v", err)
+	}
+	if frame, err := pc1.read(); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("first helper emitted frame %x after CANCELLED: %v", frame.kind, err)
+	}
+
 	if first.custody.calls != 0 || second.custody.calls != 0 || third.custody.calls != 1 {
 		t.Fatalf("custody confirmations=%d/%d/%d, want 0/0/1", first.custody.calls, second.custody.calls, third.custody.calls)
 	}
@@ -214,7 +227,7 @@ func TestSliceSameStagingRootHasSingleOwner(t *testing.T) {
 	_, _ = p2.readUntil(fHelloAck)
 	_ = p2.write(fDeviceAuth, 1, []byte{1, 0, 0, 0})
 	frame, err := p2.readMeaningful()
-	if err != nil || frame.kind != fError || errorCode(frame) != 902 || frame.payload[2] != 0 || frame.payload[3] != 2 {
+	if err != nil || frame.kind != fError || frame.generation != 1 || len(frame.payload) != 24 || errorCode(frame) != 902 || frame.payload[2] != 0 || frame.payload[3] != 2 {
 		t.Fatalf("same-root result=%+v err=%v; want 902 nonretryable stage 2", frame, err)
 	}
 	_ = p2.write(fShutdown, 0, nil)

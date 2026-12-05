@@ -166,6 +166,7 @@ type harness struct {
 	requestClosed   chan error
 	cancelTarget    *atomic.Bool
 	releaseRequests atomic.Int64
+	tokenOutages    atomic.Int64
 	tokenCaptures   atomic.Int64
 	secretMu        sync.Mutex
 	capturedSecrets []string
@@ -234,6 +235,7 @@ func newHarnessWithFixtureAndDiscordFault(t *testing.T, fixture *signedFixture, 
 			return
 		}
 		if fault == discordFaultOAuth {
+			h.tokenOutages.Add(1)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
