@@ -1,5 +1,7 @@
 # OD-01 · Trusted first entry: remaining question and alternatives
 
+> **Superseded** by [OD01_FINAL_DECISION.md](OD01_FINAL_DECISION.md) (2026-12-05), which found its route survey too broad in three places. Kept as a record.
+
 **Date** · 2026-12-05. **Owner direction** · OD-01 stays unchanged: no manually placed starter file, no additional installation, no own launcher. Product requirements change only with the owner's consent. **Method** · Desk check of vendor documentation on top of the proof-of-concept and S13a records. Nothing was executed, no remote load was tried, and this is not a new general feasibility study. **Status** · Research record. It approves no mechanism and changes no gate.
 
 ## Three separate questions
