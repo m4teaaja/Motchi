@@ -227,7 +227,7 @@ bool VerifiedImagePin::openFixedImage(std::wstring_view imagePath,
 }
 
 bool VerifiedImagePin::retireStagedImage() noexcept {
-    if (!image_ || stagingRoot_.empty() || imagePath_.empty() || ancestors_.empty()) return false;
+    if ((!image_ && !retiring_) || stagingRoot_.empty() || imagePath_.empty() || ancestors_.empty()) return false;
     std::wstring prefix;
     std::wstring digestDirectory;
     std::wstring extendedImage;
@@ -247,40 +247,50 @@ bool VerifiedImagePin::retireStagedImage() noexcept {
         extendedImage = extendedPath(imagePath_);
         extendedDirectory = extendedPath(digestDirectory);
     } catch (...) { return false; }
-    if (!finalPathEquals(image_.get(), extendedImage) || !finalPathEquals(ancestors_.back().get(), extendedDirectory))
-        return false;
-    BY_HANDLE_FILE_INFORMATION expectedImage{};
-    BY_HANDLE_FILE_INFORMATION expectedDirectory{};
-    if (!GetFileInformationByHandle(image_.get(), &expectedImage) ||
-        !GetFileInformationByHandle(ancestors_.back().get(), &expectedDirectory) ||
-        (expectedImage.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
-        expectedImage.nNumberOfLinks != 1 ||
-        (expectedDirectory.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
-            FILE_ATTRIBUTE_DIRECTORY) return false;
+    if (!retiring_) {
+        if (!finalPathEquals(image_.get(), extendedImage) ||
+            !finalPathEquals(ancestors_.back().get(), extendedDirectory)) return false;
+        if (!GetFileInformationByHandle(image_.get(), &retiringImage_) ||
+            !GetFileInformationByHandle(ancestors_.back().get(), &retiringDirectory_) ||
+            (retiringImage_.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+            retiringImage_.nNumberOfLinks != 1 ||
+            (retiringDirectory_.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) !=
+                FILE_ATTRIBUTE_DIRECTORY) return false;
+        retiring_ = true;
+    }
+    const BY_HANDLE_FILE_INFORMATION& expectedImage = retiringImage_;
+    const BY_HANDLE_FILE_INFORMATION& expectedDirectory = retiringDirectory_;
 
     // Reopen each name with DELETE access while its relevant ancestor remains
     // pinned. Compare the file ID and final path before marking that exact
     // handle for deletion; a replacement in the close/reopen gap is refused.
     image_ = detail::Handle{};
-    HANDLE rawFile = CreateFileW(extendedImage.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (rawFile == INVALID_HANDLE_VALUE) return false;
-    detail::Handle deleteFile(rawFile);
-    BY_HANDLE_FILE_INFORMATION actualImage{};
-    if (!GetFileInformationByHandle(rawFile, &actualImage) ||
-        actualImage.dwVolumeSerialNumber != expectedImage.dwVolumeSerialNumber ||
-        actualImage.nFileIndexHigh != expectedImage.nFileIndexHigh ||
-        actualImage.nFileIndexLow != expectedImage.nFileIndexLow ||
-        actualImage.nFileSizeHigh != expectedImage.nFileSizeHigh ||
-        actualImage.nFileSizeLow != expectedImage.nFileSizeLow || actualImage.nNumberOfLinks != 1 ||
-        (actualImage.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
-        !finalPathEquals(rawFile, extendedImage)) return false;
-    FILE_DISPOSITION_INFO fileDisposition{TRUE};
-    if (!SetFileInformationByHandle(rawFile, FileDispositionInfo, &fileDisposition, sizeof(fileDisposition)))
-        return false;
-    deleteFile = detail::Handle{};
+    if (!imageRemoved_) {
+        HANDLE rawFile = CreateFileW(extendedImage.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (rawFile == INVALID_HANDLE_VALUE) return false;
+        detail::Handle deleteFile(rawFile);
+        BY_HANDLE_FILE_INFORMATION actualImage{};
+        if (!GetFileInformationByHandle(rawFile, &actualImage) ||
+            actualImage.dwVolumeSerialNumber != expectedImage.dwVolumeSerialNumber ||
+            actualImage.nFileIndexHigh != expectedImage.nFileIndexHigh ||
+            actualImage.nFileIndexLow != expectedImage.nFileIndexLow ||
+            actualImage.nFileSizeHigh != expectedImage.nFileSizeHigh ||
+            actualImage.nFileSizeLow != expectedImage.nFileSizeLow || actualImage.nNumberOfLinks != 1 ||
+            (actualImage.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+            !finalPathEquals(rawFile, extendedImage)) return false;
+        FILE_DISPOSITION_INFO fileDisposition{TRUE};
+        if (!SetFileInformationByHandle(rawFile, FileDispositionInfo, &fileDisposition, sizeof(fileDisposition)))
+            return false;
+        deleteFile = detail::Handle{};
+        imageRemoved_ = true;
+    }
 
-    ancestors_.pop_back();
+    if (!directoryReleased_) {
+        ancestors_.pop_back();
+        directoryReleased_ = true;
+    }
+
     HANDLE rawDirectory = CreateFileW(extendedDirectory.c_str(), DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -299,6 +309,7 @@ bool VerifiedImagePin::retireStagedImage() noexcept {
     deleteDirectory = detail::Handle{};
     imagePath_.clear();
     stagingRoot_.clear();
+    retiring_ = imageRemoved_ = directoryReleased_ = false;
     return true;
 }
 

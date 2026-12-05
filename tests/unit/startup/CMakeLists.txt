@@ -8,10 +8,25 @@ target_compile_definitions(unit_startup_controller PRIVATE
     MOTCHI_STARTUP_FIXTURES="${PROJECT_SOURCE_DIR}/contracts/startup/fixtures/pipe-v2")
 set_tests_properties(unit_startup_controller PROPERTIES LABELS "unit;startup")
 
+motchi_add_test_executable(unit_startup_pipe_v2_cancel
+    SOURCES test_pipe_v2_cancel_read.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_startup_pipe_v2_cancel PROPERTIES LABELS "unit;startup;cancel")
+
+motchi_add_test_executable(unit_startup_adapter_loop
+    SOURCES test_adapter_loop.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_startup_adapter_loop PROPERTIES LABELS "unit;startup;cancel")
+
 motchi_add_test_executable(unit_runtime_retirement
     SOURCES test_runtime_retirement.cpp
     LIBS motchi_startup_shell)
 set_tests_properties(unit_runtime_retirement PROPERTIES LABELS "unit;startup;custody")
+
+motchi_add_test_executable(unit_startup_process_retirement
+    SOURCES test_process_retirement.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_startup_process_retirement PROPERTIES LABELS "unit;startup;custody")
 
 # Manual local process-pair smoke only. It is omitted whenever a network
 # enrollment manifest is configured, and is never part of aggregate CTest.

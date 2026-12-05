@@ -80,7 +80,6 @@ bool StandaloneAdapter::configure(StartupLaunchContext pairContext,
 void StandaloneAdapter::stop() noexcept {
     {
         std::lock_guard lock(mutex_);
-        if (stopRequested_) return;
         stopRequested_ = true;
     }
     helper_.requestStop();
@@ -142,21 +141,39 @@ bool StandaloneAdapter::enqueueConsumeReady(uint32_t generation, const VerifiedH
 }
 
 void StandaloneAdapter::retireTransportAfterOutcomeRejection(uint32_t generation) noexcept {
-    helper_.terminate();
-    if (runtime_.running()) runtime_.terminateStartup();
-    if (cancellation_ && cancellation_->requestedGeneration() == generation) {
-        cancellation_->recordHostRetirement(generation);
-        cancellation_->recordHelperRetirement(generation);
-    }
+    // This callback can run from HelperProcess::readExact while PipeV2Reader is
+    // polling. Defer pair teardown until that read returns to the worker loop.
+    deferredOutcomeRetirement_.request(generation);
+    wake_.notify_all();
 }
 
 bool StandaloneAdapter::enqueueLaunchOutcome(uint32_t generation, uint8_t outcome) noexcept {
     if (!reader_ || !cancellation_ || generation == 0 || outcome < MOTCHI_SP_V2_OUTCOME_STARTED ||
         outcome > MOTCHI_SP_V2_OUTCOME_ABANDONED) return false;
+    if (outcome == MOTCHI_SP_V2_OUTCOME_FAILED || outcome == MOTCHI_SP_V2_OUTCOME_ABANDONED) {
+        // The helper clears the generation after this frame and then attempts
+        // staging deletion. Drop host custody immediately before transferring
+        // that cleanup opportunity; don't send while the runtime still owns it.
+        stagingImage_ = VerifiedImagePin{};
+        if (stagingPinReleasedTestHook_) stagingPinReleasedTestHook_(stagingPinReleasedTestContext_);
+        if (runtimeRunning()) {
+            (void)terminateRuntime(0);
+            uint32_t ignoredExit = 0;
+            if (runtimeRunning()) (void)waitRuntime(0, ignoredExit);
+            if (runtimeRunning()) return false;
+        }
+    }
     const std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_LAUNCH_OUTCOME> payload{outcome, 0, 0, 0};
     const bool sent = reader_->sendOperationPayload(MOTCHI_SP_V2_LAUNCH_OUTCOME, generation, *cancellation_, payload,
                                                      &HelperProcess::writePayloadCallback, &helper_);
     if (sent && outcome == MOTCHI_SP_V2_OUTCOME_STARTED) startedOutcomeSent_ = true;
+    if (sent && (outcome == MOTCHI_SP_V2_OUTCOME_FAILED || outcome == MOTCHI_SP_V2_OUTCOME_ABANDONED)) {
+        // The helper consumes this ordered outcome as a settled failed launch,
+        // clears activeGen, then accepts SHUTDOWN. A later CANCEL is ignored.
+        failedOutcomeSent_ = true;
+        settledErrorSeen_ = true;
+        helperCleanupProof_.settledError(generation);
+    }
     return sent;
 }
 
@@ -169,8 +186,18 @@ bool StandaloneAdapter::executeVerifiedLaunch(uint32_t generation, const Verifie
         return false;
     if (!runtime_.start(std::move(stagingImage_), handoff, generation, handoff.pipePairId,
                         expiresMs, cancellation, true)) return false;
+    {
+        // The finished latch belongs to the current runtime; an earlier attempt's
+        // exit must not end a replacement.
+        std::lock_guard lock(mutex_);
+        runtimeFinished_ = false;
+        runtimeExitCode_ = 0;
+    }
     if (!events_ || !events_->postRuntimeResult(generation, handoff.nonce, true)) {
-        runtime_.terminateStartup();
+        const bool hadRuntime = runtime_.running();
+        (void)runtime_.terminateStartup();
+        detail::publishRuntimeFinishedIfTerminated(hadRuntime, runtime_.running(),
+            [this] { publishRuntimeFinished(1); });
         return false;
     }
     return true;
@@ -185,12 +212,15 @@ bool StandaloneAdapter::createPair() noexcept {
         return false;
     }
     helper_.setReadPoll([](void* context) noexcept {
-        if (context) static_cast<StandaloneAdapter*>(context)->pumpReadOwner();
+        return !context || static_cast<StandaloneAdapter*>(context)->pumpReadOwner();
+    }, this);
+    helper_.setBeforeCancelWrite([](void* context) noexcept {
+        return context ? static_cast<StandaloneAdapter*>(context)->beforeCancelWrite() : HelperProcess::CancelGate::Abort;
     }, this);
     const auto receipt = reader_->receipt();
     if (receipt.id != pairContext_.pairId || receipt.major != MOTCHI_SP_V2_MAJOR ||
         receipt.helloSequence != 1 || receipt.firstOperationGeneration != 1) {
-        helper_.terminate();
+        (void)helper_.terminate();
         reader_.reset();
         return false;
     }
@@ -248,15 +278,23 @@ void StandaloneAdapter::run() noexcept {
             activeGeneration = activeControllerGeneration_;
         }
         if (stopping) break;
+        pollPendingRetirement();
         if (restart) {
-            helper_.terminate();
-            reader_.reset();
-            if (!createPair()) {
-                std::lock_guard lock(mutex_);
-                pairFailed_ = true;
+            // A helper retained after a timed-out wait is released only once its exit is seen.
+            uint32_t ignoredExitCode = 0;
+            if (helper_.running()) (void)helper_.waitForExit(0, ignoredExitCode);
+            // No new pair while earlier custody is unproven. Otherwise fall through so the
+            // runtime is still polled; the next pair query asks for the restart again.
+            if (!helper_.running() && !runtime_.running() && pendingRetirement_.replacementAllowed()) {
+                reader_.reset();
+                if (!createPair()) {
+                    std::lock_guard lock(mutex_);
+                    pairFailed_ = true;
+                }
+                continue;
             }
-            continue;
         }
+        (void)runtime_.pollCleanup();
         if (runtime_.running()) {
             uint32_t code = 0;
             if (runtime_.waitForExit(0, code)) {
@@ -271,22 +309,20 @@ void StandaloneAdapter::run() noexcept {
             runCommand(command);
             continue;
         }
-        if (activeGeneration != 0 && cancellation_ &&
-            cancellation_->requestedGeneration() == activeGeneration && reader_) {
-            helper_.setCancellationGeneration(activeGeneration);
-            const bool sent = reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, activeGeneration,
-                *cancellation_, &HelperProcess::writeNonceCallback, &helper_);
-            if (sent) readFrames(activeGeneration, 0);
-            else finishPair(activeGeneration, true);
-        }
+        if (activeGeneration != 0) serviceCancellation(activeGeneration);
     }
     helper_.requestStop();
-    helper_.terminate();
-    if (runtime_.running()) runtime_.terminateStartup();
+    uint32_t helperExitCode = UINT32_MAX;
+    const bool helperExited = stopHelperBounded(activeControllerGeneration_, helperExitCode);
+    if (runtime_.running()) {
+        const bool hadRuntime = runtime_.running();
+        (void)runtime_.terminateStartup();
+        detail::publishRuntimeFinishedIfTerminated(hadRuntime, runtime_.running(),
+            [this] { publishRuntimeFinished(1); });
+    }
     if (activeControllerGeneration_ != 0 && cancellation_ &&
         cancellation_->requestedGeneration() == activeControllerGeneration_) {
-        cancellation_->recordHostRetirement(activeControllerGeneration_);
-        cancellation_->recordHelperRetirement(activeControllerGeneration_);
+        finishPair(activeControllerGeneration_, true, helperExited, helperExitCode);
     }
     std::lock_guard lock(mutex_);
     pairReady_ = false;
@@ -305,6 +341,12 @@ void StandaloneAdapter::runCommand(Command command) noexcept {
         return;
     }
     helper_.setCancellationGeneration(command.generation);
+    helperCleanupProof_.begin(command.generation);
+    settledErrorSeen_ = false;
+    protectedErrorAwaitingCancel_ = false;
+    cancelRuntimeTerminationRequested_ = false;
+    failedOutcomeSent_ = false;
+    shutdownSent_ = false;
     std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_DEVICE_AUTH> auth{
         command.mode, static_cast<uint8_t>(command.remember ? 1 : 0), 0, 0};
     std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_SELECT_BUILD> select{command.channel, 0, 0, 0};
@@ -333,21 +375,38 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
     for (;;) {
         if (!reader_ || !events_) { finishPair(controllerGeneration, true); return; }
         const auto result = reader_->read(&HelperProcess::readCallback, &helper_);
+        if (failedOutcomeSent_ && shutdownSent_) {
+            finishPair(controllerGeneration, true);
+            return;
+        }
+        if (deferredOutcomeRetirement_.take(controllerGeneration)) {
+            finishPair(controllerGeneration, true);
+            return;
+        }
         if (result != PipeV2Reader::Result::Frame) {
+            if (settledErrorSeen_ && helper_.cancelSent() && shutdownSent_) {
+                finishPair(controllerGeneration, true);
+                return;
+            }
+            const bool cancelPending = cancellation_ &&
+                cancellation_->requestedGeneration() == controllerGeneration;
             uint32_t exitCode = 0;
             if (runtime_.running()) {
                 const bool helperExited = helper_.waitForExit(kPairCleanupMs, exitCode);
                 const bool relinquished = startedOutcomeSent_ && helperExited && exitCode == 0;
                 if (!relinquished) {
-                    runtime_.terminateStartup();
+                    const bool hadRuntime = runtime_.running();
+                    (void)runtime_.terminateStartup();
+                    detail::publishRuntimeFinishedIfTerminated(hadRuntime, runtime_.running(),
+                        [this] { publishRuntimeFinished(1); });
                 }
                 finishPair(controllerGeneration, !relinquished, helperExited, exitCode);
                 return;
             }
-            if (!cancellation_ || cancellation_->requestedGeneration() != controllerGeneration)
+            if (!cancelPending && !settledErrorSeen_)
                 publishFailure(controllerGeneration, result == PipeV2Reader::Result::VersionUnsupported ?
                     MOTCHI_STARTUP_V2_ERR_VERSION_UNSUPPORTED : MOTCHI_STARTUP_V2_ERR_PROTOCOL_VIOLATION, false);
-            finishPair(controllerGeneration, true);
+            finishPair(controllerGeneration, cancelPending || settledErrorSeen_);
             return;
         }
 
@@ -391,10 +450,52 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
             return;
         }
 
-        if (operationType == MOTCHI_SP_V2_DEVICE_AUTH && frameType == MOTCHI_SP_V2_DEVICE_ENTITLEMENTS) return;
-        if (frameType == MOTCHI_SP_V2_ERROR || frameType == MOTCHI_SP_V2_CANCELLED) {
-            uint32_t exitCode = 0;
-            if (!helper_.waitForExit(kPairCleanupMs, exitCode)) helper_.terminate();
+        if (operationType == MOTCHI_SP_V2_DEVICE_AUTH && frameType == MOTCHI_SP_V2_DEVICE_ENTITLEMENTS) {
+            if (!helper_.cancelSent() || !cancellation_ ||
+                cancellation_->requestedGeneration() != controllerGeneration) return;
+            // CANCEL may have been written from the read callback while this
+            // final auth frame was being assembled. Keep the sole reader alive
+            // until the matching ACK or the original cleanup deadline.
+            operationType = 0;
+            continue;
+        }
+        if (frameType == MOTCHI_SP_V2_ERROR) {
+            const auto errorCode = decoded->error.code;
+            if (errorCode == MOTCHI_STARTUP_V2_ERR_STAGING_FAILED &&
+                decoded->protocolState == MOTCHI_STARTUP_V2_STATE_CANCELLING) {
+                publishFailure(controllerGeneration, errorCode, false);
+                finishPair(controllerGeneration, true);
+                return;
+            }
+            if (errorCode == MOTCHI_STARTUP_V2_ERR_SESSION_EXPIRED) {
+                protectedErrorAwaitingCancel_ = true;
+            } else {
+                settledErrorSeen_ = true;
+                helperCleanupProof_.settledError(controllerGeneration);
+            }
+            if (helper_.cancelSent() && settledErrorSeen_) {
+                if (!shutdownSent_ && reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+                    shutdownSent_ = true;
+                    helperCleanupProof_.shutdownSent(controllerGeneration);
+                }
+                operationType = 0;
+                continue;
+            }
+            return;
+        }
+        if (frameType == MOTCHI_SP_V2_CANCELLED) {
+            const auto deadline = cancellation_ ? cancellation_->retirementDeadline(controllerGeneration) : 0;
+            helperCleanupProof_.cancelled(controllerGeneration, reader_->correlatedCancel(),
+                deadline != 0 && decoded->receivedMs < deadline);
+            // The helper keeps serving after CANCELLED. Only now is it safe to
+            // request its clean exit; SHUTDOWN before this ACK can strand proof.
+            if (!shutdownSent_ &&
+                detail::nextHelperControlFrame(false, reader_->correlatedCancel(), helper_.cancelSent()) ==
+                    detail::HelperControlFrame::Shutdown &&
+                reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+                shutdownSent_ = true;
+                helperCleanupProof_.shutdownSent(controllerGeneration);
+            }
             finishPair(controllerGeneration, true);
             return;
         }
@@ -404,23 +505,44 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
 
 void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired, bool helperAlreadyExited,
                                    uint32_t helperExitCode) noexcept {
+    bool hostExited = !runtimeRunning();
+    if (retired && !hostExited) {
+        if (!(cancellation_ && cancellation_->requestedGeneration() == controllerGeneration &&
+              cancelRuntimeTerminationRequested_)) {
+            const bool hadRuntime = runtimeRunning();
+            hostExited = terminateRuntime(2'000);
+            detail::publishRuntimeFinishedIfTerminated(hadRuntime, runtimeRunning(),
+                [this] { publishRuntimeFinished(1); });
+        }
+        hostExited = hostExited || !runtimeRunning();
+    }
+    if (!hostExited) hostExited = !runtimeRunning();
     uint32_t exitCode = 0;
-    const bool helperExited = helperAlreadyExited || helper_.waitForExit(kPairCleanupMs, exitCode);
+    bool helperExited = helperAlreadyExited;
     if (helperAlreadyExited) exitCode = helperExitCode;
-    if (!helperExited) helper_.terminate();
+    else {
+        const uint32_t waitMs = cleanupWaitMs(controllerGeneration, kPairCleanupMs);
+        helperExited = waitHelper(waitMs, exitCode);
+    }
+    if (!helperExited && !helper_.cleanupMayBeActive() &&
+        !(cancellation_ && controllerGeneration != 0 &&
+          cancellation_->requestedGeneration() == controllerGeneration)) {
+        helperExited = terminateHelper();
+        if (helperExited) exitCode = UINT32_MAX;  // A forced exit is not clean SHUTDOWN proof.
+    }
+    if (controllerGeneration != 0 && startedOutcomeSent_)
+        helperCleanupProof_.successfulHandoffExit(controllerGeneration, helperExited, exitCode);
+    if (controllerGeneration != 0)
+        helperCleanupProof_.processExit(controllerGeneration, helperExited, exitCode);
     if (!retired && startedOutcomeSent_ && helperExited && exitCode == 0) {
         runtime_.allowScopedCleanup();
     }
     stagingImage_ = VerifiedImagePin{};
     stagedHandoff_ = {};
     if (retired && cancellation_ && controllerGeneration != 0) {
-        const uint64_t until = GetTickCount64() + kPairCleanupMs;
-        while (GetTickCount64() < until && cancellation_->requestedGeneration() != controllerGeneration)
-            Sleep(5);
-        if (cancellation_->requestedGeneration() == controllerGeneration) {
-            cancellation_->recordHostRetirement(controllerGeneration);
-            cancellation_->recordHelperRetirement(controllerGeneration);
-        }
+        pendingRetirement_.begin(controllerGeneration, helperExited,
+                                  hostExited && runtimeCleanupSucceeded(), helperCleanupProof_.cleanupProven());
+        pollPendingRetirement();
     }
     {
         std::lock_guard lock(mutex_);
@@ -435,6 +557,37 @@ void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired, 
     wake_.notify_all();
 }
 
+void StandaloneAdapter::pollPendingRetirement() noexcept {
+    const uint32_t generation = pendingRetirement_.generation();
+    if (generation == 0) return;
+    bool helperRetired = !helper_.running();
+    if (!helperRetired) {
+        uint32_t ignoredExitCode = 0;
+        helperRetired = helper_.waitForExit(0, ignoredExitCode);
+    }
+    bool hostRetired = !runtime_.running() && runtime_.cleanupSucceeded();
+    if (!hostRetired) {
+        uint32_t ignoredExitCode = 0;
+        if (runtime_.running() && runtime_.waitForExit(0, ignoredExitCode)) {
+            if (!runtime_.cleanupSucceeded()) ignoredExitCode = 1;
+            publishRuntimeFinished(ignoredExitCode);
+        }
+        (void)runtime_.pollCleanup();
+        hostRetired = !runtime_.running() && runtime_.cleanupSucceeded();
+    }
+    pendingRetirement_.update(generation, helperRetired, hostRetired, helperCleanupProof_.cleanupProven());
+    if (cancellation_) (void)pendingRetirement_.publishWhenRequested(cancellation_->requestedGeneration(),
+        [this](uint32_t value) { cancellation_->recordHelperRetirement(value); },
+        [this](uint32_t value) { cancellation_->recordHostRetirement(value); });
+}
+
+void StandaloneAdapter::publishRuntimeFinished(uint32_t exitCode) noexcept {
+    std::lock_guard lock(mutex_);
+    runtimeFinished_ = true;
+    runtimeExitCode_ = exitCode;
+    wake_.notify_all();
+}
+
 void StandaloneAdapter::publishFailure(uint32_t generation, uint16_t code, bool retryable) noexcept {
     if (!events_ || generation == 0) return;
     ProviderEvent event;
@@ -445,10 +598,132 @@ void StandaloneAdapter::publishFailure(uint32_t generation, uint16_t code, bool 
     (void)events_->post(event);
 }
 
-void StandaloneAdapter::pumpReadOwner() noexcept {
+bool StandaloneAdapter::pumpReadOwner() noexcept {
+    const uint32_t generation = activeControllerGeneration_;
     if (events_) (void)dispatchConsumeReady(*events_);
     (void)dispatchVerifiedLaunch(events_.get());
     (void)dispatchLaunchOutcome();
+    if (generation != 0 && failedOutcomeSent_ && !shutdownSent_ && reader_ &&
+        reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+        shutdownSent_ = true;
+        helperCleanupProof_.shutdownSent(generation);
+    }
+    if (generation != 0 && failedOutcomeSent_ && shutdownSent_) return true;
+    return generation == 0 || !deferredOutcomeRetirement_.requested(generation);
+}
+
+HelperProcess::CancelGate StandaloneAdapter::beforeCancelWrite() noexcept {
+    if (failedOutcomeSent_) return HelperProcess::CancelGate::Settled;
+    if (!cancellation_ || activeControllerGeneration_ == 0) return HelperProcess::CancelGate::Abort;
+    const uint64_t deadline = cancellation_->retirementDeadline(activeControllerGeneration_);
+    if (deadline == 0) return HelperProcess::CancelGate::Abort;
+    if (cancelWriteGeneration_ != activeControllerGeneration_) {
+        cancelWriteGeneration_ = activeControllerGeneration_;
+        cancelWriteGate_.begin(deadline);
+    }
+    stagingImage_ = VerifiedImagePin{};
+    const bool hadRuntime = runtimeRunning();
+    if (hadRuntime && !cancelRuntimeTerminationRequested_) {
+        cancelRuntimeTerminationRequested_ = true;
+        (void)terminateRuntime(0);
+    }
+    uint32_t ignoredExit = 0;
+    if (runtimeRunning()) (void)waitRuntime(0, ignoredExit);
+    detail::publishRuntimeFinishedIfTerminated(hadRuntime, runtimeRunning(),
+        [this] { publishRuntimeFinished(1); });
+    // The staging pin is dropped above. An exited runtime has released its image
+    // pin: scoped retention is only authorized after a started outcome.
+    if (GetTickCount64() >= deadline) return HelperProcess::CancelGate::Abort;
+    if (!runtimeRunning()) return HelperProcess::CancelGate::Write;
+    return HelperProcess::CancelGate::Wait;
+}
+
+bool StandaloneAdapter::helperRunning() const noexcept {
+    return processTestHooks_.helperRunning ? processTestHooks_.helperRunning(processTestHooks_.context) : helper_.running();
+}
+bool StandaloneAdapter::waitHelper(uint32_t timeoutMs, uint32_t& exitCode) noexcept {
+    return processTestHooks_.helperWait ? processTestHooks_.helperWait(processTestHooks_.context, timeoutMs, exitCode) :
+                                          helper_.waitForExit(timeoutMs, exitCode);
+}
+uint32_t StandaloneAdapter::cleanupWaitMs(uint32_t generation, uint32_t maximumMs) const noexcept {
+    uint32_t waitMs = cleanupWaitMs(maximumMs);
+    if (!cancellation_ || generation == 0 || cancellation_->requestedGeneration() != generation)
+        return waitMs;
+    const uint64_t deadline = cancellation_->retirementDeadline(generation);
+    if (deadline == 0) return 0;
+    const uint64_t now = cancellation_->monotonicNowMs();
+    return static_cast<uint32_t>(std::min<uint64_t>(waitMs, deadline > now ? deadline - now : 0));
+}
+uint32_t StandaloneAdapter::cleanupWaitMs(uint32_t maximumMs) const noexcept {
+    const uint64_t deadline = helper_.cleanupDeadline();
+    if (deadline == 0 || !cancellation_) return maximumMs;
+    const uint64_t now = cancellation_->monotonicNowMs();
+    return static_cast<uint32_t>(std::min<uint64_t>(maximumMs, deadline > now ? deadline - now : 0));
+}
+bool StandaloneAdapter::stopHelperBounded(uint32_t generation, uint32_t& exitCode) noexcept {
+    if (helper_.quarantined()) return false;
+    const uint32_t waitMs = cleanupWaitMs(generation, kPairCleanupMs);
+    bool exited = waitHelper(waitMs, exitCode);
+    const bool cleanupMayBeActive = helper_.cleanupMayBeActive() ||
+        (cancellation_ && generation != 0 && cancellation_->requestedGeneration() == generation);
+    if (!exited && !cleanupMayBeActive) exited = terminateHelper();
+    if (!exited && cleanupMayBeActive) helper_.quarantine();
+    return exited;
+}
+bool StandaloneAdapter::terminateHelper() noexcept {
+    return processTestHooks_.helperTerminate ? processTestHooks_.helperTerminate(processTestHooks_.context) : helper_.terminate();
+}
+bool StandaloneAdapter::runtimeRunning() const noexcept {
+    return processTestHooks_.runtimeRunning ? processTestHooks_.runtimeRunning(processTestHooks_.context) : runtime_.running();
+}
+bool StandaloneAdapter::runtimeCleanupSucceeded() const noexcept {
+    return processTestHooks_.runtimeCleanup ? processTestHooks_.runtimeCleanup(processTestHooks_.context) : runtime_.cleanupSucceeded();
+}
+bool StandaloneAdapter::waitRuntime(uint32_t timeoutMs, uint32_t& exitCode) noexcept {
+    return processTestHooks_.runtimeWait ? processTestHooks_.runtimeWait(processTestHooks_.context, timeoutMs, exitCode) :
+                                          runtime_.waitForExit(timeoutMs, exitCode);
+}
+bool StandaloneAdapter::terminateRuntime(uint32_t waitMs) noexcept {
+    return processTestHooks_.runtimeTerminate ? processTestHooks_.runtimeTerminate(processTestHooks_.context, waitMs) :
+                                               runtime_.terminateStartup(waitMs);
+}
+
+void StandaloneAdapter::serviceCancellation(uint32_t generation) noexcept {
+    if (!reader_ || !cancellation_ || cancellation_->requestedGeneration() != generation) return;
+    helper_.setCancellationGeneration(generation);
+    if (helper_.cancelSent()) {
+        // A frame callback may have returned after sending CANCEL (for
+        // example, a racing ERROR). Resume the same reader owner to drain ACK.
+        readFrames(generation, 0);
+        return;
+    }
+    if (failedOutcomeSent_) {
+        if (!shutdownSent_ && reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+            shutdownSent_ = true;
+            helperCleanupProof_.shutdownSent(generation);
+            finishPair(generation, true);
+        } else finishPair(generation, true);
+        return;
+    }
+    const auto gate = beforeCancelWrite();
+    if (gate == HelperProcess::CancelGate::Abort) {
+        finishPair(generation, true);
+        return;
+    }
+    if (gate != HelperProcess::CancelGate::Write) return;
+    const bool sent = reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation,
+        *cancellation_, &HelperProcess::writeNonceCallback, &helper_);
+    if (sent && settledErrorSeen_) {
+        if (reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
+            shutdownSent_ = true;
+            helperCleanupProof_.shutdownSent(generation);
+        } else {
+            finishPair(generation, true);
+            return;
+        }
+    }
+    if (sent) readFrames(generation, 0);
+    else finishPair(generation, true);
 }
 
 bool StandaloneAdapter::queueCommand(Command command) noexcept {

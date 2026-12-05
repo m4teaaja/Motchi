@@ -123,6 +123,14 @@ bool Cancellation::launchAllowed(uint32_t generation, uint64_t expiresMs) const 
            now < std::min(expiresMs, deadlineMs_.load());
 }
 
+bool Cancellation::readinessAllowed(uint32_t generation) const noexcept {
+    const uint64_t now = clockNow();
+    const auto state = lifecycle_.load();
+    const uint64_t deadline = deadlineMs_.load();
+    return state.generation() == generation && state.decision() == Decision::LaunchAdmitted &&
+           deadline != 0 && now < deadline;
+}
+
 bool Cancellation::consumeAllowed(uint32_t generation, uint64_t expiresMs) const noexcept {
     const uint64_t now = clockNow();
     const auto state = lifecycle_.load();
@@ -473,8 +481,21 @@ HostOutcome StartupController::arbitrateHostOutcome() noexcept {
             continue;
         }
 
-        const bool retire = committed != Decision::ReadyCommitted && expected.generation() != 0;
-        const auto offset = expected.cleanupOffset() ? expected.cleanupOffset() : cleanupOffset(now);
+        bool retire = committed != Decision::ReadyCommitted && expected.generation() != 0;
+        uint32_t offset = expected.cleanupOffset();
+        if (committed == Decision::ReadyCommitted) {
+            // Ready can be claimed before this worker samples time. Re-sample after
+            // observing that claim and immediately before the terminal CAS so a
+            // delayed arbiter cannot commit Ready from a pre-deadline sample.
+            const uint64_t commitNow = clock_();
+            if (deadline != 0 && commitNow >= deadline) {
+                committed = Decision::Continue;
+                retire = expected.generation() != 0;
+                offset = offset ? offset : cleanupOffset(commitNow);
+            }
+        } else if (retire && offset == 0) {
+            offset = cleanupOffset(now);
+        }
         if (lifecycle.compare_exchange_strong(expected, {expected.generation(), committed,
             retire ? offset : 0, retire, retire && !expected.retired()})) return toHostOutcome(committed);
     }
@@ -520,6 +541,7 @@ bool StartupController::startAuthentication(bool keepSelection) noexcept {
             // AwaitingPair so the host deadline continues while the fresh pair is prepared.
             if (view_ == View::Error) {
                 view_ = View::AwaitingPair;
+                retryAwaitingPair_ = true;
                 return true;
             }
             return view_ == View::AwaitingPair;
@@ -532,6 +554,7 @@ bool StartupController::startAuthentication(bool keepSelection) noexcept {
             return false;
         }
     }
+    retryAwaitingPair_ = false;
     if (!nextGeneration(keepSelection)) return false;
     if (v2Flow_) {
         pipePairId_ = pair->id;
@@ -603,7 +626,7 @@ bool StartupController::retry() noexcept {
 }
 
 bool StartupController::continueWithoutMotchi() noexcept {
-    return view_ == View::Error && requestOutcome(Decision::ContinueRequested, clock_());
+    return recoveryActionsAvailable() && requestOutcome(Decision::ContinueRequested, clock_());
 }
 
 bool StartupController::exit() noexcept {
@@ -639,6 +662,8 @@ void StartupController::requestCleanup(bool retireConnection) noexcept {
     }
     operationActive_ = false;
     sessionOpen_ = false;
+    // Keep this authenticated pair for the generation's single CANCEL and its
+    // cleanup proof. A failure frame itself is not helper retirement evidence.
     cleanupGeneration_ = generation_;
     retirementGeneration_ = generation_;
     cleanupDeadlineMs_ = boundary;
@@ -1018,8 +1043,8 @@ EventResult StartupController::failed(uint32_t generation, Error error, uint8_t 
         retrySelectionAfterAuthentication_ = retryChannel_ != 0;
         requestCleanup(true);
     } else if (retire) {
-        // Every failure can leave the authenticated pipe pair alive, including early auth,
-        // progress, and retryable transport errors. Fence it before exposing Retry.
+        // Every failure can leave cleanup outstanding. Let the adapter prove either
+        // correlated CANCELLED or settled SHUTDOWN before exposing Retry.
         requestCleanup(true);
     }
     operationActive_ = false;

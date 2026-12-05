@@ -5,9 +5,12 @@
 
 namespace motchi::startup {
 
+namespace launch { struct StandaloneAdapterTestAccess; }
+
 // One reader per independently authenticated, exclusively owned helper pipe pair.
 // The transport worker owns reads, writes and both directions' generation budget.
 class PipeV2Reader final {
+    friend struct launch::StandaloneAdapterTestAccess;
 public:
     using ReadExact = bool (*)(void*, std::span<uint8_t>) noexcept;
     using WriteFrame = bool (*)(void*, uint16_t, uint32_t, const HandoffNonce&) noexcept;
@@ -34,8 +37,10 @@ public:
                                             const Cancellation& cancellation,
                                             std::span<const uint8_t> payload,
                                             WritePayloadFrame write, void* context) noexcept;
+    [[nodiscard]] bool sendShutdownFrame(WritePayloadFrame write, void* context) noexcept;
     [[nodiscard]] Result read(ReadExact readExact, void* context) noexcept;
     [[nodiscard]] uint16_t type() const noexcept { return type_; }
+    [[nodiscard]] bool correlatedCancel() const noexcept { return correlatedCancel_; }
     // Available only to the single transport owner between read() and post().
     [[nodiscard]] const std::optional<ProviderEvent>& decodedEvent() const noexcept { return decoded_; }
     // Publish the validated frame. Only READY_CONSUMED takes separate host-owned data.
@@ -47,8 +52,8 @@ private:
     const uint64_t pairId_;
     const MonotonicClock clock_;
     uint32_t nextSequence_ = 1;
-    uint32_t wireGeneration_ = 0;
-    uint32_t controllerGeneration_ = 0;
+    uint32_t wireGeneration_ = 0;       // Per-pipe protocol namespace.
+    uint32_t controllerGeneration_ = 0; // StartupController/Cancellation namespace.
     std::array<uint16_t, 2> frameCounts_{};
     uint16_t type_ = 0;
     bool helloAccepted_ = false;
