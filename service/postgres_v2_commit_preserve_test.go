@@ -26,16 +26,39 @@ func testCommitDenial(action, outcome string) DiscordAudit {
 	}
 }
 
-// waitForCommitBlockedOnLock reports whether a Commit call is parked on the
-// repository lock. Such a call has already passed its lock-free AdmissionClosed
-// check, so admission closed afterwards is observed only under the lock.
-func waitForCommitBlockedOnLock() bool {
+// currentGoroutineID returns the runtime ID of the calling goroutine, read from
+// the header line of its own stack ("goroutine N [state]:").
+func currentGoroutineID() string {
+	buf := make([]byte, 64)
+	fields := strings.Fields(string(buf[:runtime.Stack(buf, false)]))
+	if len(fields) < 2 || fields[0] != "goroutine" {
+		return ""
+	}
+	return fields[1]
+}
+
+// waitForWorkerBlockedOnLock reports whether the goroutine with the given ID is
+// parked in PostgresV2Store.Commit on the repository lock. Only that goroutine's
+// stack block is considered, so another goroutine in Commit or another lock
+// waiter cannot satisfy the wait. Such a call has already passed its lock-free
+// AdmissionClosed check, so admission closed afterwards is observed only under
+// the lock.
+func waitForWorkerBlockedOnLock(workerID string) bool {
+	if workerID == "" {
+		return false
+	}
 	deadline := time.Now().Add(commitLockWaitDeadline)
 	for time.Now().Before(deadline) {
 		buf := make([]byte, 1<<20)
 		dump := string(buf[:runtime.Stack(buf, true)])
-		if strings.Contains(dump, "(*PostgresV2Store).Commit(") && strings.Contains(dump, "sync.(*RWMutex).Lock(") {
-			return true
+		for _, block := range strings.Split(dump, "\n\n") {
+			header, _, _ := strings.Cut(block, "\n")
+			if !strings.HasPrefix(header, "goroutine "+workerID+" ") {
+				continue
+			}
+			if strings.Contains(block, "(*PostgresV2Store).Commit(") && strings.Contains(block, "sync.(*RWMutex).Lock(") {
+				return true
+			}
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -53,7 +76,9 @@ func commitClosedUnderLock(t *testing.T, records []DiscordAudit) (*MemoryDenialJ
 	store.mu.Lock()
 	releases, journaledAtRelease := 0, 0
 	done := make(chan error, 1)
+	workerID := make(chan string, 1)
 	go func() {
+		workerID <- currentGoroutineID()
 		done <- store.Commit(context.Background(), records, func() { t.Error("apply ran after admission closed") }, func() {
 			releases++
 			entries, err := journal.Entries()
@@ -63,7 +88,7 @@ func commitClosedUnderLock(t *testing.T, records []DiscordAudit) (*MemoryDenialJ
 			journaledAtRelease = len(entries)
 		})
 	}()
-	if !waitForCommitBlockedOnLock() {
+	if !waitForWorkerBlockedOnLock(<-workerID) {
 		store.mu.Unlock()
 		t.Fatal("Commit did not reach the repository lock")
 	}
