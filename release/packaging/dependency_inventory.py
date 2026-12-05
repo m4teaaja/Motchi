@@ -12,7 +12,8 @@ import base64
 import hashlib
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 
 MODULES_FILE = "build/ci/foundation/go-modules.txt"
@@ -22,6 +23,21 @@ GO_REQUIRE = re.compile(r"^\s*([^\s()]+)\s+(v[^\s]+)(?:\s+//\s*indirect)?\s*$")
 LOCAL_REPLACE = re.compile(r"^replace\s+([^\s]+)(?:\s+[^\s]+)?\s+=>\s+([^\s]+)\s*$")
 GO_SUM_LINE = re.compile(r"^(\S+)\s+(\S+)\s+(h1:[A-Za-z0-9+/]+={0,2})$")
 ACTION_USE = re.compile(r"^\s*uses:\s*([^@\s]+)@([0-9a-f]{40})\s*(?:#\s*(.*))?$")
+NATIVE_README_REL = "tests/security/release/tuf/testdata/README.md"
+NATIVE_TUF_CMAKE_PATHS = ("tests/security/standalone/native_tuf/CMakeLists.txt",
+                          "tests/security/standalone/native_tuf/state/CMakeLists.txt")
+NATIVE_QA_CMAKE = "client/provisioner/native-qa/CMakeLists.txt"
+NATIVE_QA_LOCK = "client/provisioner/native-qa/dependency-lock.json"
+NATIVE_QA_CONSUMER = "native QA helper (client/provisioner/native-qa)"
+NATIVE_QA_LOCK_READ = re.compile(
+    r'(?im)^[ \t]*file\s*\(\s*READ\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/dependency-lock\.json"\s+\w+\s*\)')
+NATIVE_QA_ARCHIVE_NAMES = {"libsodium": "libsodium-1.0.22-msvc.zip", "nlohmann_json": "json.tar.xz"}
+CMAKE_BRACKET_OPEN = re.compile(r"#\[(=*)\[")
+CMAKE_BRACKET_ARGUMENT = re.compile(r"\[(=*)\[")
+URL_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
+SODIUM_VERSION = "1.0.22"
+NLOHMANN_VERSION = "3.12.0"
+HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class InventoryError(ValueError):
@@ -102,6 +118,151 @@ def go_dependencies(root: Path, module_dir: str) -> list[dict[str, str]]:
     return entries
 
 
+def cmake_active_text(text: str) -> str:
+    """Return CMake text without comments and bracket arguments; quoted arguments are kept verbatim."""
+    out: list[str] = []
+    pos, length, in_quote = 0, len(text), False
+    while pos < length:
+        char = text[pos]
+        if in_quote:
+            # A quoted argument spanning lines must never put its text at a command position.
+            out.append(" " if char == "\n" else char)
+            if char == "\\" and pos + 1 < length:
+                out.append(text[pos + 1])
+                pos += 2
+                continue
+            if char == '"':
+                in_quote = False
+            pos += 1
+        elif char == '"':
+            in_quote = True
+            out.append(char)
+            pos += 1
+        elif char == "[" and (bracket := CMAKE_BRACKET_ARGUMENT.match(text, pos)):
+            end = text.find("]" + bracket.group(1) + "]", bracket.end())
+            if end < 0:
+                raise InventoryError("unterminated CMake bracket argument")
+            pos = end + len(bracket.group(1)) + 2
+            out.append(" ")
+        elif char == "#":
+            bracket = CMAKE_BRACKET_OPEN.match(text, pos)
+            if bracket:
+                close = "]" + bracket.group(1) + "]"
+                end = text.find(close, bracket.end())
+                if end < 0:
+                    raise InventoryError("unterminated CMake bracket comment")
+                pos = end + len(close)
+                out.append(" ")
+            else:
+                end = text.find("\n", pos)
+                pos = length if end < 0 else end
+        else:
+            out.append(char)
+            pos += 1
+    return "".join(out)
+
+
+def fetchcontent_pin(root: Path, relative: str, name: str = "nlohmann_json") -> dict:
+    """Return the URL and URL_HASH of one active FetchContent_Declare block, read from the same block."""
+    text = require_file(root, relative).read_text(encoding="utf-8")
+    active = cmake_active_text(text)
+    blocks = re.findall(r"(?im)^[ \t]*FetchContent_Declare\s*\(\s*" + re.escape(name) + r"\b([^)]*)\)", active)
+    if len(blocks) != 1:
+        raise InventoryError(f"tracked {name} FetchContent_Declare block missing or duplicated: {relative}")
+    urls = re.findall(r"^[ \t]*URL[ \t]+(\S+)[ \t]*$", blocks[0], re.MULTILINE)
+    hashes = re.findall(r"\bURL_HASH[ \t]+SHA256=(\S+)", blocks[0])
+    if len(urls) != 1 or len(hashes) != 1:
+        raise InventoryError(f"tracked {name} URL or URL_HASH missing or duplicated in FetchContent_Declare: {relative}")
+    if not HEX_SHA256.fullmatch(hashes[0]):
+        raise InventoryError(f"malformed tracked URL_HASH for {name} in {relative}")
+    return {"path": relative, "sha256": hashes[0], "url": urls[0]}
+
+
+def native_qa_text(lock: dict, key: str, field: str, version: str) -> str:
+    entry = lock.get(key)
+    if not isinstance(entry, dict):
+        raise InventoryError(f"native QA lock lacks {key} entry: {NATIVE_QA_LOCK}")
+    if entry.get("version") != version:
+        raise InventoryError(f"native QA pin version mismatch for {key} in {NATIVE_QA_LOCK}")
+    value = entry.get(field)
+    if not isinstance(value, str) or not value:
+        raise InventoryError(f"malformed native QA pin {key}.{field} in {NATIVE_QA_LOCK}")
+    return value
+
+
+def native_qa_digest(lock: dict, key: str, field: str, version: str) -> str:
+    value = native_qa_text(lock, key, field, version)
+    if not HEX_SHA256.fullmatch(value):
+        raise InventoryError(f"malformed native QA pin {key}.{field} in {NATIVE_QA_LOCK}")
+    return value
+
+
+def native_qa_archive_url(lock: dict, key: str, version: str) -> str:
+    value = native_qa_text(lock, key, "archive", version)
+    expected = NATIVE_QA_ARCHIVE_NAMES[key]
+    try:
+        parts = urlsplit(value)
+    except ValueError as exc:
+        raise InventoryError(f"malformed native QA pin {key}.archive in {NATIVE_QA_LOCK}") from exc
+    if (parts.scheme != "https" or not URL_HOST.fullmatch(parts.netloc) or parts.query or parts.fragment
+            or PurePosixPath(parts.path).name != expected):
+        raise InventoryError(f"malformed native QA pin {key}.archive in {NATIVE_QA_LOCK}: expected an https URL for {expected}")
+    return value
+
+
+def native_qa_helper_inputs(root: Path, tuf_sodium_source: str, tuf_sodium_static: str,
+                            tuf_sodium_license_digest: str,
+                            tuf_nlohmann_pins: list[dict]) -> tuple[list[dict], bool]:
+    cmake_text = require_file(root, NATIVE_QA_CMAKE).read_text(encoding="utf-8")
+    if not NATIVE_QA_LOCK_READ.search(cmake_active_text(cmake_text)):
+        raise InventoryError(f"native QA CMake has no active read of its tracked lock: {NATIVE_QA_CMAKE}")
+    lock_path = require_file(root, NATIVE_QA_LOCK)
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise InventoryError(f"malformed native QA lock: {NATIVE_QA_LOCK}") from exc
+    if not isinstance(lock, dict):
+        raise InventoryError(f"malformed native QA lock: {NATIVE_QA_LOCK}")
+    sodium = lock.get("libsodium", {})
+    sodium_license_name = sodium.get("license") if isinstance(sodium, dict) else None
+    if not isinstance(sodium_license_name, str) or not sodium_license_name:
+        sodium_license_name = "NOT_RECORDED_IN_TRACKED_FILE"
+    sodium_url = native_qa_archive_url(lock, "libsodium", SODIUM_VERSION)
+    sodium_archive = native_qa_digest(lock, "libsodium", "archive_sha256", SODIUM_VERSION)
+    sodium_static = native_qa_digest(lock, "libsodium", "static_library_sha256", SODIUM_VERSION)
+    nlohmann_url = native_qa_archive_url(lock, "nlohmann_json", NLOHMANN_VERSION)
+    nlohmann_archive = native_qa_digest(lock, "nlohmann_json", "archive_sha256", NLOHMANN_VERSION)
+    # Static libraries are comparable only when both consumers name the same source archive digest.
+    # The native QA helper uses the upstream prebuilt MSVC archive; the test comparator builds from source.
+    same_build = sodium_archive == tuf_sodium_source
+    if same_build:
+        if sodium_static != tuf_sodium_static:
+            raise InventoryError(f"native QA libsodium {SODIUM_VERSION} static library pin disagrees with tracked pin: {NATIVE_QA_LOCK}")
+        static_check = "PASS_SAME_SOURCE_ARCHIVE_MATCHES_TEST_COMPARATOR_PIN"
+    else:
+        static_check = "NOT_COMPARED_DIFFERENT_BUILD"
+    for pin in tuf_nlohmann_pins:
+        if pin["sha256"] != nlohmann_archive or pin["url"] != nlohmann_url:
+            raise InventoryError(f"native QA nlohmann/json {NLOHMANN_VERSION} pin disagrees with tracked pin in {pin['path']}")
+    records = [
+        {"name": "libsodium", "version": SODIUM_VERSION, "consumer": NATIVE_QA_CONSUMER,
+         "archive_url": sodium_url, "archive_kind": "upstream MSVC archive",
+         "archive_sha256": sodium_archive, "static_library_sha256": sodium_static,
+         "static_library_pin_check": static_check,
+         "source_evidence": [NATIVE_QA_LOCK, NATIVE_QA_CMAKE],
+         "license": {"name": sodium_license_name, "name_source": NATIVE_QA_LOCK,
+                     "text_sha256": tuf_sodium_license_digest,
+                     "text_sha256_source": NATIVE_README_REL}},
+        {"name": "nlohmann/json", "version": NLOHMANN_VERSION, "consumer": NATIVE_QA_CONSUMER,
+         "archive_url": nlohmann_url, "archive_kind": "upstream release archive",
+         "archive_sha256": nlohmann_archive, "static_library_sha256": "NOT_TRACKED",
+         "archive_pin_check": "PASS_MATCHES_TEST_TUF_URL_HASH",
+         "source_evidence": [NATIVE_QA_LOCK, NATIVE_QA_CMAKE] + [pin["path"] for pin in tuf_nlohmann_pins],
+         "license": {"name": "NOT_RECORDED_IN_TRACKED_FILE"}},
+    ]
+    return records, not same_build
+
+
 def build_inventory(root: Path) -> dict:
     module_index = require_file(root, MODULES_FILE)
     module_dirs = [line.strip() for line in module_index.read_text(encoding="utf-8").splitlines()
@@ -150,26 +311,24 @@ def build_inventory(root: Path) -> dict:
         path = root / relative
         if path.is_file():
             notices.append({"path": relative, "sha256": sha256(path), "scope": "notice_or_product_license"})
-    native_readme_rel = "tests/security/release/tuf/testdata/README.md"
+    native_readme_rel = NATIVE_README_REL
     native_readme = require_file(root, native_readme_rel)
     readme_text = native_readme.read_text(encoding="utf-8")
-    sodium_archive = re.search(r"source archive SHA-256 ([0-9a-f]{64})", readme_text)
-    sodium_library = re.search(r"static libsodium\.lib SHA-256 ([0-9a-f]{64})", readme_text)
-    sodium_license = re.search(r"upstream ISC license SHA-256 ([0-9a-f]{64})", readme_text)
-    json_hashes = []
-    native_cmake_paths = ("tests/security/standalone/native_tuf/CMakeLists.txt",
-                          "tests/security/standalone/native_tuf/state/CMakeLists.txt")
-    for relative in native_cmake_paths:
-        cmake_text = require_file(root, relative).read_text(encoding="utf-8")
-        match = re.search(r"URL_HASH\s+SHA256=([0-9a-f]{64})", cmake_text)
-        if match:
-            json_hashes.append({"path": relative, "sha256": match.group(1)})
-    native = [{"name": "libsodium", "version": "1.0.22", "scope": "test-only native TUF comparator",
+    sodium_archive = re.search(r"source archive SHA-256 ([0-9a-f]{64})(?![0-9A-Za-z])", readme_text)
+    sodium_library = re.search(r"static libsodium\.lib SHA-256 ([0-9a-f]{64})(?![0-9A-Za-z])", readme_text)
+    sodium_license = re.search(r"upstream ISC license SHA-256 ([0-9a-f]{64})(?![0-9A-Za-z])", readme_text)
+    if not (sodium_archive and sodium_library and sodium_license):
+        raise InventoryError(f"tracked libsodium {SODIUM_VERSION} pins missing or malformed in {native_readme_rel}: "
+                             "source archive, static library and license digests are required")
+    json_hashes = [fetchcontent_pin(root, relative) for relative in NATIVE_TUF_CMAKE_PATHS]
+    native_qa, native_qa_builds_differ = native_qa_helper_inputs(
+        root, sodium_archive.group(1), sodium_library.group(1), sodium_license.group(1), json_hashes)
+    native = [{"name": "libsodium", "version": SODIUM_VERSION, "scope": "test-only native TUF comparator",
                "source_evidence": native_readme_rel,
-               "source_archive_sha256": sodium_archive.group(1) if sodium_archive else "NOT_RECORDED",
-               "static_library_sha256": sodium_library.group(1) if sodium_library else "NOT_RECORDED",
-               "license": {"name": "ISC", "text_sha256": sodium_license.group(1) if sodium_license else "NOT_RECORDED"}},
-              {"name": "nlohmann/json", "version": "3.12.0", "scope": "test-only native TUF fixture",
+               "source_archive_sha256": sodium_archive.group(1),
+               "static_library_sha256": sodium_library.group(1),
+               "license": {"name": "ISC", "text_sha256": sodium_license.group(1)}},
+              {"name": "nlohmann/json", "version": NLOHMANN_VERSION, "scope": "test-only native TUF fixture",
                "source_evidence": json_hashes, "license": "NOT_RECORDED_IN_TRACKED_NATIVE_FIXTURE_MANIFEST"}]
     go_license_path = root / "release/packaging/go-license-notices.json"
     go_license_notices = []
@@ -185,11 +344,16 @@ def build_inventory(root: Path) -> dict:
             "toolchain_lock": {"path": lock_rel, "sha256": sha256(lock_path), "tools": tools},
             "github_actions": [{"name": name, **details} for name, details in sorted(actions.items())],
             "github_actions_source_sha256": sha256(actions_path),
-            "native_test_inputs": native, "tracked_notice_evidence": notices,
+            "native_test_inputs": native, "native_qa_helper_inputs": native_qa,
+            "tracked_notice_evidence": notices,
             "go_license_notices": go_license_notices,
             "gaps": ["license texts are not inventoried for pinned toolchain tools",
                      "20 of 21 copied Go license/notice files contain no explicit SPDX identifier; no identifier is inferred",
-                     "hosted runner images are not pinned in the toolchain lock"]}
+                     "hosted runner images are not pinned in the toolchain lock",
+                     "native QA helper dependency license, notice and SBOM treatment is not decided",
+                     "native QA nlohmann/json license is not recorded in any tracked file"]
+                    + (["native QA and test-only consumers use different builds of libsodium 1.0.22; the static libraries are recorded separately and not compared"]
+                       if native_qa_builds_differ else [])}
 
 
 def main() -> int:
