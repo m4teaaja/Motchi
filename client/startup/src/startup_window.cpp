@@ -20,6 +20,7 @@ constexpr int kContinue = 106;
 constexpr int kExit = 107;
 constexpr int kHeading = 108;
 constexpr int kRemember = 109;
+constexpr int kRemembered = 110;
 constexpr DWORD kWindowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 constexpr DWORD kWindowExStyle = WS_EX_APPWINDOW | WS_EX_CONTROLPARENT;
 constexpr int kClientWidth = 400;
@@ -99,8 +100,11 @@ void update(HWND window) {
     ShowWindow(GetDlgItem(window, kChannel), selecting ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kProgress), view == View::Progress ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kPrimary), (selecting || dormant) ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, kRemember), dormant &&
-        controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive ? SW_SHOW : SW_HIDE);
+    const bool interactiveDormant = dormant &&
+        controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive;
+    ShowWindow(GetDlgItem(window, kRemember), interactiveDormant ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, kRemembered), interactiveDormant ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(window, kRemembered), dormant);
     ShowWindow(GetDlgItem(window, kRetry), error ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kContinue), recovery ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kExit), recovery ? SW_SHOW : SW_HIDE);
@@ -204,7 +208,7 @@ void layoutControls(HWND window, UINT dpi, WindowState& state) noexcept {
     constexpr Placement placements[] = {
         {kHeading, 28, 18, 344, 24}, {kChannelLabel, 28, 120, 344, 20}, {kChannel, 28, 144, 344, 180},
         {kStatus, 28, 40, 344, 68}, {kProgress, 28, 102, 344, 14},
-        {kRemember, 28, 144, 220, 24},
+        {kRemember, 28, 144, 220, 24}, {kRemembered, 28, 176, 344, 36},
         {kPrimary, 188, 356, 184, 36}, {kRetry, 28, 356, 104, 36},
         {kContinue, 140, 356, 152, 36}, {kExit, 300, 356, 72, 36},
     };
@@ -252,6 +256,9 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                       kChannel, 28, 144, 344, 180);
         createControl(window, L"BUTTON", L"Remember Me on this device", WS_TABSTOP | BS_AUTOCHECKBOX,
                       kRemember, 28, 144, 220, 24);
+        // Explicit remembered request: never starts automatically, and it always sends remember=off.
+        createControl(window, L"BUTTON", L"Use remembered sign-in", WS_TABSTOP | BS_PUSHBUTTON,
+                      kRemembered, 28, 176, 344, 36);
         createControl(window, L"BUTTON", L"Start fresh build", WS_TABSTOP | BS_DEFPUSHBUTTON,
                       kPrimary, 188, 356, 184, 36);
         createControl(window, L"BUTTON", L"Retry", WS_TABSTOP | BS_PUSHBUTTON, kRetry, 28, 356, 104, 36);
@@ -269,7 +276,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (message == DM_GETDEFID) {
-        if (controller.view() == View::Dormant) return MAKELRESULT(kPrimary, DC_HASDEFID);
+        if (controller.view() == View::Dormant) {
+            // Enter follows the focused remembered action, never the interactive default.
+            const bool rememberedFocused = GetFocus() == GetDlgItem(window, kRemembered);
+            return MAKELRESULT(rememberedFocused ? kRemembered : kPrimary, DC_HASDEFID);
+        }
         if (controller.view() == View::SelectBuild) return MAKELRESULT(kPrimary, DC_HASDEFID);
         if (controller.recoveryActionsAvailable())
             return MAKELRESULT(controller.retryAvailable() ? kRetry : kContinue, DC_HASDEFID);
@@ -288,9 +299,16 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         }
         else if (id == kContinue) (void)controller.continueWithoutMotchi();
         else if (id == kPrimary && controller.view() == View::Dormant) {
+            // A preconfigured remembered request starts as configured. Any other dormant choice applies the
+            // checkbox, even when the shell presets Interactive (the preset only selects the V2 flow).
             const bool remember = SendMessageW(GetDlgItem(window, kRemember), BM_GETCHECK, 0, 0) == BST_CHECKED;
-            if (controller.hasAuthenticationRequest() ||
+            if (controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered ||
                 controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, remember))
+                (void)controller.begin();
+        }
+        else if (id == kRemembered && controller.view() == View::Dormant) {
+            // The checkbox is deliberately not read here: a remembered request is always remember=off.
+            if (controller.setAuthenticationRequest(AuthenticationRequestMode::Remembered, false))
                 (void)controller.begin();
         }
         else if (id == kPrimary && controller.view() == View::SelectBuild) {
@@ -368,7 +386,10 @@ HWND createStartupWindow(HINSTANCE instance, StartupController* controller, HWND
     controller->bindEventQueue(attached->events.get());
     if (controller->view() == View::Dormant) {
         (void)controller->armHostDeadline();
-        if (controller->hasAuthenticationRequest()) (void)controller->begin();
+        // Only a preconfigured remembered request starts directly; interactive mode waits for the user.
+        if (controller->hasAuthenticationRequest() &&
+            controller->authenticationRequestMode() == AuthenticationRequestMode::Remembered)
+            (void)controller->begin();
     }
     update(window);
     if (show) {
