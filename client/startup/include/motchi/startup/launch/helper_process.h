@@ -28,6 +28,7 @@ public:
     using BeforeCancelWrite = CancelGate (*)(void*) noexcept;
     using ReadChunk = bool (*)(void*, std::span<uint8_t>, size_t&) noexcept;
     using WriteChunk = bool (*)(void*, std::span<const uint8_t>) noexcept;
+    using TestTerminate = void (*)(void*) noexcept;
     HelperProcess() = default;
     HelperProcess(const HelperProcess&) = delete;
     HelperProcess& operator=(const HelperProcess&) = delete;
@@ -43,7 +44,8 @@ public:
         beforeCancelWrite_ = callback; beforeCancelWriteContext_ = context;
     }
     void requestStop() noexcept { stopRequested_.request(); }
-    [[nodiscard]] bool running() const noexcept { return static_cast<bool>(process_); }
+    // A quarantined helper was never seen to exit, so it still counts as running.
+    [[nodiscard]] bool running() const noexcept { return quarantined_ || static_cast<bool>(process_); }
     [[nodiscard]] bool cancelSent() const noexcept { return cancelSent_; }
     [[nodiscard]] uint32_t processId() const noexcept { return processId_; }
     [[nodiscard]] bool readExact(std::span<uint8_t> bytes) noexcept;
@@ -53,6 +55,10 @@ public:
                                   const HandoffNonce& nonce) noexcept;
     [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
     [[nodiscard]] bool terminate() noexcept;
+    void quarantine() noexcept;
+    [[nodiscard]] bool cleanupMayBeActive() const noexcept {
+        return cancelSent_ || shutdownAttempted_ || quarantined_;
+    }
 
     [[nodiscard]] static bool readCallback(void* context, std::span<uint8_t> bytes) noexcept;
     [[nodiscard]] static bool writePayloadCallback(void* context, uint16_t type, uint32_t generation,
@@ -82,11 +88,14 @@ private:
     uint32_t outputSequence_ = 0;
     uint64_t deadline_ = 0;
     bool cancelSent_ = false;
+    bool shutdownAttempted_ = false;
+    bool quarantined_ = false;
     bool jobAssigned_ = false;
     BeforeCancelWrite beforeCancelWrite_ = nullptr;
     void* beforeCancelWriteContext_ = nullptr;
     ReadChunk testRead_ = nullptr;
     WriteChunk testWrite_ = nullptr;
+    TestTerminate testTerminate_ = nullptr;
     void* testIoContext_ = nullptr;
 };
 

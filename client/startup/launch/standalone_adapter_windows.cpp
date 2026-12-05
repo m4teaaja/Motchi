@@ -150,6 +150,19 @@ void StandaloneAdapter::retireTransportAfterOutcomeRejection(uint32_t generation
 bool StandaloneAdapter::enqueueLaunchOutcome(uint32_t generation, uint8_t outcome) noexcept {
     if (!reader_ || !cancellation_ || generation == 0 || outcome < MOTCHI_SP_V2_OUTCOME_STARTED ||
         outcome > MOTCHI_SP_V2_OUTCOME_ABANDONED) return false;
+    if (outcome == MOTCHI_SP_V2_OUTCOME_FAILED || outcome == MOTCHI_SP_V2_OUTCOME_ABANDONED) {
+        // The helper clears the generation after this frame and then attempts
+        // staging deletion. Drop host custody immediately before transferring
+        // that cleanup opportunity; don't send while the runtime still owns it.
+        stagingImage_ = VerifiedImagePin{};
+        if (stagingPinReleasedTestHook_) stagingPinReleasedTestHook_(stagingPinReleasedTestContext_);
+        if (runtimeRunning()) {
+            (void)terminateRuntime(0);
+            uint32_t ignoredExit = 0;
+            if (runtimeRunning()) (void)waitRuntime(0, ignoredExit);
+            if (runtimeRunning()) return false;
+        }
+    }
     const std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_LAUNCH_OUTCOME> payload{outcome, 0, 0, 0};
     const bool sent = reader_->sendOperationPayload(MOTCHI_SP_V2_LAUNCH_OUTCOME, generation, *cancellation_, payload,
                                                      &HelperProcess::writePayloadCallback, &helper_);
@@ -299,7 +312,8 @@ void StandaloneAdapter::run() noexcept {
         if (activeGeneration != 0) serviceCancellation(activeGeneration);
     }
     helper_.requestStop();
-    const bool helperExited = helper_.terminate();
+    uint32_t helperExitCode = UINT32_MAX;
+    const bool helperExited = stopHelperBounded(activeControllerGeneration_, helperExitCode);
     if (runtime_.running()) {
         const bool hadRuntime = runtime_.running();
         (void)runtime_.terminateStartup();
@@ -308,7 +322,7 @@ void StandaloneAdapter::run() noexcept {
     }
     if (activeControllerGeneration_ != 0 && cancellation_ &&
         cancellation_->requestedGeneration() == activeControllerGeneration_) {
-        finishPair(activeControllerGeneration_, true, helperExited, UINT32_MAX);
+        finishPair(activeControllerGeneration_, true, helperExited, helperExitCode);
     }
     std::lock_guard lock(mutex_);
     pairReady_ = false;
@@ -362,24 +376,16 @@ void StandaloneAdapter::readFrames(uint32_t controllerGeneration, uint16_t opera
         if (!reader_ || !events_) { finishPair(controllerGeneration, true); return; }
         const auto result = reader_->read(&HelperProcess::readCallback, &helper_);
         if (failedOutcomeSent_ && shutdownSent_) {
-            uint32_t code = UINT32_MAX;
-            const bool exited = waitHelper(kPairCleanupMs, code);
-            finishPair(controllerGeneration, true, exited, code);
+            finishPair(controllerGeneration, true);
             return;
         }
         if (deferredOutcomeRetirement_.take(controllerGeneration)) {
-            if (failedOutcomeSent_ && shutdownSent_) {
-                uint32_t code = UINT32_MAX;
-                const bool exited = waitHelper(kPairCleanupMs, code);
-                finishPair(controllerGeneration, true, exited, code);
-            } else finishPair(controllerGeneration, true);
+            finishPair(controllerGeneration, true);
             return;
         }
         if (result != PipeV2Reader::Result::Frame) {
             if (settledErrorSeen_ && helper_.cancelSent() && shutdownSent_) {
-                uint32_t code = UINT32_MAX;
-                const bool exited = waitHelper(kPairCleanupMs, code);
-                finishPair(controllerGeneration, true, exited, code);
+                finishPair(controllerGeneration, true);
                 return;
             }
             const bool cancelPending = cancellation_ &&
@@ -521,9 +527,13 @@ void StandaloneAdapter::finishPair(uint32_t controllerGeneration, bool retired, 
             const uint64_t now = GetTickCount64();
             waitMs = deadline > now ? static_cast<uint32_t>(std::min<uint64_t>(waitMs, deadline - now)) : 0;
         }
+        if (controllerGeneration != 0 && cancellation_)
+            waitMs = cleanupWaitMs(controllerGeneration, waitMs);
         helperExited = waitHelper(waitMs, exitCode);
     }
-    if (!helperExited && !helper_.cancelSent()) {
+    if (!helperExited && !helper_.cleanupMayBeActive() &&
+        !(cancellation_ && controllerGeneration != 0 &&
+          cancellation_->requestedGeneration() == controllerGeneration)) {
         helperExited = terminateHelper();
         if (helperExited) exitCode = UINT32_MAX;  // A forced exit is not clean SHUTDOWN proof.
     }
@@ -642,6 +652,23 @@ bool StandaloneAdapter::waitHelper(uint32_t timeoutMs, uint32_t& exitCode) noexc
     return processTestHooks_.helperWait ? processTestHooks_.helperWait(processTestHooks_.context, timeoutMs, exitCode) :
                                           helper_.waitForExit(timeoutMs, exitCode);
 }
+uint32_t StandaloneAdapter::cleanupWaitMs(uint32_t generation, uint32_t maximumMs) const noexcept {
+    if (!cancellation_ || generation == 0 || cancellation_->requestedGeneration() != generation)
+        return maximumMs;
+    const uint64_t deadline = cancellation_->retirementDeadline(generation);
+    if (deadline == 0) return 0;
+    const uint64_t now = cancellation_->monotonicNowMs();
+    return static_cast<uint32_t>(std::min<uint64_t>(maximumMs, deadline > now ? deadline - now : 0));
+}
+bool StandaloneAdapter::stopHelperBounded(uint32_t generation, uint32_t& exitCode) noexcept {
+    const uint32_t waitMs = generation != 0 ? cleanupWaitMs(generation, kPairCleanupMs) : kPairCleanupMs;
+    bool exited = waitHelper(waitMs, exitCode);
+    const bool cleanupMayBeActive = helper_.cleanupMayBeActive() ||
+        (cancellation_ && generation != 0 && cancellation_->requestedGeneration() == generation);
+    if (!exited && !cleanupMayBeActive) exited = terminateHelper();
+    if (!exited && cleanupMayBeActive) helper_.quarantine();
+    return exited;
+}
 bool StandaloneAdapter::terminateHelper() noexcept {
     return processTestHooks_.helperTerminate ? processTestHooks_.helperTerminate(processTestHooks_.context) : helper_.terminate();
 }
@@ -673,9 +700,7 @@ void StandaloneAdapter::serviceCancellation(uint32_t generation) noexcept {
         if (!shutdownSent_ && reader_->sendShutdownFrame(&HelperProcess::writePayloadCallback, &helper_)) {
             shutdownSent_ = true;
             helperCleanupProof_.shutdownSent(generation);
-            uint32_t code = UINT32_MAX;
-            const bool exited = waitHelper(kPairCleanupMs, code);
-            finishPair(generation, true, exited, code);
+            finishPair(generation, true);
         } else finishPair(generation, true);
         return;
     }

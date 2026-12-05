@@ -28,6 +28,7 @@ public:
         return *this;
     }
     [[nodiscard]] HANDLE get() const noexcept { return value_; }
+    [[nodiscard]] HANDLE release() noexcept { return std::exchange(value_, INVALID_HANDLE_VALUE); }
     [[nodiscard]] explicit operator bool() const noexcept {
         return value_ != INVALID_HANDLE_VALUE && value_ != nullptr;
     }

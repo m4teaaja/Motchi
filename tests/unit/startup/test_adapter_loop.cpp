@@ -27,6 +27,11 @@ struct StandaloneAdapterTestAccess {
         bool runtimeAlive = false;
         bool cleanup = true;
         unsigned terminateCalls = 0;
+        unsigned helperWaitCalls = 0;
+        uint32_t lastHelperWaitMs = UINT32_MAX;
+        bool stagingPinHeld = false;
+        bool failedOutcomeWhilePinned = false;
+        bool failWrites = false;
         bool outcomeOnPoll = false;
         bool outcomeQueued = false;
         bool holdRead = false;
@@ -65,8 +70,12 @@ struct StandaloneAdapterTestAccess {
     }
     static bool write(void* context, std::span<const uint8_t> bytes) noexcept {
         auto& p = *static_cast<Pipe*>(context);
+        if (bytes.size() >= MOTCHI_SP_V2_HEADER_SIZE &&
+            bytes[MOTCHI_SP_V2_OFFSET_TYPE] == static_cast<uint8_t>(MOTCHI_SP_V2_LAUNCH_OUTCOME) &&
+            bytes[MOTCHI_SP_V2_OFFSET_TYPE + 1] == 0 && p.stagingPinHeld)
+            p.failedOutcomeWhilePinned = true;
         p.output.insert(p.output.end(), bytes.begin(), bytes.end());
-        return true;
+        return !p.failWrites;
     }
     static bool poll(void* context) noexcept {
         auto& p = *static_cast<Pipe*>(context);
@@ -86,12 +95,20 @@ struct StandaloneAdapterTestAccess {
         return true;
     }
     static bool helperRunning(void*) noexcept { return false; }
-    static bool helperWait(void* context, uint32_t, uint32_t& code) noexcept {
+    static bool helperWait(void* context, uint32_t timeoutMs, uint32_t& code) noexcept {
         auto& p = *static_cast<Pipe*>(context);
+        ++p.helperWaitCalls;
+        p.lastHelperWaitMs = timeoutMs;
         code = 0;
         return p.helperExited;
     }
-    static bool helperTerminate(void*) noexcept { return false; }
+    static bool helperTerminate(void* context) noexcept {
+        ++static_cast<Pipe*>(context)->terminateCalls;
+        return false;
+    }
+    static void helperProcessTerminate(void* context) noexcept {
+        ++static_cast<Pipe*>(context)->terminateCalls;
+    }
     static bool runtimeRunning(void* context) noexcept { return static_cast<Pipe*>(context)->runtimeAlive; }
     static bool runtimeCleanup(void* context) noexcept { return static_cast<Pipe*>(context)->cleanup; }
     static bool runtimeWait(void* context, uint32_t, uint32_t&) noexcept {
@@ -100,6 +117,9 @@ struct StandaloneAdapterTestAccess {
     static bool runtimeTerminate(void* context, uint32_t) noexcept {
         ++static_cast<Pipe*>(context)->terminateCalls;
         return !static_cast<Pipe*>(context)->runtimeAlive;
+    }
+    static void stagingPinReleased(void* context) noexcept {
+        static_cast<Pipe*>(context)->stagingPinHeld = false;
     }
 
     static void bind(StandaloneAdapter& adapter, uint64_t pairId, Pipe& pipe,
@@ -125,6 +145,8 @@ struct StandaloneAdapterTestAccess {
         (void)adapter.events_->attach(GetDesktopWindow());
         adapter.processTestHooks_ = {&pipe, helperRunning, helperWait, helperTerminate,
             runtimeRunning, runtimeCleanup, runtimeWait, runtimeTerminate};
+        adapter.stagingPinReleasedTestHook_ = stagingPinReleased;
+        adapter.stagingPinReleasedTestContext_ = &pipe;
         pipe.adapter = &adapter;
         pipe.cancellation = std::move(cancellation);
     }
@@ -165,6 +187,8 @@ struct StandaloneAdapterTestAccess {
         return adapter.helperCleanupProof_.helperRetired();
     }
     static bool cancelSent(const StandaloneAdapter& adapter) noexcept { return adapter.helper_.cancelSent(); }
+    static bool shutdownSent(const StandaloneAdapter& adapter) noexcept { return adapter.shutdownSent_; }
+    static bool settledError(const StandaloneAdapter& adapter) noexcept { return adapter.settledErrorSeen_; }
     static uint16_t frameType(const StandaloneAdapter& adapter) noexcept { return adapter.reader_->type(); }
     static bool correlated(const StandaloneAdapter& adapter) noexcept { return adapter.reader_->correlatedCancel(); }
     static HelperProcess::CancelGate gate(StandaloneAdapter& adapter) noexcept { return adapter.beforeCancelWrite(); }
@@ -172,7 +196,31 @@ struct StandaloneAdapterTestAccess {
     static bool protectedError(const StandaloneAdapter& adapter) noexcept { return adapter.protectedErrorAwaitingCancel_; }
     static void setRuntime(Pipe& pipe, bool running, bool clean) noexcept { pipe.runtimeAlive = running; pipe.cleanup = clean; }
     static unsigned terminateCalls(const Pipe& pipe) noexcept { return pipe.terminateCalls; }
+    static uint32_t lastHelperWaitMs(const Pipe& pipe) noexcept { return pipe.lastHelperWaitMs; }
+    static unsigned helperWaitCalls(const Pipe& pipe) noexcept { return pipe.helperWaitCalls; }
     static void markConsumed(StandaloneAdapter& adapter) noexcept { adapter.reader_->consumed_ = true; }
+    // A helper whose cleanup may be active, with no real process behind it.
+    static void quarantineActiveHelper(StandaloneAdapter& adapter) noexcept {
+        adapter.helper_.cancelSent_ = true;
+        (void)adapter.helper_.terminate();
+    }
+    static bool realHelperRunning(const StandaloneAdapter& adapter) noexcept { return adapter.helper_.running(); }
+    static void prepareFailedShutdown(StandaloneAdapter& adapter, Pipe& pipe) noexcept {
+        adapter.helper_.cancelSent_ = true;
+        adapter.helper_.testTerminate_ = helperProcessTerminate;
+        adapter.helper_.testIoContext_ = &pipe;
+    }
+    static bool writeFailedShutdown(StandaloneAdapter& adapter) noexcept {
+        const std::array<uint8_t, 4> payload{};
+        return HelperProcess::writePayloadCallback(&adapter.helper_, MOTCHI_SP_V2_SHUTDOWN, 1, payload);
+    }
+    static void terminateActiveHelper(StandaloneAdapter& adapter) noexcept {
+        (void)adapter.helper_.terminate();
+    }
+    static bool stopHelper(StandaloneAdapter& adapter, uint32_t generation, uint32_t& code) noexcept {
+        return adapter.stopHelperBounded(generation, code);
+    }
+    static bool quarantined(const StandaloneAdapter& adapter) noexcept { return adapter.helper_.quarantined_; }
     static bool outputHas(const Pipe& pipe, uint16_t wanted) noexcept {
         for (size_t offset = 0; offset + MOTCHI_SP_V2_HEADER_SIZE <= pipe.output.size();) {
             const auto* p = pipe.output.data() + offset;
@@ -353,14 +401,29 @@ TEST_CASE("failed launch settlement leaves the read and shuts down without CANCE
     pipe.input.clear(); pipe.cursor = 0;
     CHECK(StandaloneAdapterTestAccess::beginAuth(adapter));
     StandaloneAdapterTestAccess::markConsumed(adapter);
+    pipe.stagingPinHeld = true;
     StandaloneAdapterTestAccess::request(pipe);
     pipe.outcomeOnPoll = true;
     StandaloneAdapterTestAccess::startOutcomePoll(adapter, pipe);
     StandaloneAdapterTestAccess::readFrames(adapter);
     CHECK(!StandaloneAdapterTestAccess::cancelSent(adapter));
     CHECK(StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_SHUTDOWN));
+    CHECK(!pipe.failedOutcomeWhilePinned);
+    CHECK(!pipe.stagingPinHeld);
     CHECK(StandaloneAdapterTestAccess::helperRetired(adapter));
     CHECK(cancellation->helperRetiredBefore(1, cancellation->retirementDeadline(1)));
+}
+
+TEST_CASE("failed launch outcome waits for an active runtime image owner") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    StandaloneAdapterTestAccess::bind(adapter, 91, pipe, cancellation);
+    StandaloneAdapterTestAccess::setRuntime(pipe, true, false);
+    CHECK(!adapter.enqueueLaunchOutcome(1, MOTCHI_SP_V2_OUTCOME_FAILED));
+    CHECK(StandaloneAdapterTestAccess::terminateCalls(pipe) == 1);
+    CHECK(!StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_LAUNCH_OUTCOME));
 }
 
 TEST_CASE("ordinary ERROR racing an already written CANCEL settles by clean shutdown") {
@@ -477,6 +540,80 @@ TEST_CASE("resumed helper read stops at the latched cleanup deadline") {
     CHECK(StandaloneAdapterTestAccess::syntheticNow() < cancellation->hostDeadlineMs());
     CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
     CHECK(!cancellation->helperRetired(1));
+}
+
+TEST_CASE("ERROR then SHUTDOWN does not add a wait beyond the latched cleanup deadline") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    pipe.holdRead = true;
+    pipe.helperExited = false;
+    StandaloneAdapterTestAccess::bind(adapter, 89, pipe, cancellation);
+    std::array<uint8_t, 8> hello{};
+    pipe.input = frame(MOTCHI_SP_V2_HELLO_ACK, 1, 0, hello);
+    StandaloneAdapterTestAccess::hello(adapter);
+    pipe.input.clear(); pipe.cursor = 0;
+    CHECK(StandaloneAdapterTestAccess::beginAuth(adapter));
+    std::array<uint8_t, MOTCHI_SP_V2_PAYLOAD_ERROR> error{};
+    error[0] = static_cast<uint8_t>(MOTCHI_STARTUP_V2_ERR_AUTHENTICATION_FAILED);
+    error[1] = static_cast<uint8_t>(MOTCHI_STARTUP_V2_ERR_AUTHENTICATION_FAILED >> 8);
+    error[2] = 1;
+    error[3] = MOTCHI_STARTUP_V2_STATE_AUTHENTICATING;
+    pipe.input = frame(MOTCHI_SP_V2_ERROR, 2, 1, error);
+    StandaloneAdapterTestAccess::readFrames(adapter);
+    CHECK(StandaloneAdapterTestAccess::settledError(adapter));
+    StandaloneAdapterTestAccess::shortCleanup(pipe);
+    const uint64_t cleanupDeadline = StandaloneAdapterTestAccess::cleanupDeadline(pipe);
+    StandaloneAdapterTestAccess::startDeadlinePoll(adapter);
+    StandaloneAdapterTestAccess::serviceCancel(adapter);
+    CHECK(StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_CANCEL));
+    CHECK(StandaloneAdapterTestAccess::cancelSent(adapter));
+    CHECK(StandaloneAdapterTestAccess::settledError(adapter));
+    CHECK(StandaloneAdapterTestAccess::shutdownSent(adapter));
+    CHECK(StandaloneAdapterTestAccess::outputHas(pipe, MOTCHI_SP_V2_SHUTDOWN));
+    CHECK(StandaloneAdapterTestAccess::helperWaitCalls(pipe) == 1);
+    CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) == 0);
+    CHECK(StandaloneAdapterTestAccess::syntheticNow() >= cleanupDeadline);
+    CHECK(!StandaloneAdapterTestAccess::helperRetired(adapter));
+}
+
+TEST_CASE("failed SHUTDOWN write does not terminate a helper with active cleanup") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    StandaloneAdapterTestAccess::bind(adapter, 90, pipe, cancellation);
+    StandaloneAdapterTestAccess::prepareFailedShutdown(adapter, pipe);
+    pipe.failWrites = true;
+    CHECK(!StandaloneAdapterTestAccess::writeFailedShutdown(adapter));
+    CHECK(pipe.terminateCalls == 0);
+    StandaloneAdapterTestAccess::terminateActiveHelper(adapter);
+    CHECK(pipe.terminateCalls == 0);
+}
+
+TEST_CASE("final adapter stop bounds and quarantines a helper with active cleanup") {
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::Pipe pipe;
+    pipe.helperExited = false;
+    StandaloneAdapterTestAccess::bind(adapter, 92, pipe, cancellation);
+    StandaloneAdapterTestAccess::expire(pipe);
+    StandaloneAdapterTestAccess::prepareFailedShutdown(adapter, pipe);
+    uint32_t exitCode = UINT32_MAX;
+    CHECK(!StandaloneAdapterTestAccess::stopHelper(adapter, 1, exitCode));
+    CHECK(StandaloneAdapterTestAccess::lastHelperWaitMs(pipe) <= 1'000);
+    CHECK(pipe.terminateCalls == 0);
+    CHECK(StandaloneAdapterTestAccess::quarantined(adapter));
+}
+
+TEST_CASE("a quarantined helper never counts as exited") {
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L"unused-test-path");
+    StandaloneAdapterTestAccess::quarantineActiveHelper(adapter);
+    // Retirement polling reads running(); false would be taken as proof of exit.
+    CHECK(StandaloneAdapterTestAccess::realHelperRunning(adapter));
 }
 
 MOTCHI_TEST_MAIN()

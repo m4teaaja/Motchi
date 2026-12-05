@@ -397,8 +397,9 @@ bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
 
 bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
                                  std::span<const uint8_t> payload) noexcept {
+    if (type == MOTCHI_SP_V2_SHUTDOWN) shutdownAttempted_ = true;
     const bool result = writeFrame(type, generation, payload);
-    if (!result) (void)terminate();
+    if (!result && !cleanupMayBeActive()) (void)terminate();
     return result;
 }
 
@@ -423,6 +424,14 @@ bool HelperProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept
 }
 
 bool HelperProcess::terminate() noexcept {
+    if (cleanupMayBeActive()) {
+        quarantine();
+        return false;
+    }
+    if (testTerminate_) {
+        testTerminate_(testIoContext_);
+        return false;
+    }
     if (!process_) { reset(); return true; }
     return detail::waitThenRelease(
         [this] {
@@ -431,6 +440,29 @@ bool HelperProcess::terminate() noexcept {
             return process_ && WaitForSingleObject(process_.get(), kLaunchCleanupMs) == WAIT_OBJECT_0;
         },
         [this] { reset(); });
+}
+
+void HelperProcess::quarantine() noexcept {
+    // Closing a kill-on-job-close handle would terminate an owned helper whose
+    // cleanup may still be active. Retain that job handle until parent exit.
+    if (job_) (void)job_.release();
+    parentInput_ = detail::Handle{};
+    parentOutput_ = detail::Handle{};
+    process_ = detail::Handle{};
+    job_ = detail::Handle{};
+    image_ = VerifiedImagePin{};
+    processId_ = generation_ = outputSequence_ = 0;
+    deadline_ = 0;
+    cancelSent_ = false;
+    shutdownAttempted_ = false;
+    quarantined_ = true;
+    jobAssigned_ = false;
+    reader_ = nullptr;
+    cancellation_ = nullptr;
+    testRead_ = nullptr;
+    testWrite_ = nullptr;
+    testTerminate_ = nullptr;
+    testIoContext_ = nullptr;
 }
 
 void HelperProcess::reset() noexcept {
@@ -442,6 +474,8 @@ void HelperProcess::reset() noexcept {
     processId_ = generation_ = outputSequence_ = 0;
     deadline_ = 0;
     cancelSent_ = false;
+    shutdownAttempted_ = false;
+    quarantined_ = false;
     jobAssigned_ = false;
     reader_ = nullptr;
     cancellation_ = nullptr;
@@ -449,6 +483,7 @@ void HelperProcess::reset() noexcept {
     readPollContext_ = nullptr;
     testRead_ = nullptr;
     testWrite_ = nullptr;
+    testTerminate_ = nullptr;
     testIoContext_ = nullptr;
 }
 

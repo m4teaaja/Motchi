@@ -88,6 +88,8 @@ private:
     [[nodiscard]] bool acquireProfileLease() noexcept;
     [[nodiscard]] bool helperRunning() const noexcept;
     [[nodiscard]] bool waitHelper(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
+    [[nodiscard]] uint32_t cleanupWaitMs(uint32_t generation, uint32_t maximumMs) const noexcept;
+    [[nodiscard]] bool stopHelperBounded(uint32_t generation, uint32_t& exitCode) noexcept;
     [[nodiscard]] bool terminateHelper() noexcept;
     [[nodiscard]] bool runtimeRunning() const noexcept;
     [[nodiscard]] bool runtimeCleanupSucceeded() const noexcept;
@@ -130,6 +132,8 @@ private:
     bool cancelRuntimeTerminationRequested_ = false;
     bool failedOutcomeSent_ = false;
     bool shutdownSent_ = false;
+    void (*stagingPinReleasedTestHook_)(void*) noexcept = nullptr;
+    void* stagingPinReleasedTestContext_ = nullptr;
     ProcessTestHooks processTestHooks_{};
 };
 
