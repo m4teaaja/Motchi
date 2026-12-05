@@ -226,6 +226,16 @@ bool PipeV2Reader::sendOperationPayload(uint16_t type, uint32_t controllerGenera
     return true;
 }
 
+bool PipeV2Reader::sendShutdownFrame(WritePayloadFrame write, void* context) noexcept {
+    if (closed_ || !write || wireGeneration_ == 0) return false;
+    if (!write(context, MOTCHI_SP_V2_SHUTDOWN, 0, {})) {
+        closed_ = true;
+        decoded_.reset();
+        return false;
+    }
+    return true;
+}
+
 bool PipeV2Reader::acceptCurrent(uint16_t type, const ProviderEvent& event) noexcept {
     switch (type) {
         case MOTCHI_SP_V2_DEVICE_ENTITLEMENTS:

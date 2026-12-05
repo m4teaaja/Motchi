@@ -93,6 +93,8 @@ private:
     uint32_t activeControllerGeneration_ = 0;
     detail::DeferredOutcomeRetirement deferredOutcomeRetirement_;
     detail::PendingRetirementProofs pendingRetirement_;
+    detail::HelperCleanupProof helperCleanupProof_;
+    detail::CancelWriteGate cancelWriteGate_;
     bool pairReady_ = false;
     bool pairFailed_ = false;
     bool restartRequested_ = false;
@@ -101,6 +103,8 @@ private:
     bool runtimeFinished_ = false;
     bool startedOutcomeSent_ = false;
     uint32_t runtimeExitCode_ = 0;
+    uint32_t cancelWriteGeneration_ = 0;
+    bool settledErrorSeen_ = false;
 };
 
 }  // namespace motchi::startup::launch

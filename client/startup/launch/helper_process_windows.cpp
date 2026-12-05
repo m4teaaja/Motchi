@@ -299,13 +299,23 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
     while (done < bytes.size()) {
         if (stopRequested_.requested()) return false;
         if (readPoll_ && !readPoll_(readPollContext_)) return false;
-        if (generation_ != 0 && cancellation_ && reader_ && !cancelSent_ &&
-            cancellation_->requestedGeneration() == generation_) {
-            cancelSent_ = reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation_, *cancellation_,
-                                                       &HelperProcess::writeNonceCallback, this);
-            if (!cancelSent_) return false;
+        // Cancellation must not interrupt a partially consumed frame. The
+        // single read owner polls the pin gate here, sends CANCEL when allowed,
+        // then keeps draining the exact frame and the helper's acknowledgement.
+        if (generation_ != 0 && cancellation_ && !cancelSent_ &&
+            cancellation_->requestedGeneration() == generation_ && reader_ &&
+            beforeCancelWrite_ && beforeCancelWrite_(beforeCancelWriteContext_)) {
+            if (!reader_->sendOperationFrame(MOTCHI_SP_V2_CANCEL, generation_, *cancellation_,
+                                             &HelperProcess::writeNonceCallback, this)) return false;
         }
         if (GetTickCount64() >= deadline_) return false;
+        if (testRead_) {
+            size_t count = 0;
+            if (!testRead_(testIoContext_, bytes.subspan(done), count) || count > bytes.size() - done) return false;
+            if (count == 0) { Sleep(1); continue; }
+            done += count;
+            continue;
+        }
         DWORD available = 0;
         if (!PeekNamedPipe(parentOutput_.get(), nullptr, 0, nullptr, &available, nullptr)) return false;
         if (available == 0) {
@@ -322,6 +332,7 @@ bool HelperProcess::readExact(std::span<uint8_t> bytes) noexcept {
 }
 
 bool HelperProcess::writeAll(std::span<const uint8_t> bytes) noexcept {
+    if (testWrite_) return testWrite_(testIoContext_, bytes);
     if (!parentInput_ || bytes.empty() || GetTickCount64() >= deadline_) return false;
     size_t done = 0;
     while (done < bytes.size()) {
@@ -409,6 +420,9 @@ void HelperProcess::reset() noexcept {
     cancellation_ = nullptr;
     readPoll_ = nullptr;
     readPollContext_ = nullptr;
+    testRead_ = nullptr;
+    testWrite_ = nullptr;
+    testIoContext_ = nullptr;
 }
 
 bool HelperProcess::readCallback(void* context, std::span<uint8_t> bytes) noexcept {

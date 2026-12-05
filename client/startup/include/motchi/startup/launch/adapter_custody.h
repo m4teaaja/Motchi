@@ -7,6 +7,17 @@
 
 namespace motchi::startup::launch::detail {
 
+enum class HelperControlFrame : uint8_t { None, Cancel, Shutdown };
+
+// Outstanding work must get its correlated CANCELLED opportunity before the
+// helper is asked to leave. Settled ERROR and a received cancellation ACK may
+// both be followed by SHUTDOWN.
+[[nodiscard]] constexpr HelperControlFrame nextHelperControlFrame(bool settledError, bool cancelledAck,
+                                                                  bool cancelSent) noexcept {
+    if (settledError || cancelledAck) return HelperControlFrame::Shutdown;
+    return cancelSent ? HelperControlFrame::None : HelperControlFrame::Cancel;
+}
+
 class DeferredOutcomeRetirement final {
 public:
     void request(uint32_t generation) noexcept {
@@ -38,20 +49,25 @@ private:
 
 class PendingRetirementProofs final {
 public:
-    void begin(uint32_t generation, bool helperRetired, bool hostRetired) noexcept {
+    void begin(uint32_t generation, bool helperExited, bool hostRetired,
+               bool helperCleanupProven = false) noexcept {
         if (generation == 0) return;
         if (generation_ != generation) {
-            helperRetired_ = false;
+            helperExited_ = false;
+            helperCleanupProven_ = false;
             hostRetired_ = false;
         }
         generation_ = generation;
-        helperRetired_ = helperRetired_ || helperRetired;
+        helperExited_ = helperExited_ || helperExited;
+        helperCleanupProven_ = helperCleanupProven_ || helperCleanupProven;
         hostRetired_ = hostRetired_ || hostRetired;
     }
 
-    void update(uint32_t generation, bool helperRetired, bool hostRetired) noexcept {
+    void update(uint32_t generation, bool helperExited, bool hostRetired,
+                bool helperCleanupProven = false) noexcept {
         if (generation != generation_) return;
-        helperRetired_ = helperRetired_ || helperRetired;
+        helperExited_ = helperExited_ || helperExited;
+        helperCleanupProven_ = helperCleanupProven_ || helperCleanupProven;
         hostRetired_ = hostRetired_ || hostRetired;
     }
 
@@ -60,17 +76,19 @@ public:
                                              RecordHelper&& recordHelper,
                                              RecordHost&& recordHost) noexcept {
         if (generation_ == 0 || generation_ != requestedGeneration) return false;
-        if (helperRetired_) std::forward<RecordHelper>(recordHelper)(generation_);
+        if (helperExited_ && helperCleanupProven_)
+            std::forward<RecordHelper>(recordHelper)(generation_);
         if (hostRetired_) std::forward<RecordHost>(recordHost)(generation_);
-        if (!helperRetired_ || !hostRetired_) return false;
+        if (!helperExited_ || !helperCleanupProven_ || !hostRetired_) return false;
         generation_ = 0;
-        helperRetired_ = false;
+        helperExited_ = false;
+        helperCleanupProven_ = false;
         hostRetired_ = false;
         return true;
     }
 
     [[nodiscard]] bool replacementAllowed() const noexcept {
-        return generation_ == 0 || (helperRetired_ && hostRetired_);
+        return generation_ == 0 || (helperExited_ && helperCleanupProven_ && hostRetired_);
     }
 
     [[nodiscard]] bool pending() const noexcept { return generation_ != 0; }
@@ -78,8 +96,76 @@ public:
 
 private:
     uint32_t generation_ = 0;
-    bool helperRetired_ = false;
+    bool helperExited_ = false;
+    bool helperCleanupProven_ = false;
     bool hostRetired_ = false;
+};
+
+class CancelWriteGate final {
+public:
+    void begin(uint64_t deadlineMs) noexcept {
+        deadlineMs_ = deadlineMs;
+        timedOut_ = false;
+    }
+
+    [[nodiscard]] bool mayWrite(bool runtimePinsReleased, uint64_t nowMs) noexcept {
+        if (runtimePinsReleased) return true;
+        if (deadlineMs_ != 0 && nowMs >= deadlineMs_) {
+            timedOut_ = true;
+            return true;  // Preserve cancellation delivery; host retirement remains unproven.
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool timedOut() const noexcept { return timedOut_; }
+
+private:
+    uint64_t deadlineMs_ = 0;
+    bool timedOut_ = false;
+};
+
+class HelperCleanupProof final {
+public:
+    void begin(uint32_t generation) noexcept {
+        generation_ = generation;
+        processExited_ = false;
+        cleanupProven_ = false;
+        settledError_ = false;
+        shutdownSent_ = false;
+    }
+
+    void settledError(uint32_t generation) noexcept {
+        if (generation == generation_) settledError_ = true;
+    }
+
+    void cancelled(uint32_t generation, bool correlated, bool timely) noexcept {
+        if (generation == generation_ && correlated && timely) cleanupProven_ = true;
+    }
+
+    void shutdownSent(uint32_t generation) noexcept {
+        if (generation == generation_) shutdownSent_ = true;
+    }
+
+    void successfulHandoffExit(uint32_t generation, bool observed, uint32_t exitCode) noexcept {
+        if (generation == generation_ && observed && exitCode == 0) cleanupProven_ = true;
+    }
+
+    void processExit(uint32_t generation, bool observed, uint32_t exitCode) noexcept {
+        if (generation != generation_ || !observed) return;
+        processExited_ = true;
+        if (settledError_ && shutdownSent_ && exitCode == 0) cleanupProven_ = true;
+    }
+
+    [[nodiscard]] bool processExited() const noexcept { return processExited_; }
+    [[nodiscard]] bool cleanupProven() const noexcept { return cleanupProven_; }
+    [[nodiscard]] bool helperRetired() const noexcept { return processExited_ && cleanupProven_; }
+
+private:
+    uint32_t generation_ = 0;
+    bool processExited_ = false;
+    bool cleanupProven_ = false;
+    bool settledError_ = false;
+    bool shutdownSent_ = false;
 };
 
 template<class ReleasePin, class SendCancel>

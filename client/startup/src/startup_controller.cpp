@@ -662,6 +662,8 @@ void StartupController::requestCleanup(bool retireConnection) noexcept {
     }
     operationActive_ = false;
     sessionOpen_ = false;
+    // Keep this authenticated pair for the generation's single CANCEL and its
+    // cleanup proof. A failure frame itself is not helper retirement evidence.
     cleanupGeneration_ = generation_;
     retirementGeneration_ = generation_;
     cleanupDeadlineMs_ = boundary;
@@ -1041,8 +1043,8 @@ EventResult StartupController::failed(uint32_t generation, Error error, uint8_t 
         retrySelectionAfterAuthentication_ = retryChannel_ != 0;
         requestCleanup(true);
     } else if (retire) {
-        // Every failure can leave the authenticated pipe pair alive, including early auth,
-        // progress, and retryable transport errors. Fence it before exposing Retry.
+        // Every failure can leave cleanup outstanding. Let the adapter prove either
+        // correlated CANCELLED or settled SHUTDOWN before exposing Retry.
         requestCleanup(true);
     }
     operationActive_ = false;

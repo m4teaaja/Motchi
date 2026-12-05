@@ -17,9 +17,15 @@ namespace motchi::startup::launch {
 // Owns one independently pinned Go helper process and its private inherited
 // stdin/stdout pair. All frame reads and writes stay on one transport owner.
 class HelperProcess final {
+    // Defined only by startup unit tests, which replace the pipe byte source.
+    // No public member can redirect transport I/O.
+    friend struct HelperProcessTestAccess;
+
 public:
     using ReadPoll = bool (*)(void*) noexcept;
     using BeforeCancelWrite = bool (*)(void*) noexcept;
+    using ReadChunk = bool (*)(void*, std::span<uint8_t>, size_t&) noexcept;
+    using WriteChunk = bool (*)(void*, std::span<const uint8_t>) noexcept;
     HelperProcess() = default;
     HelperProcess(const HelperProcess&) = delete;
     HelperProcess& operator=(const HelperProcess&) = delete;
@@ -28,7 +34,7 @@ public:
     [[nodiscard]] bool start(const StartupLaunchContext& context, PipeV2Reader& reader,
                              Cancellation& cancellation, HANDLE supervisorLease = nullptr) noexcept;
     void setCancellationGeneration(uint32_t generation) noexcept {
-        if (generation != 0) { generation_ = generation; cancelSent_ = false; }
+        if (generation != 0 && generation_ != generation) { generation_ = generation; cancelSent_ = false; }
     }
     void setReadPoll(ReadPoll callback, void* context) noexcept { readPoll_ = callback; readPollContext_ = context; }
     void setBeforeCancelWrite(BeforeCancelWrite callback, void* context) noexcept {
@@ -36,6 +42,7 @@ public:
     }
     void requestStop() noexcept { stopRequested_.request(); }
     [[nodiscard]] bool running() const noexcept { return static_cast<bool>(process_); }
+    [[nodiscard]] bool cancelSent() const noexcept { return cancelSent_; }
     [[nodiscard]] uint32_t processId() const noexcept { return processId_; }
     [[nodiscard]] bool readExact(std::span<uint8_t> bytes) noexcept;
     [[nodiscard]] bool writePayload(uint16_t type, uint32_t generation,
@@ -76,6 +83,9 @@ private:
     bool jobAssigned_ = false;
     BeforeCancelWrite beforeCancelWrite_ = nullptr;
     void* beforeCancelWriteContext_ = nullptr;
+    ReadChunk testRead_ = nullptr;
+    WriteChunk testWrite_ = nullptr;
+    void* testIoContext_ = nullptr;
 };
 
 }  // namespace motchi::startup::launch

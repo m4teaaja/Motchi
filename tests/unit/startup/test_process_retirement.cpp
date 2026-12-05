@@ -76,7 +76,7 @@ TEST_CASE("adapter termination publishes runtime completion after releasing its 
 
 TEST_CASE("retirement proofs survive until the matching cancellation request") {
     detail::PendingRetirementProofs proofs;
-    proofs.begin(9, true, true);
+    proofs.begin(9, true, true, true);
     unsigned helperProofs = 0;
     unsigned hostProofs = 0;
 
@@ -91,6 +91,80 @@ TEST_CASE("retirement proofs survive until the matching cancellation request") {
     CHECK(helperProofs == 1);
     CHECK(hostProofs == 1);
     CHECK(!proofs.pending());
+}
+
+TEST_CASE("forced helper exit does not prove outstanding cleanup") {
+    detail::HelperCleanupProof cleanup;
+    cleanup.begin(17);
+    cleanup.processExit(17, true, 1223);
+    CHECK(cleanup.processExited());
+    CHECK(!cleanup.cleanupProven());
+    CHECK(!cleanup.helperRetired());
+    detail::PendingRetirementProofs retry;
+    retry.begin(17, cleanup.processExited(), true, cleanup.cleanupProven());
+    CHECK(!retry.replacementAllowed());
+
+    cleanup.cancelled(17, false, true);
+    CHECK(!cleanup.cleanupProven());
+    cleanup.cancelled(17, true, false);
+    CHECK(!cleanup.cleanupProven());
+    cleanup.cancelled(17, true, true);
+    CHECK(cleanup.cleanupProven());
+    CHECK(cleanup.helperRetired());
+    retry.update(17, cleanup.processExited(), true, cleanup.cleanupProven());
+    CHECK(retry.replacementAllowed());
+}
+
+TEST_CASE("settled ERROR needs SHUTDOWN and an observed clean helper exit") {
+    detail::HelperCleanupProof cleanup;
+    cleanup.begin(18);
+    cleanup.settledError(18);
+    CHECK(!cleanup.cleanupProven());
+    cleanup.processExit(18, true, 0);
+    CHECK(!cleanup.cleanupProven());
+
+    detail::HelperCleanupProof failedShutdown;
+    failedShutdown.begin(19);
+    failedShutdown.settledError(19);
+    failedShutdown.shutdownSent(19);
+    failedShutdown.processExit(19, true, 1);
+    CHECK(failedShutdown.processExited());
+    CHECK(!failedShutdown.cleanupProven());
+
+    detail::HelperCleanupProof cleanShutdown;
+    cleanShutdown.begin(20);
+    cleanShutdown.settledError(20);
+    cleanShutdown.shutdownSent(20);
+    cleanShutdown.processExit(20, true, 0);
+    CHECK(cleanShutdown.processExited());
+    CHECK(cleanShutdown.cleanupProven());
+    CHECK(cleanShutdown.helperRetired());
+    detail::PendingRetirementProofs retry;
+    retry.begin(20, cleanShutdown.processExited(), true, cleanShutdown.cleanupProven());
+    CHECK(retry.replacementAllowed());
+}
+
+TEST_CASE("clean helper exit after the started handoff remains positive retirement proof") {
+    detail::HelperCleanupProof cleanup;
+    cleanup.begin(21);
+    cleanup.successfulHandoffExit(21, true, 0);
+    cleanup.processExit(21, true, 0);
+    CHECK(cleanup.processExited());
+    CHECK(cleanup.cleanupProven());
+    CHECK(cleanup.helperRetired());
+}
+
+TEST_CASE("runtime pins gate CANCEL without blocking the write callback") {
+    detail::CancelWriteGate gate;
+    gate.begin(2'000);
+    CHECK(!gate.mayWrite(false, 1'000));
+    CHECK(!gate.timedOut());
+    CHECK(gate.mayWrite(true, 1'001));
+    CHECK(!gate.timedOut());
+
+    gate.begin(2'000);
+    CHECK(gate.mayWrite(false, 2'000));
+    CHECK(gate.timedOut());
 }
 
 TEST_CASE("CANCEL releases the host staging pin before helper cleanup starts") {

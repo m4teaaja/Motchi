@@ -34,8 +34,10 @@ public:
                                             const Cancellation& cancellation,
                                             std::span<const uint8_t> payload,
                                             WritePayloadFrame write, void* context) noexcept;
+    [[nodiscard]] bool sendShutdownFrame(WritePayloadFrame write, void* context) noexcept;
     [[nodiscard]] Result read(ReadExact readExact, void* context) noexcept;
     [[nodiscard]] uint16_t type() const noexcept { return type_; }
+    [[nodiscard]] bool correlatedCancel() const noexcept { return correlatedCancel_; }
     // Available only to the single transport owner between read() and post().
     [[nodiscard]] const std::optional<ProviderEvent>& decodedEvent() const noexcept { return decoded_; }
     // Publish the validated frame. Only READY_CONSUMED takes separate host-owned data.
