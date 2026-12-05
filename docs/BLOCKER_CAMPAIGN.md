@@ -30,3 +30,7 @@ Repeated REWORK had three causes: the gate duplicated deferral that `Session` al
 5. Frames are dropped while busy, while a close is latched or while a surface is pending.
 6. Teardown is permitted only when the lifetime has started, `Session` reports stopped and no gate or `Session` call is on the stack.
 7. Retained input pairing belongs to `Session` and follows CE-10, also after close.
+
+## Native Pipe V2 lifecycle: root cause of the repeated REWORK · 2026-12-05
+
+The lifecycle was written entirely inside the disposable test fixture. The tests therefore checked test code, and properties such as cleanup before `CANCELLED`, offer expiry and rejection before a payload read were the fixture's claims about itself. Further assertion patches would not move the native helper forward. Decision (lead): the fixture branch is not merged; next the state machine moves into a helper-side component with an injected clock and backend, and the fixture supplies only the backend. The shipped provisioner keeps its current behaviour.
