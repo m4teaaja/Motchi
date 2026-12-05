@@ -72,6 +72,7 @@ type repo struct {
 	audit                             *svc.MemoryAudit
 	denialJournal                     svc.DenialJournal
 	browserFault                      error
+	refuseAuditAction                 string
 	v2                                map[string]svc.V2Account
 	v2AccessHistory, v2RefreshHistory map[[32]byte]v2History
 	v2Floor                           time.Time

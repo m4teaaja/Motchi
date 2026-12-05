@@ -317,6 +317,14 @@ func (tx *browserTx) finish(ctx context.Context, publishClaim, releaseSerializat
 		publish()
 		return nil
 	}
+	for _, e := range tx.audit {
+		if r.refuseAuditAction != "" && e.Action == r.refuseAuditAction {
+			// Test-only seam: refuse this one commit as a down journal would.
+			r.audit.SetUnavailable(true)
+			defer r.audit.SetUnavailable(false)
+			break
+		}
+	}
 	return r.audit.Commit(ctx, tx.audit, publish, releaseSerialization)
 }
 func (r *repo) rememberRetired(id string, history map[[32]byte]v2History, token svc.V2Token) {

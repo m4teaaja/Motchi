@@ -378,6 +378,35 @@ func TestDiscordIssuanceAuditRollbackAndSubmissionBinding(t *testing.T) {
 	}
 }
 
+// TestDiscordFinalIssuanceAuditRefusalCommitsNothing covers the second mandatory
+// audit: the issuing reservation and the membership check succeed, then the
+// discord.issue audit is refused. The session transaction must publish nothing,
+// the 503 must carry no credentials, and a replay must be refused before membership.
+func TestDiscordFinalIssuanceAuditRefusalCommitsNothing(t *testing.T) {
+	h := newBrowserTest(t, false)
+	c := h.approved(nil)
+	h.repo.refuseAuditAction = "discord.issue"
+	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+	// requireNotReady also asserts the closed generic body: no token fields and no cookie.
+	h.requireNotReady(w)
+	if h.memberCalls.Load() != 1 {
+		t.Fatalf("refused issuance made %d membership calls, want 1", h.memberCalls.Load())
+	}
+	if len(h.repo.v2) != 0 {
+		t.Fatal("refused issuance published a device or session mutation")
+	}
+	if rows := h.confirmRows("discord.issue", "allow", "approved"); len(rows) != 0 {
+		t.Fatalf("refused discord.issue audit was committed: %+v", rows)
+	}
+	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
+	if h.memberCalls.Load() != 1 {
+		t.Fatal("replay after refused issuance reached membership again")
+	}
+	if len(h.repo.v2) != 0 {
+		t.Fatal("replay after refused issuance published a session")
+	}
+}
+
 func TestDiscordRejectsRedirectBeforeSecondRequest(t *testing.T) {
 	for _, outcome := range []string{"refused_redirect", "malformed_redirect"} {
 		t.Run(outcome, func(t *testing.T) {
