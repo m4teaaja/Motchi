@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -1250,7 +1251,7 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 	}
 	// The key columns are varchar(64), which silently drops excess trailing
 	// spaces: a longer value would be stored under a key its payload does not name.
-	if len(claim.ID) > 64 || len(claim.State) > 64 || len(claim.Epoch) > 64 {
+	if utf8.RuneCountInString(claim.ID) > 64 || utf8.RuneCountInString(claim.State) > 64 || utf8.RuneCountInString(claim.Epoch) > 64 {
 		return ErrInvalid
 	}
 	p.mu.Lock()
@@ -1382,6 +1383,11 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
 	}
+	// The visitor may not rebind the transaction to another claim. This check
+	// precedes every early return so a rebind always preserves denials and fences.
+	if found && claim.ID != claimKey {
+		return claimWriteFailure()
+	}
 	if err := ctx.Err(); err != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
@@ -1409,9 +1415,8 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return ErrV2NotCommitted
 	}
-	// Neither the visitor nor a commit hook may rebind the transaction to another
-	// claim. No caller code runs after this check, so the row write and the code
-	// cache below can only use the locked row key.
+	// Commit hooks may not rebind it either. No caller code runs after this check,
+	// so the row write and the code cache below can only use the locked row key.
 	if found && claim.ID != claimKey {
 		return claimWriteFailure()
 	}

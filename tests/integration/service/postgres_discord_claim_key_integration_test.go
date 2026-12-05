@@ -311,6 +311,24 @@ func TestDurableV2DiscordClaimRowKeyAndEncodingRefusals(t *testing.T) {
 	}
 	restart("hook panic")
 
+	// (c3) A rebind without any audit or time advance must still fence the store.
+	silentClaim := makeClaim(strings.Repeat("n", 32), "qa-claim-key-silent")
+	err = store.UpdateDiscord(ctx, svc.DiscordSelector{ID: silentClaim.ID}, func(claim *svc.DiscordClaim, _ svc.DiscordTransaction) error {
+		claim.ID = strings.Repeat("o", 32)
+		return nil
+	})
+	if !errors.Is(err, svc.ErrV2NotCommitted) || store.Ready(ctx) {
+		t.Fatalf("silent claim ID rebind was not refused and fenced: ready=%t err=%v", store.Ready(ctx), err)
+	}
+	restart("silent claim ID rebind")
+
+	// The column limit counts characters, so a 64-character multibyte ID stays valid.
+	wide := time.Now().UTC().Truncate(time.Microsecond)
+	multibyte := svc.DiscordClaim{Challenge: svc.Challenge{ID: strings.Repeat("é", 64), State: "qa-claim-key-multibyte", ExpiresAt: wide.Add(time.Minute)},
+		Epoch: "qa-claim-row-key", Phase: svc.DiscordUnbound, MonoUntil: time.Hour}
+	if err := store.CreateDiscord(ctx, multibyte, wide, 0); err != nil {
+		t.Fatalf("64-character multibyte claim ID was refused: %v", err)
+	}
 	// (d) An ID the key column would truncate must not be created.
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	overlong := svc.DiscordClaim{Challenge: svc.Challenge{ID: strings.Repeat("m", 64) + " ", State: "qa-claim-key-overlong", ExpiresAt: now.Add(time.Minute)},
