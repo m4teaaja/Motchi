@@ -423,6 +423,9 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 			return deny("local_confirmation", true)
 		}
 		c.Phase, c.Confirm = DiscordAvailable, [32]byte{}
+		if err := f.allowConfirm(ctx, c, tx, "confirmed"); err != nil {
+			return 0, err
+		}
 		return 200, nil
 	}
 	if c.Phase != DiscordAwaitingApproval || !hmac.Equal(c.Decision[:], in.Token[:]) {
@@ -440,8 +443,26 @@ func (f *DiscordV2) confirmBrowser(ctx context.Context, c *DiscordClaim, tx Disc
 	} else {
 		c.Phase, c.Browser, c.Decision = DiscordApproved, [32]byte{}, [32]byte{}
 		c.Identity.Username = ""
+		if err := f.allowConfirm(ctx, c, tx, "approved"); err != nil {
+			return 0, err
+		}
 	}
 	return 204, nil
+}
+
+// allowConfirm stages the durable success row for a browser confirmation in the
+// same transaction as its phase change. Its event time is one qualified sample.
+// A failed sample or audit stage rolls the phase change back. Accepted time does
+// not advance.
+func (f *DiscordV2) allowConfirm(ctx context.Context, c *DiscordClaim, tx DiscordTransaction, reason string) error {
+	now, err := f.timeSample()
+	if err != nil {
+		return ErrUnavailable
+	}
+	if err := tx.Audit(f.auditAt(ctx, c, "discord.confirm", "allow", reason, now.Lower)); err != nil {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 func (s *Server) discordChallenge(w http.ResponseWriter, r *http.Request) {
