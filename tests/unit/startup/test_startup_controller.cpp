@@ -1795,6 +1795,79 @@ TEST_CASE("startup: host arbiter falls back to Continue when Ready is queued acr
     CHECK(controller.view() == View::Terminal);
 }
 
+TEST_CASE("startup: host deadline wins when Ready was claimed before a stale arbiter sample") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    {
+        std::lock_guard lock(clockMutex);
+        now = 0;
+        pauseClockSample = false;
+        clockSampled = false;
+        releaseClockSample = false;
+    }
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validHandoff(allowed[0]);
+    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+    CHECK(controller.runtimeResult(generation, handoff.nonce, true) == EventResult::Applied);
+
+    {
+        std::lock_guard lock(clockMutex);
+        now = kOverallStartupDeadlineMs - 1;
+        pauseClockSample = true;
+    }
+    HostOutcome arbitrated = HostOutcome::Pending;
+    std::thread host([&] { arbitrated = controller.hostOutcome(); });
+    bool sampled = false;
+    {
+        std::unique_lock lock(clockMutex);
+        sampled = clockCv.wait_for(lock, std::chrono::seconds(2), [] { return clockSampled; });
+    }
+    CHECK(sampled);
+    {
+        std::lock_guard lock(clockMutex);
+        now = kOverallStartupDeadlineMs;
+        releaseClockSample = true;
+    }
+    clockCv.notify_all();
+    host.join();
+    CHECK(arbitrated == HostOutcome::ContinueWithoutMotchi);
+    CHECK(controller.hostOutcome() == HostOutcome::ContinueWithoutMotchi);
+    (void)controller.poll();
+    CHECK(controller.outcome() == HostOutcome::ContinueWithoutMotchi);
+}
+
+TEST_CASE("startup: readiness follows the host deadline after the offer cutoff") {
+    FakeProvider provider;
+    StartupController controller(provider, fakeClock, &provider);
+    now = 100;
+    CHECK(controller.begin());
+    constexpr std::array<uint8_t, 1> allowed{MOTCHI_STARTUP_CHANNEL_STABLE};
+    CHECK(authenticate(controller, allowed) == EventResult::Applied);
+    CHECK(controller.selectBuild(allowed[0]));
+    const auto generation = controller.generation();
+    CHECK(controller.progress(generation, {Stage::VerifyMetadata, 0, 0}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::Download, 1, 1}) == EventResult::Applied);
+    CHECK(controller.progress(generation, {Stage::VerifyArtifact, 1, 1}) == EventResult::Applied);
+    const auto handoff = validHandoff(allowed[0]);
+    const uint64_t offerExpiry = handoff.receivedMs + handoff.validForMs;
+    CHECK(controller.artifactVerified(generation, handoff) == EventResult::Applied);
+
+    now = offerExpiry;
+    CHECK(!controller.cancellation()->launchAllowed(generation, offerExpiry));
+    CHECK(controller.cancellation()->readinessAllowed(generation));
+    now = controller.cancellation()->hostDeadlineMs() - 1;
+    CHECK(controller.cancellation()->readinessAllowed(generation));
+    now = controller.cancellation()->hostDeadlineMs();
+    CHECK(!controller.cancellation()->readinessAllowed(generation));
+}
+
 TEST_CASE("startup: provider rejection is surfaced and remains an explicit three-action error state") {
     FakeProvider provider;
     provider.accept = false;

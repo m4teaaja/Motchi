@@ -191,13 +191,13 @@ bool createPipes(detail::Handle& childInput, detail::Handle& parentInput,
     return true;
 }
 
-bool readReady(HANDLE output, HANDLE process, uint64_t deadline, uint32_t generation,
+bool readReady(HANDLE output, HANDLE process, uint64_t hostDeadline, uint32_t generation,
                uint64_t pairId, const VerifiedHandoff& handoff, const StartupLaunchContext& context,
                const Cancellation& cancellation, uint32_t processId,
                StartupReadyNotice& notice) noexcept {
     for (;;) {
         const uint64_t now = GetTickCount64();
-        if (now >= deadline || !cancellation.launchAllowed(generation, deadline)) return false;
+        if (now >= hostDeadline || !cancellation.readinessAllowed(generation)) return false;
         DWORD available = 0;
         if (!PeekNamedPipe(output, nullptr, 0, nullptr, &available, nullptr)) return false;
         if (available >= sizeof(notice)) break;
@@ -210,7 +210,7 @@ bool readReady(HANDLE output, HANDLE process, uint64_t deadline, uint32_t genera
         notice.hostDeadlineMs == context.hostDeadlineMs && notice.pairId == pairId &&
         notice.generation == generation && notice.profile == handoff.profile && notice.nonce == handoff.nonce &&
         notice.processId == processId && notice.runtimeGeneration != 0 && notice.status == 0 && notice.reserved == 0 &&
-        GetTickCount64() < deadline && cancellation.launchAllowed(generation, deadline);
+        GetTickCount64() < hostDeadline && cancellation.readinessAllowed(generation);
 }
 
 }  // namespace
@@ -227,7 +227,7 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
     const uint64_t epochStart = GetTickCount64();
     StartupLaunchContext context{};
     context.hostEpochStartMs = epochStart;
-    context.hostDeadlineMs = expiresMs;
+    context.hostDeadlineMs = cancellation.hostDeadlineMs();
     context.pairId = pairId;
     context.generation = generation;
     context.profile = handoff.profile;
@@ -312,7 +312,7 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
     }
     processThread = detail::Handle{};
     StartupReadyNotice notice{};
-    if (!readReady(parentOutput.get(), localProcess.get(), expiresMs, generation, pairId, handoff, context,
+    if (!readReady(parentOutput.get(), localProcess.get(), context.hostDeadlineMs, generation, pairId, handoff, context,
                    cancellation, processInfo.dwProcessId, notice)) {
         (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_TIMEOUT);
         return false;

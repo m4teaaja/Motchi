@@ -123,6 +123,14 @@ bool Cancellation::launchAllowed(uint32_t generation, uint64_t expiresMs) const 
            now < std::min(expiresMs, deadlineMs_.load());
 }
 
+bool Cancellation::readinessAllowed(uint32_t generation) const noexcept {
+    const uint64_t now = clockNow();
+    const auto state = lifecycle_.load();
+    const uint64_t deadline = deadlineMs_.load();
+    return state.generation() == generation && state.decision() == Decision::LaunchAdmitted &&
+           deadline != 0 && now < deadline;
+}
+
 bool Cancellation::consumeAllowed(uint32_t generation, uint64_t expiresMs) const noexcept {
     const uint64_t now = clockNow();
     const auto state = lifecycle_.load();
@@ -473,8 +481,21 @@ HostOutcome StartupController::arbitrateHostOutcome() noexcept {
             continue;
         }
 
-        const bool retire = committed != Decision::ReadyCommitted && expected.generation() != 0;
-        const auto offset = expected.cleanupOffset() ? expected.cleanupOffset() : cleanupOffset(now);
+        bool retire = committed != Decision::ReadyCommitted && expected.generation() != 0;
+        uint32_t offset = expected.cleanupOffset();
+        if (committed == Decision::ReadyCommitted) {
+            // Ready can be claimed before this worker samples time. Re-sample after
+            // observing that claim and immediately before the terminal CAS so a
+            // delayed arbiter cannot commit Ready from a pre-deadline sample.
+            const uint64_t commitNow = clock_();
+            if (deadline != 0 && commitNow >= deadline) {
+                committed = Decision::Continue;
+                retire = expected.generation() != 0;
+                offset = offset ? offset : cleanupOffset(commitNow);
+            }
+        } else if (retire && offset == 0) {
+            offset = cleanupOffset(now);
+        }
         if (lifecycle.compare_exchange_strong(expected, {expected.generation(), committed,
             retire ? offset : 0, retire, retire && !expected.retired()})) return toHostOutcome(committed);
     }

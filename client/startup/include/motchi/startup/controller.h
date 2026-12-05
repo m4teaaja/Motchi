@@ -57,7 +57,9 @@ public:
     // outstanding work and completes connection cleanup before acknowledging.
     [[nodiscard]] uint32_t requestedGeneration() const noexcept;
     [[nodiscard]] uint64_t retirementDeadline(uint32_t generation) const noexcept;
+    [[nodiscard]] uint64_t hostDeadlineMs() const noexcept { return deadlineMs_.load(); }
     [[nodiscard]] bool launchAllowed(uint32_t generation, uint64_t expiresMs) const noexcept;
+    [[nodiscard]] bool readinessAllowed(uint32_t generation) const noexcept;
     // Legacy V1/local fixture acknowledgement only. V2 rejects this shortcut; its controller
     // accepts a matching CANCELLED event through StartupEventQueue::drain.
     [[nodiscard]] bool acknowledge(uint32_t generation) noexcept;
