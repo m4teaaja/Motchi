@@ -2,10 +2,13 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #include "motchi/host/session.h"
 
 namespace motchi::host {
+
+class FrameGate;
 
 struct SurfaceFacts {
     uint64_t window = 0;
@@ -40,6 +43,11 @@ public:
 
 private:
     friend class FrameGate;
+    void attach(FrameGate* gate) noexcept { gate_ = gate; }
+    void reject(motchi_rt_status status, SurfaceResult result) noexcept {
+        lastStatus_ = status;
+        lastResult_ = result;
+    }
     motchi_rt_status validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept;
     bool equalPublished(const motchi_rt_surface_info& surface) const noexcept;
     SurfaceResult publishValidated(const SurfaceFacts& facts) noexcept;
@@ -51,6 +59,7 @@ private:
     SurfaceResult lastResult_ = SurfaceResult::Rejected;
     motchi_rt_status lastStatus_ = MOTCHI_RT_OK;
     bool havePublished_ = false;
+    FrameGate* gate_ = nullptr;
 };
 
 class FrameGate {
@@ -69,26 +78,35 @@ public:
     };
 
     FrameGate(Session& session, uint64_t approvedWindow) noexcept
-        : session_(session), surfaces_(session, approvedWindow) {}
+        : session_(session), surfaces_(session, approvedWindow) { surfaces_.attach(this); }
 
     [[nodiscard]] BlockingOperation blockingOperation() noexcept { return BlockingOperation(*this); }
+    motchi_rt_status start(uint64_t handle, std::string_view root, uint32_t readyTimeoutMs) noexcept;
+    void pump() noexcept;
+    void close() noexcept;
     bool frame(uint64_t nowNs, uint64_t syntheticIntervalNs = 0) noexcept;
     SurfaceResult surface(const SurfaceFacts& facts) noexcept;
     [[nodiscard]] uint64_t droppedFrames() const noexcept { return droppedFrames_; }
     [[nodiscard]] SurfaceTracker& surfaces() noexcept { return surfaces_; }
 
 private:
+    friend class TeardownGate;
     void beginBlocking() noexcept { ++blockingDepth_; }
     void endBlocking() noexcept;
-    void leaveDelivery() noexcept;
     void flushDeferredSurface() noexcept;
+    void enterSessionCall() noexcept { ++sessionCallDepth_; }
+    void leaveSessionCall() noexcept;
 
     Session& session_;
     SurfaceTracker surfaces_;
     SurfaceFacts deferredSurface_{};
     uint64_t droppedFrames_ = 0;
     uint32_t blockingDepth_ = 0;
-    bool delivering_ = false;
+    uint32_t sessionCallDepth_ = 0;
+    uint64_t lifetime_ = 0;
+    uint64_t pendingLifetime_ = 0;
+    [[nodiscard]] bool callActive() const noexcept { return sessionCallDepth_ != 0; }
+    [[nodiscard]] uint64_t lifetime() const noexcept { return lifetime_; }
     bool hasDeferredSurface_ = false;
     bool flushingSurface_ = false;
 };
@@ -97,15 +115,17 @@ private:
 // corresponding permission to any additional host-owned surface or image owner.
 class TeardownGate {
 public:
-    explicit TeardownGate(Session& session) noexcept : session_(session) {}
+    explicit TeardownGate(FrameGate& gate) noexcept : gate_(gate) {}
     void requestStop() noexcept;
-    void pump() noexcept { session_.pump(); }
+    void pump() noexcept;
     [[nodiscard]] bool windowDestroyPermitted() const noexcept;
     [[nodiscard]] bool unloadPermitted() const noexcept;
 
 private:
-    Session& session_;
+    FrameGate& gate_;
     bool stopRequested_ = false;
+    uint64_t stopLifetime_ = 0;
+    uint64_t completedLifetime_ = 0;
 };
 
 }  // namespace motchi::host

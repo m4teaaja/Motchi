@@ -65,32 +65,74 @@ SurfaceResult SurfaceTracker::publishValidated(const SurfaceFacts& facts) noexce
 }
 
 SurfaceResult SurfaceTracker::publish(const SurfaceFacts& facts) noexcept {
+    if (gate_) return gate_->surface(facts);
     return publishValidated(facts);
 }
 
+motchi_rt_status FrameGate::start(uint64_t handle, std::string_view root, uint32_t readyTimeoutMs) noexcept {
+    if (sessionCallDepth_ || blockingDepth_) return MOTCHI_RT_E_REENTRANT;
+    ++lifetime_;
+    hasDeferredSurface_ = false;
+    pendingLifetime_ = lifetime_;
+    enterSessionCall();
+    const auto status = session_.start(handle, root, readyTimeoutMs);
+    leaveSessionCall();
+    flushDeferredSurface();
+    return status;
+}
+
+void FrameGate::pump() noexcept {
+    if (sessionCallDepth_ || blockingDepth_) return;
+    enterSessionCall();
+    session_.pump();
+    leaveSessionCall();
+    flushDeferredSurface();
+}
+
+void FrameGate::close() noexcept {
+    if (sessionCallDepth_ || blockingDepth_) return;
+    enterSessionCall();
+    session_.close();
+    leaveSessionCall();
+    flushDeferredSurface();
+}
+
 bool FrameGate::frame(uint64_t nowNs, uint64_t syntheticIntervalNs) noexcept {
-    if (delivering_ || blockingDepth_ != 0) {
+    if (sessionCallDepth_ || blockingDepth_ != 0) {
         if (droppedFrames_ != UINT64_MAX) ++droppedFrames_;
         return false;
     }
     flushDeferredSurface();
-    delivering_ = true;
+    if (hasDeferredSurface_) {
+        if (droppedFrames_ != UINT64_MAX) ++droppedFrames_;
+        return false;
+    }
+    enterSessionCall();
     const motchi_rt_status status = session_.frame(nowNs, syntheticIntervalNs);
-    leaveDelivery();
+    leaveSessionCall();
     flushDeferredSurface();
     return status == MOTCHI_RT_OK || status == MOTCHI_RT_DROPPED;
 }
 
 SurfaceResult FrameGate::surface(const SurfaceFacts& facts) noexcept {
-    if (delivering_ || blockingDepth_ != 0 || hasDeferredSurface_) {
+    motchi_rt_surface_info candidate{};
+    const auto validation = surfaces_.validate(facts, candidate);
+    if (validation != MOTCHI_RT_OK) {
+        const auto result = validation == MOTCHI_RT_E_SURFACE_MISMATCH ? SurfaceResult::RestartRequired
+                                                                       : SurfaceResult::Rejected;
+        surfaces_.reject(validation, result);
+        return result;
+    }
+    if (sessionCallDepth_ || blockingDepth_ != 0 || hasDeferredSurface_) {
         deferredSurface_ = facts;
         hasDeferredSurface_ = true;
-        if (!delivering_ && blockingDepth_ == 0) flushDeferredSurface();
+        pendingLifetime_ = lifetime_;
+        if (!sessionCallDepth_ && blockingDepth_ == 0) flushDeferredSurface();
         return SurfaceResult::Deferred;
     }
-    delivering_ = true;
+    enterSessionCall();
     const SurfaceResult result = surfaces_.publishValidated(facts);
-    leaveDelivery();
+    leaveSessionCall();
     flushDeferredSurface();
     return result;
 }
@@ -101,29 +143,49 @@ void FrameGate::endBlocking() noexcept {
     if (blockingDepth_ == 0) flushDeferredSurface();
 }
 
-void FrameGate::leaveDelivery() noexcept {
-    delivering_ = false;
+void FrameGate::leaveSessionCall() noexcept {
+    if (sessionCallDepth_ == 0) return;
+    --sessionCallDepth_;
 }
 
 void FrameGate::flushDeferredSurface() noexcept {
-    if (delivering_ || blockingDepth_ != 0 || flushingSurface_ || !hasDeferredSurface_) return;
-    const SurfaceFacts latest = deferredSurface_;
-    hasDeferredSurface_ = false;
+    if (sessionCallDepth_ || blockingDepth_ != 0 || flushingSurface_ || !hasDeferredSurface_) return;
     flushingSurface_ = true;
-    delivering_ = true;
-    (void)surfaces_.publishValidated(latest);
-    delivering_ = false;
+    for (uint32_t remaining = 2; hasDeferredSurface_ && remaining != 0; --remaining) {
+        const SurfaceFacts latest = deferredSurface_;
+        const uint64_t generation = pendingLifetime_;
+        hasDeferredSurface_ = false;
+        if (generation != lifetime_) continue;
+        enterSessionCall();
+        (void)surfaces_.publishValidated(latest);
+        leaveSessionCall();
+    }
     flushingSurface_ = false;
 }
 
 void TeardownGate::requestStop() noexcept {
-    if (stopRequested_) return;
+    if (stopRequested_ && stopLifetime_ == gate_.lifetime()) return;
     stopRequested_ = true;
-    session_.close();
+    stopLifetime_ = gate_.lifetime();
+    completedLifetime_ = 0;
+    gate_.close();
+    if (!gate_.callActive()) gate_.pump();
+}
+
+void TeardownGate::pump() noexcept {
+    if (stopRequested_ && stopLifetime_ == gate_.lifetime() && completedLifetime_ != stopLifetime_)
+        gate_.close();
+    gate_.pump();
+    if (stopRequested_ && !gate_.callActive() && stopLifetime_ == gate_.lifetime() &&
+        gate_.session_.state() == MOTCHI_RT_STATE_STOPPED)
+        completedLifetime_ = stopLifetime_;
 }
 
 bool TeardownGate::windowDestroyPermitted() const noexcept {
-    return stopRequested_ && session_.state() == MOTCHI_RT_STATE_STOPPED;
+    if (!stopRequested_ || gate_.callActive() || gate_.session_.state() != MOTCHI_RT_STATE_STOPPED ||
+        stopLifetime_ != gate_.lifetime() ||
+        completedLifetime_ != stopLifetime_) return false;
+    return true;
 }
 
 bool TeardownGate::unloadPermitted() const noexcept {
