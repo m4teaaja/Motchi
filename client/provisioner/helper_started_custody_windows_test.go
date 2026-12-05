@@ -5,6 +5,7 @@ package provisioner
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -59,7 +60,7 @@ func TestPipeV2StartedUsesConsumedGenerationAndTransfersStageCleanup(t *testing.
 	startMS := helperNow()
 	deadline := startMS + 60_000
 	clock := startedCustodyClock{started: start, mono: startMS, host: deadline}
-	custody := &inheritedCustody{pairGeneration: 1, deadline: deadline}
+	custody := &inheritedCustody{deadline: deadline}
 	server, client := net.Pipe()
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -160,5 +161,86 @@ func TestInheritedProfileLeaseDoesNotReleaseSupervisorEvent(t *testing.T) {
 	result, _, _ := waitForSingleObject.Call(uintptr(event), 0)
 	if result != 258 {
 		t.Fatalf("helper release signaled or closed supervisor event, wait=%d", result)
+	}
+}
+
+func TestInheritedPipeClockSamplesMonotonicBeforeTrustedUTC(t *testing.T) {
+	var calls []string
+	clock := inheritedPipeClock{
+		deadline: 100,
+		trustedUTC: func() (time.Time, error) {
+			calls = append(calls, "utc")
+			return time.Unix(1, 0), nil
+		},
+		monotonicMS: func() uint64 {
+			calls = append(calls, "monotonic")
+			return 10
+		},
+	}
+	if _, _, _, err := clock.Sample(); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[0] != "monotonic" || calls[1] != "utc" {
+		t.Fatalf("clock samples occurred in unsafe order: %v", calls)
+	}
+}
+
+func TestInheritedCustodyAllowsReadinessAfterOfferCutoffBeforeHostDeadline(t *testing.T) {
+	ready := custodyRegressionReady()
+	artifact := &StagedArtifact{state: &stagedFile{ready: ready}}
+	now := uint64(50)
+	custody := &inheritedCustody{
+		deadline: 100, transferGeneration: 2, artifact: artifact, ready: ready,
+		now: func() uint64 { return now },
+	}
+	if !custody.CorrelatedReady(context.Background(), 2, ready.Nonce) {
+		t.Fatal("readiness after offer cutoff was rejected before the host deadline")
+	}
+	err := custody.RelinquishTransfer(context.Background(), 2, artifact, ready)
+	var stagedFailure *Failure
+	if !errors.As(err, &stagedFailure) || stagedFailure.Code != CodeStaging {
+		t.Fatalf("post-launch custody did not reach staging relinquishment after offer cutoff: %v", err)
+	}
+	now = 100
+	if custody.CorrelatedReady(context.Background(), 2, ready.Nonce) {
+		t.Fatal("readiness at the host deadline was accepted")
+	}
+	if err := custody.RelinquishTransfer(context.Background(), 2, artifact, ready); err == nil ||
+		err.Error() != "startup custody lease expired" {
+		t.Fatalf("relinquishment at the host deadline was not rejected: %v", err)
+	}
+}
+
+func TestInheritedCustodyUsesOperationGenerationWithinReplacementPair(t *testing.T) {
+	ready := custodyRegressionReady()
+	artifact := &StagedArtifact{state: &stagedFile{ready: ready}}
+	custody := &inheritedCustody{
+		deadline: 100,
+		now:      func() uint64 { return 10 },
+	}
+	if err := custody.ConfirmTransfer(context.Background(), 2, artifact, ready); err != nil {
+		t.Fatalf("replacement pair operation generation 2 was rejected: %v", err)
+	}
+	if err := custody.ConfirmTransfer(context.Background(), 2, artifact, ready); err == nil {
+		t.Fatal("replayed transfer generation was accepted")
+	}
+	cutoffCustody := &inheritedCustody{
+		deadline: 100,
+		now:      func() uint64 { return ready.MonotonicDeadlineMS },
+	}
+	if err := cutoffCustody.ConfirmTransfer(context.Background(), 2, artifact, ready); err == nil {
+		t.Fatal("consume custody was accepted at the signed offer cutoff")
+	}
+}
+
+func custodyRegressionReady() Ready {
+	var digest [32]byte
+	digest[0] = 1
+	var nonce [16]byte
+	nonce[0] = 1
+	return Ready{
+		ProfileID: 1, Channel: Dev, Size: 1, SHA256: digest, Nonce: nonce,
+		ValidFor: time.Second, SignedExpiryUnixMS: uint64(time.Now().Add(time.Second).UnixMilli()),
+		MonotonicDeadlineMS: 40, PublicationAnchorMS: 1,
 	}
 }
