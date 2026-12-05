@@ -182,8 +182,9 @@ bool observeDeathAndRetire(const char* label, HelperProcess& process, PipeV2Read
         std::printf("FAIL %s: consumer read exceeded %u ms\n", label, kReadBoundMs);
         return false;
     }
+    // Invalid covers both EOF and malformed or truncated input; this smoke does not distinguish them.
     if (result != PipeV2Reader::Result::Invalid) {
-        std::printf("FAIL %s: expected exact Invalid/EOF result, got %u\n", label,
+        std::printf("FAIL %s: expected Invalid result, got %u\n", label,
                     static_cast<unsigned>(result));
         return false;
     }
@@ -205,10 +206,12 @@ bool observeDeathAndRetire(const char* label, HelperProcess& process, PipeV2Read
         std::printf("FAIL %s: helper child remains after consumer retirement\n", label);
         return false;
     }
-    std::printf("PASS %s: exact EOF, HelperProcess retirement, exit %lu\n", label,
-                static_cast<unsigned long>(expectedCode));
+    std::printf("PASS %s: Invalid result (EOF or malformed input, not distinguished), HelperProcess retirement, exit %lu\n",
+                label, static_cast<unsigned long>(expectedCode));
     return true;
 }
+
+bool freezeChild(DWORD pid, std::vector<DWORD>& frozen);
 
 bool killAt(const char* label, bool sendOperation, bool sendCancel) {
     HelperProcess process;
@@ -224,6 +227,15 @@ bool killAt(const char* label, bool sendOperation, bool sendCancel) {
     if (!observed.value) {
         (void)process.terminate();
         std::printf("FAIL %s: cannot retain helper process handle\n", label);
+        return false;
+    }
+    // Freeze before any request: an unenrolled helper answers one request and
+    // exits by itself, which would race the injected kill.
+    std::vector<DWORD> frozen;
+    if (!freezeChild(process.processId(), frozen)) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        std::printf("NOT_RUN %s: could not freeze all observed helper threads%s\n", label,
+                    killed ? "" : "; fixture cleanup failed");
         return false;
     }
     bool writeOk = !sendOperation || sendAuth(reader, process);
@@ -281,7 +293,7 @@ bool settledErrorThenExit() {
     if (!failed) {
         const auto next = reader.read(&HelperProcess::readCallback, &process);
         if (next != PipeV2Reader::Result::Invalid) {
-            std::printf("FAIL %s: expected exact Invalid/EOF after ERROR, got result %u type %u\n", label,
+            std::printf("FAIL %s: expected Invalid result after ERROR, got result %u type %u\n", label,
                         static_cast<unsigned>(next), reader.type());
             failed = true;
         }
@@ -300,31 +312,31 @@ bool settledErrorThenExit() {
             std::printf("FAIL %s: bounded fixture cleanup failed\n", label);
         return false;
     }
-    std::printf("PASS %s: one ERROR, exact EOF, exit 0, HelperProcess retirement\n", label);
+    std::printf("PASS %s: one ERROR, Invalid result after it (EOF or malformed input, not distinguished), exit 0, HelperProcess retirement\n", label);
     return true;
 }
-bool suspendChild(DWORD pid) {
-    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
-    if (!snapshot.value || snapshot.value == INVALID_HANDLE_VALUE) return false;
-    THREADENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    std::vector<DWORD> suspended;
-    bool complete = true;
-    for (BOOL more = Thread32First(snapshot.value, &entry); more;
-         more = Thread32Next(snapshot.value, &entry)) {
-        if (entry.th32OwnerProcessID != pid) continue;
-        Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID));
-        if (!thread.value || SuspendThread(thread.value) == static_cast<DWORD>(-1)) {
-            complete = false;
-            break;
+// Freezes every thread of pid. A thread created after a snapshot is only
+// possible from an unfrozen thread, so the freeze repeats snapshots until one
+// shows no unfrozen thread. Returns false if a thread cannot be frozen.
+bool freezeChild(DWORD pid, std::vector<DWORD>& frozen) {
+    constexpr unsigned kMaxPasses = 64;
+    for (unsigned pass = 0; pass < kMaxPasses; ++pass) {
+        Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+        if (!snapshot.value || snapshot.value == INVALID_HANDLE_VALUE) return false;
+        THREADENTRY32 entry{};
+        entry.dwSize = sizeof(entry);
+        bool suspendedNew = false;
+        for (BOOL more = Thread32First(snapshot.value, &entry); more;
+             more = Thread32Next(snapshot.value, &entry)) {
+            if (entry.th32OwnerProcessID != pid) continue;
+            if (std::find(frozen.begin(), frozen.end(), entry.th32ThreadID) != frozen.end()) continue;
+            Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID));
+            if (!thread.value || SuspendThread(thread.value) == static_cast<DWORD>(-1)) return false;
+            frozen.push_back(entry.th32ThreadID);
+            suspendedNew = true;
         }
-        suspended.push_back(entry.th32ThreadID);
-    }
-    if (complete && !suspended.empty()) return true;
-    for (DWORD tid : suspended) {
-        Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, tid));
-        if (thread.value && ResumeThread(thread.value) == static_cast<DWORD>(-1))
-            ++emergencyCleanupFailures;
+        if (GetLastError() != ERROR_NO_MORE_FILES && GetLastError() != ERROR_SUCCESS) return false;
+        if (!suspendedNew && !frozen.empty()) return true;
     }
     return false;
 }
@@ -348,7 +360,8 @@ bool hungChildDeadline() {
         std::printf("FAIL %s: cannot retain helper process handle\n", label);
         return false;
     }
-    if (!suspendChild(process.processId())) {
+    std::vector<DWORD> frozen;
+    if (!freezeChild(process.processId(), frozen)) {
         const bool killed = observed.terminateAndVerify(kInjectedExitCode);
         std::printf("NOT_RUN %s: could not freeze all observed helper threads%s\n", label,
                     killed ? "" : "; fixture cleanup failed");
@@ -369,26 +382,33 @@ bool hungChildDeadline() {
         return false;
     }
 
+    // One read only. The frozen child sends nothing, so the read must return
+    // at the cancel deadline. An early return (even Invalid) is a failure.
     const uint64_t deadline = cancellation->retirementDeadline(launch.generation);
-    PipeV2Reader::Result result = PipeV2Reader::Result::Frame;
-    while (cancellation->monotonicNowMs() < deadline) {
-        result = reader.read(&HelperProcess::readCallback, &process);
-        if (result == PipeV2Reader::Result::Frame) {
-            if (reader.type() == MOTCHI_SP_V2_CANCELLED || forbiddenSuccessFrame(reader.type())) {
-                std::printf("FAIL %s: unexpected ACK/publication frame %u before cancel deadline\n",
-                            label, reader.type());
-                break;
-            }
-            std::printf("FAIL %s: unexpected frame %u before cancel deadline\n", label, reader.type());
-            break;
-        }
-        if (result != PipeV2Reader::Result::Invalid) break;
-    }
-    if (result != PipeV2Reader::Result::Invalid || cancellation->monotonicNowMs() < deadline) {
+    if (deadline == 0) {
         const bool killed = observed.terminateAndVerify(kInjectedExitCode);
         adapter.stop();
-        std::printf("FAIL %s: consumer did not end its read at the two-second cancel deadline%s\n",
-                    label, killed ? "" : "; fixture cleanup failed");
+        std::printf("FAIL %s: no cancel retirement deadline was recorded%s\n", label,
+                    killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
+    const PipeV2Reader::Result result = reader.read(&HelperProcess::readCallback, &process);
+    const uint64_t returnedAt = cancellation->monotonicNowMs();
+    if (result == PipeV2Reader::Result::Frame) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        adapter.stop();
+        std::printf("FAIL %s: unexpected frame %u from a frozen child%s\n", label, reader.type(),
+                    killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
+    if (result != PipeV2Reader::Result::Invalid || returnedAt < deadline ||
+        returnedAt > deadline + kCancelAckBoundMs) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        adapter.stop();
+        std::printf("FAIL %s: first read returned result %u at %lld ms relative to the cancel deadline%s\n",
+                    label, static_cast<unsigned>(result),
+                    static_cast<long long>(returnedAt) - static_cast<long long>(deadline),
+                    killed ? "" : "; fixture cleanup failed");
         return false;
     }
     if (WaitForSingleObject(observed.value, 0) != WAIT_TIMEOUT) {
