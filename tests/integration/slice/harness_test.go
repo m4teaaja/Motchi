@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,8 +102,12 @@ func (p *fakePresenter) OpenAuthorization(_ context.Context, url string) error {
 	p.startURL = url
 	p.mu.Unlock()
 	close(p.openedCh)
-	<-p.confirmDone
-	return nil
+	select {
+	case <-p.confirmDone:
+		return nil
+	case <-time.After(25 * time.Second):
+		return errors.New("browser confirmation did not complete before cutoff")
+	}
 }
 
 func (p *fakePresenter) ClearCodes() {
@@ -146,16 +152,17 @@ type helperSide struct {
 // harness composes the real S07 service handler (with its signed immutable
 // inventory) and the real S06 helper.
 type harness struct {
-	t           *testing.T
-	repo        *qaRepo
-	discord     *fakeDiscord
-	inventory   *svc.SignedInventory
-	fixture     *signedFixture
-	server      *httptest.Server
-	origin      string
-	caPool      *x509.CertPool
-	events      chan svc.RequestEvent
-	browserRuns int
+	t             *testing.T
+	discord       *fakeDiscord
+	inventory     *svc.SignedInventory
+	fixture       *signedFixture
+	server        *httptest.Server
+	origin        string
+	caPool        *x509.CertPool
+	events        chan svc.RequestEvent
+	browserRuns   int
+	requestClosed chan error
+	cancelTarget  *atomic.Bool
 
 	store       policy.Store
 	stagingRoot string
@@ -167,8 +174,24 @@ type harness struct {
 
 func newHarness(t *testing.T, wrappers ...func(http.Handler) http.Handler) *harness {
 	t.Helper()
+	repo := newQARepo()
+	return newHarnessWithFixture(t, newSignedFixture(t, slicePayload), repo, repo.audit, wrappers...)
+}
+
+// newHarnessWithRepository keeps the slice composition identical while letting
+// integration tests select an explicitly prepared repository and audit writer.
+func newHarnessWithRepository(t *testing.T, repo svc.V2Repository, audit svc.AuditWriter, wrappers ...func(http.Handler) http.Handler) *harness {
+	t.Helper()
+	return newHarnessWithFixture(t, newSignedFixture(t, slicePayload), repo, audit, wrappers...)
+}
+
+func newHarnessWithFixture(t *testing.T, fixture *signedFixture, repo svc.V2Repository, audit svc.AuditWriter, wrappers ...func(http.Handler) http.Handler) *harness {
+	t.Helper()
 	h := &harness{t: t, events: make(chan svc.RequestEvent, 256), keyStore: &memKeyStore{}}
-	h.fixture = newSignedFixture(t, slicePayload)
+	if repo == nil || audit == nil {
+		t.Fatal("slice repository and audit writer are required")
+	}
+	h.fixture = fixture
 
 	// Fake Discord token endpoint over loopback TLS (enrolled origin/path only).
 	h.tokenSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -199,18 +222,17 @@ func newHarness(t *testing.T, wrappers ...func(http.Handler) http.Handler) *harn
 		DiscordRedirectURI: h.origin + "/v2/sessions/discord/callback",
 		Environment:        "development", V2QARepository: true, PublicURL: h.origin, ProofIssuer: qaIssuer, ProofAudience: qaAudience,
 	}
-	h.repo = newQARepo()
 	h.discord = newFakeDiscord()
 	transport := h.tokenTransport()
 	anchor := time.Now()
-	flow, err := svc.NewDiscordV2QA(cfg, h.repo, h.discord, transport, func() (time.Time, time.Duration) {
+	flow, err := svc.NewDiscordV2QA(cfg, repo, h.discord, transport, func() (time.Time, time.Duration) {
 		return time.Now(), time.Since(anchor)
 	})
 	if err != nil {
 		t.Fatalf("NewDiscordV2: %v", err)
 	}
 	host := policy.Host{Environment: policy.Test, Channel: policy.Dev, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1, ABIMinor: 0}
-	h.inventory, err = svc.NewSignedInventory(host, h.fixture.rootID, time.Now, h.repo.audit)
+	h.inventory, err = svc.NewSignedInventory(host, h.fixture.rootID, time.Now, audit)
 	if err != nil {
 		t.Fatalf("NewSignedInventory: %v", err)
 	}
@@ -247,9 +269,10 @@ func newHarness(t *testing.T, wrappers ...func(http.Handler) http.Handler) *harn
 	h.caPool = ts.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
 
 	// Staging root and enrolled S05 store (shell-supplied trust inputs).
-	h.stagingRoot, err = filepath.EvalSymlinks(t.TempDir())
+	stagingTemp := t.TempDir()
+	h.stagingRoot, err = filepath.EvalSymlinks(stagingTemp)
 	if err != nil {
-		t.Fatalf("resolve isolated staging root: %v", err)
+		t.Fatalf("resolve isolated staging root %q: %v", stagingTemp, err)
 	}
 	if err := os.MkdirAll(h.stagingRoot, 0700); err != nil {
 		t.Fatalf("staging root: %v", err)
@@ -410,8 +433,8 @@ func (h *harness) runBrowserLeg() {
 	t := h.t
 	b := newBrowser(t, h)
 
-	<-h.helper.presenter.codesCh
-	<-h.helper.presenter.openedCh
+	waitSliceSignal(t, h.helper.presenter.codesCh, "presenter codes")
+	waitSliceSignal(t, h.helper.presenter.openedCh, "browser authorization open")
 	startCode := string(h.helper.presenter.start)
 	confirmCode := string(h.helper.presenter.confirm)
 
@@ -463,5 +486,14 @@ func (h *harness) runBrowserLeg() {
 	}
 	if status, _, _ := b.request(http.MethodPost, "/v2/sessions/discord/confirm", "claimToken="+token+"&approve="+qaAccount, true); status != 204 {
 		t.Fatalf("account approval status %d", status)
+	}
+}
+
+func waitSliceSignal(t *testing.T, signal <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
 	}
 }
