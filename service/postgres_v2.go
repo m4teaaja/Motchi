@@ -1248,6 +1248,11 @@ func (p *PostgresV2Store) CreateDiscord(ctx context.Context, claim DiscordClaim,
 	if p == nil || p.AdmissionClosed() || ctx.Err() != nil || claim.ID == "" || claim.State == "" || claim.Epoch == "" || claim.ExpiresAt.IsZero() || claim.MonoUntil <= mono {
 		return ErrUnavailable
 	}
+	// The key columns are varchar(64), which silently drops excess trailing
+	// spaces: a longer value would be stored under a key its payload does not name.
+	if len(claim.ID) > 64 || len(claim.State) > 64 || len(claim.Epoch) > 64 {
+		return ErrInvalid
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.AdmissionClosed() {
@@ -1349,34 +1354,33 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 		return ErrV2NotCommitted
 	}
-	var callbackErr error
-	var callbackPanic any
-	callbackReturned := false
-	func() {
-		defer func() { callbackPanic = recover() }()
-		callbackErr = visit(ptr, work)
-		callbackReturned = true
-	}()
-	if !callbackReturned {
-		_ = tx.Rollback()
-		p.failClosed()
+	// guarded runs caller code. A panic (or Goexit) rolls back, preserves staged
+	// denials, closes admission and continues unwinding.
+	guarded := func(call func() error) error {
+		var panicked any
+		var callErr error
+		returned := false
 		func() {
-			defer func() { _ = recover() }()
-			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			defer func() { panicked = recover() }()
+			callErr = call()
+			returned = true
 		}()
-		p.failClosed()
-		panic(callbackPanic)
+		if !returned {
+			_ = tx.Rollback()
+			p.failClosed()
+			func() {
+				defer func() { _ = recover() }()
+				_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+			}()
+			p.failClosed()
+			panic(panicked)
+		}
+		return callErr
 	}
-	if callbackErr != nil {
+	if callbackErr := guarded(func() error { return visit(ptr, work) }); callbackErr != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
-	}
-	// The visitor may not rebind the transaction to another claim: every write
-	// below is keyed by the locked row, so a changed ID is refused as a claim
-	// write failure.
-	if found && claim.ID != claimKey {
-		return claimWriteFailure()
 	}
 	if err := ctx.Err(); err != nil {
 		_ = tx.Rollback()
@@ -1388,17 +1392,28 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		_ = tx.Rollback()
 		return ErrV2NotCommitted
 	}
-	for _, before := range work.before {
-		if err := before(); err != nil {
-			_ = tx.Rollback()
-			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			return ErrV2NotCommitted
+	if err := guarded(func() error {
+		for _, before := range work.before {
+			if err := before(); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		_ = tx.Rollback()
+		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		return ErrV2NotCommitted
 	}
 	if err := work.save(ctx); err != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return ErrV2NotCommitted
+	}
+	// Neither the visitor nor a commit hook may rebind the transaction to another
+	// claim. No caller code runs after this check, so the row write and the code
+	// cache below can only use the locked row key.
+	if found && claim.ID != claimKey {
+		return claimWriteFailure()
 	}
 	var next ProtectedCheckpoint = p.protected
 	if found && claimChanged {

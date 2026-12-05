@@ -266,4 +266,60 @@ func TestDurableV2DiscordClaimRowKeyAndEncodingRefusals(t *testing.T) {
 		t.Fatalf("refused payload mismatch committed audit: count=%d", n)
 	}
 	restart("payload row key mismatch")
+
+	// (c1) A commit hook that changes claim.ID must be refused like the visitor.
+	hookClaim := makeClaim(strings.Repeat("j", 32), "qa-claim-key-hook")
+	hookDenial := denialAt("qa.claim_id_hook_rebind")
+	err = store.UpdateDiscord(ctx, svc.DiscordSelector{ID: hookClaim.ID}, func(claim *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+		claim.Phase = svc.DiscordTerminal
+		tx.BeforeCommit(func() error {
+			claim.ID = strings.Repeat("k", 32)
+			return nil
+		})
+		return tx.Audit(hookDenial)
+	})
+	if !errors.Is(err, svc.ErrV2NotCommitted) {
+		t.Fatalf("hook-changed claim ID was not refused with proven rollback: %v", err)
+	}
+	journalPreserved("hook-changed claim ID", hookDenial.Action)
+	if _, phase := claimRow(hookClaim.ID); phase != int(svc.DiscordUnbound) {
+		t.Fatalf("hook-changed claim ID altered its row: phase=%d", phase)
+	}
+	restart("hook-changed claim ID")
+
+	// (c2) A panicking commit hook must preserve the staged denial.
+	panicClaim := makeClaim(strings.Repeat("l", 32), "qa-claim-key-hook-panic")
+	panicDenial := denialAt("qa.claim_hook_panic")
+	recovered := func() (value any) {
+		defer func() { value = recover() }()
+		_ = store.UpdateDiscord(ctx, svc.DiscordSelector{ID: panicClaim.ID}, func(claim *svc.DiscordClaim, tx svc.DiscordTransaction) error {
+			claim.Phase = svc.DiscordTerminal
+			tx.BeforeCommit(func() error { panic("qa hook panic") })
+			return tx.Audit(panicDenial)
+		})
+		return nil
+	}()
+	if recovered != "qa hook panic" {
+		t.Fatalf("hook panic did not reach the caller: %v", recovered)
+	}
+	journalPreserved("hook panic", panicDenial.Action)
+	if store.Ready(ctx) {
+		t.Fatal("hook panic left durable admission open")
+	}
+	if _, phase := claimRow(panicClaim.ID); phase != int(svc.DiscordUnbound) {
+		t.Fatalf("hook panic changed the claim row: phase=%d", phase)
+	}
+	restart("hook panic")
+
+	// (d) An ID the key column would truncate must not be created.
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	overlong := svc.DiscordClaim{Challenge: svc.Challenge{ID: strings.Repeat("m", 64) + " ", State: "qa-claim-key-overlong", ExpiresAt: now.Add(time.Minute)},
+		Epoch: "qa-claim-row-key", Phase: svc.DiscordUnbound, MonoUntil: time.Hour}
+	if err := store.CreateDiscord(ctx, overlong, now, 0); !errors.Is(err, svc.ErrInvalid) {
+		t.Fatalf("overlong claim ID was not refused: %v", err)
+	}
+	var overlongRows int
+	if err := primaryDB.QueryRowContext(ctx, `SELECT count(*) FROM public.v2_discord_claims WHERE state=$1`, overlong.State).Scan(&overlongRows); err != nil || overlongRows != 0 {
+		t.Fatalf("overlong claim ID left %d rows: %v", overlongRows, err)
+	}
 }
