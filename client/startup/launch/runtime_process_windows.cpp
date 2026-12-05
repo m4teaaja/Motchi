@@ -2,6 +2,7 @@
 #include "motchi/startup/launch/runtime_process.h"
 #include "motchi/startup/launch/runtime_retirement.h"
 #include "motchi/startup/launch/process_retirement.h"
+#include "motchi/startup/launch/adapter_custody.h"
 
 #include <array>
 #include <string>
@@ -139,14 +140,6 @@ bool pairedSettingsDirectory(uint64_t pairId, std::wstring& rootOutput, std::wst
     rootOutput = std::move(qaRuntime);
     output = std::move(pair);
     return true;
-}
-
-bool retireScopedResources(VerifiedImagePin& image, const std::wstring& settingsRoot,
-                            const std::wstring& workingDirectory, uint64_t pairId) noexcept {
-    const bool stageRemoved = image.retireStagedImage();
-    image = VerifiedImagePin{};
-    const bool settingsRemoved = retirePairedRuntimeSettings(settingsRoot, workingDirectory, pairId);
-    return stageRemoved && settingsRemoved;
 }
 
 struct SettingsCleanupGuard final {
@@ -351,7 +344,10 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
 }
 
 bool RuntimeProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept {
-    if (!running()) return false;
+    if (!running()) {
+        (void)pollCleanup();
+        return false;
+    }
     const DWORD result = WaitForSingleObject(process_.get(), timeoutMs);
     DWORD code = 0;
     if (result != WAIT_OBJECT_0 || !GetExitCodeProcess(process_.get(), &code)) return false;
@@ -359,23 +355,39 @@ bool RuntimeProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcep
     process_ = detail::Handle{};
     job_ = detail::Handle{};
     jobAssigned_ = false;
-    if (scopedCleanupAuthorized_) {
-        cleanupSucceeded_ = retireScopedResources(image_, settingsRoot_, workingDirectory_, pairId_);
-    } else {
-        image_ = VerifiedImagePin{};
-        cleanupSucceeded_ = retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
-    }
-    settingsRoot_.clear();
-    workingDirectory_.clear();
-    pairId_ = 0;
     processId_ = 0;
     runtimeGeneration_ = 0;
-    scopedCleanupAuthorized_ = false;
+    cleanupPending_ = true;
+    cleanupSucceeded_ = false;
+    (void)pollCleanup();
     return true;
 }
 
+bool RuntimeProcess::pollCleanup() noexcept {
+    if (!cleanupPending_) return cleanupSucceeded_;
+    return detail::retryCleanup(cleanupSucceeded_, [this] {
+        if (scopedCleanupAuthorized_) {
+            if (!stagedImageRetired_) {
+                stagedImageRetired_ = image_.retireStagedImage();
+                if (stagedImageRetired_) image_ = VerifiedImagePin{};
+            }
+            const bool settingsRemoved = retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
+            return stagedImageRetired_ && settingsRemoved;
+        }
+        image_ = VerifiedImagePin{};
+        return retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
+    }, [this] {
+        settingsRoot_.clear();
+        workingDirectory_.clear();
+        pairId_ = 0;
+        scopedCleanupAuthorized_ = false;
+        stagedImageRetired_ = false;
+        cleanupPending_ = false;
+    });
+}
+
 bool RuntimeProcess::terminateStartup() noexcept {
-    if (!running()) return true;
+    if (!running()) return pollCleanup();
     if (jobAssigned_ && job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
     else (void)TerminateProcess(process_.get(), ERROR_CANCELLED);
     const bool exited = detail::waitThenRelease(
@@ -384,19 +396,11 @@ bool RuntimeProcess::terminateStartup() noexcept {
     process_ = detail::Handle{};
     job_ = detail::Handle{};
     jobAssigned_ = false;
-    if (scopedCleanupAuthorized_) {
-        cleanupSucceeded_ = retireScopedResources(image_, settingsRoot_, workingDirectory_, pairId_);
-    } else {
-        image_ = VerifiedImagePin{};
-        cleanupSucceeded_ = retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
-    }
-    settingsRoot_.clear();
-    workingDirectory_.clear();
-    pairId_ = 0;
     processId_ = 0;
     runtimeGeneration_ = 0;
-    scopedCleanupAuthorized_ = false;
-    return true;
+    cleanupPending_ = true;
+    cleanupSucceeded_ = false;
+    return pollCleanup();
 }
 
 }  // namespace motchi::startup::launch

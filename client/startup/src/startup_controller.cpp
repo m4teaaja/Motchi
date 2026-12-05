@@ -541,6 +541,7 @@ bool StartupController::startAuthentication(bool keepSelection) noexcept {
             // AwaitingPair so the host deadline continues while the fresh pair is prepared.
             if (view_ == View::Error) {
                 view_ = View::AwaitingPair;
+                retryAwaitingPair_ = true;
                 return true;
             }
             return view_ == View::AwaitingPair;
@@ -553,6 +554,7 @@ bool StartupController::startAuthentication(bool keepSelection) noexcept {
             return false;
         }
     }
+    retryAwaitingPair_ = false;
     if (!nextGeneration(keepSelection)) return false;
     if (v2Flow_) {
         pipePairId_ = pair->id;
@@ -624,7 +626,7 @@ bool StartupController::retry() noexcept {
 }
 
 bool StartupController::continueWithoutMotchi() noexcept {
-    return view_ == View::Error && requestOutcome(Decision::ContinueRequested, clock_());
+    return recoveryActionsAvailable() && requestOutcome(Decision::ContinueRequested, clock_());
 }
 
 bool StartupController::exit() noexcept {

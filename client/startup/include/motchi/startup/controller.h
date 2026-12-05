@@ -402,6 +402,9 @@ public:
         if (v2Flow_) return error_.retryable && bothOwnersRetired();
         return true;
     }
+    [[nodiscard]] bool recoveryActionsAvailable() const noexcept {
+        return view_ == View::Error || (view_ == View::AwaitingPair && retryAwaitingPair_);
+    }
     // Give adapters their own reference before beginning startup.
     [[nodiscard]] std::shared_ptr<Cancellation> cancellation() const noexcept { return cancellation_; }
     void protocolViolation() noexcept;
@@ -464,6 +467,7 @@ private:
     AuthenticationRequestMode authRequestMode_ = AuthenticationRequestMode::Interactive;
     bool rememberRequested_ = false;
     bool authRequestConfigured_ = false;
+    bool retryAwaitingPair_ = false;
     AuthenticationResultMode authResultMode_ = AuthenticationResultMode::BrowserFlowCompleted;
     bool v2Flow_ = false;
     uint64_t pipePairId_ = 0;

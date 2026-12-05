@@ -94,6 +94,7 @@ void update(HWND window) {
     const bool selecting = view == View::SelectBuild;
     const bool dormant = view == View::Dormant;
     const bool error = view == View::Error;
+    const bool recovery = controller.recoveryActionsAvailable();
     ShowWindow(GetDlgItem(window, kChannelLabel), selecting ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kChannel), selecting ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kProgress), view == View::Progress ? SW_SHOW : SW_HIDE);
@@ -101,8 +102,8 @@ void update(HWND window) {
     ShowWindow(GetDlgItem(window, kRemember), dormant &&
         controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, kRetry), error ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, kContinue), error ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, kExit), error ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, kContinue), recovery ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, kExit), recovery ? SW_SHOW : SW_HIDE);
     EnableWindow(GetDlgItem(window, kPrimary), selecting || dormant);
     HWND retryButton = GetDlgItem(window, kRetry);
     const bool retryEnabled = error && controller.retryAvailable();
@@ -178,13 +179,13 @@ void update(HWND window) {
     }
     // The default-button styling must agree with keyboard routing (DM_GETDEFID) and focus: the
     // enabled Retry is default on a retryable error, otherwise Continue is the default action.
-    const bool retryDefault = error && controller.retryAvailable();
+    const bool retryDefault = recovery && controller.retryAvailable();
     SendMessageW(GetDlgItem(window, kRetry), BM_SETSTYLE, retryDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
     SendMessageW(GetDlgItem(window, kContinue), BM_SETSTYLE,
-                 error && !retryDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
+                 recovery && !retryDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
     SendMessageW(GetDlgItem(window, kPrimary), BM_SETSTYLE, (selecting || dormant) ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON, TRUE);
     SetWindowTextW(GetDlgItem(window, kPrimary), selecting ? L"Start fresh build" : L"Continue securely");
-    if (error && state->lastView != View::Error)
+    if (recovery && state->lastView != view)
         SetFocus(GetDlgItem(window, kRetry) && IsWindowEnabled(GetDlgItem(window, kRetry)) ?
             GetDlgItem(window, kRetry) : GetDlgItem(window, kContinue));
     if (selecting && state->lastView != View::SelectBuild) SetFocus(GetDlgItem(window, kChannel));
@@ -270,7 +271,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
     if (message == DM_GETDEFID) {
         if (controller.view() == View::Dormant) return MAKELRESULT(kPrimary, DC_HASDEFID);
         if (controller.view() == View::SelectBuild) return MAKELRESULT(kPrimary, DC_HASDEFID);
-        if (controller.view() == View::Error)
+        if (controller.recoveryActionsAvailable())
             return MAKELRESULT(controller.retryAvailable() ? kRetry : kContinue, DC_HASDEFID);
         return 0;
     }
@@ -279,7 +280,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         if (HIWORD(wParam) != BN_CLICKED) return 0;
         if (id == IDCANCEL && lParam == 0) { finishWindow(window, controller); return 0; }
         if (lParam == 0 || reinterpret_cast<HWND>(lParam) != GetDlgItem(window, id)) return 0;
-        if (id == kExit && controller.view() == View::Error) { finishWindow(window, controller); return 0; }
+        if (id == kExit && controller.recoveryActionsAvailable()) { finishWindow(window, controller); return 0; }
         if (id == kRetry) {
             // settleWindow() advances the generation floor only after Retry is admitted, so a
             // rejected Retry never drops the current generation's cleanup traffic.

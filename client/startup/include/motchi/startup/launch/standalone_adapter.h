@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 
+#include "motchi/startup/launch/adapter_custody.h"
 #include "motchi/startup/launch/helper_process.h"
 #include "motchi/startup/launch/runtime_process.h"
 
@@ -62,6 +63,7 @@ private:
     void runCommand(Command command) noexcept;
     void readFrames(uint32_t controllerGeneration, uint16_t operationType) noexcept;
     void pollPendingRetirement() noexcept;
+    void publishRuntimeFinished(uint32_t exitCode) noexcept;
     void finishPair(uint32_t controllerGeneration, bool retired, bool helperAlreadyExited = false,
                     uint32_t helperExitCode = 0) noexcept;
     void publishFailure(uint32_t generation, uint16_t code, bool retryable) noexcept;
@@ -88,9 +90,8 @@ private:
     uint64_t previousPairId_ = 0;
     uint32_t pairSequence_ = 0;
     uint32_t activeControllerGeneration_ = 0;
-    uint32_t pendingRetirementGeneration_ = 0;
-    bool pendingHelperRetirement_ = false;
-    bool pendingHostRetirement_ = false;
+    detail::DeferredOutcomeRetirement deferredOutcomeRetirement_;
+    detail::PendingRetirementProofs pendingRetirement_;
     bool pairReady_ = false;
     bool pairFailed_ = false;
     bool restartRequested_ = false;

@@ -25,6 +25,7 @@ public:
     [[nodiscard]] uint32_t runtimeGeneration() const noexcept { return runtimeGeneration_; }
     void allowScopedCleanup() noexcept { scopedCleanupAuthorized_ = true; }
     [[nodiscard]] bool cleanupSucceeded() const noexcept { return cleanupSucceeded_; }
+    [[nodiscard]] bool pollCleanup() noexcept;
     [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
     [[nodiscard]] bool terminateStartup() noexcept;
 
@@ -39,6 +40,8 @@ private:
     uint32_t runtimeGeneration_ = 0;
     bool scopedCleanupAuthorized_ = false;
     bool cleanupSucceeded_ = true;
+    bool cleanupPending_ = false;
+    bool stagedImageRetired_ = false;
     bool jobAssigned_ = false;
 };
 

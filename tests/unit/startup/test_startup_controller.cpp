@@ -421,6 +421,34 @@ TEST_CASE("startup V2: late wire cancellation cannot restart settled cleanup") {
     CHECK(controller.retry());
 }
 
+TEST_CASE("startup V2: Continue and Exit remain available while Retry awaits a replacement pair") {
+    for (const bool continueStartup : {true, false}) {
+        FakeProvider provider;
+        StartupController controller(provider, fakeClock, &provider);
+        now = 400;
+        CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+        CHECK(controller.begin());
+        const uint32_t generation = controller.generation();
+        CHECK(controller.failed(generation,
+            {MOTCHI_STARTUP_V2_ERR_NETWORK_TIMEOUT, true, Stage::None}) == EventResult::Applied);
+        controller.cancellation()->recordHelperRetirement(generation, now + 1);
+        controller.cancellation()->recordHostRetirement(generation, now + 1);
+        (void)controller.poll();
+        CHECK(controller.view() == View::Error);
+        CHECK(controller.retryAvailable());
+
+        provider.pairPending = true; // replacement helper has not exited/handshaken yet
+        CHECK(controller.retry());
+        CHECK(controller.view() == View::AwaitingPair);
+        CHECK(controller.recoveryActionsAvailable());
+        CHECK(!controller.retryAvailable()); // the two-owner Retry gate remains closed
+        if (continueStartup) CHECK(controller.continueWithoutMotchi());
+        else CHECK(controller.exit());
+        CHECK(controller.hostOutcome() == (continueStartup ? HostOutcome::ContinueWithoutMotchi :
+                                                             HostOutcome::AbortMinecraftStartup));
+    }
+}
+
 TEST_CASE("startup V2: the adapter reader rejects the mixed-major golden before any payload read") {
     CountingPipe mixed("consumer-mixed-major.bin");
     PipeV2Reader reader(17);
