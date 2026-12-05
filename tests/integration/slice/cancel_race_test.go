@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,66 +61,142 @@ const (
 	raceLandUnobserved   = "unobserved"
 )
 
+// raceExpectedLanding is the landing each intended point must produce.
+func raceExpectedLanding(i raceIntent) string {
+	switch i {
+	case raceAuth:
+		return raceLandAuth
+	case raceEntitlements:
+		return raceLandEntitled
+	case raceMetadata:
+		return raceLandMetadata
+	case raceTarget:
+		return raceLandTarget
+	}
+	return raceLandOfferPending
+}
+
+// Stop-once timeline, measured from the first CANCEL. The repeated CANCEL is sent
+// at raceRepeatAt, while cleanup is gated. A release before the 2,000 ms cleanup
+// deadline must yield one CANCELLED. A release after the deadline must yield no
+// CANCELLED: if the repeat had reset the deadline, CANCELLED would arrive at
+// raceLateReleaseAt and the check would fail.
+const (
+	raceRepeatAt      = 1000 * time.Millisecond
+	raceReleaseAt     = 1500 * time.Millisecond
+	raceLateReleaseAt = 2300 * time.Millisecond
+	// raceCancelBound is the 2,000 ms cleanup deadline plus a 500 ms allowance for
+	// pipe scheduling on the test host.
+	raceCancelBound = 2500 * time.Millisecond
+)
+
 // raceGoroutineSlack is the allowance above the pre-test goroutine count after
 // every subtest has closed its harness, provider and client. Shared net/http
 // and testing machinery may keep one or two lazily started goroutines alive;
 // anything beyond that is a per-iteration leak.
 const raceGoroutineSlack = 2
 
-// raceProbe is the handler wrapper. It holds the first metadata or target
-// request in flight until the helper cancels its context, and exposes the
-// in-flight counts that the landing derivation reads.
-type raceProbe struct {
-	holdMeta, holdTarget bool
-	metaHeld, targetHeld atomic.Bool
-	metaInflight         atomic.Int32
-	targetInflight       atomic.Int32
-	metaEntered          chan struct{}
-	targetEntered        chan struct{}
+type raceEnd string
+
+const (
+	raceEndRequestCancelled raceEnd = "request_cancelled"
+	raceEndReleased         raceEnd = "released_by_test"
+	raceEndSafetyTimeout    raceEnd = "safety_timeout"
+)
+
+// raceHold holds the first request that matches in flight until the helper
+// cancels its context or the test closes release (nil means cancel only). It
+// records how the request ended, so a safety timeout is a failure.
+type raceHold struct {
+	match     func(*http.Request) bool
+	release   chan struct{}
+	entered   chan struct{}
+	enterOnce sync.Once
+	seen      atomic.Int32
+	inflight  atomic.Int32
+	ends      chan raceEnd
 }
 
-func newRaceProbe(intent raceIntent) *raceProbe {
-	return &raceProbe{
-		holdMeta:      intent == raceMetadata,
-		holdTarget:    intent == raceTarget,
-		metaEntered:   make(chan struct{}, 1),
-		targetEntered: make(chan struct{}, 1),
+func newRaceHold(match func(*http.Request) bool, release chan struct{}) *raceHold {
+	return &raceHold{match: match, release: release, entered: make(chan struct{}), ends: make(chan raceEnd, 4)}
+}
+
+func (h *raceHold) serve(w http.ResponseWriter, r *http.Request, next http.Handler) bool {
+	if !h.match(r) || h.seen.Add(1) != 1 {
+		return false
 	}
+	h.inflight.Add(1)
+	h.enterOnce.Do(func() { close(h.entered) })
+	var end raceEnd
+	select {
+	case <-r.Context().Done():
+		end = raceEndRequestCancelled
+	case <-h.release:
+		end = raceEndReleased
+	case <-time.After(15 * time.Second):
+		end = raceEndSafetyTimeout
+	}
+	h.inflight.Add(-1)
+	h.ends <- end
+	if end == raceEndReleased {
+		next.ServeHTTP(w, r)
+	} else {
+		http.Error(w, "held", http.StatusServiceUnavailable)
+	}
+	return true
+}
+
+func racePrefix(method, prefix string) func(*http.Request) bool {
+	return func(r *http.Request) bool {
+		return r.Method == method && strings.HasPrefix(r.URL.Path, prefix)
+	}
+}
+
+// raceProbe is the handler wrapper: holds, in-flight counts for the landing
+// derivation, and a count of session revocations (one per cleanup).
+type raceProbe struct {
+	metaHold   *raceHold
+	targetHold *raceHold
+	revokeHold *raceHold
+	revokes    atomic.Int32
 }
 
 func (p *raceProbe) wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case p.holdMeta && strings.HasPrefix(r.URL.Path, "/v1/releases/metadata/") && p.metaHeld.CompareAndSwap(false, true):
-			p.metaInflight.Add(1)
-			p.metaEntered <- struct{}{}
-			select {
-			case <-r.Context().Done():
-			case <-time.After(15 * time.Second):
+		if r.Method == http.MethodDelete && r.URL.Path == "/v2/sessions/current" {
+			p.revokes.Add(1)
+		}
+		for _, h := range []*raceHold{p.metaHold, p.targetHold, p.revokeHold} {
+			if h != nil && h.serve(w, r, next) {
+				return
 			}
-			p.metaInflight.Add(-1)
-			http.Error(w, "held", http.StatusServiceUnavailable)
-			return
-		case p.holdTarget && strings.HasPrefix(r.URL.Path, "/v1/releases/targets/") && p.targetHeld.CompareAndSwap(false, true):
-			p.targetInflight.Add(1)
-			p.targetEntered <- struct{}{}
-			select {
-			case <-r.Context().Done():
-			case <-time.After(15 * time.Second):
-			}
-			p.targetInflight.Add(-1)
-			http.Error(w, "held", http.StatusServiceUnavailable)
-			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// raceGate holds the presenter's OpenAuthorization after its context is
+// cancelled, so the authentication worker and the cancel cleanup stay pending.
+type raceGate struct {
+	release    chan struct{}
+	cancelSeen chan struct{}
+	seenOnce   sync.Once
+	calls      atomic.Int32
+	ends       chan raceEnd
+}
+
+func newRaceGate() *raceGate {
+	return &raceGate{release: make(chan struct{}), cancelSeen: make(chan struct{}), ends: make(chan raceEnd, 2)}
 }
 
 // raceCtxPresenter is the shared fakePresenter with one change: OpenAuthorization
 // honours its context. The shared fake ignores ctx and blocks for 25 s, which
 // would make every pre-browser cancel fail on the cleanup deadline for a reason
 // that is not in the product. The production presenter returns on ctx.Err().
-type raceCtxPresenter struct{ *fakePresenter }
+type raceCtxPresenter struct {
+	*fakePresenter
+	gate *raceGate
+}
 
 func (p raceCtxPresenter) OpenAuthorization(ctx context.Context, address string) error {
 	p.mu.Lock()
@@ -129,6 +207,16 @@ func (p raceCtxPresenter) OpenAuthorization(ctx context.Context, address string)
 	case <-p.confirmDone:
 		return nil
 	case <-ctx.Done():
+		if p.gate != nil {
+			p.gate.calls.Add(1)
+			p.gate.seenOnce.Do(func() { close(p.gate.cancelSeen) })
+			select {
+			case <-p.gate.release:
+				p.gate.ends <- raceEndReleased
+			case <-time.After(15 * time.Second):
+				p.gate.ends <- raceEndSafetyTimeout
+			}
+		}
 		return ctx.Err()
 	case <-time.After(25 * time.Second):
 		return errors.New("browser confirmation did not complete before cutoff")
@@ -137,7 +225,7 @@ func (p raceCtxPresenter) OpenAuthorization(ctx context.Context, address string)
 
 // raceHelper composes the same S06 helper as newHelperWithTrust, using the
 // context-honouring presenter above.
-func (h *harness) raceHelper(host policy.Host) *helperSide {
+func (h *harness) raceHelper(host policy.Host, gate *raceGate) *helperSide {
 	httpClient, err := provisioner.NewHTTPClient(provisioner.HTTPConfig{Origin: h.origin, RootCAs: h.caPool})
 	if err != nil {
 		h.t.Fatalf("NewHTTPClient: %v", err)
@@ -146,7 +234,7 @@ func (h *harness) raceHelper(host policy.Host) *helperSide {
 	httpAuth, err := provisioner.NewHTTPV2Authenticator(provisioner.HTTPV2AuthConfig{
 		HTTP: httpClient, Issuer: qaIssuer, Audience: qaAudience,
 		DiscordClientID: qaAccount, RedirectURI: h.origin + "/v2/sessions/discord/callback",
-		KeyStore: h.keyStore, Remembered: memRemembered{}, Presenter: raceCtxPresenter{presenter},
+		KeyStore: h.keyStore, Remembered: memRemembered{}, Presenter: raceCtxPresenter{presenter, gate},
 		HWID: func(context.Context) ([]byte, error) { return []byte("qa-disposable-hwid"), nil },
 	})
 	if err != nil {
@@ -200,6 +288,8 @@ func newRaceConn(conn net.Conn) *raceConn {
 	return rc
 }
 
+// next returns the next frame. ok is false at end of stream (endErr says why).
+// err is non-nil only when no frame or end of stream arrived within d.
 func (rc *raceConn) next(d time.Duration) (pipeFrame, bool, error) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -211,6 +301,15 @@ func (rc *raceConn) next(d time.Duration) (pipeFrame, bool, error) {
 		return f, true, nil
 	case <-timer.C:
 		return pipeFrame{}, false, errors.New("no provider frame within bound")
+	}
+}
+
+// requireCleanEnd fails unless the stream ended with a clean close. A truncated
+// frame, a sequence gap or a read error must fail the case.
+func (rc *raceConn) requireCleanEnd(t *testing.T) {
+	t.Helper()
+	if !errors.Is(rc.endErr, io.EOF) && !errors.Is(rc.endErr, net.ErrClosed) {
+		t.Fatalf("stream did not end with a clean close: %v", rc.endErr)
 	}
 }
 
@@ -251,9 +350,9 @@ func (p *raceProbe) landing(rc *raceConn, presenterOpened bool) string {
 	switch {
 	case rc.sawArtifact:
 		return raceLandOfferPending
-	case p.targetInflight.Load() > 0:
+	case p.targetHold != nil && p.targetHold.inflight.Load() > 0:
 		return raceLandTarget
-	case p.metaInflight.Load() > 0:
+	case p.metaHold != nil && p.metaHold.inflight.Load() > 0:
 		return raceLandMetadata
 	case rc.sawEntitled:
 		return raceLandEntitled
@@ -264,21 +363,69 @@ func (p *raceProbe) landing(rc *raceConn, presenterOpened bool) string {
 }
 
 type raceOutcome struct {
-	intent     raceIntent
-	landed     string
-	latency    time.Duration
-	states     int
-	windowWork int
+	intent  raceIntent
+	landed  string
+	latency time.Duration
+	states  int
+}
+
+// raceCase selects a race (stopOnce false) or a stop-once variant. deadline means
+// the gated cleanup is released after the 2,000 ms deadline.
+type raceCase struct {
+	intent   raceIntent
+	stopOnce bool
+	deadline bool
+}
+
+func (c raceCase) String() string {
+	switch {
+	case c.deadline:
+		return "stop-once-" + c.intent.String() + "-deadline"
+	case c.stopOnce:
+		return "stop-once-" + c.intent.String()
+	}
+	return c.intent.String()
+}
+
+// acceptedClosedWrite accepts a write to an already-closed stream or a write that
+// was read and dropped. Anything else, including a timeout, fails.
+func acceptedClosedWrite(err error) bool {
+	return err == nil || errors.Is(err, io.ErrClosedPipe)
+}
+
+func waitRaceEnd(t *testing.T, ch <-chan raceEnd, want raceEnd, label string) {
+	t.Helper()
+	select {
+	case got := <-ch:
+		if got != want {
+			t.Fatalf("%s ended by %s, want %s", label, got, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("%s never ended", label)
+	}
 }
 
 // runRaceStartup drives one fresh startup to the intended point, cancels it, and
-// checks the wire. With repeat set, CANCEL and SHUTDOWN are sent twice (stop-once).
-func runRaceStartup(t *testing.T, intent raceIntent, repeat bool) raceOutcome {
+// checks the wire.
+func runRaceStartup(t *testing.T, c raceCase) raceOutcome {
 	t.Helper()
-	probe := newRaceProbe(intent)
+	probe := &raceProbe{}
+	var gate *raceGate
+	var revokeRelease chan struct{}
+	switch {
+	case c.intent == raceMetadata:
+		probe.metaHold = newRaceHold(racePrefix(http.MethodGet, "/v1/releases/metadata/"), nil)
+	case c.intent == raceTarget:
+		probe.targetHold = newRaceHold(racePrefix(http.MethodGet, "/v1/releases/targets/"), nil)
+	case c.stopOnce && c.intent == raceEntitlements:
+		revokeRelease = make(chan struct{})
+		probe.revokeHold = newRaceHold(racePrefix(http.MethodDelete, "/v2/sessions/current"), revokeRelease)
+	case c.stopOnce && c.intent == raceAuth:
+		gate = newRaceGate()
+	}
 	h := newHarness(t, probe.wrap)
 	host := hostForSlice()
-	h.helper = h.raceHelper(host)
+	h.helper = h.raceHelper(host, gate)
 	helper := h.helper
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -302,7 +449,7 @@ func runRaceStartup(t *testing.T, intent raceIntent, repeat bool) raceOutcome {
 
 	cancelGen := uint32(1)
 	presenterOpened := false
-	switch intent {
+	switch c.intent {
 	case raceAuth:
 		waitSliceSignal(t, helper.presenter.openedCh, "authorization opened")
 		presenterOpened = true
@@ -310,117 +457,206 @@ func runRaceStartup(t *testing.T, intent raceIntent, repeat bool) raceOutcome {
 		h.runBrowserLeg()
 		presenterOpened = true
 		rc.expect(t, fEntitlements)
-		if intent != raceEntitlements {
+		if c.intent != raceEntitlements {
 			cancelGen = 2
 			if err := rc.pc.write(fSelect, 2, []byte{3, 0, 0, 0}); err != nil {
 				t.Fatalf("SELECT: %v", err)
 			}
-			switch intent {
+			switch c.intent {
 			case raceMetadata:
-				waitRaceEntered(t, probe.metaEntered, "metadata request")
+				waitRaceEntered(t, probe.metaHold.entered, "metadata request")
 			case raceTarget:
-				waitRaceEntered(t, probe.targetEntered, "target request")
+				waitRaceEntered(t, probe.targetHold.entered, "target request")
 			case raceOffer:
 				rc.expect(t, fArtifactReady)
 			}
 		}
 	}
 
-	// Derived from observations at the instant CANCEL is written.
+	// Derived from observations at the instant CANCEL is written, then compared
+	// with the intended point.
 	landed := probe.landing(rc, presenterOpened)
-	out := raceOutcome{intent: intent, landed: landed, states: len(rc.states)}
+	if want := raceExpectedLanding(c.intent); landed != want {
+		t.Fatalf("observed landing %q does not equal intended landing %q", landed, want)
+	}
+	out := raceOutcome{intent: c.intent, landed: landed, states: len(rc.states)}
 
 	cancelAt := time.Now()
 	if err := rc.pc.write(fCancel, cancelGen, nil); err != nil {
 		t.Fatalf("CANCEL: %v", err)
 	}
-	if repeat {
-		_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		if err := rc.pc.write(fCancel, cancelGen, nil); err != nil {
-			t.Fatalf("duplicate CANCEL: %v", err)
-		}
-		_ = clientConn.SetWriteDeadline(time.Time{})
-	}
 
 	var after []pipeFrame
-	cancelledAt := -1
-	for cancelledAt < 0 {
-		f, ok, err := rc.next(5 * time.Second)
+	cancelled := -1
+	expectedCancelled := 1
+	if c.stopOnce {
+		// Wait until cleanup is provably pending, then confirm no terminal frame has
+		// appeared before the repeated CANCEL.
+		if gate != nil {
+			select {
+			case <-gate.cancelSeen:
+			case <-time.After(5 * time.Second):
+				t.Fatal("presenter cleanup gate was never reached")
+			}
+		}
+		if probe.revokeHold != nil {
+			waitRaceEntered(t, probe.revokeHold.entered, "session revoke in cleanup")
+		}
+		if f, _, err := rc.next(time.Until(cancelAt.Add(raceRepeatAt))); err == nil {
+			t.Fatalf("frame %#x arrived while cleanup was gated, before the repeated CANCEL", f.kind)
+		}
+		_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		err := rc.pc.write(fCancel, cancelGen, nil)
+		_ = clientConn.SetWriteDeadline(time.Time{})
 		if err != nil {
-			t.Fatalf("no CANCELLED after cancel at landing %q: %v", landed, err)
+			t.Fatalf("repeated CANCEL while cleanup is pending: %v", err)
 		}
-		if !ok {
-			t.Fatalf("stream closed before CANCELLED at landing %q: %v", landed, rc.endErr)
+		releaseAt := raceReleaseAt
+		if c.deadline {
+			releaseAt = raceLateReleaseAt
+			expectedCancelled = 0
 		}
-		after = append(after, f)
-		if f.kind == fCancelled {
-			cancelledAt = len(after) - 1
-			out.latency = time.Since(cancelAt)
+		time.Sleep(time.Until(cancelAt.Add(releaseAt)))
+		if gate != nil {
+			close(gate.release)
+		}
+		if revokeRelease != nil {
+			close(revokeRelease)
 		}
 	}
 
-	if err := rc.pc.write(fShutdown, 0, nil); err != nil {
-		t.Fatalf("SHUTDOWN: %v", err)
-	}
-	if repeat {
-		// A closed stream refuses this write; a stream still open reads and drops it.
-		// Either outcome is acceptable, and neither may produce a frame.
-		_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		_ = rc.pc.write(fShutdown, 0, nil)
+	if !c.deadline {
+		for cancelled < 0 {
+			f, ok, err := rc.next(5 * time.Second)
+			if err != nil {
+				t.Fatalf("no CANCELLED after cancel at landing %q: %v", landed, err)
+			}
+			if !ok {
+				t.Fatalf("stream closed before CANCELLED at landing %q: %v", landed, rc.endErr)
+			}
+			after = append(after, f)
+			if f.kind == fCancelled {
+				cancelled = len(after) - 1
+				out.latency = time.Since(cancelAt)
+			}
+		}
+		// Cleanup proof: staging is empty at CANCELLED, before SHUTDOWN.
+		assertStagingEmpty(t, h.stagingRoot)
+		if err := rc.pc.write(fShutdown, 0, nil); err != nil {
+			t.Fatalf("SHUTDOWN: %v", err)
+		}
+		if c.stopOnce {
+			// Repeated SHUTDOWN: an already-closed stream or a dropped write only.
+			_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			err := rc.pc.write(fShutdown, 0, nil)
+			_ = clientConn.SetWriteDeadline(time.Time{})
+			if !acceptedClosedWrite(err) {
+				t.Fatalf("repeated SHUTDOWN returned %v, want closed-pipe or a dropped write", err)
+			}
+		}
+	} else {
+		// The provider ends by itself when cleanup misses the deadline.
 		_ = clientConn.SetWriteDeadline(time.Time{})
 	}
-	// Drain to end of stream. Any frame here is late work after CANCELLED.
+
+	// Drain to end of stream. Any frame here is late work.
 	for {
 		f, ok, err := rc.next(5 * time.Second)
 		if err != nil {
-			t.Fatalf("stream did not close after SHUTDOWN: %v", err)
+			t.Fatalf("stream did not close: %v", err)
 		}
 		if !ok {
 			break
 		}
+		if c.deadline && f.kind == fCancelled {
+			t.Fatalf("CANCELLED arrived although cleanup was released after the 2,000 ms deadline: the deadline was reset or not enforced")
+		}
 		after = append(after, f)
 	}
-	select {
-	case serveErr := <-done:
-		if serveErr != nil {
-			t.Fatalf("provider returned error after SHUTDOWN: %v", serveErr)
+	rc.requireCleanEnd(t)
+
+	if c.deadline {
+		// Repeated SHUTDOWN after the provider has already ended.
+		for i := 0; i < 2; i++ {
+			_ = clientConn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			err := rc.pc.write(fShutdown, 0, nil)
+			_ = clientConn.SetWriteDeadline(time.Time{})
+			if !acceptedClosedWrite(err) {
+				t.Fatalf("SHUTDOWN after deadline returned %v, want closed-pipe or a dropped write", err)
+			}
 		}
+	}
+
+	var serveErr error
+	select {
+	case serveErr = <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("provider did not stop within 5 s of SHUTDOWN")
+		t.Fatal("provider did not stop within 5 s")
+	}
+	if c.deadline {
+		if serveErr == nil {
+			t.Fatal("cleanup past the 2,000 ms deadline returned nil, want the provider to fail the cleanup")
+		}
+	} else if serveErr != nil {
+		t.Fatalf("provider returned error after SHUTDOWN: %v", serveErr)
 	}
 
 	// PIPE_V2.md:31 and STARTUP_V1.md:36-37: exactly one correlated terminal
 	// outcome, and nothing that would publish, consume or fail after it.
-	cancelled := 0
+	count := 0
 	for i, f := range after {
 		switch f.kind {
 		case fCancelled:
-			cancelled++
+			count++
 			if f.generation != cancelGen || len(f.payload) != 0 {
 				t.Fatalf("CANCELLED generation=%d length=%d, want generation %d and empty payload", f.generation, len(f.payload), cancelGen)
 			}
-			if i != cancelledAt || i != len(after)-1 {
-				t.Fatalf("frame %#x after CANCELLED at index %d of %d (landing %q)", after[len(after)-1].kind, len(after)-1, len(after), landed)
+			if i != cancelled || i != len(after)-1 {
+				t.Fatalf("frame after CANCELLED at index %d of %d (landing %q)", len(after)-1, len(after), landed)
 			}
 		case fState, fProgress:
-			if i > cancelledAt && cancelledAt >= 0 {
+			if cancelled >= 0 && i > cancelled {
 				t.Fatalf("late STATE/PROGRESS %#x after CANCELLED (landing %q)", f.kind, landed)
 			}
-			out.windowWork++
 		case fError, fArtifactReady, fEntitlements, fReadyConsumed:
 			t.Fatalf("frame %#x after cancel at landing %q: want no terminal outcome other than CANCELLED", f.kind, landed)
 		default:
 			t.Fatalf("unexpected frame %#x after cancel at landing %q", f.kind, landed)
 		}
 	}
-	if cancelled != 1 {
-		t.Fatalf("CANCELLED count=%d at landing %q, want exactly 1", cancelled, landed)
+	if count != expectedCancelled {
+		t.Fatalf("CANCELLED count=%d at landing %q, want %d", count, landed, expectedCancelled)
 	}
-	if out.latency > 2500*time.Millisecond {
-		t.Fatalf("CANCELLED took %v after CANCEL, want within the 2,000 ms cleanup deadline plus 500 ms", out.latency)
+	if cancelled >= 0 && out.latency > raceCancelBound {
+		t.Fatalf("CANCELLED took %v after the first CANCEL, want within the 2,000 ms cleanup deadline plus 500 ms", out.latency)
 	}
 	if helper.custody.calls != 0 {
 		t.Fatalf("custody confirmations=%d for a cancelled run at landing %q, want 0", helper.custody.calls, landed)
+	}
+
+	// Cleanup observed once: one session revocation for every post-entitlement
+	// cancel, none before entitlements, one presenter cleanup for the auth case.
+	wantRevokes := int32(1)
+	if c.intent == raceAuth {
+		wantRevokes = 0
+	}
+	if got := probe.revokes.Load(); got != wantRevokes {
+		t.Fatalf("session revocations during cleanup=%d, want %d", got, wantRevokes)
+	}
+	if gate != nil {
+		if got := gate.calls.Load(); got != 1 {
+			t.Fatalf("presenter cleanup ran %d times, want 1", got)
+		}
+		waitRaceEnd(t, gate.ends, raceEndReleased, "presenter cleanup gate")
+	}
+	if probe.metaHold != nil {
+		waitRaceEnd(t, probe.metaHold.ends, raceEndRequestCancelled, "held metadata request")
+	}
+	if probe.targetHold != nil {
+		waitRaceEnd(t, probe.targetHold.ends, raceEndRequestCancelled, "held target request")
+	}
+	if probe.revokeHold != nil {
+		waitRaceEnd(t, probe.revokeHold.ends, raceEndReleased, "held session revoke")
 	}
 	assertStagingEmpty(t, h.stagingRoot)
 	return out
@@ -465,12 +701,13 @@ func raceGoroutinesAtMost(limit int, wait time.Duration) (writers, other int) {
 	return writers, other
 }
 
-// TestSliceCancelRacesAndStopOnce runs 30 cancel races at four points (14 before
+// TestSliceCancelRacesAndStopOnce runs 30 cancel races at five points (14 before
 // the browser leg, which needs no browser; 4 each after entitlements, during
-// metadata, during target and after ARTIFACT_READY), plus a stop-once check at two
-// points. Each browser leg costs about 10 s because of the 10 s minimum poll
-// delay in HTTP_V2, so the browser-leg points are kept to four iterations each.
-// It fails unless at least three distinct landing points were actually observed.
+// metadata, during target and after ARTIFACT_READY), plus three gated stop-once
+// cases. Each browser leg costs about 10 s because of the 10 s minimum poll delay
+// in HTTP_V2, so the browser-leg points are kept to four iterations each. Every
+// case fails unless the observed landing equals the intended one. The test fails
+// unless at least three distinct landing points were actually observed.
 func TestSliceCancelRacesAndStopOnce(t *testing.T) {
 	start := time.Now()
 	time.Sleep(100 * time.Millisecond)
@@ -493,19 +730,24 @@ func TestSliceCancelRacesAndStopOnce(t *testing.T) {
 	landings := map[raceIntent]map[string]int{}
 	total := 0
 	for _, p := range plan {
-		intent := p.intent
-		landings[intent] = map[string]int{}
+		c := raceCase{intent: p.intent}
+		landings[c.intent] = map[string]int{}
 		for i := 0; i < p.n; i++ {
-			t.Run(fmt.Sprintf("%s-%02d", intent, i), func(t *testing.T) {
-				out := runRaceStartup(t, intent, false)
-				landings[intent][out.landed]++
+			t.Run(fmt.Sprintf("%s-%02d", c.intent, i), func(t *testing.T) {
+				out := runRaceStartup(t, c)
+				landings[c.intent][out.landed]++
 				total++
 			})
 		}
 	}
-	for _, intent := range []raceIntent{raceAuth, raceOffer} {
-		t.Run("stop-once-"+intent.String(), func(t *testing.T) {
-			runRaceStartup(t, intent, true)
+	for _, c := range []raceCase{
+		{intent: raceAuth, stopOnce: true},
+		{intent: raceAuth, stopOnce: true, deadline: true},
+		{intent: raceEntitlements, stopOnce: true},
+	} {
+		t.Run(c.String(), func(t *testing.T) {
+			out := runRaceStartup(t, c)
+			landings[c.intent][out.landed]++
 		})
 	}
 
