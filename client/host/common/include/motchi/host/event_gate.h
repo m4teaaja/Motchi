@@ -30,9 +30,21 @@ enum class SurfaceResult : uint8_t {
     RestartRequired,
 };
 
-// Owns the sole Session for one approved host window. All host events enter
-// through this object so dispatch, deferred surfaces, close and teardown share
-// one lifetime and one busy state.
+// The only entry for a game host into the Session of one approved window.
+// Busy means an open blocking scope or a Session call made by this gate.
+//
+// - input and cancel always reach Session.
+// - While busy, only the newest surface fact is kept. A fact that shows lost
+//   focus, lost visibility or minimization calls Session::cancel() at once.
+//   A 0x0 framebuffer is unknown, not lost.
+// - When the gate becomes idle it executes a latched close, or else delivers
+//   the newest surface once, then always pumps. Facts that arrive during that
+//   delivery wait for a posted wake; wakeDispatch() is never run synchronously.
+// - Frames are dropped while busy, while a close is latched or while a surface
+//   is pending.
+// - Teardown is permitted only when the lifetime has started, Session reports
+//   stopped and no gate or Session call is on the stack.
+// Retained input pairing belongs to Session and follows CE-10, also after close.
 class FrameGate {
 public:
     class BlockingScope {
@@ -95,16 +107,12 @@ private:
     };
 
     friend class BlockingScope;
-    void leaveCall() noexcept;
-    void leaveBlocking() noexcept;
-    void service() noexcept;
-    void flushSurfaces() noexcept;
+    // Settles only on a busy-to-idle transition that has work to do, never while settling.
+    void idleTransition() noexcept;
+    void settle() noexcept;
+    void deliver(const SurfaceFacts& facts) noexcept;
     [[nodiscard]] bool busy() const noexcept { return blockingDepth_ != 0 || sessionCallDepth_ != 0; }
     [[nodiscard]] bool validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept;
-    [[nodiscard]] bool usable(const SurfaceFacts& facts) const noexcept;
-    void rememberSurface(const SurfaceFacts& facts) noexcept;
-    void clearPending() noexcept;
-    void publish(const SurfaceFacts& facts) noexcept;
 
     WindowPort& window_;
     const uint64_t approvedWindow_;
@@ -115,18 +123,13 @@ private:
     motchi_rt_status surfaceStatus_ = MOTCHI_RT_OK;
     uint64_t publishedRuntimeGeneration_ = 0;
     uint64_t droppedFrames_ = 0;
-    uint64_t lifetime_ = 0;
     uint32_t blockingDepth_ = 0;
     uint32_t sessionCallDepth_ = 0;
     uint32_t callDepth_ = 0;
-    uint32_t surfaceDeliveriesThisCall_ = 0;
+    bool settling_ = false;
     bool havePendingSurface_ = false;
     bool havePublishedSurface_ = false;
-    bool lostFocus_ = false;
-    bool lostVisibility_ = false;
-    bool lostUsability_ = false;
     bool closeLatched_ = false;
-    bool closeExecuted_ = false;
     bool lifetimeStarted_ = false;
 };
 
