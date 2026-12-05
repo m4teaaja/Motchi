@@ -107,6 +107,9 @@ func TestV2RefreshRejectsWrongDeviceAndDoesNotSpendOnInvalidProof(t *testing.T) 
 	crossOperation.Operation = "discord"
 	crossOperation.Signature = b64(ed25519.Sign(right, proofMessage(t, crossOperation)))
 	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(crossOperation, s.RefreshToken), ""), 401, "authentication_failed", 301)
+	if h.repo.browser[discord.ID].Phase == svc.DiscordTerminal {
+		t.Fatal("invalid refresh terminalized a live Discord challenge")
+	}
 	checkV2Wire(t, h.request("POST", qaRefresh, refreshWire(legitimate, s.RefreshToken), ""), 200, "", 0)
 }
 
@@ -157,8 +160,16 @@ func TestV2RefreshDistinguishesRollbackFromUnknownCommit(t *testing.T) {
 			s := h.issueSession(true, "new")
 			body := h.refreshBody(s.RefreshToken, qaDeviceKey(false))
 			h.repo.v2CommitFault = fault
-			h.repo.audit.SetUnavailable(fault == "audit")
+			if fault == "audit" {
+				// The challenge spend has its own mandatory audit. Refuse the
+				// rotation audit only after the spend transaction commits.
+				h.discord.check = func(context.Context, string) error {
+					h.repo.audit.SetUnavailable(true)
+					return nil
+				}
+			}
 			w := h.request("POST", qaRefresh, body, "")
+			h.discord.check = nil
 			if fault == "unknown" {
 				checkV2Wire(t, w, 500, "refresh_outcome_unknown", 301)
 			} else {
@@ -176,6 +187,162 @@ func TestV2RefreshDistinguishesRollbackFromUnknownCommit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestV2RefreshClaimAuditsSpendBeforeMembershipAndChecksAcceptedFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		floor func(time.Time) time.Time
+		want  int
+	}{
+		{"equal", func(now time.Time) time.Time { return now }, 200},
+		{"newer", func(now time.Time) time.Time { return now.Add(-time.Second) }, 200},
+		{"regressed", func(now time.Time) time.Time { return now.Add(time.Second) }, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAuthTest(t)
+			session := h.issueSession(true, "new")
+			challenge := h.refreshChallenge(qaDeviceKey(false))
+			proof := h.refreshProof(challenge, session.RefreshToken, qaDeviceKey(false))
+			body := refreshWire(proof, session.RefreshToken)
+			h.repo.mu.Lock()
+			now, _ := h.clock.now()
+			beforeFloor := tc.floor(now)
+			h.repo.v2Floor = beforeFloor
+			h.repo.mu.Unlock()
+			h.discord.check = func(context.Context, string) error {
+				h.repo.mu.Lock()
+				defer h.repo.mu.Unlock()
+				claim := h.repo.browser[challenge.ID]
+				rows := 0
+				for _, row := range h.repo.browserLog {
+					if row.Action == "refresh.claim" && row.Outcome == "allow" && row.Reason == "spent" {
+						rows++
+					}
+				}
+				if claim.Phase != svc.DiscordTerminal || rows != 1 {
+					t.Errorf("membership began before committed spend: phase=%v rows=%d", claim.Phase, rows)
+				}
+				return nil
+			}
+			w := h.request("POST", qaRefresh, body, "")
+			if tc.want == 200 {
+				checkV2Wire(t, w, 200, "", 0)
+				wantFloor := beforeFloor
+				if tc.name == "newer" {
+					wantFloor = now
+				}
+				if !h.repo.v2Floor.Equal(wantFloor) {
+					t.Fatalf("accepted-time floor = %s, want %s", h.repo.v2Floor, wantFloor)
+				}
+				rows := 0
+				for _, row := range h.repo.browserLog {
+					if row.Action == "refresh.claim" && row.Outcome == "allow" && row.Reason == "spent" {
+						rows++
+					}
+				}
+				if rows != 1 || h.discord.check == nil {
+					t.Fatalf("successful refresh rows=%d", rows)
+				}
+			} else {
+				checkV2Wire(t, w, 503, "refresh_not_committed", 602)
+				if !h.repo.v2Floor.Equal(beforeFloor) {
+					t.Fatalf("regressed request changed floor: %s to %s", beforeFloor, h.repo.v2Floor)
+				}
+				if h.repo.browser[challenge.ID].Phase == svc.DiscordTerminal {
+					t.Fatal("regressed floor spent the challenge")
+				}
+			}
+		})
+	}
+}
+
+func TestV2RefreshClaimAuditRefusalRollsBackAndSkipsMembership(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	challenge := h.refreshChallenge(qaDeviceKey(false))
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, qaDeviceKey(false)), session.RefreshToken)
+	h.repo.refuseAuditAction = "refresh.claim"
+	var calls atomic.Int32
+	h.discord.check = func(context.Context, string) error { calls.Add(1); return nil }
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+	if calls.Load() != 0 || h.repo.browser[challenge.ID].Phase == svc.DiscordTerminal {
+		t.Fatalf("refused spend reached membership or terminalized challenge: calls=%d phase=%v", calls.Load(), h.repo.browser[challenge.ID].Phase)
+	}
+	a := h.repo.v2[qaAccount]
+	linked := false
+	for _, access := range a.Access {
+		if access.Digest == a.Refresh.LinkedAccess && !access.IssuedAt.IsZero() {
+			linked = true
+		}
+	}
+	if a.Refresh.Digest != sha256.Sum256(decodedBrowser(t, session.RefreshToken)) || !linked {
+		t.Fatal("refused spend changed predecessor or linked access")
+	}
+}
+
+func TestV2RefreshPreVisitFailuresUseExpiryAndCommitCertainty(t *testing.T) {
+	t.Run("expiry while repository visit is unavailable", func(t *testing.T) {
+		h := newAuthTest(t)
+		session := h.issueSession(true, "new")
+		key := qaDeviceKey(false)
+		challenge := h.refreshChallenge(key)
+		body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+		h.repo.updateV2BeforeHook = func(context.Context) error {
+			h.clock.set(ptrInt(121), ptrInt(121))
+			return svc.ErrV2NotCommitted
+		}
+		checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 401, "authentication_failed", 301)
+	})
+	t.Run("pre-visit admission fence", func(t *testing.T) {
+		h := newAuthTest(t)
+		session := h.issueSession(true, "new")
+		key := qaDeviceKey(false)
+		challenge := h.refreshChallenge(key)
+		body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+		h.repo.updateV2BeforeHook = func(context.Context) error { return svc.ErrUnavailable }
+		checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+	})
+}
+
+func ptrInt(value int) *int { return &value }
+
+// A rotation that may have committed stays unknown even once the challenge
+// cutoff has passed: the helper must not be told to keep its predecessor.
+func TestV2RefreshUnknownRotationAfterCutoffStaysUnknown(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.repo.v2CommitFault = "unknown"
+	h.repo.afterUnknownCommitHook = func() { h.clock.set(ptrInt(121), ptrInt(121)) }
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 500, "refresh_outcome_unknown", 301)
+}
+func TestV2RefreshProviderOutageKeepsSpendAndAllowsFreshChallenge(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	first := h.refreshChallenge(qaDeviceKey(false))
+	firstBody := refreshWire(h.refreshProof(first, session.RefreshToken, qaDeviceKey(false)), session.RefreshToken)
+	h.discord.check = func(context.Context, string) error { return svc.ErrUnavailable }
+	checkV2Wire(t, h.request("POST", qaRefresh, firstBody, ""), 503, "refresh_not_committed", 602)
+	if h.repo.browser[first.ID].Phase != svc.DiscordTerminal {
+		t.Fatal("provider outage reopened the spent challenge")
+	}
+	spendRows := 0
+	for _, row := range h.repo.browserLog {
+		if row.Action == "refresh.claim" && row.Outcome == "allow" && row.Reason == "spent" {
+			spendRows++
+		}
+	}
+	if spendRows != 1 {
+		t.Fatalf("provider outage left %d committed refresh spend rows, want 1", spendRows)
+	}
+	if a := h.repo.v2[qaAccount]; a.Refresh.Digest != sha256.Sum256(decodedBrowser(t, session.RefreshToken)) {
+		t.Fatal("provider outage changed the predecessor")
+	}
+	h.discord.check = nil
+	checkV2Wire(t, h.refresh(session.RefreshToken), 200, "", 0)
 }
 
 func TestV2AdminAuditsDenialAndRollsBackResetWithoutAudit(t *testing.T) {
@@ -529,4 +696,80 @@ func TestV2CurrentSessionRevocationKeepsUnrelatedAccessAndRefresh(t *testing.T) 
 	checkV2Wire(t, h.protected("GET", qaMe, "", first.AccessToken), 200, "", 0)
 	checkV2Wire(t, h.protected("GET", qaMe, "", second.AccessToken), 200, "", 0)
 	checkV2Wire(t, h.refresh(current.RefreshToken), 200, "", 0)
+}
+
+// A clock that steps backwards while rotation waits for the repository rolls
+// back; neither cutoff elapsed, so the helper must keep its predecessor.
+func TestV2RefreshClockRegressionDuringRotationIsNotExpiry(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	h.clock.set(ptrInt(5), ptrInt(5))
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.repo.updateV2BeforeHook = func(context.Context) error {
+		h.clock.set(ptrInt(1), ptrInt(5))
+		return nil
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+}
+
+// A clock fence detected inside the rotation visit is not expiry: neither
+// cutoff elapsed, nothing may commit and the helper keeps its predecessor.
+func TestV2RefreshClockFenceInsideRotationIsNotExpiry(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	h.clock.set(ptrInt(5), ptrInt(5))
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	inRotation := false
+	h.discord.check = func(context.Context, string) error {
+		inRotation = true
+		return nil
+	}
+	h.repo.predecessorHook = func() {
+		if inRotation {
+			h.clock.set(ptrInt(1), ptrInt(5))
+		}
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
+}
+
+// A challenge that expires while the provider-denial audit waits for the
+// repository is expiry, not a retryable refusal.
+func TestV2RefreshExpiryDuringProviderDenialAuditIsAuthentication(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.discord.check = func(context.Context, string) error {
+		h.repo.updateV2BeforeHook = func(context.Context) error {
+			h.clock.set(ptrInt(121), ptrInt(121))
+			return svc.ErrV2NotCommitted
+		}
+		return svc.ErrUnauth
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 401, "authentication_failed", 301)
+}
+
+// A visit that stages only a denial row cannot have rotated or retired
+// anything, so an uncertain commit of it is still "not committed".
+func TestV2RefreshUnknownDenialOnlyCommitIsNotCommitted(t *testing.T) {
+	h := newAuthTest(t)
+	session := h.issueSession(true, "new")
+	key := qaDeviceKey(false)
+	challenge := h.refreshChallenge(key)
+	body := refreshWire(h.refreshProof(challenge, session.RefreshToken, key), session.RefreshToken)
+	h.discord.check = func(context.Context, string) error {
+		// The predecessor stops being live between the spend and the rotation.
+		for id, account := range h.repo.v2 {
+			account.Refresh.ExpiresAt = account.Refresh.IssuedAt
+			h.repo.v2[id] = account
+		}
+		h.repo.v2CommitFault = "unknown-denial"
+		return nil
+	}
+	checkV2Wire(t, h.request("POST", qaRefresh, body, ""), 503, "refresh_not_committed", 602)
 }

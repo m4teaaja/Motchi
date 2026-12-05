@@ -141,6 +141,11 @@ func (r *repo) beginV2() *browserTx {
 }
 
 func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error) error {
+	if r.updateV2BeforeHook != nil {
+		if err := r.updateV2BeforeHook(ctx); err != nil {
+			return err
+		}
+	}
 	if !r.mu.LockCtx(ctx) {
 		return svc.ErrV2NotCommitted
 	}
@@ -160,6 +165,15 @@ func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error
 		return errors.Join(svc.ErrV2NotCommitted, tx.rollback(ctx, err))
 	}
 	for _, e := range tx.audit {
+		if r.v2CommitFault == "unknown-denial" && e.Action == "refresh.rotate" && e.Outcome == "deny" {
+			if err := tx.finish(ctx, func() {}, func() {
+				r.mu.Unlock()
+				locked = false
+			}); err != nil {
+				return errors.Join(svc.ErrV2NotCommitted, err)
+			}
+			return svc.ErrUnavailable
+		}
 		if e.Action == "refresh.rotate" && e.Outcome == "allow" || e.Action == "refresh.retire" {
 			switch r.v2CommitFault {
 			case "rollback":
@@ -172,6 +186,9 @@ func (r *repo) UpdateV2(ctx context.Context, apply func(svc.V2Transaction) error
 					locked = false
 				}); err != nil {
 					return errors.Join(svc.ErrV2NotCommitted, err)
+				}
+				if r.afterUnknownCommitHook != nil {
+					r.afterUnknownCommitHook()
 				}
 				return svc.ErrUnavailable
 			}
@@ -213,6 +230,9 @@ func (tx *browserTx) Access(digest [32]byte) (*svc.V2Account, error) {
 }
 
 func (tx *browserTx) Predecessor(digest [32]byte) (*svc.V2Account, error) {
+	if tx.repo.predecessorHook != nil {
+		tx.repo.predecessorHook()
+	}
 	for id, a := range tx.repo.v2 {
 		if a.Refresh.Digest == digest && !a.Refresh.IssuedAt.IsZero() {
 			return tx.Account(id, false)

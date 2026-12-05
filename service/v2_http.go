@@ -152,11 +152,7 @@ func (s *Server) v2Refresh(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	lane.Account = account
 	if !s.authLane.Acquire(workCtx, lane) {
-		if f.remaining(&work) <= 0 {
-			discordError(w, ErrUnauth)
-		} else {
-			discordError(w, refundRefresh())
-		}
+		discordError(w, f.refreshWaitRefusal(&work))
 		return
 	}
 	releaseLane = func() { s.authLane.ReleaseAndDispatch(lane.ID) }

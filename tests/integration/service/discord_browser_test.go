@@ -108,6 +108,12 @@ func (c *browserClock) set(utc, mono *int) {
 	}
 }
 
+func (c *browserClock) nowTime() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return qaUTC.Add(time.Duration(c.utc) * time.Second).UTC()
+}
+
 func (c *browserClock) regressOnSample(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
