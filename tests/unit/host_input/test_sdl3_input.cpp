@@ -11,7 +11,7 @@
 #include <utility>
 
 #include "motchi/host/sdl3_input.h"
-#include "motchi_test.h"
+#include "../model/motchi_test.h"
 
 using namespace motchi::host::sdl3;
 
