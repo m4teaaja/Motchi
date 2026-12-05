@@ -55,3 +55,19 @@ func TestDiscordProviderClientClassifiesEveryOperation(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscordProviderClientKeepsWrappedDenialsAndCancellation(t *testing.T) {
+	for name, cause := range map[string]error{"denial": ErrUnauth, "forbidden": ErrForbidden, "canceled": context.Canceled} {
+		p := discordProvider{config: validFlowConfig(), http: &http.Client{Transport: providerRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, cause
+		})}}
+		_, redeemErr := p.redeem(context.Background(), "code", strings.Repeat("a", 43))
+		_, identityErr := p.Identity(context.Background(), "opaque-token")
+		_, membershipErr := p.Membership(context.Background(), "123456789012345678")
+		for operation, err := range map[string]error{"redemption": redeemErr, "identity": identityErr, "membership": membershipErr} {
+			if providerOutage(err) || !errors.Is(err, cause) {
+				t.Errorf("%s/%s = %v, outage %t; want the original category and no outage", name, operation, err, providerOutage(err))
+			}
+		}
+	}
+}

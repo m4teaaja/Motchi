@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -120,6 +121,15 @@ func (p discordProvider) request(ctx context.Context, method, endpoint, body, au
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
+		switch {
+		case errors.Is(err, ErrUnauth):
+			return ErrUnauth
+		case errors.Is(err, ErrForbidden):
+			return ErrForbidden
+		case errors.Is(err, context.Canceled):
+			// Still unavailable to callers, but never a provider outage.
+			return errors.Join(ErrUnavailable, context.Canceled)
+		}
 		return ErrUnavailable
 	}
 	defer resp.Body.Close()
