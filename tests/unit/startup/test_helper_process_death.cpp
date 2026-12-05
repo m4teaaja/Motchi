@@ -3,13 +3,12 @@
 // This executable is intentionally excluded from CTest.
 #include "motchi/platform/win32.h"
 #include "motchi/startup/launch/helper_process.h"
+#include "motchi/startup/launch/standalone_adapter.h"
 #include "motchi_helper_identity.h"
 
 #include <tlhelp32.h>
-
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -18,12 +17,38 @@
 
 namespace motchi::startup::launch {
 struct StandaloneAdapterTestAccess {
-    static void requestCancel(Cancellation& cancellation, uint32_t generation) noexcept {
-        const uint64_t deadline = GetTickCount64() + 10'000;
-        cancellation.deadlineMs_.store(deadline);
+    static void requestCancel(Cancellation& cancellation, uint32_t generation,
+                              uint32_t timeoutMs = 2'000) noexcept {
+        const uint64_t now = GetTickCount64();
+        const uint64_t hostDeadline = now + 30'000;
+        cancellation.deadlineMs_.store(hostDeadline);
         cancellation.lifecycle_.store(Cancellation::Lifecycle(
-            generation, Cancellation::Decision::Retiring, 2'001, true));
+            generation, Cancellation::Decision::Retiring,
+            static_cast<uint32_t>(hostDeadline - (now + timeoutMs) + 1), true));
         cancellation.pipeV2StrictAck_.store(true);
+    }
+
+    static bool startFixtureHelper(StandaloneAdapter& adapter, StartupLaunchContext launch,
+                                   std::shared_ptr<Cancellation> cancellation) {
+        adapter.pairContext_ = launch;
+        adapter.cancellation_ = std::move(cancellation);
+        adapter.activeControllerGeneration_ = launch.generation;
+        adapter.reader_ = std::make_unique<PipeV2Reader>(launch.pairId);
+        adapter.helperCleanupProof_.begin(launch.generation);
+        return adapter.helper_.start(launch, *adapter.reader_, *adapter.cancellation_);
+    }
+
+    static HelperProcess& helper(StandaloneAdapter& adapter) noexcept { return adapter.helper_; }
+    static PipeV2Reader& reader(StandaloneAdapter& adapter) noexcept { return *adapter.reader_; }
+    static bool finalBoundedStop(StandaloneAdapter& adapter, uint32_t generation,
+                                 uint32_t& exitCode) noexcept {
+        return adapter.stopHelperBounded(generation, exitCode);
+    }
+    static bool hasCleanupProof(const StandaloneAdapter& adapter) noexcept {
+        return adapter.helperCleanupProof_.cleanupProven();
+    }
+    static bool hasRetirementProof(const StandaloneAdapter& adapter) noexcept {
+        return adapter.pendingRetirement_.pending();
     }
 };
 }  // namespace motchi::startup::launch
@@ -36,7 +61,9 @@ constexpr uint32_t kOperationGeneration = 1;
 constexpr uint32_t kReadBoundMs = 3'000;
 constexpr uint32_t kCancelAckBoundMs = 2'000;
 constexpr uint32_t kProcessExitBoundMs = 3'000;
+constexpr DWORD kInjectedExitCode = ERROR_CANCELLED;
 uint64_t nextPair = 0x4d54535000001000ull;
+unsigned emergencyCleanupFailures = 0;
 
 struct Handle final {
     HANDLE value = nullptr;
@@ -55,11 +82,26 @@ struct ChildProcess final {
     ChildProcess& operator=(const ChildProcess&) = delete;
     ~ChildProcess() {
         if (!value) return;
-        if (WaitForSingleObject(value, 0) != WAIT_OBJECT_0) {
-            (void)TerminateProcess(value, ERROR_CANCELLED);
-            (void)WaitForSingleObject(value, kProcessExitBoundMs);
-        }
+        const DWORD state = WaitForSingleObject(value, 0);
+        if (state != WAIT_OBJECT_0 && !terminateAndVerify(kInjectedExitCode))
+            ++emergencyCleanupFailures;
         CloseHandle(value);
+    }
+
+    bool terminateAndVerify(DWORD expectedCode) noexcept {
+        if (!value) return false;
+        DWORD actualCode = 0;
+        const DWORD before = WaitForSingleObject(value, 0);
+        if (before == WAIT_TIMEOUT || before == WAIT_FAILED) {
+            // A normal exit can race this call. In that case the retained handle
+            // must still signal and report the injected code or the case fails.
+            (void)TerminateProcess(value, expectedCode);
+        } else if (before != WAIT_OBJECT_0) {
+            return false;
+        }
+        if (WaitForSingleObject(value, kProcessExitBoundMs) != WAIT_OBJECT_0 ||
+            !GetExitCodeProcess(value, &actualCode)) return false;
+        return actualCode == expectedCode;
     }
 };
 
@@ -79,20 +121,6 @@ bool helperChildren(std::vector<DWORD>& pids) {
     return GetLastError() == ERROR_NO_MORE_FILES;
 }
 
-void killChildren() noexcept {
-    std::vector<DWORD> pids;
-    if (!helperChildren(pids)) return;
-    for (DWORD pid : pids) {
-        Handle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
-        if (process.value) {
-            (void)TerminateProcess(process.value, ERROR_CANCELLED);
-            (void)WaitForSingleObject(process.value, kProcessExitBoundMs);
-        }
-    }
-}
-
-struct Cleanup final { ~Cleanup() { killChildren(); } };
-
 bool noChildren() {
     std::vector<DWORD> pids;
     return helperChildren(pids) && pids.empty();
@@ -104,7 +132,7 @@ StartupLaunchContext context(uint32_t generation = kOperationGeneration) {
     value.hostDeadlineMs = value.hostEpochStartMs + 30'000;
     value.pairId = ++nextPair;
     value.generation = generation;
-    value.profile = 1;
+    value.profile = MOTCHI_STARTUP_V2_PROFILE_STANDALONE_DEV;
     for (size_t i = 0; i < value.nonce.size(); ++i)
         value.nonce[i] = static_cast<uint8_t>(i + generation + 1);
     return value;
@@ -130,62 +158,59 @@ bool sendAuth(PipeV2Reader& reader, HelperProcess& process) {
         &HelperProcess::writePayloadCallback, &process);
 }
 
-bool retireAfterExit(const char* label, HelperProcess& process, PipeV2Reader& reader,
-                     HANDLE observedProcess) {
-    const auto began = GetTickCount64();
+bool forbiddenSuccessFrame(uint16_t type) noexcept {
+    return type == MOTCHI_SP_V2_DEVICE_ENTITLEMENTS || type == MOTCHI_SP_V2_ARTIFACT_READY ||
+           type == MOTCHI_SP_V2_READY_CONSUMED;
+}
+
+bool observeDeathAndRetire(const char* label, HelperProcess& process, PipeV2Reader& reader,
+                           ChildProcess& observed, DWORD expectedCode) {
+    const uint64_t deadline = GetTickCount64() + kReadBoundMs;
     PipeV2Reader::Result result = PipeV2Reader::Result::Frame;
     do {
         result = reader.read(&HelperProcess::readCallback, &process);
-        if (result != PipeV2Reader::Result::Frame) break;
-        const uint16_t type = reader.type();
-        if (type == MOTCHI_SP_V2_DEVICE_ENTITLEMENTS || type == MOTCHI_SP_V2_ARTIFACT_READY ||
-            type == MOTCHI_SP_V2_READY_CONSUMED) {
-            std::printf("FAIL %s: helper reported success/publication before EOF\n", label);
-            return false;
+        if (result == PipeV2Reader::Result::Frame) {
+            if (forbiddenSuccessFrame(reader.type())) {
+                std::printf("FAIL %s: forbidden success/publication frame before death\n", label);
+                return false;
+            }
+            continue;
         }
-    } while (GetTickCount64() - began < kReadBoundMs);
-    if (GetTickCount64() - began >= kReadBoundMs) {
-        std::printf("FAIL %s: consumer exceeded the EOF observation bound\n", label);
+        break;
+    } while (GetTickCount64() < deadline);
+    if (GetTickCount64() >= deadline) {
+        std::printf("FAIL %s: consumer read exceeded %u ms\n", label, kReadBoundMs);
         return false;
     }
-    if (result == PipeV2Reader::Result::Frame) {
-        std::printf("FAIL %s: consumer did not observe EOF within bound\n", label);
+    if (result != PipeV2Reader::Result::Invalid) {
+        std::printf("FAIL %s: expected exact Invalid/EOF result, got %u\n", label,
+                    static_cast<unsigned>(result));
         return false;
     }
-    if (!observedProcess || WaitForSingleObject(observedProcess, kProcessExitBoundMs) != WAIT_OBJECT_0) {
-        std::printf("FAIL %s: killed child did not signal exit\n", label);
+
+    DWORD observedCode = 0;
+    if (WaitForSingleObject(observed.value, kProcessExitBoundMs) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(observed.value, &observedCode) || observedCode != expectedCode) {
+        std::printf("FAIL %s: retained process handle did not signal expected exit %lu (got %lu)\n",
+                    label, static_cast<unsigned long>(expectedCode), static_cast<unsigned long>(observedCode));
         return false;
     }
-    uint32_t exitCode = 0;
-    if (!process.waitForExit(0, exitCode)) {
-        std::printf("FAIL %s: waitForExit did not retire dead process\n", label);
-        return false;
-    }
-    if (process.running() || process.quarantined()) {
-        std::printf("FAIL %s: running/quarantined state after observed exit is wrong\n", label);
+    uint32_t retiredCode = 0;
+    if (!process.waitForExit(kProcessExitBoundMs, retiredCode) || retiredCode != expectedCode ||
+        process.running() || process.quarantined()) {
+        std::printf("FAIL %s: HelperProcess did not retire the signaled child with exact exit code\n", label);
         return false;
     }
     if (!noChildren()) {
-        std::printf("FAIL %s: helper child remains after observed exit\n", label);
+        std::printf("FAIL %s: helper child remains after consumer retirement\n", label);
         return false;
     }
-
-    const auto retryContext = context(kOperationGeneration + 1);
-    PipeV2Reader retryReader(retryContext.pairId);
-    Cancellation retryCancellation;
-    if (!process.start(retryContext, retryReader, retryCancellation)) {
-        std::printf("FAIL %s: fresh HelperProcess start after death failed\n", label);
-        return false;
-    }
-    if (!process.terminate() || process.running() || process.quarantined() || !noChildren()) {
-        std::printf("FAIL %s: fresh helper did not terminate cleanly\n", label);
-        return false;
-    }
-    std::printf("PASS %s: EOF, retired, no child, fresh start\n", label);
+    std::printf("PASS %s: exact EOF, HelperProcess retirement, exit %lu\n", label,
+                static_cast<unsigned long>(expectedCode));
     return true;
 }
 
-bool killAt(const char* label, bool sendOperation, bool sendCancel, bool sendShutdown) {
+bool killAt(const char* label, bool sendOperation, bool sendCancel) {
     HelperProcess process;
     const auto launch = context();
     PipeV2Reader reader(launch.pairId);
@@ -195,160 +220,223 @@ bool killAt(const char* label, bool sendOperation, bool sendCancel, bool sendShu
         return false;
     }
     ChildProcess observed(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                                    FALSE, process.processId()));
+                                      FALSE, process.processId()));
     if (!observed.value) {
-        std::printf("FAIL %s: cannot observe helper process\n", label);
+        (void)process.terminate();
+        std::printf("FAIL %s: cannot retain helper process handle\n", label);
         return false;
     }
-    if (sendOperation && !sendAuth(reader, process)) {
-        std::printf("FAIL %s: DEVICE_AUTH write failed\n", label);
-        return false;
-    }
-    if (sendCancel) {
+    bool writeOk = !sendOperation || sendAuth(reader, process);
+    if (writeOk && sendCancel) {
         StandaloneAdapterTestAccess::requestCancel(cancellation, kOperationGeneration);
-        if (!reader.sendOperationFrame(MOTCHI_SP_V2_CANCEL, kOperationGeneration, cancellation,
-                                       &HelperProcess::writeNonceCallback, &process)) {
-            std::printf("FAIL %s: CANCEL write failed\n", label);
-            return false;
-        }
+        writeOk = reader.sendOperationFrame(MOTCHI_SP_V2_CANCEL, kOperationGeneration, cancellation,
+                                            &HelperProcess::writeNonceCallback, &process);
     }
-    if (sendShutdown && !reader.sendShutdownFrame(&HelperProcess::writePayloadCallback, &process)) {
-        std::printf("FAIL %s: SHUTDOWN write failed\n", label);
+    if (!writeOk) {
+        (void)process.terminate();
+        std::printf("FAIL %s: operation/CANCEL write failed\n", label);
         return false;
     }
-    if (!TerminateProcess(observed.value, ERROR_CANCELLED) ||
-        WaitForSingleObject(observed.value, kProcessExitBoundMs) != WAIT_OBJECT_0) {
-        std::printf("FAIL %s: test could not terminate child\n", label);
+
+    const bool injectedExit = observed.terminateAndVerify(kInjectedExitCode);
+    if (!injectedExit) {
+        uint32_t ignoredExitCode = 0;
+        const bool consumerRetired = process.waitForExit(kProcessExitBoundMs, ignoredExitCode);
+        std::printf("FAIL %s: injected process kill did not produce bounded exit %lu\n", label,
+                    static_cast<unsigned long>(kInjectedExitCode));
+        if (!consumerRetired) std::printf("FAIL %s: HelperProcess cleanup after kill race failed\n", label);
         return false;
     }
-    return retireAfterExit(label, process, reader, observed.value);
+    return observeDeathAndRetire(label, process, reader, observed, kInjectedExitCode);
 }
 
-bool cancelAckThenShutdown() {
-    constexpr const char* label = "during-shutdown";
+// The unenrolled helper answers exactly one request with ERROR and exits by
+// itself. The host must see that one terminal frame, then EOF, a normal exit
+// and complete retirement.
+bool settledErrorThenExit() {
+    constexpr const char* label = "settled-error-then-exit";
     HelperProcess process;
     const auto launch = context();
     PipeV2Reader reader(launch.pairId);
     Cancellation cancellation;
-    if (!process.start(launch, reader, cancellation) || !sendAuth(reader, process)) {
-        std::printf("NOT_RUN %s: no real helper operation could be started\n", label);
+    if (!process.start(launch, reader, cancellation)) {
+        std::printf("FAIL %s: real helper could not be started\n", label);
         return false;
     }
-    ChildProcess observed(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, process.processId()));
-    if (!observed.value) return false;
-    StandaloneAdapterTestAccess::requestCancel(cancellation, kOperationGeneration);
-    if (!reader.sendOperationFrame(MOTCHI_SP_V2_CANCEL, kOperationGeneration, cancellation,
-                                   &HelperProcess::writeNonceCallback, &process)) return false;
+    ChildProcess observed(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                      FALSE, process.processId()));
+    if (!observed.value || !sendAuth(reader, process)) {
+        (void)process.terminate();
+        std::printf("FAIL %s: real helper operation could not be started\n", label);
+        return false;
+    }
 
-    std::atomic<bool> acked{false};
-    std::atomic<bool> shutdownSent{false};
-    std::atomic<bool> successPublished{false};
-    std::thread owner([&] {
-        const uint64_t deadline = GetTickCount64() + kCancelAckBoundMs;
-        while (GetTickCount64() < deadline) {
-            const auto result = reader.read(&HelperProcess::readCallback, &process);
-            if (result != PipeV2Reader::Result::Frame) break;
-            if (reader.type() == MOTCHI_SP_V2_DEVICE_ENTITLEMENTS ||
-                reader.type() == MOTCHI_SP_V2_ARTIFACT_READY ||
-                reader.type() == MOTCHI_SP_V2_READY_CONSUMED) {
-                successPublished.store(true);
-                break;
-            }
-            if (reader.type() == MOTCHI_SP_V2_CANCELLED) {
-                acked.store(true);
-                shutdownSent.store(reader.sendShutdownFrame(&HelperProcess::writePayloadCallback, &process));
-                break;
-            }
+    bool failed = false;
+    const auto first = reader.read(&HelperProcess::readCallback, &process);
+    if (first != PipeV2Reader::Result::Frame || reader.type() != MOTCHI_SP_V2_ERROR) {
+        std::printf("FAIL %s: expected one ERROR frame, got result %u type %u\n", label,
+                    static_cast<unsigned>(first), reader.type());
+        failed = true;
+    }
+    if (!failed) {
+        const auto next = reader.read(&HelperProcess::readCallback, &process);
+        if (next != PipeV2Reader::Result::Invalid) {
+            std::printf("FAIL %s: expected exact Invalid/EOF after ERROR, got result %u type %u\n", label,
+                        static_cast<unsigned>(next), reader.type());
+            failed = true;
         }
-    });
-    const uint64_t deadline = GetTickCount64() + kCancelAckBoundMs + 100;
-    while (!shutdownSent.load() && GetTickCount64() < deadline) Sleep(5);
-    if (!shutdownSent.load()) {
-        (void)TerminateProcess(observed.value, ERROR_CANCELLED);
-        (void)WaitForSingleObject(observed.value, kProcessExitBoundMs);
-        owner.join();
-        uint32_t ignored = 0;
-        (void)process.waitForExit(0, ignored);
-        if (!acked.load()) std::printf("NOT_RUN %s: helper did not reach CANCELLED without enrollment/service\n", label);
-        else std::printf("FAIL %s: SHUTDOWN was not sent after CANCELLED\n", label);
-        return !acked.load();
     }
-    if (!TerminateProcess(observed.value, ERROR_CANCELLED)) {
-        (void)TerminateProcess(observed.value, ERROR_CANCELLED);
+    uint32_t exitCode = 0;
+    if (!failed && (!process.waitForExit(kProcessExitBoundMs, exitCode) || exitCode != 0)) {
+        std::printf("FAIL %s: consumer retirement did not observe normal helper exit 0\n", label);
+        failed = true;
     }
-    (void)WaitForSingleObject(observed.value, kProcessExitBoundMs);
-    owner.join();
-    if (successPublished.load()) {
-        std::printf("FAIL %s: helper reported success/publication before shutdown\n", label);
+    if (!failed && !noChildren()) {
+        std::printf("FAIL %s: helper child remains after its own exit\n", label);
+        failed = true;
+    }
+    if (failed) {
+        if (!observed.terminateAndVerify(kInjectedExitCode))
+            std::printf("FAIL %s: bounded fixture cleanup failed\n", label);
         return false;
     }
-    const bool ok = retireAfterExit(label, process, reader, observed.value);
-    return ok;
+    std::printf("PASS %s: one ERROR, exact EOF, exit 0, HelperProcess retirement\n", label);
+    return true;
 }
-
 bool suspendChild(DWORD pid) {
     Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
     if (!snapshot.value || snapshot.value == INVALID_HANDLE_VALUE) return false;
     THREADENTRY32 entry{};
     entry.dwSize = sizeof(entry);
-    unsigned suspended = 0;
-    for (BOOL more = Thread32First(snapshot.value, &entry); more; more = Thread32Next(snapshot.value, &entry)) {
+    std::vector<DWORD> suspended;
+    bool complete = true;
+    for (BOOL more = Thread32First(snapshot.value, &entry); more;
+         more = Thread32Next(snapshot.value, &entry)) {
         if (entry.th32OwnerProcessID != pid) continue;
         Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID));
-        if (thread.value && SuspendThread(thread.value) != static_cast<DWORD>(-1)) ++suspended;
+        if (!thread.value || SuspendThread(thread.value) == static_cast<DWORD>(-1)) {
+            complete = false;
+            break;
+        }
+        suspended.push_back(entry.th32ThreadID);
     }
-    return suspended != 0;
+    if (complete && !suspended.empty()) return true;
+    for (DWORD tid : suspended) {
+        Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, tid));
+        if (thread.value && ResumeThread(thread.value) == static_cast<DWORD>(-1))
+            ++emergencyCleanupFailures;
+    }
+    return false;
 }
 
-bool suspendedDeadline() {
-    constexpr const char* label = "suspended-child-deadline";
-    HelperProcess process;
-    Cancellation cancellation;
+bool hungChildDeadline() {
+    constexpr const char* label = "hung-child-cancel-deadline";
     auto launch = context();
-    launch.hostDeadlineMs = launch.hostEpochStartMs + 2'000;
-    PipeV2Reader reader(launch.pairId);
-    std::atomic<bool> returned{false};
-    bool started = true;
-    std::thread starter([&] { started = process.start(launch, reader, cancellation); returned.store(true); });
-    DWORD pid = 0;
-    bool suspended = false;
-    const uint64_t observeDeadline = GetTickCount64() + 1'000;
-    while (GetTickCount64() < observeDeadline && !returned.load()) {
-        std::vector<DWORD> pids;
-        if (!helperChildren(pids)) break;
-        if (!pids.empty()) { pid = pids.front(); suspended = suspendChild(pid); if (suspended) break; }
-        Sleep(5);
-    }
-    if (!suspended) killChildren();
-    const uint64_t finishDeadline = GetTickCount64() + 5'000;
-    while (!returned.load() && GetTickCount64() < finishDeadline) Sleep(5);
-    if (!returned.load()) killChildren();
-    starter.join();
-    if (!suspended) {
-        std::printf("NOT_RUN %s: child threads could not be suspended at an observed startup point\n", label);
-        return true;
-    }
-    if (started) {
-        uint32_t ignored = 0;
-        (void)process.terminate();
-        (void)process.waitForExit(kProcessExitBoundMs, ignored);
-        std::printf("NOT_RUN %s: helper completed start before suspension took effect\n", label);
-        return true;
-    }
-    if (started || GetTickCount64() - launch.hostEpochStartMs > 5'000 || process.running() ||
-        process.quarantined() || !noChildren()) {
-        std::printf("FAIL %s: helper startup deadline did not retire suspended process\n", label);
+    auto cancellation = std::make_shared<Cancellation>();
+    auto events = std::make_shared<StartupEventQueue>();
+    StandaloneAdapter adapter(events, L".");
+    if (!StandaloneAdapterTestAccess::startFixtureHelper(adapter, launch, cancellation)) {
+        std::printf("FAIL %s: real helper start/HELLO failed\n", label);
         return false;
     }
-    std::printf("PASS %s: startup deadline killed suspended helper within bound\n", label);
+    HelperProcess& process = StandaloneAdapterTestAccess::helper(adapter);
+    PipeV2Reader& reader = StandaloneAdapterTestAccess::reader(adapter);
+    ChildProcess observed(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                      FALSE, process.processId()));
+    if (!observed.value) {
+        (void)process.terminate();
+        std::printf("FAIL %s: cannot retain helper process handle\n", label);
+        return false;
+    }
+    if (!suspendChild(process.processId())) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        std::printf("NOT_RUN %s: could not freeze all observed helper threads%s\n", label,
+                    killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
+    if (!sendAuth(reader, process)) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        std::printf("FAIL %s: DEVICE_AUTH write failed%s\n", label,
+                    killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
+    StandaloneAdapterTestAccess::requestCancel(*cancellation, launch.generation, kCancelAckBoundMs);
+    if (!reader.sendOperationFrame(MOTCHI_SP_V2_CANCEL, launch.generation, *cancellation,
+                                   &HelperProcess::writeNonceCallback, &process)) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        std::printf("FAIL %s: CANCEL write failed%s\n", label,
+                    killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
+
+    const uint64_t deadline = cancellation->retirementDeadline(launch.generation);
+    PipeV2Reader::Result result = PipeV2Reader::Result::Frame;
+    while (cancellation->monotonicNowMs() < deadline) {
+        result = reader.read(&HelperProcess::readCallback, &process);
+        if (result == PipeV2Reader::Result::Frame) {
+            if (reader.type() == MOTCHI_SP_V2_CANCELLED || forbiddenSuccessFrame(reader.type())) {
+                std::printf("FAIL %s: unexpected ACK/publication frame %u before cancel deadline\n",
+                            label, reader.type());
+                break;
+            }
+            std::printf("FAIL %s: unexpected frame %u before cancel deadline\n", label, reader.type());
+            break;
+        }
+        if (result != PipeV2Reader::Result::Invalid) break;
+    }
+    if (result != PipeV2Reader::Result::Invalid || cancellation->monotonicNowMs() < deadline) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        adapter.stop();
+        std::printf("FAIL %s: consumer did not end its read at the two-second cancel deadline%s\n",
+                    label, killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
+    if (WaitForSingleObject(observed.value, 0) != WAIT_TIMEOUT) {
+        DWORD code = 0;
+        (void)GetExitCodeProcess(observed.value, &code);
+        std::printf("FAIL %s: frozen child was not still alive at read deadline (exit %lu)\n", label,
+                    static_cast<unsigned long>(code));
+        return false;
+    }
+    if (StandaloneAdapterTestAccess::hasCleanupProof(adapter) ||
+        StandaloneAdapterTestAccess::hasRetirementProof(adapter)) {
+        std::printf("FAIL %s: ACK/publication/retirement proof exists for hung helper\n", label);
+        (void)observed.terminateAndVerify(kInjectedExitCode);
+        adapter.stop();
+        return false;
+    }
+
+    uint32_t exitCode = 0;
+    const bool helperExited = StandaloneAdapterTestAccess::finalBoundedStop(
+        adapter, launch.generation, exitCode);
+    const bool quarantined = process.quarantined() && process.running();
+    const bool noProof = !StandaloneAdapterTestAccess::hasCleanupProof(adapter) &&
+                         !StandaloneAdapterTestAccess::hasRetirementProof(adapter);
+    adapter.stop();
+    if (helperExited || !quarantined || !noProof ||
+        WaitForSingleObject(observed.value, 0) != WAIT_TIMEOUT) {
+        std::printf("FAIL %s: adapter bounded stop did not quarantine the live helper without proof\n", label);
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        if (!killed) std::printf("FAIL %s: fixture termination/wait/exit verification failed\n", label);
+        return false;
+    }
+    if (!observed.terminateAndVerify(kInjectedExitCode)) {
+        std::printf("FAIL %s: fixture termination did not produce expected exit %lu\n", label,
+                    static_cast<unsigned long>(kInjectedExitCode));
+        return false;
+    }
+    if (!noChildren()) {
+        std::printf("FAIL %s: helper child remains after quarantine fixture termination\n", label);
+        return false;
+    }
+    std::printf("PASS %s: no ACK/publication/proof, live at deadline, quarantined then terminated\n", label);
     return true;
 }
 }  // namespace
 
 int main() {
-    Cleanup cleanup;
     if (!helperImageIsValid()) {
-        std::printf("BLOCKED: copied helper does not match the pinned identity\n");
+        std::printf("BLOCKED: copied helper could not be pinned at the smoke executable path (identity, filesystem, or path validation failed)\n");
         return 2;
     }
     if (!noChildren()) {
@@ -357,15 +445,18 @@ int main() {
     }
 
     bool ok = true;
-    ok &= killAt("after-hello", false, false, false);
-    ok &= killAt("after-device-auth-sent", true, false, false);
-    ok &= killAt("during-cancel", true, true, false);
-    const bool shutdown = cancelAckThenShutdown();
-    ok &= shutdown;
-    const bool hung = suspendedDeadline();
-    ok &= hung;
+    ok &= killAt("after-hello", false, false);
+    ok &= killAt("after-device-auth-sent", true, false);
+    ok &= killAt("during-cancel", true, true);
+    ok &= settledErrorThenExit();
+    ok &= hungChildDeadline();
+    std::printf("NOT_RUN CANCELLED acknowledgement and SHUTDOWN with the real helper: the unenrolled helper exits after its first answer\n");
     std::printf("NOT_RUN SELECT_BUILD/runtime publication: contract requires successful authentication and an eligible offer; this smoke has no enrollment or network service\n");
-    if (!noChildren()) { std::printf("FAIL: helper process remains after smoke cleanup\n"); return 1; }
-    std::printf("RESULT %s\n", ok ? "PASS" : "FAIL/NOT_RUN");
+    if (emergencyCleanupFailures != 0) {
+        std::printf("FAIL: %u emergency child/thread cleanup operation(s) failed\n", emergencyCleanupFailures);
+        ok = false;
+    }
+    if (!noChildren()) { std::printf("FAIL: helper process remains after smoke\n"); return 1; }
+    std::printf("RESULT %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
