@@ -433,6 +433,30 @@ func (p *PostgresV2Store) loadAuditImage(ctx context.Context) (AuditImage, time.
 	return image, accepted.UTC(), tx.Commit()
 }
 
+// guardV2Call runs caller code inside a V2 or Discord transaction. A panic or
+// Goexit rolls back, preserves staged denials, closes admission and continues
+// unwinding with its original value. An error return passes through unchanged.
+// The staged denials are read when the unwind starts, so records staged before
+// the failure are preserved.
+func (p *PostgresV2Store) guardV2Call(ctx context.Context, tx *sql.Tx, work *postgresV2Tx, call func() error) error {
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		_ = tx.Rollback()
+		p.failClosed()
+		func() {
+			defer func() { _ = recover() }()
+			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		}()
+		p.failClosed()
+	}()
+	err := call()
+	returned = true
+	return err
+}
+
 func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction) error) error {
 	if p == nil || visit == nil || p.AdmissionClosed() || ctx.Err() != nil {
 		return ErrUnavailable
@@ -456,24 +480,7 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		return ErrUnavailable
 	}
 	work := newPostgresV2Tx(ctx, p, tx, state.accepted)
-	var callbackErr error
-	var callbackPanic any
-	callbackReturned := false
-	func() {
-		defer func() { callbackPanic = recover() }()
-		callbackErr = visit(work)
-		callbackReturned = true
-	}()
-	if !callbackReturned {
-		_ = tx.Rollback()
-		p.failClosed()
-		func() {
-			defer func() { _ = recover() }()
-			_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-		}()
-		p.failClosed()
-		panic(callbackPanic)
-	}
+	callbackErr := p.guardV2Call(ctx, tx, work, func() error { return visit(work) })
 	if callbackErr == nil {
 		callbackErr = ctx.Err()
 	}
@@ -482,12 +489,17 @@ func (p *PostgresV2Store) UpdateV2(ctx context.Context, visit func(V2Transaction
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
 	}
-	for _, before := range work.before {
-		if err := before(); err != nil {
-			_ = tx.Rollback()
-			p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			return fmt.Errorf("%w: %w", ErrV2NotCommitted, err)
+	if err := p.guardV2Call(ctx, tx, work, func() error {
+		for _, before := range work.before {
+			if err := before(); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		_ = tx.Rollback()
+		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
+		return fmt.Errorf("%w: %w", ErrV2NotCommitted, err)
 	}
 	if work.hasAccountChanges() && len(work.audits) == 0 && !work.accepted.After(state.accepted) {
 		_ = tx.Rollback()
@@ -1355,30 +1367,7 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		}
 		return ErrV2NotCommitted
 	}
-	// guarded runs caller code. A panic (or Goexit) rolls back, preserves staged
-	// denials, closes admission and continues unwinding.
-	guarded := func(call func() error) error {
-		var panicked any
-		var callErr error
-		returned := false
-		func() {
-			defer func() { panicked = recover() }()
-			callErr = call()
-			returned = true
-		}()
-		if !returned {
-			_ = tx.Rollback()
-			p.failClosed()
-			func() {
-				defer func() { _ = recover() }()
-				_ = p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
-			}()
-			p.failClosed()
-			panic(panicked)
-		}
-		return callErr
-	}
-	if callbackErr := guarded(func() error { return visit(ptr, work) }); callbackErr != nil {
+	if callbackErr := p.guardV2Call(ctx, tx, work, func() error { return visit(ptr, work) }); callbackErr != nil {
 		_ = tx.Rollback()
 		p.preserveDenialsLocked(ctx, work.audits, p.protected.Audit.LastEventID)
 		return fmt.Errorf("%w: %w", ErrV2NotCommitted, callbackErr)
@@ -1398,7 +1387,7 @@ func (p *PostgresV2Store) UpdateDiscord(ctx context.Context, selector DiscordSel
 		_ = tx.Rollback()
 		return ErrV2NotCommitted
 	}
-	if err := guarded(func() error {
+	if err := p.guardV2Call(ctx, tx, work, func() error {
 		for _, before := range work.before {
 			if err := before(); err != nil {
 				return err
