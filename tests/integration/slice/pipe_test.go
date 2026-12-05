@@ -102,7 +102,9 @@ func (c *pipeController) read() (pipeFrame, error) {
 	}
 	payload := make([]byte, n)
 	if _, err := io.ReadFull(c.conn, payload); err != nil {
-		return pipeFrame{}, err
+		// A close after a frame header is a truncated frame, never a clean end
+		// of stream, so the cause is deliberately not wrapped.
+		return pipeFrame{}, errors.New("truncated provider payload: " + err.Error())
 	}
 	return pipeFrame{kind: kind, generation: generation, payload: payload}, nil
 }

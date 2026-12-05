@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/big"
@@ -663,4 +664,26 @@ func unrelatedCAPool(t *testing.T) *x509.CertPool {
 	pool := x509.NewCertPool()
 	pool.AddCert(cert)
 	return pool
+}
+
+// A header that announces a payload which never arrives must not read as a
+// clean close: the post-ERROR teardown accepts only a clean close.
+func TestPipeControllerRejectsHeaderWithoutPayload(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	go func() {
+		header := make([]byte, pipeHeader)
+		copy(header, pipeMagic)
+		header[4] = pipeMajor
+		binary.LittleEndian.PutUint16(header[6:8], uint16(fArtifactReady))
+		binary.LittleEndian.PutUint32(header[12:16], 1)
+		binary.LittleEndian.PutUint32(header[20:24], 96)
+		_, _ = server.Write(header)
+		_ = server.Close()
+	}()
+	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	_, err := newPipeController(client).read()
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		t.Fatalf("truncated frame read as clean close: %v", err)
+	}
 }
