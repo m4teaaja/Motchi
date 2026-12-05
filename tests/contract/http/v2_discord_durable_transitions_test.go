@@ -22,8 +22,8 @@ func TestV2DiscordDurableTransitionsGolden(t *testing.T) {
 		}
 		NonRows, ExistingCategories []string
 		FailureRules                struct {
-			ProvenPreCommit, RefreshPreCommit, RecoveredOutageDenial, OutageSample, OutageExclusions, Downstream, UncertainCommitOrCheckpoint, ProviderUnavailableResponse, RefreshUncertainChallengeSpend string
-			RefreshProvenUncommitted                                                                                                                                                                       struct {
+			ProvenPreCommit, RefreshPreCommit, RecoveredOutageDenial, OutageSample, OutageExclusions, Downstream, UncertainCommitOrCheckpoint, ProviderUnavailableResponse, RefreshUncertainChallengeSpend, ProviderOutagePersistenceFailure string
+			RefreshProvenUncommitted                                                                                                                                                                                                         struct {
 				Status           int
 				Code, RetryAfter string
 			}
@@ -87,7 +87,8 @@ func TestV2DiscordDurableTransitionsGolden(t *testing.T) {
 		t.Fatalf("refresh failure policy = %+v", golden.FailureRules)
 	}
 	rules := golden.FailureRules
-	if rules.RefreshPreCommit != "never_generic_not_ready_use_refresh_not_committed_or_refresh_outcome_unknown" ||
+	if rules.RefreshPreCommit != "challenge_spend_failure_proven_or_uncertain_returns_503_refresh_not_committed_never_generic_not_ready_or_refresh_outcome_unknown" ||
+		rules.ProviderOutagePersistenceFailure != "generic_503_not_ready_without_10_second_hint_proven_rollback_keeps_phase_uncertain_stays_fenced" ||
 		rules.RecoveredOutageDenial != "proves_attempt_only" ||
 		rules.OutageSample != "one_qualified_sample_under_serialization_for_liveness_and_event_time" ||
 		rules.OutageExclusions != "cancellation_local_failure_definitive_denial_malformed_refused_redirect_clock_failure_and_expiry_keep_existing_paths" {
