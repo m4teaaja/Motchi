@@ -6,7 +6,7 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 
 | # | Problem | Priority | Status | Responsible | Next step |
 | --- | --- | --- | --- | --- | --- |
-| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**; shown by `foundation_pe_hardening_ship`. Native lifecycle fixture and verifier library built on branches, in review; neither replaces the Go helper | Luna, Haiku; Sol reviews | Sign-off and merge both; then enrolled candidate provisioning |
+| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**; shown by `foundation_pe_hardening_ship`. Native verifier library in candidate (test-only, Sol sign-off); Pipe V2 lifecycle fixture not merged | Codex; Sol reviews | Lifecycle as a helper component; then enrolled candidate provisioning |
 | 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN**: ordinary startup load in candidate; durability unqualified; MOT-004 target approved, not enforced | Luna | MOT-004 boundary measurements (running); then TUF role expiry in the load |
 | 8 | DS-08 crash coverage | 2 | **PARTIAL**: restart after killed and refused publications in candidate (10 cases, Sol sign-off, local). Marker/record refusal, power loss and symlink/owner fixtures open or BLOCKED | Lead | Confirm in hosted CI; remaining cases need a qualified host |
 | 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **CLOSED**: in candidate, Sol sign-off, hosted CI run 90 Windows job 96 of 97 (only the CFG/CET test failed) | Lead | none |
