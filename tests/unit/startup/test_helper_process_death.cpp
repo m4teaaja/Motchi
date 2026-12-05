@@ -320,6 +320,7 @@ bool settledErrorThenExit() {
 // shows no unfrozen thread. Returns false if a thread cannot be frozen.
 bool freezeChild(DWORD pid, std::vector<DWORD>& frozen) {
     constexpr unsigned kMaxPasses = 64;
+    constexpr DWORD kAccess = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
     for (unsigned pass = 0; pass < kMaxPasses; ++pass) {
         Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
         if (!snapshot.value || snapshot.value == INVALID_HANDLE_VALUE) return false;
@@ -330,8 +331,15 @@ bool freezeChild(DWORD pid, std::vector<DWORD>& frozen) {
              more = Thread32Next(snapshot.value, &entry)) {
             if (entry.th32OwnerProcessID != pid) continue;
             if (std::find(frozen.begin(), frozen.end(), entry.th32ThreadID) != frozen.end()) continue;
-            Handle thread(OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID));
-            if (!thread.value || SuspendThread(thread.value) == static_cast<DWORD>(-1)) return false;
+            Handle thread(OpenThread(kAccess, FALSE, entry.th32ThreadID));
+            if (!thread.value) return false;
+            // Thread IDs can be reused after the snapshot. Only the opened handle proves ownership.
+            if (GetProcessIdOfThread(thread.value) != pid) continue;
+            if (SuspendThread(thread.value) == static_cast<DWORD>(-1)) return false;
+            // SuspendThread only requests suspension. GetThreadContext succeeds only once the thread is stopped.
+            alignas(16) CONTEXT context{};
+            context.ContextFlags = CONTEXT_CONTROL;
+            if (!GetThreadContext(thread.value, &context)) return false;
             frozen.push_back(entry.th32ThreadID);
             suspendedNew = true;
         }
@@ -392,6 +400,16 @@ bool hungChildDeadline() {
                     killed ? "" : "; fixture cleanup failed");
         return false;
     }
+    // The read must begin with time remaining, so an immediate Invalid cannot
+    // stand in for a read that waited out the deadline.
+    const uint64_t startedAt = cancellation->monotonicNowMs();
+    if (startedAt >= deadline) {
+        const bool killed = observed.terminateAndVerify(kInjectedExitCode);
+        adapter.stop();
+        std::printf("FAIL %s: read began at or after the cancel deadline; the span cannot be checked%s\n", label,
+                    killed ? "" : "; fixture cleanup failed");
+        return false;
+    }
     const PipeV2Reader::Result result = reader.read(&HelperProcess::readCallback, &process);
     const uint64_t returnedAt = cancellation->monotonicNowMs();
     if (result == PipeV2Reader::Result::Frame) {
@@ -401,6 +419,7 @@ bool hungChildDeadline() {
                     killed ? "" : "; fixture cleanup failed");
         return false;
     }
+    // The read must span the deadline: started before it, returned at or after it, and not long after.
     if (result != PipeV2Reader::Result::Invalid || returnedAt < deadline ||
         returnedAt > deadline + kCancelAckBoundMs) {
         const bool killed = observed.terminateAndVerify(kInjectedExitCode);
