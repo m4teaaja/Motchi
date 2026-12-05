@@ -1,3 +1,4 @@
+import copy
 import json
 import tempfile
 import unittest
@@ -8,7 +9,28 @@ from release.packaging.dependency_inventory import InventoryError, build_invento
 from release.packaging.collect_go_licenses import collect, module_zip_hash
 
 
+NATIVE_QA_LOCK = {
+    "libsodium": {
+        "version": "1.0.22",
+        "archive": "https://download.libsodium.org/libsodium/releases/libsodium-1.0.22-msvc.zip",
+        "archive_sha256": "9" * 64,
+        "static_library_sha256": "e" * 64,
+        "license": "ISC",
+    },
+    "nlohmann_json": {
+        "version": "3.12.0",
+        "archive": "https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz",
+        "archive_sha256": "c" * 64,
+    },
+}
+
+
 class DependencyInventoryTests(unittest.TestCase):
+    def write_native_qa_lock(self, root, lock):
+        (root / "client/provisioner/native-qa").mkdir(parents=True, exist_ok=True)
+        (root / "client/provisioner/native-qa/dependency-lock.json").write_text(
+            json.dumps(lock), encoding="utf-8")
+
     def fixture(self):
         temp = tempfile.TemporaryDirectory()
         root = Path(temp.name)
@@ -25,15 +47,96 @@ class DependencyInventoryTests(unittest.TestCase):
         (root / ".github/workflows/ci.yml").write_text(
             "uses: actions/checkout@" + "b" * 40 + " # v1.0\n", encoding="utf-8")
         (root / "tests/security/standalone/native_tuf/state").mkdir(parents=True)
-        (root / "tests/security/standalone/native_tuf/CMakeLists.txt").write_text(
-            "URL_HASH SHA256=" + "c" * 64 + "\n", encoding="utf-8")
-        (root / "tests/security/standalone/native_tuf/state/CMakeLists.txt").write_text(
-            "URL_HASH SHA256=" + "c" * 64 + "\n", encoding="utf-8")
+        for relative in ("tests/security/standalone/native_tuf/CMakeLists.txt",
+                         "tests/security/standalone/native_tuf/state/CMakeLists.txt"):
+            (root / relative).write_text(
+                "    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz\n"
+                "    URL_HASH SHA256=" + "c" * 64 + "\n", encoding="utf-8")
         (root / "tests/security/release/tuf/testdata").mkdir(parents=True)
         (root / "tests/security/release/tuf/testdata/README.md").write_text(
             "source archive SHA-256 " + "d" * 64 + "; static libsodium.lib SHA-256 " + "e" * 64
             + "; upstream ISC license SHA-256 " + "f" * 64, encoding="utf-8")
+        (root / "client/provisioner/native-qa").mkdir(parents=True)
+        (root / "client/provisioner/native-qa/CMakeLists.txt").write_text(
+            'file(READ "${CMAKE_CURRENT_SOURCE_DIR}/dependency-lock.json" dependency_lock)\n',
+            encoding="utf-8")
+        self.write_native_qa_lock(root, NATIVE_QA_LOCK)
         return temp, root
+
+    def test_native_qa_lock_missing_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            (root / "client/provisioner/native-qa/dependency-lock.json").unlink()
+            with self.assertRaisesRegex(InventoryError, "required pinned input missing"):
+                build_inventory(root)
+
+    def test_native_qa_malformed_hash_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            lock = copy.deepcopy(NATIVE_QA_LOCK)
+            lock["libsodium"]["static_library_sha256"] = "not-a-sha256"
+            self.write_native_qa_lock(root, lock)
+            with self.assertRaisesRegex(InventoryError, "malformed native QA pin"):
+                build_inventory(root)
+
+    def test_native_qa_disagreeing_hash_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            # Same source archive digest as the test-only comparator: static libraries must agree.
+            lock = copy.deepcopy(NATIVE_QA_LOCK)
+            lock["libsodium"]["archive_sha256"] = "d" * 64
+            lock["libsodium"]["static_library_sha256"] = "f" * 64
+            self.write_native_qa_lock(root, lock)
+            with self.assertRaisesRegex(InventoryError, "disagrees with tracked pin"):
+                build_inventory(root)
+            lock = copy.deepcopy(NATIVE_QA_LOCK)
+            lock["nlohmann_json"]["archive_sha256"] = "a" * 64
+            self.write_native_qa_lock(root, lock)
+            with self.assertRaisesRegex(InventoryError, "disagrees with tracked pin"):
+                build_inventory(root)
+
+    def test_native_qa_different_archive_builds_are_recorded(self):
+        temp, root = self.fixture()
+        with temp:
+            # Different source archive digest: different builds of 1.0.22, so the static libraries are not compared.
+            lock = copy.deepcopy(NATIVE_QA_LOCK)
+            lock["libsodium"]["static_library_sha256"] = "f" * 64
+            self.write_native_qa_lock(root, lock)
+            document = build_inventory(root)
+            sodium = {item["name"]: item for item in document["native_qa_helper_inputs"]}["libsodium"]
+            self.assertEqual(sodium["archive_sha256"], "9" * 64)
+            self.assertEqual(sodium["static_library_sha256"], "f" * 64)
+            self.assertEqual(sodium["static_library_pin_check"], "NOT_COMPARED_DIFFERENT_BUILD")
+            self.assertEqual(document["status"], "PASS_WITH_GAPS")
+            self.assertTrue(any("different builds of libsodium 1.0.22" in gap for gap in document["gaps"]))
+
+    def test_native_qa_version_mismatch_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            lock = copy.deepcopy(NATIVE_QA_LOCK)
+            lock["nlohmann_json"]["version"] = "3.11.3"
+            self.write_native_qa_lock(root, lock)
+            with self.assertRaisesRegex(InventoryError, "version mismatch"):
+                build_inventory(root)
+
+    def test_native_qa_helper_is_recorded_as_consumer(self):
+        temp, root = self.fixture()
+        with temp:
+            document = build_inventory(root)
+            helper = {item["name"]: item for item in document["native_qa_helper_inputs"]}
+            sodium = helper["libsodium"]
+            self.assertEqual(sodium["version"], "1.0.22")
+            self.assertEqual(sodium["archive_sha256"], "9" * 64)
+            self.assertEqual(sodium["static_library_sha256"], "e" * 64)
+            self.assertIn("native QA helper", sodium["consumer"])
+            self.assertIn("client/provisioner/native-qa/dependency-lock.json", sodium["source_evidence"])
+            self.assertEqual(sodium["license"]["name"], "ISC")
+            nlohmann = helper["nlohmann/json"]
+            self.assertEqual(nlohmann["version"], "3.12.0")
+            self.assertEqual(nlohmann["archive_sha256"], "c" * 64)
+            self.assertEqual(nlohmann["license"]["name"], "NOT_RECORDED_IN_TRACKED_FILE")
+            self.assertTrue(any("nlohmann/json license" in gap for gap in document["gaps"]))
+            self.assertEqual(document["status"], "PASS_WITH_GAPS")
 
     def test_inventory_is_deterministic(self):
         temp, root = self.fixture()
