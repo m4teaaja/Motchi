@@ -11,6 +11,8 @@ Publication calls `NtSetInformationFile` on the pinned temporary handle with `Fi
 A refused replacement performs exactly one diagnostic reopen, records its outcome and native status, and stays `STATE_DURABILITY_UNCERTAIN`. One fixture observed the old record, but the contract permits either complete snapshot after the replacement primitive is invoked; tests must not generalize that observation.
 
 The adapter does not demonstrate crash atomicity or directory-namespace durability, so it never returns qualified `SUCCESS`. `FlushFileBuffers` flushes file data; neither it, `FILE_FLAG_WRITE_THROUGH`, nor a successful rename alone makes the directory entry durable across power loss. Symlink fixture availability is host-dependent and may be **BLOCKED** by Windows policy.
+
+`Load` is the read-only startup transaction. It acquires the same `state-v1.lock`, validates the retained directory and each opened file with the same ACL, reparse, link-count and identity helpers, caps marker and record reads at their contract limits, and invokes the existing codec while the lock remains held. It does not expose persisted byte vectors. See `tests/security/standalone/native_tuf/transaction` for its isolated executable; configure it with the same pinned `vcvars64.bat`, CMake, Ninja, SDK and local `out/deps/json` settings as this target.
 ## Configure and run
 
 Use the codec README's locked VS 2022 BuildTools `vcvars64.bat`, CMake 3.31.6, Ninja 1.12.1, the repository's `out/deps/json`, and disconnected FetchContent settings:
