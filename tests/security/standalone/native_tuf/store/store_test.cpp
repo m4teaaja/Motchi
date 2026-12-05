@@ -216,6 +216,21 @@ int main() {
         std::filesystem::remove_all(directory);
     }
     {
+        // Expiry that arrives while the last cancellation check runs must still
+        // stop the rename.
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected late-expiry fixture setup\n"; return 2; }
+        bool atBoundary=false, expiredNow=false;
+        auto late=optionsFor([&](Boundary at){ if(at==Boundary::before_replace_boundary) atBoundary=true; return false; });
+        late.cancelled=[&] { if(atBoundary) expiredNow=true; return false; };
+        late.expired=[&] { return expiredNow; };
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
+        if(!expectedFailure(result,Category::expired)||std::filesystem::exists(directory/L"state-v1.json")) {
+            std::cerr<<"expiry during the final cancellation check did not stop publication\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"enrollment-v1.json","marker")) { std::cerr<<"BLOCKED: marker duplicate fixture setup\n"; return 2; }
         bool validatedMarker=false;

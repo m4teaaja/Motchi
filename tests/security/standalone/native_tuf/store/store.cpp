@@ -306,7 +306,8 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::publication)};
     if(!options.clockTrusted()) return {{},failure(Category::clock_untrusted,Phase::clock_evaluation)};
     if(options.expired()) return {{},failure(Category::expired,Phase::clock_evaluation)};
-    if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::publication)};
+    // Only the monotonic deadline follows: no caller code runs after expiry.
+    if(std::chrono::steady_clock::now()>=transactionDeadline) return {{},failure(Category::state_timeout,Phase::publication)};
     // The source is bound to the pinned temp handle and the destination name is
     // resolved against the retained directory handle.
     const std::wstring target(committedName);
