@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Compare two unsigned build output directories by canonical manifest.
 
-Each directory becomes a manifest of its regular files (relative POSIX path,
-size and SHA-256), sorted by path and free of timestamps, absolute paths and
-user names. Exit status: 0 when the manifests are identical, 1 when they differ
-(the JSON names the missing, extra and changed files), 2 when an input or the
-output is refused. "missing" lists files present only in --first; "extra" lists
-files present only in --second. Changed PE files are diagnosed by region (COFF
-TimeDateStamp, optional header CheckSum, debug directory and CodeView data,
-Authenticode certificate table, other bytes), but no difference is ever treated
-as acceptable: PLAN permits exemptions only under an ADR, and none exists.
+Each directory becomes a manifest of its entries, sorted by relative POSIX path:
+regular files (size and SHA-256) and directories, with no timestamps, absolute
+paths or user names. Exit status: 0 when the manifests are identical, 1 when they
+differ (the JSON names the missing, extra and changed entries), 2 when an input or
+the output is refused. "missing" lists entries present only in --first; "extra"
+lists entries present only in --second; directory names end in "/". Changed PE
+files are diagnosed by region (COFF TimeDateStamp, optional header CheckSum, debug
+directory and CodeView data, Authenticode certificate table, other bytes), but no
+difference is ever treated as acceptable: PLAN permits exemptions only under an
+ADR, and none exists.
+
+Inputs are refused for symbolic links or reparse points anywhere in the path,
+links inside the tree, non-default NTFS alternate data streams (or a failed
+stream enumeration), case collisions and changes while the tree is read. Each
+file is opened once and verified with fstat before and after hashing, and the
+tree is scanned again before the report is written. The output must not already
+exist and is created exclusively.
 
 This is a reproducibility check aid. It is not a signed attestation, an SBOM or
 Q12 acceptance. It performs no network access and runs no build tool.
@@ -20,6 +28,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import operator
 import os
 import stat
 import struct
@@ -30,12 +39,17 @@ from pathlib import Path
 
 SCHEMA = 1
 SCOPE = "local comparison of two unsigned build outputs; not a signed attestation, SBOM or Q12 acceptance"
-MAX_FILES = 10000
+MAX_FILES = 10000  # files and directories together
 MAX_FILE_BYTES = 1 << 30
 CHUNK_BYTES = 1 << 20
 WINDOWS_REPARSE_POINT = 0x400
+WINDOWS_DEFAULT_STREAM = "::$DATA"
+ERROR_HANDLE_EOF = 38
+WIN32_FIND_STREAM_DATA_BYTES = 600
+STREAM_NAME_OFFSET = 8
 DEBUG_ENTRY_BYTES = 28
-MAX_DEBUG_ENTRIES = 1024
+MAX_DEBUG_ENTRIES = 64
+MAX_REGIONS = 512
 CODEVIEW_TYPE = 2
 CODEVIEW_HEADER_BYTES = 24
 DIRECTORY_SECURITY = 4
@@ -54,55 +68,135 @@ def is_link(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & WINDOWS_REPARSE_POINT)
 
 
-def digest_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def identity(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def walk_error(exc: OSError) -> None:
     raise CompareError(f"cannot list a directory ({exc.strerror})")
 
 
-def manifest_for(directory: str) -> tuple[Path, list[dict]]:
-    given = Path(directory)
-    if not given.is_dir():
-        raise CompareError(f"directory missing: {directory}")
-    if is_link(os.lstat(given)):
-        raise CompareError(f"symlink or reparse point refused as input: {directory}")
-    root = given.resolve()
-    entries: list[dict] = []
+def refuse_linked_ancestors(directory: str) -> None:
+    """Refuse when any component of the given path, not only the last, is a link or reparse point."""
+    absolute = Path(os.path.abspath(directory))
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current = current / part
+        if is_link(os.lstat(current)):
+            raise CompareError(f"symlink or reparse point in input path: {directory}")
+
+
+def stream_names(path: Path) -> list[str]:
+    """Return the NTFS stream names of a path; raise OSError when enumeration fails (fail closed)."""
+    if os.name != "nt":
+        return [WINDOWS_DEFAULT_STREAM]
+    import ctypes  # only the Windows path needs ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    find_first = kernel32.FindFirstStreamW
+    find_first.argtypes = [ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    find_first.restype = ctypes.c_void_p
+    find_next = kernel32.FindNextStreamW
+    find_next.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    find_next.restype = ctypes.c_int
+    find_close = kernel32.FindClose
+    find_close.argtypes = [ctypes.c_void_p]
+    find_close.restype = ctypes.c_int
+    invalid = ctypes.c_void_p(-1).value
+    buffer = ctypes.create_string_buffer(WIN32_FIND_STREAM_DATA_BYTES)
+    address = ctypes.addressof(buffer)
+    handle = find_first(str(path), 0, address, 0)
+    if handle is None or handle == invalid:
+        error = ctypes.get_last_error()
+        if error == ERROR_HANDLE_EOF:
+            return []  # directories with no named streams report no entries at all
+        raise OSError(error, "FindFirstStreamW failed")
+    names: list[str] = []
+    try:
+        while True:
+            names.append(ctypes.wstring_at(address + STREAM_NAME_OFFSET))
+            if not find_next(handle, address):
+                error = ctypes.get_last_error()
+                if error == ERROR_HANDLE_EOF:
+                    return names
+                raise OSError(error, "FindNextStreamW failed")
+    finally:
+        find_close(handle)
+
+
+def scan(root: Path) -> dict[str, tuple]:
+    """Return {relative path: (kind, identity)} for every entry under root; refuse anything out of contract."""
+    records: dict[str, tuple] = {}
     seen: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
-        for name in dirnames + filenames:
-            full = Path(dirpath, name)
-            if is_link(os.lstat(full)):
-                raise CompareError(f"symlink or reparse point refused: {full.relative_to(root).as_posix()}")
-        for name in filenames:
+        listed = [(name, "dir") for name in dirnames] + [(name, "file") for name in filenames]
+        for name, kind in listed:
             full = Path(dirpath, name)
             rel = full.relative_to(root).as_posix()
             st = os.lstat(full)
-            if not stat.S_ISREG(st.st_mode):
+            if is_link(st):
+                raise CompareError(f"symlink or reparse point refused: {rel}")
+            if kind == "dir" and not stat.S_ISDIR(st.st_mode):
+                raise CompareError(f"unsupported entry type: {rel}")
+            if kind == "file" and not stat.S_ISREG(st.st_mode):
                 raise CompareError(f"not a regular file: {rel}")
             key = rel.casefold()
             if key in seen:
                 raise CompareError(f"paths differ only by case: {seen[key]} and {rel}")
             seen[key] = rel
-            if len(entries) >= MAX_FILES:
-                raise CompareError(f"more than {MAX_FILES} files in {directory}")
-            if st.st_size > MAX_FILE_BYTES:
+            if len(records) >= MAX_FILES:
+                raise CompareError(f"more than {MAX_FILES} files or directories in input")
+            if kind == "file" and st.st_size > MAX_FILE_BYTES:
                 raise CompareError(f"file above 1 GiB refused: {rel}")
             try:
-                sha = digest_file(full)
+                names = stream_names(full)
             except OSError as exc:
-                raise CompareError(f"cannot read file: {rel} ({exc.strerror})") from exc
-            entries.append({"path": rel, "size": st.st_size, "sha256": sha})
-    if not entries:
-        raise CompareError(f"directory is empty: {directory}")
-    entries.sort(key=lambda entry: entry["path"])
-    return root, entries
+                raise CompareError(f"cannot enumerate alternate data streams: {rel} ({exc.strerror})") from exc
+            if any(name != WINDOWS_DEFAULT_STREAM for name in names):
+                raise CompareError(f"alternate data stream refused: {rel}")
+            records[rel] = (kind, identity(st))
+    return records
+
+
+def hash_file(full: Path, rel: str, expected: tuple) -> tuple[str, int]:
+    """Hash one file through a single handle; refuse if its identity moves before, during or after hashing."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    changed = CompareError(f"input changed during comparison: {rel}")
+    try:
+        fd = os.open(full, flags)
+    except OSError as exc:
+        raise CompareError(f"cannot read file: {rel} ({exc.strerror})") from exc
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode) or identity(before) != expected:
+                raise changed
+            digest = hashlib.sha256()
+            total = 0
+            for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
+                total += len(chunk)
+                digest.update(chunk)
+            after = os.fstat(handle.fileno())
+    except OSError as exc:
+        raise CompareError(f"cannot read file: {rel} ({exc.strerror})") from exc
+    if identity(after) != expected or total != expected[2]:
+        raise changed
+    return digest.hexdigest(), total
+
+
+def read_tree(directory: str) -> tuple[Path, dict[str, tuple], list[dict]]:
+    root = Path(directory).resolve()
+    snapshot = scan(root)
+    entries: list[dict] = []
+    for rel, (kind, ident) in sorted(snapshot.items()):
+        if kind == "dir":
+            entries.append({"kind": "dir", "path": rel})
+        else:
+            sha, size = hash_file(root / rel, rel, ident)
+            entries.append({"kind": "file", "path": rel, "size": size, "sha256": sha})
+    if not any(entry["kind"] == "file" for entry in entries):
+        raise CompareError(f"directory has no files: {directory}")
+    return root, snapshot, entries
 
 
 def manifest_digest(entries: list[dict]) -> str:
@@ -114,10 +208,13 @@ def check_layout(first: str, second: str, output: str | None) -> None:
     for directory in (first, second):
         if not Path(directory).is_dir():
             raise CompareError(f"directory missing: {directory}")
+        refuse_linked_ancestors(directory)
     a, b = Path(first).resolve(), Path(second).resolve()
     if a == b or os.path.samefile(a, b) or a in b.parents or b in a.parents:
         raise CompareError("--first and --second must be different, non-nested directories")
     if output is not None:
+        if os.path.lexists(output):
+            raise CompareError("--output already exists; refusing to overwrite or write through a link")
         target = Path(output).resolve()
         for directory in (a, b):
             if target == directory or directory in target.parents:
@@ -220,6 +317,8 @@ def pe_regions(path: Path) -> list[tuple[int, int, str]]:
         if certificate_size:
             pe.check(certificate_at, certificate_size)
             ranges.append((certificate_at, certificate_at + certificate_size, "authenticode_certificate_table"))
+        if len(ranges) > MAX_REGIONS:
+            raise PeError("too many named regions")
         return ranges
 
 
@@ -230,13 +329,13 @@ def name_at(offset: int, ranges: list[tuple[int, int, str]]) -> str:
     return "other"
 
 
-def count_span(start: int, end: int, ranges: list[tuple[int, int, str]], counts: Counter) -> None:
+def partition(ranges: list[tuple[int, int, str]], start: int, end: int) -> list[tuple[int, int, str]]:
+    """Split [start, end) into disjoint segments, each named by the first range covering it."""
     cuts = sorted({start, end} | {point for s, e, _ in ranges for point in (s, e) if start < point < end})
-    for low, high in zip(cuts, cuts[1:]):
-        counts[name_at(low, ranges)] += high - low
+    return [(low, high, name_at(low, ranges)) for low, high in zip(cuts, cuts[1:])]
 
 
-def diagnose_pe(first: Path, second: Path) -> dict:
+def diagnose_pe(first: Path, second: Path, first_size: int, second_size: int) -> dict:
     regions: dict[str, list[tuple[int, int, str]]] = {}
     reasons: dict[str, str] = {}
     for side, path in (("first", first), ("second", second)):
@@ -246,23 +345,29 @@ def diagnose_pe(first: Path, second: Path) -> dict:
             reasons[side] = str(exc)
     if reasons:
         return {"status": "unparseable", "reasons": dict(sorted(reasons.items()))}
-    combined = regions["first"] + regions["second"]
-    first_size, second_size = first.stat().st_size, second.stat().st_size
     common = min(first_size, second_size)
+    segments = partition(regions["first"] + regions["second"], 0, max(first_size, second_size))
     counts: Counter = Counter()
-    with first.open("rb") as left_file, second.open("rb") as right_file:
-        offset = 0
-        while offset < common:
-            length = min(CHUNK_BYTES, common - offset)
-            left, right = left_file.read(length), right_file.read(length)
-            if left != right:
-                for index in range(length):
-                    if left[index] != right[index]:
-                        counts[name_at(offset + index, combined)] += 1
-            offset += length
-    if first_size != second_size:
-        count_span(common, max(first_size, second_size), combined, counts)
-    return {"status": "parsed", "differing_bytes": {name: counts[name] for name in sorted(counts)}}
+    try:
+        with first.open("rb") as left_file, second.open("rb") as right_file:
+            for low, high, name in segments:
+                # Bytes beyond the shorter file differ by definition.
+                counts[name] += max(0, high - max(low, common))
+                position, stop = low, min(high, common)
+                while position < stop:
+                    length = min(CHUNK_BYTES, stop - position)
+                    left_file.seek(position)
+                    right_file.seek(position)
+                    left, right = left_file.read(length), right_file.read(length)
+                    if len(left) != length or len(right) != length:
+                        raise CompareError("input changed during comparison (PE diagnosis)")
+                    if left != right:
+                        counts[name] += sum(map(operator.ne, left, right))
+                    position += length
+    except OSError as exc:
+        raise CompareError(f"cannot read file during PE diagnosis ({exc.strerror})") from exc
+    return {"status": "parsed",
+            "differing_bytes": {name: counts[name] for name in sorted(counts) if counts[name]}}
 
 
 def is_mz(path: Path) -> bool:
@@ -273,52 +378,69 @@ def is_mz(path: Path) -> bool:
         return False
 
 
+def label(entry: dict) -> str:
+    return entry["path"] + ("/" if entry["kind"] == "dir" else "")
+
+
 def build_document(first: str, second: str) -> dict:
-    first_root, first_entries = manifest_for(first)
-    second_root, second_entries = manifest_for(second)
+    first_root, first_snapshot, first_entries = read_tree(first)
+    second_root, second_snapshot, second_entries = read_tree(second)
     first_map = {entry["path"]: entry for entry in first_entries}
     second_map = {entry["path"]: entry for entry in second_entries}
-    missing = sorted(set(first_map) - set(second_map))
-    extra = sorted(set(second_map) - set(first_map))
+    missing = sorted(label(first_map[path]) for path in set(first_map) - set(second_map))
+    extra = sorted(label(second_map[path]) for path in set(second_map) - set(first_map))
     changed = []
     for rel in sorted(set(first_map) & set(second_map)):
         left, right = first_map[rel], second_map[rel]
         if left == right:
             continue
-        item = {"path": rel, "first_size": left["size"], "second_size": right["size"],
-                "first_sha256": left["sha256"], "second_sha256": right["sha256"]}
-        left_path, right_path = first_root / rel, second_root / rel
-        if is_mz(left_path) or is_mz(right_path):
-            item["pe"] = diagnose_pe(left_path, right_path)
+        item = {"path": rel, "first_kind": left["kind"], "second_kind": right["kind"],
+                "first_size": left.get("size"), "second_size": right.get("size"),
+                "first_sha256": left.get("sha256"), "second_sha256": right.get("sha256")}
+        if left["kind"] == "file" and right["kind"] == "file":
+            left_path, right_path = first_root / rel, second_root / rel
+            if is_mz(left_path) or is_mz(right_path):
+                item["pe"] = diagnose_pe(left_path, right_path, left["size"], right["size"])
         changed.append(item)
+    # Final re-check: nothing may have moved since the trees were read.
+    if scan(first_root) != first_snapshot or scan(second_root) != second_snapshot:
+        raise CompareError("input changed during comparison")
     identical = not (missing or extra or changed)
     return {"schema": SCHEMA, "scope": SCOPE,
             "result": "identical" if identical else "different",
             "first_manifest_sha256": manifest_digest(first_entries),
             "second_manifest_sha256": manifest_digest(second_entries),
-            "first_file_count": len(first_entries), "second_file_count": len(second_entries),
+            "first_entry_count": len(first_entries), "second_entry_count": len(second_entries),
             "missing": missing, "extra": extra, "changed": changed}
+
+
+def write_report(path: str, text: str) -> None:
+    """Create the report exclusively: an existing file or link is never opened for writing."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(text.encode("utf-8"))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--first", required=True, help="first unsigned build output directory")
     parser.add_argument("--second", required=True, help="second unsigned build output directory")
-    parser.add_argument("--output", help="write the JSON report here; default is stdout")
+    parser.add_argument("--output", help="create this new JSON report file; default is stdout")
     args = parser.parse_args(argv)
     try:
         check_layout(args.first, args.second, args.output)
         document = build_document(args.first, args.second)
         rendered = json.dumps(document, indent=2, sort_keys=True) + "\n"
         if args.output:
-            Path(args.output).write_text(rendered, encoding="utf-8", newline="\n")
+            write_report(args.output, rendered)
         else:
             sys.stdout.write(rendered)
-    except CompareError as exc:
+    except (CompareError, OSError) as exc:
         print(f"repro_compare: refused: {exc}", file=sys.stderr)
         return 2
-    except OSError as exc:
-        print(f"repro_compare: refused: cannot write output ({exc.strerror})", file=sys.stderr)
+    except Exception as exc:  # fail closed: an input-driven failure is never a traceback
+        print(f"repro_compare: refused: internal error ({type(exc).__name__})", file=sys.stderr)
         return 2
     return 0 if document["result"] == "identical" else 1
 

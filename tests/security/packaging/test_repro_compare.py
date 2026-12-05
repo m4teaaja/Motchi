@@ -103,7 +103,7 @@ class ReproCompareTests(unittest.TestCase):
         self.assertEqual(code, 1)
         document = json.loads(out)
         self.assertEqual(document["missing"], [])
-        self.assertEqual(document["extra"], ["z/y.txt"])
+        self.assertEqual(document["extra"], ["z/", "z/y.txt"])
 
     def test_changed_non_pe_reported_without_pe_diagnosis(self):
         first = self.tree("a", {"x.txt": b"one"})
@@ -219,7 +219,7 @@ class ReproCompareTests(unittest.TestCase):
         present = self.tree("present", {"x.txt": b"x"})
         code, _, err = self.compare(empty, present)
         self.assertEqual(code, 2)
-        self.assertIn("directory is empty", err)
+        self.assertIn("directory has no files", err)
 
     def test_output_inside_either_input_refused(self):
         first = self.tree("a", {"x.txt": b"x"})
@@ -236,7 +236,7 @@ class ReproCompareTests(unittest.TestCase):
         with mock.patch.object(repro_compare, "MAX_FILES", 1):
             code, _, err = self.compare(first, second)
         self.assertEqual(code, 2)
-        self.assertIn("more than 1 files", err)
+        self.assertIn("more than 1 files or directories", err)
 
     def test_file_size_limit_refused(self):
         first = self.tree("a", {"big.bin": b"12345"})
@@ -271,7 +271,7 @@ class ReproCompareTests(unittest.TestCase):
         self.assertEqual(document["schema"], 1)
         self.assertIn("not a signed attestation", document["scope"])
         self.assertEqual(document["extra"], ["x.txt"])
-        self.assertEqual(document["missing"], ["a.txt", "deep/er/c.txt"])
+        self.assertEqual(document["missing"], ["a.txt", "deep/", "deep/er/", "deep/er/c.txt"])
 
     def test_output_contains_no_absolute_paths(self):
         first = self.tree("a", {"bin/app.exe": build_pe(), "x.txt": b"x"})
@@ -282,6 +282,182 @@ class ReproCompareTests(unittest.TestCase):
         self.assertNotIn(json.dumps(str(self.base.resolve()))[1:-1], out)
         for value in self.iter_strings(json.loads(out)):
             self.assertFalse(os.path.isabs(value), value)
+
+    # Blocker 1: directories are part of the manifest; alternate data streams are refused.
+
+    def test_renamed_empty_directory_is_a_difference(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        (first / "old").mkdir()
+        second = self.tree("b", {"x.txt": b"x"})
+        (second / "new").mkdir()
+        code, out, _ = self.compare(first, second)
+        self.assertEqual(code, 1)
+        document = json.loads(out)
+        self.assertEqual(document["result"], "different")
+        self.assertEqual(document["missing"], ["old/"])
+        self.assertEqual(document["extra"], ["new/"])
+
+    def test_added_empty_directory_is_a_difference(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"x"})
+        (second / "empty").mkdir()
+        code, out, _ = self.compare(first, second)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["extra"], ["empty/"])
+
+    @unittest.skipUnless(os.name == "nt", "NTFS alternate data streams exist only on Windows")
+    def test_alternate_data_stream_refused(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        try:
+            with open(first / "x.txt:note", "wb") as handle:
+                handle.write(b"hidden")
+        except OSError:
+            self.skipTest("cannot create an alternate data stream here")
+        second = self.tree("b", {"x.txt": b"x"})
+        code, _, err = self.compare(first, second)
+        self.assertEqual(code, 2)
+        self.assertIn("alternate data stream refused", err)
+
+    @unittest.skipUnless(os.name == "nt", "NTFS alternate data streams exist only on Windows")
+    def test_directory_alternate_data_stream_refused(self):
+        first = self.tree("a", {"bin/x.txt": b"x"})
+        try:
+            with open(first / "bin:note", "wb") as handle:
+                handle.write(b"hidden")
+        except OSError:
+            self.skipTest("cannot create an alternate data stream on a directory here")
+        second = self.tree("b", {"bin/x.txt": b"x"})
+        code, _, err = self.compare(first, second)
+        self.assertEqual(code, 2)
+        self.assertIn("alternate data stream refused: bin", err)
+
+    def test_stream_enumeration_failure_fails_closed(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"x"})
+        with mock.patch.object(repro_compare, "stream_names", side_effect=OSError(5, "denied")):
+            code, _, err = self.compare(first, second)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot enumerate alternate data streams", err)
+
+    # Blocker 2: links in ancestors, and changes while the trees are read.
+
+    def test_symlinked_ancestor_of_input_refused(self):
+        real = self.tree("real", {"a/x.txt": b"x"})
+        link = self.base / "link"
+        if os.name == "nt":
+            # A junction needs no special privilege; mklink is the only creator for it.
+            import subprocess
+            done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                                  capture_output=True, check=False)
+            if done.returncode != 0:
+                self.skipTest("cannot create a junction here")
+        else:
+            try:
+                os.symlink(real, link, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("directory symbolic links are not permitted here")
+        other = self.tree("other", {"x.txt": b"x"})
+        code, _, err = self.compare(link / "a", other)
+        self.assertEqual(code, 2)
+        self.assertIn("symlink or reparse point in input path", err)
+
+    def test_file_grown_before_hashing_refused(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"x"})
+        original = repro_compare.hash_file
+
+        def grow_then_hash(full, rel, expected):
+            with open(full, "ab") as handle:
+                handle.write(b"more")
+            return original(full, rel, expected)
+
+        with mock.patch.object(repro_compare, "hash_file", side_effect=grow_then_hash):
+            code, _, err = self.compare(first, second)
+        self.assertEqual(code, 2)
+        self.assertIn("changed during comparison", err)
+
+    def test_file_changed_after_hashing_refused_by_final_recheck(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"x"})
+        original = repro_compare.hash_file
+
+        def hash_then_grow(full, rel, expected):
+            result = original(full, rel, expected)
+            with open(full, "ab") as handle:
+                handle.write(b"more")
+            return result
+
+        with mock.patch.object(repro_compare, "hash_file", side_effect=hash_then_grow):
+            code, _, err = self.compare(first, second)
+        self.assertEqual(code, 2)
+        self.assertIn("changed during comparison", err)
+
+    # Blocker 3: the output is created exclusively and never truncates an existing file.
+
+    def test_output_hard_link_to_input_refused(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"y"})
+        target = self.base / "linked_report.json"
+        try:
+            os.link(first / "x.txt", target)
+        except (OSError, NotImplementedError):
+            self.skipTest("hard links are not supported here")
+        code, _, err = self.compare(first, second, output=target)
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", err)
+        self.assertEqual((first / "x.txt").read_bytes(), b"x")
+
+    def test_existing_output_refused_and_untouched(self):
+        first = self.tree("a", {"x.txt": b"x"})
+        second = self.tree("b", {"x.txt": b"y"})
+        target = self.base / "report.json"
+        target.write_text("keep", encoding="utf-8")
+        code, _, err = self.compare(first, second, output=target)
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", err)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+
+    # Blocker 4: hostile PE input never crashes, stalls or hides a difference.
+
+    def test_file_shrinking_during_pe_diagnosis_refused(self):
+        first = self.tree("pe_a", {"app.exe": build_pe()})
+        second = self.tree("pe_b", {"app.exe": build_pe(timestamp=0x44444444)})
+        original = repro_compare.pe_regions
+
+        def parse_then_shrink(path):
+            regions = original(path)
+            if path.parent.name == "pe_b":
+                path.write_bytes(path.read_bytes()[:0x200])
+            return regions
+
+        with mock.patch.object(repro_compare, "pe_regions", side_effect=parse_then_shrink):
+            code, _, err = self.compare(first, second)
+        self.assertEqual(code, 2)
+        self.assertIn("changed during comparison", err)
+
+    def test_too_many_debug_entries_is_unparseable(self):
+        broken = bytearray(build_pe())
+        struct.pack_into("<I", broken, 0xB8 + 6 * 8 + 4, 28 * (repro_compare.MAX_DEBUG_ENTRIES + 1))
+        pe = self.changed_pe_bytes(bytes(broken))
+        self.assertEqual(pe["status"], "unparseable")
+        self.assertIn("debug directory size malformed", pe["reasons"]["second"])
+
+    def test_region_cap_is_enforced(self):
+        with mock.patch.object(repro_compare, "MAX_REGIONS", 1):
+            pe = self.changed_pe(timestamp=0x44444444)
+        self.assertEqual(pe["status"], "unparseable")
+        self.assertIn("too many named regions", pe["reasons"]["first"])
+
+    def test_large_differing_tail_is_counted_in_chunks(self):
+        size = 2 * repro_compare.CHUNK_BYTES + 7
+        first = self.tree("pe_a", {"app.exe": build_pe() + bytes(size)})
+        second = self.tree("pe_b", {"app.exe": build_pe() + b"\x01" * size})
+        code, out, _ = self.compare(first, second)
+        self.assertEqual(code, 1)
+        self.assertParsed(json.loads(out)["changed"][0]["pe"], {"other": size})
+
+    def test_length_difference_counted_as_differing_bytes(self):
+        self.assertParsed(self.changed_pe_bytes(build_pe() + b"extra"), {"other": 5})
 
     def iter_strings(self, node):
         if isinstance(node, dict):
