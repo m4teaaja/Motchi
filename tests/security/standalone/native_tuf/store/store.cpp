@@ -73,9 +73,10 @@ bool currentUserSid(PSID& sid, std::vector<std::uint8_t>& storage) {
 }
 bool exactAcl(HANDLE h) {
     PACL dacl{};
+    PSID owner{};
     PSECURITY_DESCRIPTOR descriptor{};
-    if (GetSecurityInfo(h,SE_FILE_OBJECT,DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
-        nullptr,nullptr,&dacl,nullptr,&descriptor)!=ERROR_SUCCESS) return false;
+    if (GetSecurityInfo(h,SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION|DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+        &owner,nullptr,&dacl,nullptr,&descriptor)!=ERROR_SUCCESS) return false;
     std::unique_ptr<void, decltype(&LocalFree)> guard(descriptor,LocalFree);
     if (!dacl || dacl->AceCount!=2) return false;
     SECURITY_DESCRIPTOR_CONTROL control{}; DWORD revision{};
@@ -83,6 +84,7 @@ bool exactAcl(HANDLE h) {
     std::vector<std::uint8_t> userBytes;
     PSID user{};
     if (!currentUserSid(user,userBytes)) return false;
+    if (!owner || !EqualSid(owner,user)) return false;
     std::array<std::uint8_t,SECURITY_MAX_SID_SIZE> systemBytes{};
     DWORD systemSize=static_cast<DWORD>(systemBytes.size());
     if (!CreateWellKnownSid(WinLocalSystemSid,nullptr,systemBytes.data(),&systemSize)) return false;
@@ -122,8 +124,29 @@ bool protectAcl(HANDLE h) {
 Handle openPath(const std::filesystem::path& p, DWORD access, DWORD share, DWORD creation, DWORD flags) {
     return Handle(CreateFileW(p.c_str(),access,share,nullptr,creation,flags,nullptr));
 }
+bool directoryPathMatchesHandle(const std::filesystem::path& path,HANDLE directory) {
+    std::array<wchar_t,32768> resolved{};
+    const DWORD length=GetFinalPathNameByHandleW(directory,resolved.data(),static_cast<DWORD>(resolved.size()),
+        FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+    if(length==0||length>=resolved.size()) return false;
+    std::wstring requested=std::filesystem::absolute(path).lexically_normal().wstring();
+    if(requested.rfind(L"\\\\?\\",0)!=0) requested=L"\\\\?\\"+requested;
+    while(requested.size()>7 && requested.back()==L'\\') requested.pop_back();
+    std::wstring actual(resolved.data(),length);
+    while(actual.size()>7 && actual.back()==L'\\') actual.pop_back();
+    return _wcsicmp(requested.c_str(),actual.c_str())==0;
+}
 bool checkpoint(const PublishOptions& o, Boundary b) { return o.injectFailure && o.injectFailure(b); }
 bool cancelledOrExpired(const PublishOptions& o, std::chrono::steady_clock::time_point deadline) { return (o.cancelled && o.cancelled()) || std::chrono::steady_clock::now()>=deadline; }
+struct TempCleanup final {
+    HANDLE handle{};
+    bool boundaryEntered{};
+    ~TempCleanup() {
+        if(!handle||boundaryEntered) return;
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        SetFileInformationByHandle(handle,FileDispositionInfo,&disposition,sizeof(disposition));
+    }
+};
 bool writeAll(HANDLE h,const std::vector<std::uint8_t>& bytes) {
     std::size_t done=0;
     while(done<bytes.size()) { DWORD n{}; const DWORD chunk=static_cast<DWORD>((std::min)(bytes.size()-done,static_cast<std::size_t>(1u<<20)));
@@ -176,46 +199,67 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     const auto transactionStart=std::chrono::steady_clock::now();
     const auto transactionDeadline=(std::min)(options.deadline,transactionStart+std::chrono::seconds(2));
     if (directory.empty() || (committedName!=L"state-v1.json" && committedName!=L"enrollment-v1.json") || intended.empty() ||
-        intended.size()>(committedName==L"state-v1.json"?65536u:512u) || !options.cancelled || !options.clockTrusted || !options.expired)
+        intended.size()>(committedName==L"state-v1.json"?65536u:512u) || !options.cancelled || !options.clockTrusted || !options.expired || !options.validateLocked)
         return {{},failure(Category::invalid_input,Phase::request_validation)};
     if (!localNtfs(directory)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     Handle dir=openPath(directory,FILE_LIST_DIRECTORY|FILE_ADD_FILE|FILE_DELETE_CHILD|FILE_TRAVERSE|FILE_READ_ATTRIBUTES|READ_CONTROL|SYNCHRONIZE,
         FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
-    if (!dir || !noReparse(dir.value,true) || !exactAcl(dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+    if (!dir) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+    if (!noReparse(dir.value,true)||!directoryPathMatchesHandle(directory,dir.value)||!exactAcl(dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     const auto dirId=identity(dir.value); if(!dirId) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
-    Handle lock=openPath(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|DELETE|READ_CONTROL|WRITE_DAC,
+    Handle lock=openPath(directory/L"state-v1.lock",GENERIC_READ|GENERIC_WRITE|READ_CONTROL|WRITE_DAC,
         FILE_SHARE_READ|FILE_SHARE_WRITE,OPEN_ALWAYS,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH|FILE_FLAG_OVERLAPPED);
-    if(!lock) return {{},failure(Category::state_io,Phase::locked_read)};
-    if(GetLastError()==ERROR_ALREADY_EXISTS) {
+    const DWORD lockOpenError=GetLastError();
+    if(!lock) return {{},failure(Category::state_io,Phase::locked_read,DiagnosticReopen::not_attempted,GetLastError())};
+    if(!directoryPathMatchesHandle(directory,dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+    if(lockOpenError==ERROR_ALREADY_EXISTS) {
         if(!noReparse(lock.value,false)||!singleLink(lock.value)||!exactAcl(lock.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     } else if(!protectAcl(lock.value)||!noReparse(lock.value,false)||!singleLink(lock.value)||!exactAcl(lock.value))
         return {{},failure(Category::state_io,Phase::locked_read)};
     OVERLAPPED ov{};
     for (;;) {
         if (LockFileEx(lock.value,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&ov)) break;
-        if (GetLastError()!=ERROR_LOCK_VIOLATION) return {{},failure(Category::state_io,Phase::locked_read)};
+        if (GetLastError()!=ERROR_LOCK_VIOLATION) return {{},failure(Category::state_io,Phase::locked_read,DiagnosticReopen::not_attempted,GetLastError())};
         if (options.cancelled() || std::chrono::steady_clock::now()>=transactionDeadline)
             return {{},failure(Category::state_timeout,Phase::locked_read)};
         Sleep(5);
     }
     struct Unlock final { HANDLE h; OVERLAPPED* o; ~Unlock(){UnlockFileEx(h,0,1,0,o);} } unlock{lock.value,&ov};
+    if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::locked_read)};
     if(checkpoint(options,Boundary::after_lock)) return {{},failure(Category::state_io,Phase::locked_read)};
     Handle current=openPath(directory/std::wstring(committedName),GENERIC_READ|FILE_READ_ATTRIBUTES|READ_CONTROL,
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN);
+    const DWORD currentOpenError=GetLastError();
+    if(!directoryPathMatchesHandle(directory,dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     std::optional<Identity> currentId;
+    std::optional<std::vector<std::uint8_t>> currentBytes;
     if(current) {
         if(!noReparse(current.value,false)||!singleLink(current.value)||!exactAcl(current.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
         currentId=identity(current.value);
+        if(!currentId) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+        FILE_STANDARD_INFO info{};
+        if(!GetFileInformationByHandleEx(current.value,FileStandardInfo,&info,sizeof(info))||info.EndOfFile.QuadPart<0||info.EndOfFile.QuadPart>65536)
+            return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+        currentBytes.emplace(static_cast<std::size_t>(info.EndOfFile.QuadPart));
+        DWORD read{};
+        if(!currentBytes->empty()&&(!ReadFile(current.value,currentBytes->data(),static_cast<DWORD>(currentBytes->size()),&read,nullptr)||read!=currentBytes->size()))
+            return {{},failure(Category::state_io,Phase::locked_read)};
     } else {
-        const DWORD openError=GetLastError();
+        const DWORD openError=currentOpenError;
         if(openError!=ERROR_FILE_NOT_FOUND && openError!=ERROR_PATH_NOT_FOUND) return {{},failure(Category::state_io,Phase::locked_read)};
     }
+    if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::locked_read)};
+    if(const auto policyFailure=options.validateLocked(currentBytes)) return {{},*policyFailure};
+    if(committedName==L"enrollment-v1.json"&&currentBytes) return {{},failure(Category::state_exists,Phase::locked_read)};
+    if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::clock_evaluation)};
     if(!options.clockTrusted()) return {{},failure(Category::clock_untrusted,Phase::clock_evaluation)};
     if(options.expired()) return {{},failure(Category::expired,Phase::clock_evaluation)};
     const std::wstring tempName=randomName(); if(tempName.empty()) return {{},failure(Category::state_io,Phase::publication)};
     Handle temp=openPath(directory/tempName,GENERIC_READ|GENERIC_WRITE|DELETE|READ_CONTROL|WRITE_DAC,
         FILE_SHARE_READ,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_WRITE_THROUGH);
-    if(!temp || !protectAcl(temp.value)||!noReparse(temp.value,false)||!singleLink(temp.value)||!exactAcl(temp.value)) return {{},failure(Category::state_io,Phase::publication)};
+    if(!temp) return {{},failure(Category::state_io,Phase::publication)};
+    TempCleanup tempCleanup{temp.value,false};
+    if(!protectAcl(temp.value)||!noReparse(temp.value,false)||!singleLink(temp.value)||!exactAcl(temp.value)) return {{},failure(Category::state_io,Phase::publication)};
     const auto tempId=identity(temp.value); if(!tempId) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     if(checkpoint(options,Boundary::after_temp_create)||!writeAll(temp.value,intended)||checkpoint(options,Boundary::after_temp_write)) return {{},failure(Category::state_io,Phase::publication)};
     if(!FlushFileBuffers(temp.value)||checkpoint(options,Boundary::after_temp_flush)) return {{},failure(Category::state_io,Phase::publication)};
@@ -225,17 +269,26 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     if(options.expired()) return {{},failure(Category::expired,Phase::clock_evaluation)};
     const auto nowDir=identity(dir.value), nowTemp=identity(temp.value);
     if(!nowDir||!nowTemp||!sameId(*dirId,*nowDir)||!sameId(*tempId,*nowTemp)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+    if(!directoryPathMatchesHandle(directory,dir.value)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     if(currentId) {
         Handle check=openPath(directory/std::wstring(committedName),FILE_READ_ATTRIBUTES|READ_CONTROL,
             FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
         auto checkId=check?identity(check.value):std::nullopt;
         if(!check||!checkId||!sameId(*currentId,*checkId)) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+    } else {
+        Handle check=openPath(directory/std::wstring(committedName),FILE_READ_ATTRIBUTES|READ_CONTROL,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT);
+        if(check) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
+        const DWORD checkError=GetLastError();
+        if(checkError!=ERROR_FILE_NOT_FOUND&&checkError!=ERROR_PATH_NOT_FOUND) return {{},failure(Category::state_corrupt,Phase::secure_open_read_decode_validate)};
     }
     if(checkpoint(options,Boundary::before_replace_boundary)) return {{},failure(Category::state_timeout,Phase::publication)};
+    if(cancelledOrExpired(options,transactionDeadline)) return {{},failure(Category::state_timeout,Phase::publication)};
     // The source is bound to the pinned temp handle and the destination name is
     // resolved against the retained directory handle.
     const std::wstring target(committedName);
     const NTSTATUS renamed=renameRelative(temp.value,dir.value,target);
+    tempCleanup.boundaryEntered=true;
     if(renamed<0) {
         const auto replaceError=static_cast<std::uint32_t>(renamed);
         // Boundary entered and replacement failure: only diagnostic reopen is permitted.
@@ -265,8 +318,8 @@ Result<Published> Publish(const std::filesystem::path& directory,std::wstring_vi
     LARGE_INTEGER zero{}; LARGE_INTEGER position{};
     if(!SetFilePointerEx(reopened.value,zero,&position,FILE_BEGIN)||(!actual.empty()&&(!ReadFile(reopened.value,actual.data(),static_cast<DWORD>(actual.size()),&got,nullptr)||got!=actual.size()))||actual!=intended)
         return {{},failure(Category::state_durability_uncertain,Phase::publication)};
-    if(checkpoint(options,Boundary::after_reopen)||!options.clockTrusted()) return {{},failure(Category::clock_untrusted,Phase::clock_evaluation)};
-    if(options.expired()) return {{},failure(Category::expired,Phase::clock_evaluation)};
+    if(checkpoint(options,Boundary::after_reopen)) return {{},failure(Category::state_durability_uncertain,Phase::publication)};
+    if(!options.clockTrusted()||options.expired()) return {{},failure(Category::state_durability_uncertain,Phase::publication)};
     return {{},failure(Category::state_durability_uncertain,Phase::publication)};
 }
 } // namespace motchi::native_tuf::store

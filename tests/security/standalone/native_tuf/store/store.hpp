@@ -38,6 +38,9 @@ struct PublishOptions final {
     std::function<bool()> cancelled;
     std::function<bool()> clockTrusted;
     std::function<bool()> expired;
+    // Called with the bytes observed under the OS lock. The caller performs
+    // codec, binding and transition policy checks here before building intent.
+    std::function<std::optional<Failure>(const std::optional<std::vector<std::uint8_t>>&)> validateLocked;
     std::function<bool(Boundary)> injectFailure;
 };
 struct Published final { std::vector<std::uint8_t> bytes; };

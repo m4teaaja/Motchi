@@ -46,7 +46,8 @@ std::filesystem::path newDirectory(unsigned id) {
     return std::filesystem::current_path()/L"out"/L"native-tuf-store"/L"store-tests"/(L"case-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(id));
 }
 PublishOptions optionsFor(std::function<bool(Boundary)> inject={}) {
-    return {std::chrono::steady_clock::now()+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},std::move(inject)};
+    return {std::chrono::steady_clock::now()+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
+        [](const std::optional<std::vector<std::uint8_t>>&) { return std::optional<Failure>{}; },std::move(inject)};
 }
 bool expectedFailure(const Result<Published>& result,Category category) {
     return result.failure && result.failure->category==category && !result.value;
@@ -55,7 +56,8 @@ bool expectedFailure(const Result<Published>& result,Category category) {
 
 int main() {
     const auto now=std::chrono::steady_clock::now();
-    PublishOptions options{now+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},{}};
+    PublishOptions options{now+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
+        [](const std::optional<std::vector<std::uint8_t>>&) { return std::optional<Failure>{}; },{}};
     const auto invalid=Publish({},L"state-v1.json",{1},options);
     if(!invalid.failure || invalid.failure->category!=Category::invalid_input || invalid.failure->phase!=Phase::request_validation) {
         std::cerr<<"invalid request did not map to INVALID_INPUT / REQUEST_VALIDATION\n"; return 1;
@@ -74,18 +76,25 @@ int main() {
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: protected contention lock setup\n"; return 2; }
         bool lockDeleteBlocked=false, directoryRenameBlocked=false;
+        BOOL lockDeleted=FALSE, directoryRenamed=FALSE;
+        bool hookReached=false;
         const auto moved=directory.wstring()+L"-moved";
         const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor([&](Boundary at){
             if(at!=Boundary::after_lock) return false;
-            const BOOL deleted=DeleteFileW((directory/L"state-v1.lock").c_str());
-            lockDeleteBlocked=deleted==FALSE && GetFileAttributesW((directory/L"state-v1.lock").c_str())!=INVALID_FILE_ATTRIBUTES;
-            const BOOL renamed=MoveFileExW(directory.c_str(),moved.c_str(),MOVEFILE_WRITE_THROUGH);
-            directoryRenameBlocked=renamed==FALSE && GetFileAttributesW(directory.c_str())!=INVALID_FILE_ATTRIBUTES;
+            hookReached=true;
+            lockDeleted=DeleteFileW((directory/L"state-v1.lock").c_str());
+            lockDeleteBlocked=lockDeleted==FALSE && GetFileAttributesW((directory/L"state-v1.lock").c_str())!=INVALID_FILE_ATTRIBUTES;
+            directoryRenamed=MoveFileExW(directory.c_str(),moved.c_str(),MOVEFILE_WRITE_THROUGH);
+            directoryRenameBlocked=directoryRenamed==FALSE && GetFileAttributesW(directory.c_str())!=INVALID_FILE_ATTRIBUTES;
             return true;
         }));
         if(!expectedFailure(result,Category::state_io)||!lockDeleteBlocked||!directoryRenameBlocked) {
             std::cerr<<"directory/lock pinning failed: lock-delete-blocked="<<lockDeleteBlocked
-                     <<" directory-rename-blocked="<<directoryRenameBlocked<<"\n"; return 1;
+                     <<" directory-rename-blocked="<<directoryRenameBlocked<<" lock-delete="<<lockDeleted
+                     <<" lock-attrs="<<GetFileAttributesW((directory/L"state-v1.lock").c_str())
+                     <<" directory-rename="<<directoryRenamed<<" hook="<<hookReached
+                     <<" phase="<<(result.failure?static_cast<int>(result.failure->phase):-1)
+                     <<" win32="<<(result.failure?result.failure->nativeError:0)<<"\n"; return 1;
         }
         std::filesystem::remove_all(directory);
     }
@@ -130,6 +139,26 @@ int main() {
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: protected contention lock setup\n"; return 2; }
         HANDLE lock=CreateFileW((directory/L"state-v1.lock").c_str(),GENERIC_READ|GENERIC_WRITE,
+            FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_OVERLAPPED,nullptr);
+        if(lock==INVALID_HANDLE_VALUE) { std::cerr<<"BLOCKED: could not open DELETE-sharing contention lock\n"; return 2; }
+        OVERLAPPED ov{};
+        if(!LockFileEx(lock,LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY,0,1,0,&ov)) {
+            CloseHandle(lock); std::cerr<<"BLOCKED: could not hold DELETE-sharing contention lock\n"; return 2;
+        }
+        const auto started=std::chrono::steady_clock::now();
+        const auto timed=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+        const auto elapsed=std::chrono::steady_clock::now()-started;
+        UnlockFileEx(lock,0,1,0,&ov); CloseHandle(lock);
+        if(!expectedFailure(timed,Category::state_timeout)||elapsed<std::chrono::milliseconds(1800)||elapsed>std::chrono::seconds(3)) {
+            std::cerr<<"DELETE-sharing lock contention did not wait to STATE_TIMEOUT; elapsed-ms="
+                     <<std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.lock","")) { std::cerr<<"BLOCKED: protected contention lock setup\n"; return 2; }
+        HANDLE lock=CreateFileW((directory/L"state-v1.lock").c_str(),GENERIC_READ|GENERIC_WRITE,
             FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_ALWAYS,FILE_FLAG_OVERLAPPED,nullptr);
         if(lock==INVALID_HANDLE_VALUE) { std::cerr<<"BLOCKED: could not open contention lock\n"; return 2; }
         OVERLAPPED ov{};
@@ -143,6 +172,85 @@ int main() {
         if(!expectedFailure(timed,Category::state_timeout)||elapsed<std::chrono::milliseconds(1800)||elapsed>std::chrono::seconds(3)) {
             std::cerr<<"two-second lock deadline failed; elapsed-ms="
                      <<std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        // A second adapter writer must reach the lock and time out there, not
+        // fail earlier on a sharing conflict with the first writer's handles.
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected two-writer fixture setup\n"; return 2; }
+        std::optional<Failure> second;
+        const auto first=Publish(directory,L"state-v1.json",{'{','}'},optionsFor([&](Boundary at){
+            if(at!=Boundary::after_lock) return false;
+            auto brief=optionsFor(); brief.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(200);
+            second=Publish(directory,L"state-v1.json",{'{','}'},brief).failure;
+            return true;
+        }));
+        if(!second||second->category!=Category::state_timeout||second->phase!=Phase::locked_read) {
+            std::cerr<<"second adapter writer did not wait on the lock; category="<<(second?static_cast<int>(second->category):-1)
+                     <<" phase="<<(second?static_cast<int>(second->phase):-1)<<" native="<<(second?second->nativeError:0)<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"enrollment-v1.json","marker")) { std::cerr<<"BLOCKED: marker duplicate fixture setup\n"; return 2; }
+        bool validatedMarker=false;
+        auto duplicateOptions=optionsFor();
+        duplicateOptions.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& current) {
+            validatedMarker=current&&std::string(current->begin(),current->end())=="marker";
+            return std::optional<Failure>{};
+        };
+        const auto duplicate=Publish(directory,L"enrollment-v1.json",{'n','e','w'},duplicateOptions);
+        std::ifstream input(directory/L"enrollment-v1.json",std::ios::binary);
+        const std::string actual((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        if(!validatedMarker||!expectedFailure(duplicate,Category::state_exists)||actual!="marker") {
+            std::cerr<<"existing enrollment marker was replaced or not reported STATE_EXISTS\n"; return 1;
+        }
+        input.close();
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","record-B")) { std::cerr<<"BLOCKED: stale caller snapshot fixture setup\n"; return 2; }
+        bool validated=false;
+        auto stale=optionsFor();
+        stale.validateLocked=[&](const std::optional<std::vector<std::uint8_t>>& current) -> std::optional<Failure> {
+            validated=current && std::string(current->begin(),current->end())=="record-B";
+            return Failure{Category::state_binding,Phase::operation_binding};
+        };
+        const auto result=Publish(directory,L"state-v1.json",{'r','e','c','o','r','d','-','A'},stale);
+        std::ifstream input(directory/L"state-v1.json",std::ios::binary);
+        const std::string actual((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+        if(!validated||!expectedFailure(result,Category::state_binding)||actual!="record-B") {
+            std::cerr<<"stale caller transition replaced bytes without locked policy validation\n"; return 1;
+        }
+        input.close();
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected deadline fixture setup\n"; return 2; }
+        bool deadlineHookReached=false;
+        auto late=optionsFor([&](Boundary at){if(at==Boundary::before_replace_boundary){deadlineHookReached=true;Sleep(2200);} return false;});
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
+        if(!expectedFailure(result,Category::state_timeout)||std::filesystem::exists(directory/L"state-v1.json")) {
+            std::cerr<<"publication deadline assertion failed; category="<<(result.failure?static_cast<int>(result.failure->category):-1)
+                     <<" phase="<<(result.failure?static_cast<int>(result.failure->phase):-1)
+                     <<" native="<<(result.failure?result.failure->nativeError:0)
+                     <<" hook="<<deadlineHookReached
+                     <<" committed="<<std::filesystem::exists(directory/L"state-v1.json")<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected cancellation fixture setup\n"; return 2; }
+        auto cancelled=optionsFor(); cancelled.cancelled=[] { return true; };
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},cancelled);
+        if(!expectedFailure(result,Category::state_timeout)||std::filesystem::exists(directory/L"state-v1.json")) {
+            std::cerr<<"uncontended lock acquisition bypassed cancellation\n"; return 1;
         }
         std::filesystem::remove_all(directory);
     }
@@ -176,6 +284,22 @@ int main() {
     }
     {
         const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","{}")) { std::cerr<<"BLOCKED: owner fixture setup\n"; return 2; }
+        std::array<std::uint8_t,SECURITY_MAX_SID_SIZE> administrators{};
+        DWORD administratorsSize=static_cast<DWORD>(administrators.size());
+        if(!CreateWellKnownSid(WinBuiltinAdministratorsSid,nullptr,administrators.data(),&administratorsSize)) {
+            std::cerr<<"BLOCKED: could not form alternate owner SID\n";
+        } else if(SetNamedSecurityInfoW(const_cast<LPWSTR>((directory/L"state-v1.json").c_str()),SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,reinterpret_cast<PSID>(administrators.data()),nullptr,nullptr,nullptr)!=ERROR_SUCCESS) {
+            std::cerr<<"BLOCKED: host refused alternate owner fixture; win32-error="<<GetLastError()<<"\n";
+        } else {
+            const auto result=Publish(directory,L"state-v1.json",{'{','}'},optionsFor());
+            if(!expectedFailure(result,Category::state_corrupt)) { std::cerr<<"different-owner state file was accepted\n"; return 1; }
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)||!writeProtectedFile(directory/L"state-v1.json","{}")) { std::cerr<<"BLOCKED: hard-link fixture setup\n"; return 2; }
         if(!CreateHardLinkW((directory/L"hardlink.json").c_str(),(directory/L"state-v1.json").c_str(),nullptr)) {
             std::cerr<<"BLOCKED: filesystem refused hard-link fixture\n";
@@ -184,6 +308,18 @@ int main() {
             if(!expectedFailure(linked,Category::state_corrupt)) { std::cerr<<"hard-linked committed file was accepted\n"; return 1; }
         }
         std::filesystem::remove_all(directory);
+    }
+    {
+        const auto target=newDirectory(++id), parent=target.parent_path(), alias=parent/(target.filename().wstring()+L"-junction");
+        if(!protectedDirectory(target)) { std::cerr<<"BLOCKED: ancestor reparse fixture target setup\n"; return 2; }
+        if(!CreateSymbolicLinkW(alias.c_str(),target.c_str(),SYMBOLIC_LINK_FLAG_DIRECTORY|SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+            std::cerr<<"BLOCKED: host refused ancestor directory reparse fixture; win32-error="<<GetLastError()<<"\n";
+        } else {
+            const auto result=Publish(alias,L"state-v1.json",{'{','}'},optionsFor());
+            if(!expectedFailure(result,Category::state_corrupt)) { std::cerr<<"ancestor directory reparse point was accepted\n"; return 1; }
+        }
+        std::filesystem::remove_all(alias);
+        std::filesystem::remove_all(target);
     }
     {
         const auto directory=newDirectory(++id);
@@ -220,7 +356,7 @@ int main() {
         {Boundary::after_replace,Category::state_durability_uncertain},
         {Boundary::after_durability,Category::state_durability_uncertain},
         {Boundary::before_reopen,Category::state_durability_uncertain},
-        {Boundary::after_reopen,Category::clock_untrusted}
+        {Boundary::after_reopen,Category::state_durability_uncertain}
     }};
     unsigned failedAssertions=0;
     for(const auto& item:faults) {
@@ -231,6 +367,44 @@ int main() {
         const auto result=Publish(directory,L"state-v1.json",bytes,optionsFor([&](Boundary at){if(at==item.boundary) reached=true;return at==item.boundary;}));
         if(!reached) { std::cerr<<"FAIL: contract-reachable publication boundary "<<static_cast<int>(item.boundary)<<" was not reached\n"; ++failedAssertions; std::filesystem::remove_all(directory); continue; }
         if(!expectedFailure(result,item.category)) { std::cerr<<"publication fault mapped to wrong result at boundary "<<id<<" expected="<<static_cast<int>(item.category)<<" actual="<<(result.failure?static_cast<int>(result.failure->category):-1)<<" phase="<<(result.failure?static_cast<int>(result.failure->phase):-1)<<"\n"; return 1; }
+        const Phase expectedPhase=item.boundary==Boundary::after_lock?Phase::locked_read:Phase::publication;
+        if(result.failure->phase!=expectedPhase) { std::cerr<<"publication fault mapped to wrong phase at boundary "<<id<<"\n"; return 1; }
+        const bool postBoundary=item.boundary==Boundary::after_replace||item.boundary==Boundary::after_durability||item.boundary==Boundary::before_reopen||item.boundary==Boundary::after_reopen;
+        if(!postBoundary&&std::filesystem::exists(directory/L"state-v1.json")) { std::cerr<<"pre-boundary fault changed committed bytes at boundary "<<id<<"\n"; return 1; }
+        if(!postBoundary) {
+            for(const auto& entry:std::filesystem::directory_iterator(directory)) {
+                if(entry.path().filename().wstring().rfind(L".state-v1-tmp-",0)==0) {
+                    std::cerr<<"pre-boundary fault left an orphan temporary file at boundary "<<id<<"\n"; return 1;
+                }
+            }
+        }
+        if((item.boundary==Boundary::after_replace||item.boundary==Boundary::after_durability)&&result.failure->diagnosticReopen!=DiagnosticReopen::opened) {
+            std::cerr<<"post-boundary durability fault skipped diagnostic reopen at boundary "<<id<<"\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: late expiry fixture setup\n"; return 2; }
+        unsigned evaluations=0;
+        auto late=optionsFor();
+        late.expired=[&] { return ++evaluations==3; };
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
+        if(!expectedFailure(result,Category::state_durability_uncertain)) {
+            std::cerr<<"late expiry overrode uncertain namespace durability\n"; return 1;
+        }
+        std::filesystem::remove_all(directory);
+    }
+    {
+        const auto directory=newDirectory(++id);
+        if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: late clock fixture setup\n"; return 2; }
+        unsigned evaluations=0;
+        auto late=optionsFor();
+        late.clockTrusted=[&] { return ++evaluations!=3; };
+        const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
+        if(!expectedFailure(result,Category::state_durability_uncertain)) {
+            std::cerr<<"late clock failure overrode uncertain namespace durability\n"; return 1;
+        }
         std::filesystem::remove_all(directory);
     }
     {
