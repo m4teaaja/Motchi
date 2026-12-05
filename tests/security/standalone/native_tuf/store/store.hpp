@@ -7,6 +7,7 @@
 #include <optional>
 #include <string_view>
 #include <vector>
+#include "../codec/codec.hpp"
 
 namespace motchi::native_tuf::store {
 
@@ -45,6 +46,21 @@ struct PublishOptions final {
 };
 struct Published final { std::vector<std::uint8_t> bytes; };
 
+struct LoadOptions final {
+    std::chrono::steady_clock::time_point deadline;
+    std::function<bool()> cancelled;
+    std::function<std::optional<std::int64_t>()> trustedNowUnixNano;
+#ifdef MOTCHI_STORE_TESTING
+    std::function<void()> afterMarkerRead;
+    std::function<void()> afterDecode;
+    std::function<void()> afterLockAcquired;
+#endif
+    codec::ClockPolicy clock;
+    std::string requestedEnvironment;
+    std::vector<codec::Identity> authenticatedRootChain;
+};
+struct Loaded final { codec::LoadedState state; };
+
 // Resolves the approved QA location for a caller-selected environment. Tests pass
 // an explicit disposable directory to Publish and do not call this resolver.
 Result<std::filesystem::path> ResolveLocalAppData(std::wstring_view environment);
@@ -56,5 +72,9 @@ Result<Published> Publish(const std::filesystem::path& directory,
                           std::wstring_view committedName,
                           const std::vector<std::uint8_t>& intended,
                           const PublishOptions& options);
+
+// Read-only startup transaction. State bytes are held internally and never
+// returned; only validated decoded state is exposed on success.
+Result<Loaded> Load(const std::filesystem::path& directory, const LoadOptions& options);
 
 } // namespace motchi::native_tuf::store
