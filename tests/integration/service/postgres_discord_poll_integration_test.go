@@ -274,14 +274,7 @@ func TestDurablePollCheckpointFaultRunsNoProviderWork(t *testing.T) {
 // TestDurablePollIssuingFailureRunsNoMembershipOrCredentials: a refused issuing
 // reservation performs no membership work, issues no credentials and leaves the
 // claim approved for the rolled-back state.
-//
-// BLOCKED (package 3, issuing row): the steward amendment requires the
-// discord.poll/allow/issuing row before membership. It conflicts with
-// contracts/http/fixtures/v2/policy.json:50 (provider-denial, events 1) and the
-// existing tests audit_policy_test.go:722-753 and discord_wire_test.go:344-368.
-// Those are frozen or out of scope, so the issuing row is not committed here.
 func TestDurablePollIssuingFailureRunsNoMembershipOrCredentials(t *testing.T) {
-	t.Skip("BLOCKED: the discord.poll issuing row needs a steward update of the policy golden and two existing expectations (docs/handoffs/S07.md)")
 	f := newDurablePollFixture(t)
 	c := f.availableClaim("qa-durable-poll-issuing")
 	f.h.check(f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), ""), http.StatusAccepted)
@@ -291,8 +284,7 @@ func TestDurablePollIssuingFailureRunsNoMembershipOrCredentials(t *testing.T) {
 	f.refuseAudit("refuse_poll_issuing", "discord.poll", "issuing")
 	failed := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
 	f.dropRefusal("refuse_poll_issuing")
-	// A refused mandatory commit fences admission. The check fails until the
-	// issuing reservation is actually attempted; see the BLOCKED note above.
+	// A refused mandatory commit fences admission in the durable repository.
 	if f.store.Ready(f.ctx) {
 		t.Fatal("refused issuing reservation did not fail the mandatory audit commit")
 	}

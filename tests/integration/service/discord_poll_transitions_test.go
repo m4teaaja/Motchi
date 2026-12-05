@@ -45,11 +45,7 @@ func TestDiscordPollWinnerAuditsClaimAndVerifiedIdentity(t *testing.T) {
 
 // TestDiscordPollPostApprovalWinnerAuditsIssuing: the winning post-approval poll
 // commits discord.poll/allow/issuing (D->C) before membership work starts.
-//
-// BLOCKED (package 3, issuing row): see the note on
-// TestDurablePollIssuingFailureRunsNoMembershipOrCredentials.
 func TestDiscordPollPostApprovalWinnerAuditsIssuing(t *testing.T) {
-	t.Skip("BLOCKED: the discord.poll issuing row needs a steward update of the policy golden and two existing expectations (docs/handoffs/S07.md)")
 	h := newBrowserTest(t, false)
 	h.repo.requireDiscordAudit = true
 	c := h.approved(nil)

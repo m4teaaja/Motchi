@@ -47,7 +47,7 @@
     {"name":"known-callback-replay","action":"known-callback-replay","primary":true,"journal":true,"status":303,"mutations":0,"events":1,"spooled":0,"closed":false},
     {"name":"callback-denial","action":"callback-denial","primary":true,"journal":true,"status":303,"mutations":0,"events":1,"spooled":0,"closed":false},
     {"name":"invalidated-bearer","action":"invalidated-bearer","primary":true,"journal":true,"status":401,"mutations":0,"events":1,"spooled":0,"closed":false},
-    {"name":"provider-denial","action":"provider-denial","primary":true,"journal":true,"status":403,"mutations":0,"events":1,"spooled":0,"closed":false},
+    {"name":"provider-denial","action":"provider-denial","primary":true,"journal":true,"status":403,"mutations":0,"events":2,"spooled":0,"closed":false},
     {"name":"mandatory-callback-replay-outage","action":"known-callback-replay","primary":false,"journal":true,"status":503,"mutations":0,"events":0,"spooled":1,"closed":false},
     {"name":"unknown-callback","action":"unknown-callback","primary":false,"journal":false,"status":303,"mutations":0,"events":0,"spooled":0,"closed":false},
     {"name":"pending-poll","action":"pending-poll","primary":false,"journal":false,"status":202,"mutations":0,"events":0,"spooled":0,"closed":false}

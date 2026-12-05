@@ -357,14 +357,25 @@ func TestDiscordIssuanceAuditRollbackAndSubmissionBinding(t *testing.T) {
 		t.Fatal("changed submission reached membership")
 	}
 	h.repo.audit.SetUnavailable(true)
-	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
-	h.check(w, 503)
-	h.phase(c, "spent")
-	if len(h.repo.v2) != 0 {
-		t.Fatal("audit failure leaked an issuance mutation")
+	// A failed issuing reservation rolls the phase back to Approved, runs no
+	// membership work and returns the generic not_ready response.
+	h.requireNotReady(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""))
+	h.phase(c, "approved")
+	if len(h.repo.v2) != 0 || h.memberCalls.Load() != 0 {
+		t.Fatal("audit failure leaked an issuance mutation or ran membership")
 	}
 	h.repo.setAuditUnavailable(h.t, false)
+	w := h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), "")
+	h.check(w, 201)
+	h.issued(w, c, qaAccount, false)
+	if h.memberCalls.Load() != 1 {
+		t.Fatalf("recovered issuance made %d membership calls, want 1", h.memberCalls.Load())
+	}
+	// The retry issued once; a replay of the same submission is refused.
 	h.check(h.request("POST", qaPoll, jsonText(h.proof(c, nil, false)), ""), 401)
+	if h.memberCalls.Load() != 1 {
+		t.Fatal("replay after issuance reached membership again")
+	}
 }
 
 func TestDiscordRejectsRedirectBeforeSecondRequest(t *testing.T) {

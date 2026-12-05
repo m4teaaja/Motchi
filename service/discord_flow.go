@@ -568,8 +568,10 @@ func (f *DiscordV2) pollWork(ctx context.Context, p discordPoll, hwid string) (D
 			c.Code = ""
 			return f.auditAllow(ctx, c, tx, "discord.poll", "claimed", now)
 		case DiscordApproved:
+			// The issuance reservation and its audit row commit before membership work.
 			c.Phase = DiscordIssuing
 			work = *c
+			return f.auditAllow(ctx, c, tx, "discord.poll", "issuing", now)
 		}
 		return nil
 	})
