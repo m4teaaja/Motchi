@@ -732,7 +732,8 @@ func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase
 		committed = true
 		return nil
 	})
-	if outcome != nil {
+	// A staged outcome counts only once the repository decision succeeded.
+	if err == nil && outcome != nil {
 		return outcome
 	}
 	if err != nil || !committed {

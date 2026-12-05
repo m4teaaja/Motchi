@@ -185,3 +185,25 @@ func TestProviderUnavailableOrdersExpiryBeforeCancellation(t *testing.T) {
 		t.Fatalf("canceled during sample changed claim: phase=%v rows=%+v", store.claim.Phase, store.audits)
 	}
 }
+
+type failingCommitStore struct{ *cleanupTestStore }
+
+// The visit runs and stages its rows, then the commit or checkpoint fails.
+func (s failingCommitStore) UpdateDiscord(ctx context.Context, selector DiscordSelector, visit func(*DiscordClaim, DiscordTransaction) error) error {
+	if err := s.cleanupTestStore.UpdateDiscord(ctx, selector, visit); err != nil {
+		return err
+	}
+	return errors.New("commit not acknowledged")
+}
+
+func TestProviderUnavailableUncommittedExpiryReturnsGeneric(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	store := failingCommitStore{&cleanupTestStore{claim: &DiscordClaim{Challenge: Challenge{ID: "claim", ExpiresAt: now}, Epoch: "epoch", MonoUntil: time.Minute, Phase: DiscordExchanging}}}
+	flow := &DiscordV2{store: store, epoch: "epoch",
+		qualifiedTime: func() (time.Time, time.Time, time.Duration, bool) { return now, now, 0, true }}
+	err := flow.providerUnavailable(context.Background(), "claim", DiscordExchanging)
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != 503 || api.RetryAfter != 1 || !errors.Is(err, errProviderUnavailableUncommitted) {
+		t.Fatalf("uncommitted expiry = %v, want the generic uncommitted 503", err)
+	}
+}

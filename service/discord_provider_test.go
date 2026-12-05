@@ -57,7 +57,7 @@ func TestDiscordProviderClientClassifiesEveryOperation(t *testing.T) {
 }
 
 func TestDiscordProviderClientKeepsWrappedDenialsAndCancellation(t *testing.T) {
-	for name, cause := range map[string]error{"denial": ErrUnauth, "forbidden": ErrForbidden, "canceled": context.Canceled} {
+	for name, cause := range map[string]error{"denial": ErrUnauth, "forbidden": ErrForbidden, "canceled": context.Canceled, "not found": ErrNotFound} {
 		p := discordProvider{config: validFlowConfig(), http: &http.Client{Transport: providerRoundTripFunc(func(*http.Request) (*http.Response, error) {
 			return nil, cause
 		})}}
@@ -68,6 +68,25 @@ func TestDiscordProviderClientKeepsWrappedDenialsAndCancellation(t *testing.T) {
 			if providerOutage(err) || !errors.Is(err, cause) {
 				t.Errorf("%s/%s = %v, outage %t; want the original category and no outage", name, operation, err, providerOutage(err))
 			}
+		}
+	}
+}
+
+type canceledBody struct{}
+
+func (canceledBody) Read([]byte) (int, error) { return 0, context.Canceled }
+func (canceledBody) Close() error             { return nil }
+
+func TestDiscordProviderClientKeepsCancellationDuringBodyRead(t *testing.T) {
+	p := discordProvider{config: validFlowConfig(), http: &http.Client{Transport: providerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: canceledBody{}, Request: r}, nil
+	})}}
+	_, redeemErr := p.redeem(context.Background(), "code", strings.Repeat("a", 43))
+	_, identityErr := p.Identity(context.Background(), "opaque-token")
+	_, membershipErr := p.Membership(context.Background(), "123456789012345678")
+	for operation, err := range map[string]error{"redemption": redeemErr, "identity": identityErr, "membership": membershipErr} {
+		if providerOutage(err) || !errors.Is(err, context.Canceled) {
+			t.Errorf("%s = %v, outage %t; want cancellation and no outage", operation, err, providerOutage(err))
 		}
 	}
 }
