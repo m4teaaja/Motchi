@@ -72,6 +72,13 @@ private:
     detail::Handle image_;
     std::wstring imagePath_;
     std::wstring stagingRoot_;
+    // Identities recorded from the pinned handles before the first removal
+    // attempt, so a failed attempt can be repeated after the pins are gone.
+    BY_HANDLE_FILE_INFORMATION retiringImage_{};
+    BY_HANDLE_FILE_INFORMATION retiringDirectory_{};
+    bool retiring_ = false;
+    bool imageRemoved_ = false;
+    bool directoryReleased_ = false;
 };
 
 }  // namespace motchi::startup::launch

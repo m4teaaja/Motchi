@@ -15,6 +15,7 @@ namespace motchi::startup::launch {
 namespace {
 
 constexpr uint32_t kPairCleanupMs = 2'000;
+constexpr uint32_t kCancelTeardownMs = 250;
 
 bool randomBytes(void* output, ULONG length) noexcept {
     return BCryptGenRandom(nullptr, static_cast<PUCHAR>(output), length, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
@@ -166,6 +167,13 @@ bool StandaloneAdapter::executeVerifiedLaunch(uint32_t generation, const Verifie
         return false;
     if (!runtime_.start(std::move(stagingImage_), handoff, generation, handoff.pipePairId,
                         expiresMs, cancellation, true)) return false;
+    {
+        // The finished latch belongs to the current runtime; an earlier attempt's
+        // exit must not end a replacement.
+        std::lock_guard lock(mutex_);
+        runtimeFinished_ = false;
+        runtimeExitCode_ = 0;
+    }
     if (!events_ || !events_->postRuntimeResult(generation, handoff.nonce, true)) {
         const bool hadRuntime = runtime_.running();
         (void)runtime_.terminateStartup();
@@ -514,10 +522,12 @@ bool StandaloneAdapter::beforeCancelWrite() noexcept {
     return detail::beforeCancelWrite([this] {
         stagingImage_ = VerifiedImagePin{};
         const bool hadRuntime = runtime_.running();
-        if (hadRuntime) (void)runtime_.terminateStartup();
+        // CANCEL starts the helper's cleanup window: wait only briefly and never
+        // suppress it. A slower exit is reaped and published by the retirement poll.
+        if (hadRuntime) (void)runtime_.terminateStartup(kCancelTeardownMs);
         detail::publishRuntimeFinishedIfTerminated(hadRuntime, runtime_.running(),
             [this] { publishRuntimeFinished(1); });
-        return !runtime_.running();
+        return true;
     }, [] { return true; });
 }
 

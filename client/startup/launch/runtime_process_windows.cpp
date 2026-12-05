@@ -386,12 +386,12 @@ bool RuntimeProcess::pollCleanup() noexcept {
     });
 }
 
-bool RuntimeProcess::terminateStartup() noexcept {
+bool RuntimeProcess::terminateStartup(uint32_t waitMs) noexcept {
     if (!running()) return pollCleanup();
     if (jobAssigned_ && job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
     else (void)TerminateProcess(process_.get(), ERROR_CANCELLED);
     const bool exited = detail::waitThenRelease(
-        [this] { return WaitForSingleObject(process_.get(), kLaunchCleanupMs) == WAIT_OBJECT_0; }, [] {});
+        [this, waitMs] { return WaitForSingleObject(process_.get(), waitMs) == WAIT_OBJECT_0; }, [] {});
     if (!exited) return false;
     process_ = detail::Handle{};
     job_ = detail::Handle{};

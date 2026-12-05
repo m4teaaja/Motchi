@@ -127,6 +127,24 @@ TEST_CASE("startup custody transfers stage cleanup after Started and retires onl
     CHECK(GetFileAttributesW(stagingRoot.c_str()) != INVALID_FILE_ATTRIBUTES);
     pin = VerifiedImagePin{};
 
+    // A failed removal stays retryable although the image pin is already gone.
+    CHECK(CreateDirectoryW(stageDirectory.c_str(), nullptr));
+    HANDLE again = CreateFileW(imagePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(again != INVALID_HANDLE_VALUE);
+    if (again == INVALID_HANDLE_VALUE) return;
+    CHECK(WriteFile(again, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr));
+    CloseHandle(again);
+    CHECK(SetFileAttributesW(imagePath.c_str(), FILE_ATTRIBUTE_READONLY));
+    CHECK(VerifiedImagePin::open(stagingRoot, handoff, pin));
+    if (!pin.imageHandle()) return;
+    CHECK(!pin.retireStagedImage());
+    CHECK(GetFileAttributesW(imagePath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    CHECK(SetFileAttributesW(imagePath.c_str(), FILE_ATTRIBUTE_NORMAL));
+    CHECK(pin.retireStagedImage());
+    CHECK(GetFileAttributesW(stageDirectory.c_str()) == INVALID_FILE_ATTRIBUTES);
+    pin = VerifiedImagePin{};
+
     const uint64_t pairId = (GetTickCount64() << 32) | GetCurrentProcessId();
     constexpr wchar_t hex[] = L"0123456789abcdef";
     std::wstring pairDirectory = settingsRoot + L"\\";

@@ -27,7 +27,7 @@ public:
     [[nodiscard]] bool cleanupSucceeded() const noexcept { return cleanupSucceeded_; }
     [[nodiscard]] bool pollCleanup() noexcept;
     [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
-    [[nodiscard]] bool terminateStartup() noexcept;
+    [[nodiscard]] bool terminateStartup(uint32_t waitMs = 2'000) noexcept;
 
 private:
     VerifiedImagePin image_;
