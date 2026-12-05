@@ -44,6 +44,11 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, key []byte, hw
 		}
 		return AuthResult{}, f.claimFailure(ctx, work.ID, err)
 	}
+	// Membership can complete after either claim cutoff. Commit the audited
+	// liveness cleanup before generating credentials or entering issuance.
+	if f.remaining(&work) <= 0 {
+		return AuthResult{}, f.claimFailure(ctx, work.ID, ErrUnauth)
+	}
 	credentials, err := newV2Credentials(remember)
 	if err != nil {
 		return AuthResult{}, ErrUnavailable
@@ -57,7 +62,19 @@ func (f *DiscordV2) issue(ctx context.Context, work DiscordClaim, key []byte, hw
 	var out AuthResult
 	outcome := ErrUnauth
 	err = f.store.UpdateDiscord(ctx, DiscordSelector{ID: work.ID}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if !f.live(c) || c.Phase != DiscordIssuing || c.Identity != work.Identity || ctx.Err() != nil {
+		if c == nil || c.Phase != DiscordIssuing || c.Identity != work.Identity {
+			return nil
+		}
+		// A cutoff crossed since membership is audited here: the durable
+		// repository rejects an expiry mutation without its row.
+		if cause := f.livenessCause(c); cause != "" {
+			if err := tx.Audit(f.audit(ctx, c, "discord.cleanup", "deny", cause)); err != nil {
+				return err
+			}
+			c.Terminate()
+			return nil
+		}
+		if ctx.Err() != nil {
 			return nil
 		}
 		now, err := f.acceptTime(tx)

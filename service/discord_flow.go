@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -142,7 +143,9 @@ func newDiscordV2(cfg Config, store V2Repository, rest DiscordREST, transport ht
 		if !live {
 			return nil, ErrInvalid
 		}
-		transport = &http.Transport{DisableKeepAlives: true}
+		// Disable HTTP/2 so the standard transport cannot transparently replay
+		// an idempotent GET after REFUSED_STREAM within one provider claim.
+		transport = &http.Transport{DisableKeepAlives: true, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{}}
 	}
 	p := discordProvider{config: cfg, http: &http.Client{Transport: discordTransport{transport}, CheckRedirect: refuseDiscordRedirect}}
 	if rest == nil {
@@ -618,7 +621,7 @@ func (f *DiscordV2) exchange(ctx context.Context, work *DiscordClaim, verifier s
 	identityCtx, cancel := context.WithTimeout(ctx, providerBudget)
 	identity, err := f.rest.Identity(identityCtx, token)
 	token = ""
-	if identityCtx.Err() != nil {
+	if identityCtx.Err() != nil && err == nil {
 		err = ErrUnavailable
 	}
 	cancel()
@@ -708,7 +711,20 @@ func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase
 	var committed bool
 	var outcome error
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if c == nil || c.Phase != phase {
+		if c == nil {
+			return nil
+		}
+		// A timer may have committed the terminal transition first. Preserve
+		// expiry's generic authentication result by checking the immutable
+		// original cutoffs even though the phase is already terminal.
+		if c.Phase == DiscordTerminal {
+			now, timeErr := f.timeSample()
+			if timeErr == nil && (c.ExpiresAt.Sub(now.Upper) <= 0 || c.MonoUntil-now.Mono <= 0) {
+				outcome = ErrUnauth
+			}
+			return nil
+		}
+		if c.Phase != phase {
 			return nil
 		}
 		now, cause := f.livenessAt(c)
