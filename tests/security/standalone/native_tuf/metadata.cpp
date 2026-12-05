@@ -116,7 +116,9 @@ private:
 }
 
 Json parseStrict(std::string_view raw, std::size_t maximum, std::string_view phase, Budget& budget) {
-    if (raw.empty() || raw.size() > maximum) reject(phase, "metadata");
+    if (raw.empty() || raw.size() > maximum || raw.find('\0') != std::string_view::npos) {
+        reject(phase, "metadata");
+    }
     StrictSax sax(budget);
     if (!Json::sax_parse(raw, &sax, Json::input_format_t::json, true, false)
         || sax.failed() || sax.duplicate()) {
@@ -1596,21 +1598,23 @@ void verifyParserBounds() {
         return false;
     };
     const std::string duplicate = R"({"same":1,"same":2})";
-    const std::string tooDeep = std::string(kMaxJsonDepth + 1U, '[') + "0"
-        + std::string(kMaxJsonDepth + 1U, ']');
+    const std::string tooDeep = R"({"bounded":)" + std::string(kMaxJsonDepth + 1U, '[') + "0"
+        + std::string(kMaxJsonDepth + 1U, ']') + "}";
     const std::string tooLarge = R"({"pad":")" + std::string(kMaxTimestampBytes, 'x') + R"("})";
     std::string tooManyEvents;
     tooManyEvents.reserve(kMaxJsonEvents * 2U + 3U);
-    tooManyEvents.push_back('[');
+    tooManyEvents = R"({"bounded":[)";
     for (std::size_t i = 0; i <= kMaxJsonEvents; ++i) {
         if (i != 0U) tooManyEvents.push_back(',');
         tooManyEvents.push_back('0');
     }
-    tooManyEvents.push_back(']');
+    tooManyEvents += "]}";
+    const std::string nulDocument = std::string("{\"x\":1}", 7U) + '\0' + "{}";
     if (!rejectsMetadata(duplicate, kMaxTimestampBytes)
         || !rejectsMetadata(tooDeep, kMaxTimestampBytes)
         || !rejectsMetadata(tooLarge, kMaxTimestampBytes)
-        || !rejectsMetadata(tooManyEvents, kMaxTargetsBytes)) {
+        || !rejectsMetadata(tooManyEvents, kMaxTargetsBytes)
+        || !rejectsMetadata(nulDocument, kMaxTimestampBytes)) {
         throw std::runtime_error("bounded metadata parser self-check failed");
     }
     const std::string unicodeKey{"\xC3\xA9", 2U};

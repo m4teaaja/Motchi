@@ -188,19 +188,23 @@ VerifyResult execute(const Json& input) {
         result.targetRequests = 1;
         const std::string observedPath = input.at("observedPath").get<std::string>();
         const Json& encodedPayload = input.at("payload");
-        if (!encodedPayload.is_string()) throw std::runtime_error("invalid payload");
-        const std::string payloadText = encodedPayload.get<std::string>();
-        if (payloadText.empty() || payloadText.size() > ((kMaxPayloadBytes + 2U) / 3U) * 4U + 4U) {
+        if (!encodedPayload.is_string() && !encodedPayload.is_null()) throw std::runtime_error("invalid payload");
+        const std::string payloadText = encodedPayload.is_string()
+            ? encodedPayload.get<std::string>() : std::string{};
+        if (payloadText.size() > ((kMaxPayloadBytes + 2U) / 3U) * 4U + 4U) {
             rejectAt(VerifyStage::payload, VerifyError::target);
             return result;
         }
         std::vector<unsigned char> payload((payloadText.size() / 4U + 1U) * 3U);
         std::size_t payloadLength = 0;
-        if (sodium_base642bin(payload.data(), payload.size(), payloadText.data(), payloadText.size(),
+        if (payloadText.empty() || sodium_base642bin(payload.data(), payload.size(), payloadText.data(), payloadText.size(),
                 nullptr, &payloadLength, nullptr, sodium_base64_VARIANT_ORIGINAL) != 0
-            || payloadLength == 0U || payloadLength > kMaxPayloadBytes) {
+            || payloadLength > kMaxPayloadBytes) {
             rejectAt(VerifyStage::payload, VerifyError::target);
             return result;
+        }
+        if (payloadLength == 0U) {
+            verifyBytes(observedPath, {}, verified);
         }
         std::vector<char> canonical(((payloadLength + 2U) / 3U) * 4U + 1U);
         sodium_bin2base64(canonical.data(), canonical.size(), payload.data(), payloadLength,
@@ -247,6 +251,11 @@ VerifyResult verifyBounded(std::string_view input) {
         return failure;
     }
     try {
+        if (input.find('\0') != std::string_view::npos) {
+            failure.stage = VerifyStage::input;
+            failure.error = VerifyError::metadata;
+            return failure;
+        }
         if (sodium_init() < 0 || std::string_view(sodium_version_string()) != "1.0.22") {
             failure.stage = VerifyStage::input;
             failure.error = VerifyError::invalid;
@@ -269,23 +278,29 @@ VerifyResult verifyBounded(std::string_view input) {
 void runVerifierSelfChecks() {
     verifyParserBounds();
     verifyPayloadHashChecks();
+    const VerifyResult fallback;
+    if (fallback.status != VerifyStatus::rejected || !fallback.state.is_null()) {
+        throw std::runtime_error("default verifier result must remain allocation-free and rejected");
+    }
     const auto rejectsInputBounds = [](std::string_view input) {
         const VerifyResult result = verifyBounded(input);
         return result.stage == VerifyStage::input && result.error == VerifyError::bounds;
     };
     const std::string tooLarge(kMaxRequestBytes + 1U, ' ');
-    const std::string tooDeep = std::string(kMaxJsonDepth + 1U, '[') + "0"
-        + std::string(kMaxJsonDepth + 1U, ']');
-    std::string tooManyEvents;
-    tooManyEvents.reserve(kMaxJsonEvents * 2U + 3U);
-    tooManyEvents.push_back('[');
+    const std::string tooDeep = R"({"bounded":)" + std::string(kMaxJsonDepth + 1U, '[') + "0"
+        + std::string(kMaxJsonDepth + 1U, ']') + "}";
+    std::string tooManyEvents = R"({"bounded":[)";
+    tooManyEvents.reserve(kMaxJsonEvents * 2U + 20U);
     for (std::size_t i = 0; i <= kMaxJsonEvents; ++i) {
         if (i != 0U) tooManyEvents.push_back(',');
         tooManyEvents.push_back('0');
     }
-    tooManyEvents.push_back(']');
+    tooManyEvents += "]}";
+    const std::string nulRequest = R"({"x":1})" + std::string(1U, '\0') + "{}";
     if (!rejectsInputBounds(tooLarge) || !rejectsInputBounds(tooDeep)
-        || !rejectsInputBounds(tooManyEvents)) {
+        || !rejectsInputBounds(tooManyEvents)
+        || verifyBounded(nulRequest).stage != VerifyStage::input
+        || verifyBounded(nulRequest).error != VerifyError::metadata) {
         throw std::runtime_error("bounded request parser self-check failed");
     }
 }

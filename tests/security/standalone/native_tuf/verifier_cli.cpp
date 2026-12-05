@@ -2,9 +2,11 @@
 
 #include <array>
 #include <iostream>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -25,13 +27,55 @@ bool readBounded(std::istream& stream, std::string& value) {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2 || std::string_view(argv[1]) != "--parity-stdin") {
-        return 2;
+    const std::string_view mode = argc > 1 ? argv[1] : std::string_view{};
+    if (mode == "--role-work" && argc == 2) {
+        motchi::native_tuf::runVerifierSelfChecks();
+        motchi::native_tuf::measureRoleWork(std::cout);
+        return 0;
     }
-    std::string input;
-    if (!readBounded(std::cin, input)) return 1;
-    motchi::native_tuf::runVerifierSelfChecks();
-    const auto result = motchi::native_tuf::verifyBounded(input);
-    std::cout << result.toJson().dump() << '\n';
-    return 0;
+    if (mode == "--parity-stdin" && argc == 2) {
+        std::string input;
+        if (!readBounded(std::cin, input)) return 1;
+        motchi::native_tuf::runVerifierSelfChecks();
+        const auto result = motchi::native_tuf::verifyBounded(input);
+        if (result.stage == motchi::native_tuf::VerifyStage::input
+            && result.error == motchi::native_tuf::VerifyError::metadata) return 1;
+        std::cout << result.toJson().dump() << '\n';
+        return 0;
+    }
+    if (mode == "--aggregate-work" && argc == 2) {
+        std::string input;
+        if (!readBounded(std::cin, input)) return 1;
+        if (input.find('\0') != std::string::npos) return 1;
+        motchi::native_tuf::runVerifierSelfChecks();
+        try {
+            const auto parsed = motchi::native_tuf::Json::parse(input);
+            std::cout << motchi::native_tuf::measureAggregateWork(parsed, input.size()).dump() << '\n';
+            return 0;
+        } catch (const std::exception&) {
+            return 1;
+        }
+    }
+    if ((mode == "--parity-file" || mode == "--parity-corpus") && argc == 3) {
+        std::ifstream file(argv[2], std::ios::binary);
+        std::string corpus;
+        if (!file || !readBounded(file, corpus)) return 1;
+        if (corpus.find('\0') != std::string::npos) return 1;
+        motchi::native_tuf::runVerifierSelfChecks();
+        try {
+            const auto vectors = motchi::native_tuf::Json::parse(corpus);
+            if (!vectors.is_array()) return 1;
+            motchi::native_tuf::Json results = motchi::native_tuf::Json::array();
+            for (const auto& vector : vectors) {
+                if (!vector.is_object() || !vector.contains("input")) return 1;
+                const std::string request = vector.at("input").dump();
+                results.push_back(motchi::native_tuf::verifyBounded(request).toJson());
+            }
+            std::cout << results.dump() << '\n';
+            return 0;
+        } catch (const std::exception&) {
+            return 1;
+        }
+    }
+    return 2;
 }

@@ -15,7 +15,9 @@ struct VerifyResult final {
     VerifyStage stage{VerifyStage::metadata};
     VerifyError error{VerifyError::metadata};
     int targetRequests{};
-    Json state{Json::object()};
+    // Keep the failure fallback allocation-free. The verifier never accepts
+    // from a default constructed result, and callers can serialize null state.
+    Json state = nullptr;
     Json verified = nullptr;
 
     Json toJson() const;
