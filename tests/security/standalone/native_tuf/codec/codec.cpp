@@ -157,8 +157,13 @@ Result<LoadedState> LoadState(const std::vector<std::uint8_t>& markerBytes,
         if (!boundedAsciiTree(j) || !validateRecord(j, clock) ||
             canonical(j) != std::string(recordBytes.begin(), recordBytes.end())) return {{}, bad()};
 
-        // Historical accepted roots are record relationships and therefore corrupt
-        // before any request, anchor, environment, or current-root binding is considered.
+        // The authenticated chain origin is request binding. Intrinsic record
+        // validation above retains precedence when the chain is unavailable.
+        if (authenticatedRootChain.empty() || !sameIdentity(toIdentity((*marker.value)["initialRoot"]), authenticatedRootChain.front()))
+            return {{}, bindingBad()};
+
+        // Once the trusted origin is established, historical accepted roots must
+        // belong to that authenticated chain before environment/current-root binding.
         for (auto it = j["accepted"].begin(); it != j["accepted"].end(); ++it) {
             const auto historical = toIdentity(it.value()["roles"]["root"]);
             bool found = false;
@@ -166,14 +171,11 @@ Result<LoadedState> LoadState(const std::vector<std::uint8_t>& markerBytes,
             if (!found) return {{}, bad("historical-root")};
         }
 
-        // The authenticated chain must be anchored by the marker and consecutive.
-        if (authenticatedRootChain.empty() || !sameIdentity(toIdentity((*marker.value)["initialRoot"]), authenticatedRootChain.front()))
-            return {{}, bindingBad()};
-
         const auto markerEnvironment = (*marker.value)["environment"].get<std::string>();
         if (markerEnvironment != requestedEnvironment || j["environment"].get<std::string>() != requestedEnvironment ||
             j["environment"].get<std::string>() != markerEnvironment) return {{}, bindingBad()};
 
+        // The authenticated chain must be consecutive.
         for (std::size_t i = 1; i < authenticatedRootChain.size(); ++i) {
             const auto& previous = authenticatedRootChain[i - 1];
             const auto& next = authenticatedRootChain[i];
