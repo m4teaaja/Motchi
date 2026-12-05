@@ -49,6 +49,12 @@ struct Published final { std::vector<std::uint8_t> bytes; };
 struct LoadOptions final {
     std::chrono::steady_clock::time_point deadline;
     std::function<bool()> cancelled;
+    std::function<std::optional<std::int64_t>()> trustedNowUnixNano;
+#ifdef MOTCHI_STORE_TESTING
+    std::function<void()> afterMarkerRead;
+    std::function<void()> afterDecode;
+    std::function<void()> afterLockAcquired;
+#endif
     codec::ClockPolicy clock;
     std::string requestedEnvironment;
     std::vector<codec::Identity> authenticatedRootChain;
