@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The Motchi authors. MIT License.
 #include "motchi/startup/launch/runtime_process.h"
 #include "motchi/startup/launch/runtime_retirement.h"
+#include "motchi/startup/launch/process_retirement.h"
 
 #include <array>
 #include <string>
@@ -162,12 +163,6 @@ struct SettingsCleanupGuard final {
     }
 };
 
-bool terminateAndWait(HANDLE job, HANDLE process, SettingsCleanupGuard& settings, DWORD reason) noexcept {
-    if (job) (void)TerminateJobObject(job, reason);
-    settings.childExited = WaitForSingleObject(process, kLaunchCleanupMs) == WAIT_OBJECT_0;
-    return settings.childExited;
-}
-
 bool createPipes(detail::Handle& childInput, detail::Handle& parentInput,
                  detail::Handle& parentOutput, detail::Handle& childOutput,
                  detail::Handle& childError) noexcept {
@@ -294,27 +289,49 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
     childInput = detail::Handle{};
     childOutput = detail::Handle{};
     childError = detail::Handle{};
-    if (!AssignProcessToJobObject(localJob.get(), localProcess.get()) ||
+    bool childAssigned = false;
+    const auto terminateOwnedChild = [&](DWORD reason) {
+        if (childAssigned) (void)TerminateJobObject(localJob.get(), reason);
+        else (void)TerminateProcess(localProcess.get(), reason);
+        settingsCleanup.childExited = detail::waitThenRelease(
+            [&] { return WaitForSingleObject(localProcess.get(), kLaunchCleanupMs) == WAIT_OBJECT_0; }, [] {});
+        if (settingsCleanup.childExited) return true;
+        process_ = std::move(localProcess);
+        job_ = std::move(localJob);
+        image_ = std::move(image);
+        settingsRoot_ = std::move(settingsRoot);
+        workingDirectory_ = std::move(workingDirectory);
+        pairId_ = pairId;
+        processId_ = processInfo.dwProcessId;
+        runtimeGeneration_ = 0;
+        scopedCleanupAuthorized_ = false;
+        cleanupSucceeded_ = false;
+        jobAssigned_ = childAssigned;
+        settingsCleanup.released = true;
+        return false;
+    };
+    childAssigned = AssignProcessToJobObject(localJob.get(), localProcess.get()) != FALSE;
+    if (!childAssigned ||
         !processImageMatches(localProcess.get(), image, processInfo.dwProcessId) ||
         GetTickCount64() >= expiresMs || !cancellation.launchAllowed(generation, expiresMs)) {
-        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_CANCELLED);
+        (void)terminateOwnedChild(ERROR_CANCELLED);
         return false;
     }
     if (!transfer(parentInput.get(), &context, static_cast<DWORD>(sizeof(context)), true)) {
-        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_BROKEN_PIPE);
+        (void)terminateOwnedChild(ERROR_BROKEN_PIPE);
         return false;
     }
     parentInput = detail::Handle{};
     if (GetTickCount64() >= expiresMs || !cancellation.launchAllowed(generation, expiresMs) ||
         ResumeThread(processThread.get()) == static_cast<DWORD>(-1)) {
-        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_CANCELLED);
+        (void)terminateOwnedChild(ERROR_CANCELLED);
         return false;
     }
     processThread = detail::Handle{};
     StartupReadyNotice notice{};
     if (!readReady(parentOutput.get(), localProcess.get(), context.hostDeadlineMs, generation, pairId, handoff, context,
                    cancellation, processInfo.dwProcessId, notice)) {
-        (void)terminateAndWait(localJob.get(), localProcess.get(), settingsCleanup, ERROR_TIMEOUT);
+        (void)terminateOwnedChild(ERROR_TIMEOUT);
         return false;
     }
     parentOutput = detail::Handle{};
@@ -328,6 +345,7 @@ bool RuntimeProcess::start(VerifiedImagePin&& image, const VerifiedHandoff& hand
     runtimeGeneration_ = notice.runtimeGeneration;
     scopedCleanupAuthorized_ = false;
     cleanupSucceeded_ = true;
+    jobAssigned_ = childAssigned;
     settingsCleanup.released = true;
     return true;
 }
@@ -340,6 +358,7 @@ bool RuntimeProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcep
     exitCode = code;
     process_ = detail::Handle{};
     job_ = detail::Handle{};
+    jobAssigned_ = false;
     if (scopedCleanupAuthorized_) {
         cleanupSucceeded_ = retireScopedResources(image_, settingsRoot_, workingDirectory_, pairId_);
     } else {
@@ -355,27 +374,29 @@ bool RuntimeProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcep
     return true;
 }
 
-void RuntimeProcess::terminateStartup() noexcept {
-    if (!running()) return;
-    if (job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
-    const bool exited = WaitForSingleObject(process_.get(), kLaunchCleanupMs) == WAIT_OBJECT_0;
-    if (exited && scopedCleanupAuthorized_) {
-        process_ = detail::Handle{};
-        job_ = detail::Handle{};
+bool RuntimeProcess::terminateStartup() noexcept {
+    if (!running()) return true;
+    if (jobAssigned_ && job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
+    else (void)TerminateProcess(process_.get(), ERROR_CANCELLED);
+    const bool exited = detail::waitThenRelease(
+        [this] { return WaitForSingleObject(process_.get(), kLaunchCleanupMs) == WAIT_OBJECT_0; }, [] {});
+    if (!exited) return false;
+    process_ = detail::Handle{};
+    job_ = detail::Handle{};
+    jobAssigned_ = false;
+    if (scopedCleanupAuthorized_) {
         cleanupSucceeded_ = retireScopedResources(image_, settingsRoot_, workingDirectory_, pairId_);
-    } else if (exited) {
+    } else {
         image_ = VerifiedImagePin{};
         cleanupSucceeded_ = retirePairedRuntimeSettings(settingsRoot_, workingDirectory_, pairId_);
     }
-    process_ = detail::Handle{};
-    job_ = detail::Handle{};
-    if (!exited || !scopedCleanupAuthorized_) image_ = VerifiedImagePin{};
     settingsRoot_.clear();
     workingDirectory_.clear();
     pairId_ = 0;
     processId_ = 0;
     runtimeGeneration_ = 0;
     scopedCleanupAuthorized_ = false;
+    return true;
 }
 
 }  // namespace motchi::startup::launch

@@ -21,7 +21,7 @@ public:
     HelperProcess() = default;
     HelperProcess(const HelperProcess&) = delete;
     HelperProcess& operator=(const HelperProcess&) = delete;
-    ~HelperProcess() { terminate(); }
+    ~HelperProcess() { (void)terminate(); }
 
     [[nodiscard]] bool start(const StartupLaunchContext& context, PipeV2Reader& reader,
                              Cancellation& cancellation, HANDLE supervisorLease = nullptr) noexcept;
@@ -38,7 +38,7 @@ public:
     [[nodiscard]] bool writeNonce(uint16_t type, uint32_t generation,
                                   const HandoffNonce& nonce) noexcept;
     [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
-    void terminate() noexcept;
+    [[nodiscard]] bool terminate() noexcept;
 
     [[nodiscard]] static bool readCallback(void* context, std::span<uint8_t> bytes) noexcept;
     [[nodiscard]] static bool writePayloadCallback(void* context, uint16_t type, uint32_t generation,
@@ -68,6 +68,7 @@ private:
     uint32_t outputSequence_ = 0;
     uint64_t deadline_ = 0;
     bool cancelSent_ = false;
+    bool jobAssigned_ = false;
 };
 
 }  // namespace motchi::startup::launch

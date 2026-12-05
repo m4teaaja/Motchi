@@ -35,9 +35,9 @@ int main() {
     const auto pair = reader.receipt();
     if (pair.id != context.pairId || pair.major != MOTCHI_SP_V2_MAJOR || pair.helloSequence != 1 ||
         pair.firstOperationGeneration != 1 || process.processId() == 0) {
-        process.terminate();
+        (void)process.terminate();
         return 2;
     }
-    process.terminate();
+    (void)process.terminate();
     return process.running() ? 3 : 0;
 }

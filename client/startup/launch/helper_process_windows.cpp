@@ -1,5 +1,6 @@
 // Copyright (c) 2026 The Motchi authors. MIT License.
 #include "motchi/startup/launch/helper_process.h"
+#include "motchi/startup/launch/process_retirement.h"
 
 #include "motchi_helper_identity.h"
 
@@ -201,15 +202,36 @@ bool HelperProcess::start(const StartupLaunchContext& context, PipeV2Reader& rea
     childInput = detail::Handle{};
     childOutput = detail::Handle{};
     childError = detail::Handle{};
-    if (!AssignProcessToJobObject(localJob.get(), localProcess.get()) ||
+    const auto terminateCreatedProcess = [&] {
+        const bool exited = detail::waitThenRelease(
+            [&] {
+                if (jobAssigned_) (void)TerminateJobObject(localJob.get(), ERROR_CANCELLED);
+                else (void)TerminateProcess(localProcess.get(), ERROR_CANCELLED);
+                return WaitForSingleObject(localProcess.get(), kLaunchCleanupMs) == WAIT_OBJECT_0;
+            }, [] {});
+        if (exited) {
+            reset();
+            return;
+        }
+        // A timed-out startup child remains owned here for another bounded wait.
+        process_ = std::move(localProcess);
+        job_ = std::move(localJob);
+        parentInput_ = std::move(parentInput);
+        parentOutput_ = std::move(parentOutput);
+        processId_ = processInfo.dwProcessId;
+        generation_ = context.generation;
+        deadline_ = context.hostDeadlineMs;
+        cancellation_ = &cancellation;
+        reader_ = &reader;
+    };
+    jobAssigned_ = AssignProcessToJobObject(localJob.get(), localProcess.get()) != FALSE;
+    if (!jobAssigned_ ||
         !helperProcessMatches(localProcess.get(), image_, processInfo.dwProcessId) ||
         GetTickCount64() >= context.hostDeadlineMs ||
         cancellation.requestedGeneration() == context.generation ||
         !transfer(parentInput.get(), &mutableContext, sizeof(mutableContext), true) ||
         GetTickCount64() >= context.hostDeadlineMs || ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
-        (void)TerminateJobObject(localJob.get(), ERROR_CANCELLED);
-        (void)WaitForSingleObject(localProcess.get(), kLaunchCleanupMs);
-        reset();
+        terminateCreatedProcess();
         return false;
     }
     thread = detail::Handle{};
@@ -236,14 +258,14 @@ bool HelperProcess::start(const StartupLaunchContext& context, PipeV2Reader& rea
         littleEndian<uint32_t>(ack.data() + 56) != processId_ ||
         littleEndian<uint32_t>(ack.data() + 60) != 0 ||
         littleEndian<uint32_t>(ack.data() + 64) != 0) {
-        terminate();
+        (void)terminate();
         return false;
     }
     constexpr std::array<uint8_t, 4> helloPayload{};
     if (!writeFrame(MOTCHI_SP_V2_HELLO, 0, helloPayload) || reader.read(&HelperProcess::readCallback, this) !=
         PipeV2Reader::Result::Frame || reader.type() != MOTCHI_SP_V2_HELLO_ACK ||
         reader.receipt().id != context.pairId) {
-        terminate();
+        (void)terminate();
         return false;
     }
     return true;
@@ -337,7 +359,7 @@ bool HelperProcess::writeFrame(uint16_t type, uint32_t generation,
 bool HelperProcess::writePayload(uint16_t type, uint32_t generation,
                                  std::span<const uint8_t> payload) noexcept {
     const bool result = writeFrame(type, generation, payload);
-    if (!result) terminate();
+    if (!result) (void)terminate();
     return result;
 }
 
@@ -356,10 +378,15 @@ bool HelperProcess::waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept
     return true;
 }
 
-void HelperProcess::terminate() noexcept {
-    if (job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
-    if (process_) (void)WaitForSingleObject(process_.get(), kLaunchCleanupMs);
-    reset();
+bool HelperProcess::terminate() noexcept {
+    if (!process_) { reset(); return true; }
+    return detail::waitThenRelease(
+        [this] {
+            if (jobAssigned_ && job_) (void)TerminateJobObject(job_.get(), ERROR_CANCELLED);
+            else (void)TerminateProcess(process_.get(), ERROR_CANCELLED);
+            return process_ && WaitForSingleObject(process_.get(), kLaunchCleanupMs) == WAIT_OBJECT_0;
+        },
+        [this] { reset(); });
 }
 
 void HelperProcess::reset() noexcept {
@@ -371,6 +398,7 @@ void HelperProcess::reset() noexcept {
     processId_ = generation_ = outputSequence_ = 0;
     deadline_ = 0;
     cancelSent_ = false;
+    jobAssigned_ = false;
     reader_ = nullptr;
     cancellation_ = nullptr;
     readPoll_ = nullptr;

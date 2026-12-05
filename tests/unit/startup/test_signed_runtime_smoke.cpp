@@ -237,18 +237,18 @@ int wmain(int argc, wchar_t** argv) {
     const auto cancellation = controller.cancellation();
     if (!cancellation || !launch.launch(process, std::move(image), *cancellation)) return 16;
     if (controller.runtimeResult(generation, handoff.nonce, true) != EventResult::Applied) {
-        process.terminateStartup();
+        (void)process.terminateStartup();
         return 17;
     }
     const uint64_t hostWaitUntil = startupMonotonicMs() + 2'000;
     while (controller.hostOutcome() == HostOutcome::Pending && startupMonotonicMs() < hostWaitUntil) Sleep(5);
     if (controller.hostOutcome() != HostOutcome::MotchiReady) {
-        process.terminateStartup();
+        (void)process.terminateStartup();
         return 18;
     }
     uint32_t exitCode = 0;
     const bool exited = process.waitForExit(60'000, exitCode);
-    if (!exited) process.terminateStartup();
+    if (!exited) (void)process.terminateStartup();
     sourcePin = VerifiedImagePin{};
     image = VerifiedImagePin{};
     const bool removed = cleanup.clean();

@@ -13,6 +13,11 @@ motchi_add_test_executable(unit_runtime_retirement
     LIBS motchi_startup_shell)
 set_tests_properties(unit_runtime_retirement PROPERTIES LABELS "unit;startup;custody")
 
+motchi_add_test_executable(unit_startup_process_retirement
+    SOURCES test_process_retirement.cpp
+    LIBS motchi_startup_shell)
+set_tests_properties(unit_startup_process_retirement PROPERTIES LABELS "unit;startup;custody")
+
 # Manual local process-pair smoke only. It is omitted whenever a network
 # enrollment manifest is configured, and is never part of aggregate CTest.
 if(NOT MOTCHI_ENROLLMENT_MANIFEST_SHA256)

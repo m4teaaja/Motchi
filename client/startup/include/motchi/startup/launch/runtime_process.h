@@ -26,7 +26,7 @@ public:
     void allowScopedCleanup() noexcept { scopedCleanupAuthorized_ = true; }
     [[nodiscard]] bool cleanupSucceeded() const noexcept { return cleanupSucceeded_; }
     [[nodiscard]] bool waitForExit(uint32_t timeoutMs, uint32_t& exitCode) noexcept;
-    void terminateStartup() noexcept;
+    [[nodiscard]] bool terminateStartup() noexcept;
 
 private:
     VerifiedImagePin image_;
@@ -39,6 +39,7 @@ private:
     uint32_t runtimeGeneration_ = 0;
     bool scopedCleanupAuthorized_ = false;
     bool cleanupSucceeded_ = true;
+    bool jobAssigned_ = false;
 };
 
 }  // namespace motchi::startup::launch
