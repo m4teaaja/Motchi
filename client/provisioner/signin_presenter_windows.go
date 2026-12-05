@@ -61,8 +61,7 @@ func (p *ownedSignInPresenter) PresentCodes(ctx context.Context, start, confirm 
 	var buffersOwned atomic.Bool
 	defer func() {
 		if buffersOwned.CompareAndSwap(false, true) {
-			wipeUTF16(text)
-			wipeUTF16(caption)
+			wipeSignInBuffers(text, caption)
 		}
 	}()
 	var dialogThread atomic.Uint32
@@ -74,16 +73,13 @@ func (p *ownedSignInPresenter) PresentCodes(ctx context.Context, start, confirm 
 		if !buffersOwned.CompareAndSwap(false, true) {
 			return context.Canceled
 		}
-		defer wipeUTF16(text)
-		defer wipeUTF16(caption)
+		defer wipeSignInBuffers(text, caption)
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		threadID, _, _ := syscall.NewLazyDLL("kernel32.dll").NewProc("GetCurrentThreadId").Call()
 		dialogThread.Store(uint32(threadID))
-		proc := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxTimeoutW")
-		result, _, callErr := proc.Call(0, uintptr(unsafe.Pointer(&text[0])), uintptr(unsafe.Pointer(&caption[0])),
-			0x00000040|0x00040000, 0, uintptr(millis))
+		result, callErr := messageBoxTimeout(text, caption, millis)
 		runtime.KeepAlive(text)
 		runtime.KeepAlive(caption)
 		if result == 0 || callErr == syscall.ERROR_PROC_NOT_FOUND {
@@ -97,6 +93,27 @@ func (p *ownedSignInPresenter) PresentCodes(ctx context.Context, start, confirm 
 }
 
 const signInDialogCancelBound = 2 * time.Second
+
+// messageBoxTimeout is the native call seam. Production binds it to
+// MessageBoxTimeoutW with the same arguments; tests replace it.
+var messageBoxTimeout = func(text, caption []uint16, millis uint32) (uintptr, error) {
+	proc := syscall.NewLazyDLL("user32.dll").NewProc("MessageBoxTimeoutW")
+	result, _, callErr := proc.Call(0, uintptr(unsafe.Pointer(&text[0])), uintptr(unsafe.Pointer(&caption[0])),
+		0x00000040|0x00040000, 0, uintptr(millis))
+	return result, callErr
+}
+
+// signInBuffersWiped is a test observation point, nil in production. It runs on
+// the goroutine that wiped the buffers, after the wipe.
+var signInBuffersWiped func(text, caption []uint16)
+
+func wipeSignInBuffers(text, caption []uint16) {
+	wipeUTF16(text)
+	wipeUTF16(caption)
+	if signInBuffersWiped != nil {
+		signInBuffersWiped(text, caption)
+	}
+}
 
 func runSignInCodeDialog(ctx context.Context, show func() error, dismiss func()) error {
 	if ctx == nil || show == nil {
