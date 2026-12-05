@@ -27,12 +27,13 @@ void check(bool value, const char* expression, int line) {
 
 // Records every window-port call in order.
 struct Window final : motchi::host::WindowPort {
-    bool acquireCapture() noexcept override { calls.push_back("acquire"); return true; }
+    bool acquireCapture() noexcept override { calls.push_back("acquire"); if (onAcquire) onAcquire(); return true; }
     void restoreCapture() noexcept override { calls.push_back("restore"); if (onRestore) onRestore(); }
     void closeWindow() noexcept override { calls.push_back("window-close"); if (onClose) onClose(); }
     void wakeDispatch() noexcept override { calls.push_back("wake"); }
     std::vector<std::string> calls;
     std::function<void()> onRestore;
+    std::function<void()> onAcquire;
     std::function<void()> onClose;
 };
 
@@ -486,13 +487,14 @@ void lossAfterLatchedCloseReleasesCapture() {
 void surfaceReturnsItsOwnResult() {
     Fixture f; f.start();
     CHECK(f.gate.surface(Fixture::facts(1100)) == SurfaceResult::Published);
-    bool armed = true;
-    f.runtime.duringSurface = [&] {
-        if (!armed) return;
-        armed = false;
+    f.window.onAcquire = [&] {
+        f.window.onAcquire = {};
         CHECK(f.gate.surface(Fixture::facts(1300)) == SurfaceResult::Deferred);
     };
+    // The intent is applied by the pump that follows the delivery of 1200.
+    f.runtime.host->capture_intent(f.runtime.host->context, 0, MOTCHI_RT_CAPTURE_INTENT_ACQUIRE);
     CHECK(f.gate.surface(Fixture::facts(1200)) == SurfaceResult::Published);
+    CHECK(!f.window.onAcquire);
 }
 }  // namespace
 
