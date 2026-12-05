@@ -6,14 +6,14 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 
 | # | Problem | Priority | Status | Responsible | Next step |
 | --- | --- | --- | --- | --- | --- |
-| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**; the gate now scans the shipped images too | Luna, then Haiku | Native packages: (a) verifier callable and in parity with the Go policy, (b) native helper Pipe V2 lifecycle |
-| 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN**; MOT-004 approved as provisional qualification target | Luna; Sol (steward review) | Accept the ordinary startup load; steward review of [the budgets](development/proposals/MOT-004_BUDGET_PROPOSAL.md); later measure CPU time and boundaries |
+| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**; shown by `foundation_pe_hardening_ship` | Luna | Native helper Pipe V2 lifecycle (running), then verifier parity |
+| 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN**; MOT-004 approved as target, steward: do not enforce | Luna, Sol | Accept the ordinary startup load; measure CPU time and boundaries before any enforcement |
 | 8 | DS-08 crash coverage | 2 | **PARTIAL**, in candidate | Lead | Add restart-load and failed-replacement kill cases after item 4 |
 | 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **CLOSED**: in candidate, Sol sign-off, hosted CI run 90 Windows job 96 of 97 (only the CFG/CET test failed) | Lead | none |
 | 7 | S13-B host event gate | 3 | **REDESIGN** | Haiku; Sol reviews | Implement the narrowed design below |
 | 9 | D3D12 device removal (R-S02-1) | 4 | **OPEN** | Haiku | Repeated device-removal stress test |
 | 5 | BLD-01: two PDBs differ between builds | 5 | **FAIL** | Owner decision, then Haiku | Decide PDB treatment; confirm or dismiss the one-time executable difference |
-| 10 | Test debt | 6 | **IN PROGRESS** | Haiku | `readExactBefore` regression and separate smoke folders |
+| 10 | Test debt | 6 | **MOSTLY CLOSED**: exit-window regression and smoke folders in candidate | Lead | Remaining: desktop-host input bypass paths are only partly tested |
 | 1 | OD-01 trusted first start | deferred | **BLOCKED**, deferred by owner | Owner | Revisit before wider distribution |
 | 2 | Minecraft host interface | owner | **SPECIFICATION**: owner chose H2; no hook approved | Lead drafts, Sol reviews | Specify the concrete H2 interfaces, then independent review |
 
