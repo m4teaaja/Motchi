@@ -24,14 +24,16 @@ uint8_t InputPairs::route(const motchi_rt_input_event& event, uint8_t proposed) 
     if (index == kSlots) return proposed;
     auto& owner = owners_[index];
     if (event.value == 1) {
-        owner = {proposed == MOTCHI_RT_DISPOSITION_CONSUMED};
+        // The host suppresses every make that is not PASS (consumed or dropped), so
+        // the system never saw it and must not see its break either.
+        owner = {proposed != MOTCHI_RT_DISPOSITION_PASS};
         return proposed;
     }
     // CE-10: the runtime pairs a consumed make with its break across CANCEL and
     // capture loss, so the break and repeats of a consumed make stay consumed.
-    const bool consumed = owner.consumed;
+    const bool suppressed = owner.suppressed;
     if (event.value == 0) owner = {};
-    return consumed ? MOTCHI_RT_DISPOSITION_CONSUMED : MOTCHI_RT_DISPOSITION_PASS;
+    return suppressed ? MOTCHI_RT_DISPOSITION_CONSUMED : MOTCHI_RT_DISPOSITION_PASS;
 }
 
 bool InputBuffer::push(const motchi_rt_input_event& event) noexcept {

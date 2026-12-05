@@ -470,7 +470,8 @@ void droppedMakeSupersedes() {
     test.window.nestedBreak = false;
     test.window.nestedValue = 0;
     CHECK(session.surface(facts()) == MOTCHI_RT_OK);
-    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_PASS);
+    // The host swallowed the dropped make, so its break is swallowed too.
+    CHECK(session.input(event(MOTCHI_RT_INPUT_KEY, 0x1e, 0)) == MOTCHI_RT_DISPOSITION_CONSUMED);
     test.finish();
 }
 

@@ -22,7 +22,7 @@ public:
 
 private:
     struct Owner {
-        bool consumed = false;
+        bool suppressed = false;
     };
     std::array<Owner, kSlots> owners_{};
 };
