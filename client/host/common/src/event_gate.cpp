@@ -20,181 +20,257 @@ bool sameSurface(const motchi_rt_surface_info& left, const motchi_rt_surface_inf
 }
 }  // namespace
 
-motchi_rt_status SurfaceTracker::validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept {
-    if (facts.window != approvedWindow_ || approvedWindow_ == 0) return MOTCHI_RT_E_SURFACE_MISMATCH;
+FrameGate::FrameGate(const motchi_rt_api_v1& api, WindowPort& window, uint64_t approvedWindow) noexcept
+    : window_(window), approvedWindow_(approvedWindow), session_(api, window) {}
+
+FrameGate::CallScope::CallScope(FrameGate& gate) noexcept : gate_(gate) {
+    if (gate_.callDepth_ == 0) gate_.surfaceDeliveriesThisCall_ = 0;
+    ++gate_.callDepth_;
+}
+FrameGate::CallScope::~CallScope() noexcept { gate_.leaveCall(); }
+FrameGate::SessionScope::SessionScope(FrameGate& gate) noexcept : gate_(gate) { ++gate_.sessionCallDepth_; }
+FrameGate::SessionScope::~SessionScope() noexcept { --gate_.sessionCallDepth_; }
+
+FrameGate::BlockingScope::BlockingScope(FrameGate& gate) noexcept : gate_(&gate) { ++gate_->blockingDepth_; }
+FrameGate::BlockingScope::~BlockingScope() noexcept {
+    if (gate_) gate_->leaveBlocking();
+}
+
+bool FrameGate::validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept {
+    if (approvedWindow_ == 0 || facts.window != approvedWindow_) return false;
     out = {sizeof(out), surfaceFlags(facts), facts.window, 1,
            facts.minimized ? 0u : facts.clientWidth,
            facts.minimized ? 0u : facts.clientHeight,
            facts.minimized ? 0u : facts.framebufferWidth,
            facts.minimized ? 0u : facts.framebufferHeight,
            facts.dpiX, facts.dpiY};
-    return motchi_rt_validate_surface(&out, approvedWindow_, 0);
+    return motchi_rt_validate_surface(&out, approvedWindow_, 0) == MOTCHI_RT_OK;
 }
 
-bool SurfaceTracker::equalPublished(const motchi_rt_surface_info& surface) const noexcept {
-    return havePublished_ && publishedRuntimeGeneration_ == session_.runtimeGeneration() &&
-           sameSurface(published_, surface);
+bool FrameGate::usable(const SurfaceFacts& facts) const noexcept {
+    return facts.focused && facts.visible && !facts.minimized && facts.clientWidth != 0 &&
+           facts.clientHeight != 0 && facts.framebufferWidth != 0 && facts.framebufferHeight != 0;
 }
 
-SurfaceResult SurfaceTracker::publishValidated(const SurfaceFacts& facts) noexcept {
+void FrameGate::rememberSurface(const SurfaceFacts& facts) noexcept {
+    const bool lostUsability = facts.minimized || facts.clientWidth == 0 || facts.clientHeight == 0 ||
+                               facts.framebufferWidth == 0 || facts.framebufferHeight == 0;
+    if (havePendingSurface_) {
+        lostFocus_ = lostFocus_ || !facts.focused;
+        lostVisibility_ = lostVisibility_ || !facts.visible;
+        lostUsability_ = lostUsability_ || lostUsability;
+    } else {
+        lostFocus_ = !facts.focused;
+        lostVisibility_ = !facts.visible;
+        lostUsability_ = lostUsability;
+    }
+    pendingSurface_ = facts;
+    havePendingSurface_ = true;
+}
+
+void FrameGate::clearPending() noexcept {
+    havePendingSurface_ = false;
+    lostFocus_ = false;
+    lostVisibility_ = false;
+    lostUsability_ = false;
+}
+
+void FrameGate::publish(const SurfaceFacts& facts) noexcept {
+    if (busy() || closeLatched_) {
+        rememberSurface(facts);
+        surfaceResult_ = SurfaceResult::Deferred;
+        return;
+    }
     motchi_rt_surface_info next{};
-    lastStatus_ = validate(facts, next);
-    if (lastStatus_ == MOTCHI_RT_E_SURFACE_MISMATCH) {
-        lastResult_ = SurfaceResult::RestartRequired;
-        return lastResult_;
+    if (!validate(facts, next)) {
+        surfaceStatus_ = facts.window != approvedWindow_ ? MOTCHI_RT_E_SURFACE_MISMATCH : MOTCHI_RT_E_INVALID_ARGUMENT;
+        surfaceResult_ = facts.window != approvedWindow_ ? SurfaceResult::RestartRequired : SurfaceResult::Rejected;
+        return;
     }
-    if (lastStatus_ != MOTCHI_RT_OK) {
-        lastResult_ = SurfaceResult::Rejected;
-        return lastResult_;
+    if (havePublishedSurface_ && publishedRuntimeGeneration_ == session_.runtimeGeneration() &&
+        sameSurface(publishedSurface_, next)) {
+        surfaceStatus_ = MOTCHI_RT_OK;
+        surfaceResult_ = SurfaceResult::Unchanged;
+        return;
     }
-    if (equalPublished(next)) {
-        lastResult_ = SurfaceResult::Unchanged;
-        return lastResult_;
+    {
+        SessionScope dispatch(*this);
+        surfaceStatus_ = session_.surface(next);
     }
-
-    lastStatus_ = session_.surface(next);
-    if (lastStatus_ != MOTCHI_RT_OK) {
-        lastResult_ = SurfaceResult::Rejected;
-        return lastResult_;
+    ++surfaceDeliveriesThisCall_;
+    if (surfaceStatus_ == MOTCHI_RT_OK) {
+        publishedSurface_ = next;
+        publishedRuntimeGeneration_ = session_.runtimeGeneration();
+        havePublishedSurface_ = true;
+        surfaceResult_ = SurfaceResult::Published;
+    } else {
+        surfaceResult_ = SurfaceResult::Rejected;
     }
-    published_ = next;
-    publishedRuntimeGeneration_ = session_.runtimeGeneration();
-    havePublished_ = true;
-    lastResult_ = SurfaceResult::Published;
-    return lastResult_;
 }
 
-SurfaceResult SurfaceTracker::publish(const SurfaceFacts& facts) noexcept {
-    if (gate_) return gate_->surface(facts);
-    return publishValidated(facts);
-}
-
-motchi_rt_status FrameGate::start(uint64_t handle, std::string_view root, uint32_t readyTimeoutMs) noexcept {
-    if (sessionCallDepth_ || blockingDepth_) return MOTCHI_RT_E_REENTRANT;
-    const uint32_t state = session_.state();
-    if (state == MOTCHI_RT_STATE_STOPPING || state == MOTCHI_RT_STATE_QUARANTINED)
+motchi_rt_status FrameGate::start(std::string_view root, uint32_t readyTimeoutMs) noexcept {
+    if (busy()) return MOTCHI_RT_E_REENTRANT;
+    const uint32_t currentState = session_.state();
+    if (currentState == MOTCHI_RT_STATE_STOPPING || currentState == MOTCHI_RT_STATE_QUARANTINED)
         return MOTCHI_RT_E_BUSY;
-    if (state != MOTCHI_RT_STATE_STOPPED) return MOTCHI_RT_E_WRONG_STATE;
+    if (currentState != MOTCHI_RT_STATE_STOPPED) return MOTCHI_RT_E_WRONG_STATE;
+    if (closeLatched_ && !closeExecuted_) return MOTCHI_RT_E_REENTRANT;
+    if (approvedWindow_ == 0) return MOTCHI_RT_E_INVALID_ARGUMENT;
+
+    CallScope call(*this);
+    clearPending();
+    havePublishedSurface_ = false;
+    closeLatched_ = false;
+    closeExecuted_ = false;
+    lifetimeStarted_ = true;
     ++lifetime_;
-    hasDeferredSurface_ = false;
-    pendingLifetime_ = lifetime_;
-    enterSessionCall();
-    const auto status = session_.start(handle, root, readyTimeoutMs);
-    leaveSessionCall();
-    flushDeferredSurface();
+    motchi_rt_status status;
+    {
+        SessionScope dispatch(*this);
+        status = session_.start(approvedWindow_, root, readyTimeoutMs);
+    }
     return status;
-}
-
-void FrameGate::pump() noexcept {
-    if (sessionCallDepth_ || blockingDepth_) return;
-    enterSessionCall();
-    session_.pump();
-    leaveSessionCall();
-    flushDeferredSurface();
-}
-
-void FrameGate::close() noexcept {
-    if (sessionCallDepth_ || blockingDepth_) return;
-    enterSessionCall();
-    session_.close();
-    leaveSessionCall();
-    flushDeferredSurface();
-}
-
-bool FrameGate::frame(uint64_t nowNs, uint64_t syntheticIntervalNs) noexcept {
-    if (sessionCallDepth_ || blockingDepth_ != 0) {
-        if (droppedFrames_ != UINT64_MAX) ++droppedFrames_;
-        return false;
-    }
-    flushDeferredSurface();
-    if (hasDeferredSurface_) {
-        if (droppedFrames_ != UINT64_MAX) ++droppedFrames_;
-        return false;
-    }
-    enterSessionCall();
-    const motchi_rt_status status = session_.frame(nowNs, syntheticIntervalNs);
-    leaveSessionCall();
-    flushDeferredSurface();
-    return status == MOTCHI_RT_OK || status == MOTCHI_RT_DROPPED;
 }
 
 SurfaceResult FrameGate::surface(const SurfaceFacts& facts) noexcept {
     motchi_rt_surface_info candidate{};
-    const auto validation = surfaces_.validate(facts, candidate);
-    if (validation != MOTCHI_RT_OK) {
-        const auto result = validation == MOTCHI_RT_E_SURFACE_MISMATCH ? SurfaceResult::RestartRequired
-                                                                       : SurfaceResult::Rejected;
-        surfaces_.reject(validation, result);
-        return result;
+    if (!validate(facts, candidate)) {
+        return facts.window != approvedWindow_ ? SurfaceResult::RestartRequired : SurfaceResult::Rejected;
     }
-    if (sessionCallDepth_ || blockingDepth_ != 0 || hasDeferredSurface_) {
-        deferredSurface_ = facts;
-        hasDeferredSurface_ = true;
-        pendingLifetime_ = lifetime_;
-        if (!sessionCallDepth_ && blockingDepth_ == 0) flushDeferredSurface();
-        return SurfaceResult::Deferred;
+    if (closeLatched_) return SurfaceResult::Deferred;
+    CallScope call(*this);
+    if (busy() || havePendingSurface_) {
+        rememberSurface(facts);
+        surfaceResult_ = SurfaceResult::Deferred;
+        return surfaceResult_;
     }
-    enterSessionCall();
-    const SurfaceResult result = surfaces_.publishValidated(facts);
-    leaveSessionCall();
-    flushDeferredSurface();
-    return result;
+    publish(facts);
+    return surfaceResult_;
 }
 
-void FrameGate::endBlocking() noexcept {
+void FrameGate::flushSurfaces() noexcept {
+    if (busy() || closeLatched_) return;
+    while (havePendingSurface_ && surfaceDeliveriesThisCall_ < 2 && !busy() && !closeLatched_) {
+        const SurfaceFacts newest = pendingSurface_;
+        const bool restoreNewer = usable(newest) && (lostFocus_ || lostVisibility_ || lostUsability_);
+        const bool lostFocus = lostFocus_;
+        const bool lostVisibility = lostVisibility_;
+        const bool lostUsability = lostUsability_;
+        clearPending();
+        if (restoreNewer) {
+            SurfaceFacts lost = newest;
+            if (lostFocus) lost.focused = false;
+            if (lostVisibility) lost.visible = false;
+            if (lostUsability) lost.minimized = true;
+            publish(lost);
+            if (busy() || closeLatched_) {
+                if (!havePendingSurface_) rememberSurface(newest);
+                break;
+            }
+            if (havePendingSurface_) continue;
+        }
+        if (busy() || closeLatched_) {
+            if (!havePendingSurface_) rememberSurface(newest);
+            break;
+        }
+        publish(newest);
+    }
+    if (havePendingSurface_ && !busy()) window_.wakeDispatch();
+}
+
+void FrameGate::service() noexcept {
+    if (busy()) return;
+    if (closeLatched_) {
+        if (!closeExecuted_) {
+            clearPending();
+            closeExecuted_ = true;
+            SessionScope dispatch(*this);
+            session_.close();
+        }
+        return;
+    }
+    flushSurfaces();
+    if (closeLatched_ && !busy() && !closeExecuted_) {
+        clearPending();
+        closeExecuted_ = true;
+        SessionScope dispatch(*this);
+        session_.close();
+    }
+}
+
+void FrameGate::leaveCall() noexcept {
+    if (callDepth_ == 0) return;
+    --callDepth_;
+    if (callDepth_ == 0 && !busy()) {
+        callDepth_ = 1;
+        service();
+        callDepth_ = 0;
+    }
+}
+
+void FrameGate::leaveBlocking() noexcept {
     if (blockingDepth_ == 0) return;
     --blockingDepth_;
-    if (blockingDepth_ == 0) flushDeferredSurface();
-}
-
-void FrameGate::leaveSessionCall() noexcept {
-    if (sessionCallDepth_ == 0) return;
-    --sessionCallDepth_;
-}
-
-void FrameGate::flushDeferredSurface() noexcept {
-    if (sessionCallDepth_ || blockingDepth_ != 0 || flushingSurface_ || !hasDeferredSurface_) return;
-    flushingSurface_ = true;
-    for (uint32_t remaining = 2; hasDeferredSurface_ && remaining != 0; --remaining) {
-        const SurfaceFacts latest = deferredSurface_;
-        const uint64_t generation = pendingLifetime_;
-        hasDeferredSurface_ = false;
-        if (generation != lifetime_) continue;
-        enterSessionCall();
-        (void)surfaces_.publishValidated(latest);
-        leaveSessionCall();
+    if (blockingDepth_ == 0 && sessionCallDepth_ == 0 && callDepth_ == 0) {
+        surfaceDeliveriesThisCall_ = 0;
+        callDepth_ = 1;
+        service();
+        callDepth_ = 0;
     }
-    flushingSurface_ = false;
-    if (hasDeferredSurface_) window_.wakeDispatch();
 }
 
-void TeardownGate::requestStop() noexcept {
-    if (stopRequested_ && stopLifetime_ == gate_.lifetime()) return;
-    stopRequested_ = true;
-    stopLifetime_ = gate_.lifetime();
-    completedLifetime_ = 0;
-    gate_.close();
-    if (!gate_.callActive()) gate_.pump();
+bool FrameGate::frame(uint64_t nowNs, uint64_t syntheticIntervalNs) noexcept {
+    CallScope call(*this);
+    if (busy() || closeLatched_) {
+        if (droppedFrames_ != UINT64_MAX) ++droppedFrames_;
+        return false;
+    }
+    if (havePendingSurface_) flushSurfaces();
+    // Surface callbacks can synchronously open a blocking scope or latch close.
+    if (busy() || closeLatched_ || havePendingSurface_) {
+        if (droppedFrames_ != UINT64_MAX) ++droppedFrames_;
+        return false;
+    }
+    motchi_rt_status status;
+    {
+        SessionScope dispatch(*this);
+        status = session_.frame(nowNs, syntheticIntervalNs);
+    }
+    if (closeLatched_) clearPending();
+    return status == MOTCHI_RT_OK || status == MOTCHI_RT_DROPPED;
 }
 
-void TeardownGate::pump() noexcept {
-    if (stopRequested_ && stopLifetime_ == gate_.lifetime() && completedLifetime_ != stopLifetime_)
-        gate_.close();
-    gate_.pump();
-    if (stopRequested_ && !gate_.callActive() && stopLifetime_ == gate_.lifetime() &&
-        gate_.session_.state() == MOTCHI_RT_STATE_STOPPED)
-        completedLifetime_ = stopLifetime_;
+uint8_t FrameGate::input(motchi_rt_input_event event) noexcept {
+    CallScope call(*this);
+    SessionScope dispatch(*this);
+    return session_.input(event);
 }
 
-bool TeardownGate::windowDestroyPermitted() const noexcept {
-    if (!stopRequested_ || gate_.callActive() || gate_.session_.state() != MOTCHI_RT_STATE_STOPPED ||
-        stopLifetime_ != gate_.lifetime() ||
-        completedLifetime_ != stopLifetime_) return false;
-    return true;
+void FrameGate::cancel() noexcept {
+    CallScope call(*this);
+    SessionScope dispatch(*this);
+    session_.cancel();
 }
 
-bool TeardownGate::unloadPermitted() const noexcept {
-    return windowDestroyPermitted();
+void FrameGate::close() noexcept {
+    CallScope call(*this);
+    closeLatched_ = true;
+}
+
+void FrameGate::pump() noexcept {
+    CallScope call(*this);
+    if (busy()) return;
+    if (closeLatched_ && !closeExecuted_) service();
+    if (busy()) return;
+    {
+        SessionScope dispatch(*this);
+        session_.pump();
+    }
+}
+
+bool FrameGate::teardownPermitted() const noexcept {
+    return lifetimeStarted_ && closeExecuted_ && session_.state() == MOTCHI_RT_STATE_STOPPED &&
+           callDepth_ == 0 && !busy();
 }
 
 }  // namespace motchi::host

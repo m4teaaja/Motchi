@@ -3,12 +3,11 @@
 
 #include <cstdint>
 #include <string_view>
+#include <utility>
 
 #include "motchi/host/session.h"
 
 namespace motchi::host {
-
-class FrameGate;
 
 struct SurfaceFacts {
     uint64_t window = 0;
@@ -31,111 +30,104 @@ enum class SurfaceResult : uint8_t {
     RestartRequired,
 };
 
-class SurfaceTracker {
-public:
-    SurfaceTracker(const SurfaceTracker&) = delete;
-    SurfaceTracker& operator=(const SurfaceTracker&) = delete;
-    SurfaceTracker(SurfaceTracker&&) = delete;
-    SurfaceTracker& operator=(SurfaceTracker&&) = delete;
-
-    SurfaceResult publish(const SurfaceFacts& facts) noexcept;
-    [[nodiscard]] SurfaceResult lastResult() const noexcept { return lastResult_; }
-    [[nodiscard]] motchi_rt_status lastStatus() const noexcept { return lastStatus_; }
-    [[nodiscard]] bool published() const noexcept { return havePublished_; }
-
-private:
-    friend class FrameGate;
-    SurfaceTracker(Session& session, uint64_t approvedWindow) noexcept
-        : session_(session), approvedWindow_(approvedWindow) {}
-    void attach(FrameGate* gate) noexcept { gate_ = gate; }
-    void reject(motchi_rt_status status, SurfaceResult result) noexcept {
-        lastStatus_ = status;
-        lastResult_ = result;
-    }
-    motchi_rt_status validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept;
-    bool equalPublished(const motchi_rt_surface_info& surface) const noexcept;
-    SurfaceResult publishValidated(const SurfaceFacts& facts) noexcept;
-
-    Session& session_;
-    const uint64_t approvedWindow_;
-    motchi_rt_surface_info published_{};
-    uint64_t publishedRuntimeGeneration_ = 0;
-    SurfaceResult lastResult_ = SurfaceResult::Rejected;
-    motchi_rt_status lastStatus_ = MOTCHI_RT_OK;
-    bool havePublished_ = false;
-    FrameGate* gate_ = nullptr;
-};
-
+// Owns the sole Session for one approved host window. All host events enter
+// through this object so dispatch, deferred surfaces, close and teardown share
+// one lifetime and one busy state.
 class FrameGate {
 public:
-    class BlockingOperation {
+    class BlockingScope {
     public:
-        explicit BlockingOperation(FrameGate& gate) noexcept : gate_(&gate) { gate_->beginBlocking(); }
-        ~BlockingOperation() { if (gate_) gate_->endBlocking(); }
-        BlockingOperation(const BlockingOperation&) = delete;
-        BlockingOperation& operator=(const BlockingOperation&) = delete;
-        BlockingOperation(BlockingOperation&& other) noexcept : gate_(other.gate_) { other.gate_ = nullptr; }
-        BlockingOperation& operator=(BlockingOperation&&) = delete;
+        ~BlockingScope() noexcept;
+        BlockingScope(const BlockingScope&) = delete;
+        BlockingScope& operator=(const BlockingScope&) = delete;
+        BlockingScope(BlockingScope&& other) noexcept : gate_(std::exchange(other.gate_, nullptr)) {}
+        BlockingScope& operator=(BlockingScope&&) = delete;
 
     private:
+        friend class FrameGate;
+        explicit BlockingScope(FrameGate& gate) noexcept;
         FrameGate* gate_;
     };
 
-    FrameGate(const motchi_rt_api_v1& api, WindowPort& window, uint64_t approvedWindow) noexcept
-        : window_(window), session_(api, window), surfaces_(session_, approvedWindow) { surfaces_.attach(this); }
+    FrameGate(const motchi_rt_api_v1& api, WindowPort& window, uint64_t approvedWindow) noexcept;
+    ~FrameGate() = default;
     FrameGate(const FrameGate&) = delete;
     FrameGate& operator=(const FrameGate&) = delete;
     FrameGate(FrameGate&&) = delete;
     FrameGate& operator=(FrameGate&&) = delete;
 
-    [[nodiscard]] BlockingOperation blockingOperation() noexcept { return BlockingOperation(*this); }
-    motchi_rt_status start(uint64_t handle, std::string_view root, uint32_t readyTimeoutMs) noexcept;
-    void pump() noexcept;
-    void close() noexcept;
-    bool frame(uint64_t nowNs, uint64_t syntheticIntervalNs = 0) noexcept;
+    [[nodiscard]] BlockingScope blockingScope() noexcept { return BlockingScope(*this); }
+    motchi_rt_status start(std::string_view root, uint32_t readyTimeoutMs) noexcept;
     SurfaceResult surface(const SurfaceFacts& facts) noexcept;
+    bool frame(uint64_t nowNs, uint64_t syntheticIntervalNs = 0) noexcept;
+    uint8_t input(motchi_rt_input_event event) noexcept;
+    void cancel() noexcept;
+    void close() noexcept;
+    void pump() noexcept;
+
+    [[nodiscard]] motchi_rt_status result() const noexcept { return session_.result(); }
     [[nodiscard]] uint32_t state() const noexcept { return session_.state(); }
+    [[nodiscard]] uint64_t runtimeGeneration() const noexcept { return session_.runtimeGeneration(); }
+    [[nodiscard]] SurfaceResult surfaceResult() const noexcept { return surfaceResult_; }
+    [[nodiscard]] motchi_rt_status surfaceStatus() const noexcept { return surfaceStatus_; }
     [[nodiscard]] uint64_t droppedFrames() const noexcept { return droppedFrames_; }
-    [[nodiscard]] SurfaceTracker& surfaces() noexcept { return surfaces_; }
+    [[nodiscard]] bool teardownPermitted() const noexcept;
+    [[nodiscard]] bool unloadPermitted() const noexcept { return teardownPermitted(); }
 
 private:
-    friend class TeardownGate;
-    void beginBlocking() noexcept { ++blockingDepth_; }
-    void endBlocking() noexcept;
-    void flushDeferredSurface() noexcept;
-    void enterSessionCall() noexcept { ++sessionCallDepth_; }
-    void leaveSessionCall() noexcept;
+    class CallScope {
+    public:
+        explicit CallScope(FrameGate& gate) noexcept;
+        ~CallScope() noexcept;
+        CallScope(const CallScope&) = delete;
+        CallScope& operator=(const CallScope&) = delete;
+    private:
+        FrameGate& gate_;
+    };
+    class SessionScope {
+    public:
+        explicit SessionScope(FrameGate& gate) noexcept;
+        ~SessionScope() noexcept;
+        SessionScope(const SessionScope&) = delete;
+        SessionScope& operator=(const SessionScope&) = delete;
+    private:
+        FrameGate& gate_;
+    };
+
+    friend class BlockingScope;
+    void leaveCall() noexcept;
+    void leaveBlocking() noexcept;
+    void service() noexcept;
+    void flushSurfaces() noexcept;
+    [[nodiscard]] bool busy() const noexcept { return blockingDepth_ != 0 || sessionCallDepth_ != 0; }
+    [[nodiscard]] bool validate(const SurfaceFacts& facts, motchi_rt_surface_info& out) const noexcept;
+    [[nodiscard]] bool usable(const SurfaceFacts& facts) const noexcept;
+    void rememberSurface(const SurfaceFacts& facts) noexcept;
+    void clearPending() noexcept;
+    void publish(const SurfaceFacts& facts) noexcept;
 
     WindowPort& window_;
+    const uint64_t approvedWindow_;
     Session session_;
-    SurfaceTracker surfaces_;
-    SurfaceFacts deferredSurface_{};
+    SurfaceFacts pendingSurface_{};
+    motchi_rt_surface_info publishedSurface_{};
+    SurfaceResult surfaceResult_ = SurfaceResult::Rejected;
+    motchi_rt_status surfaceStatus_ = MOTCHI_RT_OK;
+    uint64_t publishedRuntimeGeneration_ = 0;
     uint64_t droppedFrames_ = 0;
+    uint64_t lifetime_ = 0;
     uint32_t blockingDepth_ = 0;
     uint32_t sessionCallDepth_ = 0;
-    uint64_t lifetime_ = 0;
-    uint64_t pendingLifetime_ = 0;
-    [[nodiscard]] bool callActive() const noexcept { return sessionCallDepth_ != 0; }
-    [[nodiscard]] uint64_t lifetime() const noexcept { return lifetime_; }
-    bool hasDeferredSurface_ = false;
-    bool flushingSurface_ = false;
-};
-
-// Session owns runtime destruction and its WindowPort. This gate exposes the
-// corresponding permission to any additional host-owned surface or image owner.
-class TeardownGate {
-public:
-    explicit TeardownGate(FrameGate& gate) noexcept : gate_(gate) {}
-    void requestStop() noexcept;
-    void pump() noexcept;
-    [[nodiscard]] bool windowDestroyPermitted() const noexcept;
-    [[nodiscard]] bool unloadPermitted() const noexcept;
-
-private:
-    FrameGate& gate_;
-    bool stopRequested_ = false;
-    uint64_t stopLifetime_ = 0;
-    uint64_t completedLifetime_ = 0;
+    uint32_t callDepth_ = 0;
+    uint32_t surfaceDeliveriesThisCall_ = 0;
+    bool havePendingSurface_ = false;
+    bool havePublishedSurface_ = false;
+    bool lostFocus_ = false;
+    bool lostVisibility_ = false;
+    bool lostUsability_ = false;
+    bool closeLatched_ = false;
+    bool closeExecuted_ = false;
+    bool lifetimeStarted_ = false;
 };
 
 }  // namespace motchi::host
