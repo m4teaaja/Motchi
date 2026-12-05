@@ -85,27 +85,53 @@ func TestPreserveBatchAllocatesAboveJournaledEntries(t *testing.T) {
 	}
 }
 
-// Preserving the identical denial again is idempotent: it adds no entry.
-func TestPreserveIdenticalDenialAgainIsIdempotent(t *testing.T) {
+// Equal payloads in separate batches are separate events (a coarse clock and one
+// request can produce them). The later one must not be absorbed by the earlier.
+func TestPreserveIdenticalDenialInLaterBatchIsKept(t *testing.T) {
 	journal := NewMemoryDenialJournal(8)
 	store := preserveBatchStore(journal, 5)
 	denial := preserveBatchDenial("qa.repeat")
-	other := preserveBatchDenial("qa.other")
-	ctx := context.Background()
+	for batch := 1; batch <= 2; batch++ {
+		if err := store.PreserveDenialsContext(context.Background(), []DiscordAudit{denial}); err != nil {
+			t.Fatalf("batch %d: %v", batch, err)
+		}
+	}
+	entries := requireJournalEntries(t, journal, 2)
+	if entries[0].ID != 6 || entries[1].ID != 7 || entries[0].DiscordAudit != denial || entries[1].DiscordAudit != denial {
+		t.Fatalf("journal %+v, want the denial at 6 and 7", entries)
+	}
+}
 
-	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{denial}); err != nil {
-		t.Fatalf("first preservation: %v", err)
+// A failed journal read must not release the positions of the batch: the primary
+// may already hold them.
+type onceUnreadableJournal struct {
+	*MemoryDenialJournal
+	failed *bool
+}
+
+func (j onceUnreadableJournal) EntriesContext(ctx context.Context) ([]AuditEvent, error) {
+	if !*j.failed {
+		*j.failed = true
+		return nil, ErrUnavailable
 	}
-	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{other}); err != nil {
-		t.Fatalf("distinct denial: %v", err)
+	return j.MemoryDenialJournal.EntriesContext(ctx)
+}
+
+func TestPreserveUnreadableJournalStillReservesIDs(t *testing.T) {
+	journal := onceUnreadableJournal{NewMemoryDenialJournal(8), new(bool)}
+	store := preserveBatchStore(journal, 5)
+	ctx := context.Background()
+	allow := preserveBatchDenial("qa.committed_allow")
+	allow.Outcome = "allow"
+	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{preserveBatchDenial("qa.committed_deny"), allow}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unreadable journal err=%v, want ErrUnavailable", err)
 	}
-	before := requireJournalEntries(t, journal, 2)
-	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{denial}); err != nil {
-		t.Fatalf("repeated identical denial: %v", err)
+	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{preserveBatchDenial("qa.after_recovery")}); err != nil {
+		t.Fatalf("denial after journal recovery: %v", err)
 	}
-	after := requireJournalEntries(t, journal, 2)
-	if len(after) != len(before) || after[0] != before[0] || after[1] != before[1] {
-		t.Fatalf("repeated identical denial changed the journal: before %+v after %+v", before, after)
+	// Floor 5: the failed batch may occupy 6 and 7.
+	if entries := requireJournalEntries(t, journal.MemoryDenialJournal, 1); entries[0].ID != 8 {
+		t.Fatalf("journal ID %d, want 8", entries[0].ID)
 	}
 }
 
@@ -209,19 +235,16 @@ func TestPreserveBatchReservesIDsOfAllowedRecords(t *testing.T) {
 	}
 }
 
-// Two staged denials with identical fields are two denials. Repeating the same
-// batch still adds nothing.
+// Two staged denials with identical fields are two denials.
 func TestPreserveIdenticalDenialsInOneBatchAreBothKept(t *testing.T) {
 	journal := NewMemoryDenialJournal(8)
 	store := preserveBatchStore(journal, 5)
 	denial := preserveBatchDenial("qa.twins")
-	for round := 1; round <= 2; round++ {
-		if err := store.PreserveDenialsContext(context.Background(), []DiscordAudit{denial, denial}); err != nil {
-			t.Fatalf("round %d: %v", round, err)
-		}
-		entries := requireJournalEntries(t, journal, 2)
-		if entries[0].ID >= entries[1].ID {
-			t.Fatalf("round %d: IDs %d then %d are not increasing", round, entries[0].ID, entries[1].ID)
-		}
+	if err := store.PreserveDenialsContext(context.Background(), []DiscordAudit{denial, denial}); err != nil {
+		t.Fatalf("twin batch: %v", err)
+	}
+	entries := requireJournalEntries(t, journal, 2)
+	if entries[0].ID != 6 || entries[1].ID != 7 {
+		t.Fatalf("journal IDs %d and %d, want 6 and 7", entries[0].ID, entries[1].ID)
 	}
 }

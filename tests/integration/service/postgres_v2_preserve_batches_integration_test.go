@@ -8,7 +8,7 @@ import (
 
 // Two separate preservation batches in one primary outage must each journal
 // their own denial with a fresh event ID. Restart reconciliation must accept
-// the journal and write each denial to the primary audit exactly once, in the
+// the journal and write each journaled event to the primary audit once, in the
 // order it was journaled.
 func TestDurableV2SeparatePreservationBatchesInOneOutage(t *testing.T) {
 	f := newV2GuardFixture(t)
@@ -31,25 +31,25 @@ func TestDurableV2SeparatePreservationBatchesInOneOutage(t *testing.T) {
 		t.Fatalf("journaled event IDs %d then %d are not strictly increasing", entries[0].ID, entries[1].ID)
 	}
 
-	// The identical denial preserved again must not add a journal entry.
+	// An equal payload in a later batch is its own event and must survive.
 	if err := f.store.PreserveDenialsContext(f.ctx, []svc.DiscordAudit{first}); err != nil {
-		t.Fatalf("repeated identical preservation: %v", err)
+		t.Fatalf("equal later preservation: %v", err)
 	}
 	again, err := f.journal.EntriesContext(f.ctx)
-	if err != nil || len(again) != 2 || again[0] != entries[0] || again[1] != entries[1] {
-		t.Fatalf("repeated identical preservation changed the journal (err=%v): before %+v after %+v", err, entries, again)
+	if err != nil || len(again) != 3 || again[0] != entries[0] || again[1] != entries[1] || again[2].ID <= again[1].ID {
+		t.Fatalf("equal later denial missing from the journal (err=%v): before %+v after %+v", err, entries, again)
 	}
-
+	requireSameAudit(t, "equal later journaled payload", again[2].DiscordAudit, first)
 	f.restart("restart after separate preservation batches")
 
 	firstRows := f.primaryRows("first denial after restart", first.Action)
 	secondRows := f.primaryRows("second denial after restart", second.Action)
-	if len(firstRows) != 1 || len(secondRows) != 1 {
-		t.Fatalf("primary audit holds %d and %d rows, want exactly one each", len(firstRows), len(secondRows))
+	if len(firstRows) != 2 || len(secondRows) != 1 {
+		t.Fatalf("primary audit holds %d and %d rows, want two and one", len(firstRows), len(secondRows))
 	}
 	requireSameAudit(t, "first primary payload", firstRows[0].DiscordAudit, first)
 	requireSameAudit(t, "second primary payload", secondRows[0].DiscordAudit, second)
-	if firstRows[0].ID != entries[0].ID || secondRows[0].ID != entries[1].ID {
+	if firstRows[0].ID != entries[0].ID || secondRows[0].ID != entries[1].ID || firstRows[1].ID != again[2].ID {
 		t.Fatalf("primary event IDs %d and %d, want journaled IDs %d and %d",
 			firstRows[0].ID, secondRows[0].ID, entries[0].ID, entries[1].ID)
 	}

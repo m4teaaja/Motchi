@@ -709,12 +709,18 @@ func (p *PostgresV2Store) PreserveDenialsContext(ctx context.Context, records []
 
 // preserveDenialsLocked journals staged denials during a primary outage. The
 // failed batch may already have committed in primary, so every position it holds
-// (allowed records included) stays reserved: later IDs start above the protected
-// checkpoint, every reservation and every journaled entry. A batch preserved a
-// second time adds nothing; identical records within one batch are all kept.
+// (allowed records included) is reserved before anything can fail: later IDs
+// start above the protected checkpoint, every reservation and every journaled
+// entry. Each call is its own batch; equal payloads are separate events.
 // The caller holds p.mu.
 func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []DiscordAudit, last uint64) error {
-	var journaled []AuditEvent
+	last = max(last, p.reservedAuditID)
+	count := uint64(len(records))
+	if count > math.MaxUint64-last {
+		p.failClosed()
+		return ErrUnavailable
+	}
+	p.reservedAuditID = last + count
 	if slices.ContainsFunc(records, func(record DiscordAudit) bool { return record.Outcome == "deny" }) {
 		// The caller may already be canceled (Commit's early-return path). The
 		// read is bounded on its own, so cancellation cannot drop a denial.
@@ -725,19 +731,15 @@ func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []D
 			p.failClosed()
 			return ErrUnavailable
 		}
-		journaled = entries
+		for _, entry := range entries {
+			last = max(last, entry.ID)
+		}
+		if count > math.MaxUint64-last {
+			p.failClosed()
+			return ErrUnavailable
+		}
+		p.reservedAuditID = last + count
 	}
-	last = max(last, p.reservedAuditID)
-	for _, entry := range journaled {
-		last = max(last, entry.ID)
-	}
-	if uint64(len(records)) > math.MaxUint64-last {
-		p.failClosed()
-		return ErrUnavailable
-	}
-	p.reservedAuditID = last + uint64(len(records))
-	// Each already journaled entry accounts for at most one record of this batch.
-	matched := make([]bool, len(journaled))
 	var first error
 	for _, record := range records {
 		last++
@@ -749,9 +751,6 @@ func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []D
 			first = ErrUnavailable
 			break
 		}
-		if matchJournaledDenial(journaled, matched, record) {
-			continue
-		}
 		if err := p.journal.Append(AuditEvent{ID: last, DiscordAudit: record}); err != nil {
 			first = ErrUnavailable
 			break
@@ -759,17 +758,6 @@ func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []D
 	}
 	p.failClosed()
 	return first
-}
-
-// matchJournaledDenial consumes one unmatched entry holding record exactly.
-func matchJournaledDenial(entries []AuditEvent, matched []bool, record DiscordAudit) bool {
-	for i, entry := range entries {
-		if !matched[i] && entry.DiscordAudit == record {
-			matched[i] = true
-			return true
-		}
-	}
-	return false
 }
 func (p *PostgresV2Store) Close(ctx context.Context) error {
 	if p == nil {
