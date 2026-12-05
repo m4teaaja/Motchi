@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -60,6 +61,8 @@ func (c *blockedConsumeAckConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
+func (c *pipeTestClock) Tick() uint64 { return c.mono }
+
 func (c *pipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 	return c.utc, c.mono, c.host, nil
 }
@@ -68,6 +71,8 @@ type elapsedPipeTestClock struct {
 	start time.Time
 	host  uint64
 }
+
+func (c elapsedPipeTestClock) Tick() uint64 { return uint64(time.Since(c.start) / time.Millisecond) }
 
 func (c elapsedPipeTestClock) Sample() (time.Time, uint64, uint64, error) {
 	now := time.Now()
@@ -300,6 +305,10 @@ func (v pipeTestVerified) VerifyPayload(b []byte) error {
 }
 
 func writeController(c net.Conn, kind uint16, g, seq uint32, payload []byte) error {
+	return writeControllerFrames(c, makeControllerFrame(kind, g, seq, payload))
+}
+
+func makeControllerFrame(kind uint16, g, seq uint32, payload []byte) []byte {
 	raw := make([]byte, pipeV2Header+len(payload))
 	copy(raw, "MTSP")
 	raw[4] = 2
@@ -308,6 +317,18 @@ func writeController(c net.Conn, kind uint16, g, seq uint32, payload []byte) err
 	binary.LittleEndian.PutUint32(raw[16:20], g)
 	binary.LittleEndian.PutUint32(raw[20:24], uint32(len(payload)))
 	copy(raw[24:], payload)
+	return raw
+}
+
+func writeControllerFrames(c net.Conn, frames ...[]byte) error {
+	total := 0
+	for _, frame := range frames {
+		total += len(frame)
+	}
+	raw := make([]byte, 0, total)
+	for _, frame := range frames {
+		raw = append(raw, frame...)
+	}
 	for len(raw) > 0 {
 		n, e := c.Write(raw)
 		if e != nil {
@@ -332,6 +353,112 @@ func readProvider(c net.Conn) ([]byte, error) {
 		return nil, e
 	}
 	return append(out, p...), nil
+}
+
+func TestPipeV2RetiredGenerationIngressFloodFaultsPair(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	now := time.Now().UTC()
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, nil, nil)
+	}()
+
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(frame[6:8]) != p2Entitlements {
+		t.Fatalf("expected generation-1 entitlements: %v", err)
+	}
+	if err := writeController(client, p2Cancel, 1, 3, nil); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(frame[6:8]) != p2Cancelled {
+		t.Fatalf("expected generation-1 cancellation: %v", err)
+	}
+	if err := writeController(client, p2DeviceAuth, 2, 4, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(frame[6:8]) != p2Entitlements {
+		t.Fatalf("expected generation-2 entitlements: %v", err)
+	}
+
+	// CANCEL is valid and stale after generation 1 retires. Every such ingress
+	// frame still consumes generation 1's budget, and overflow faults the pair.
+	flood := make([][]byte, 0, pipeV2MaxFramesPerGeneration+1)
+	for i := uint32(0); i <= pipeV2MaxFramesPerGeneration; i++ {
+		flood = append(flood, makeControllerFrame(p2Cancel, 1, 5+i, nil))
+	}
+	_ = writeControllerFrames(client, flood...)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(fmt.Sprint(err), "frame_budget") {
+			t.Fatalf("expected frame-budget pair fault, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("retired-generation frame flood did not fault the pair")
+	}
+}
+
+func TestPipeV2SkippedGenerationFloodFaultsPair(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	now := time.Now().UTC()
+	c := &Coordinator{fixture: true, service: &pipeTestService{}, host: policy.Host{Environment: policy.Test, Profile: "standalone-dev-windows-x64", OSBuild: 22631, ABIMajor: 1}, timeout: time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ServePipeV2Fixture(ctx, server, c, func(context.Context, byte, bool) (Session, []Channel, error) {
+			return Session("fixture-session"), []Channel{Stable}, nil
+		}, &pipeTestClock{utc: now, mono: 100, host: 120000}, nil, nil)
+	}()
+
+	if err := writeController(client, p2Hello, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readProvider(client); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeController(client, p2DeviceAuth, 1<<20, 2, []byte{1, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := readProvider(client); err != nil || binary.LittleEndian.Uint16(frame[6:8]) != p2Entitlements {
+		t.Fatalf("expected entitlements: %v", err)
+	}
+	// Drain whatever else the provider emits so the fault is not a write stall.
+	go func() {
+		for {
+			if _, err := readProvider(client); err != nil {
+				return
+			}
+		}
+	}()
+	// Distinct lower IDs that were never opened share one budget.
+	flood := make([][]byte, 0, pipeV2MaxFramesPerGeneration+1)
+	for i := uint32(0); i <= pipeV2MaxFramesPerGeneration; i++ {
+		flood = append(flood, makeControllerFrame(p2Cancel, 1+i, 3+i, nil))
+	}
+	_ = writeControllerFrames(client, flood...)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(fmt.Sprint(err), "frame_budget") {
+			t.Fatalf("expected frame-budget pair fault, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("skipped-generation frame flood did not fault the pair")
+	}
 }
 
 type stallingService struct {

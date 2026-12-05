@@ -115,6 +115,8 @@ type pipeClock struct{ start time.Time }
 
 func newPipeClock() *pipeClock { return &pipeClock{start: time.Now()} }
 
+func (c *pipeClock) Tick() uint64 { return uint64(time.Since(c.start) / time.Millisecond) }
+
 func (c *pipeClock) Sample() (time.Time, uint64, uint64, error) {
 	mono := uint64(time.Since(c.start) / time.Millisecond)
 	return time.Now(), mono, mono + 120000, nil

@@ -96,6 +96,8 @@ type fixedV2Clock struct {
 	err        error
 }
 
+func (c *fixedV2Clock) Tick() uint64 { return c.mono }
+
 func (c *fixedV2Clock) Sample() (time.Time, uint64, uint64, error) {
 	return c.utc, c.mono, c.host, c.err
 }
@@ -406,28 +408,24 @@ func TestCommitReadyV1CompatibilityDoesNotRequireApplicability(t *testing.T) {
 }
 
 func TestPipeV2FrameBudgetFaultsOnOverflow(t *testing.T) {
-	var frames uint32 = pipeV2MaxFramesPerGeneration
+	frames := map[uint32]uint32{2: pipeV2MaxFramesPerGeneration}
 	// At the combined budget, a further ingress or egress frame faults.
-	if err := chargeFrame(&frames, 2, 2); err == nil {
+	if err := chargeGenerationFrame(frames, 2); err == nil {
 		t.Fatal("frame at the generation budget was accepted")
 	}
-	// Generation-0 control frames and frames for another generation are not billed.
-	if err := chargeFrame(&frames, 2, 0); err != nil {
+	// Generation-0 control frames are not billed; other generations count alone.
+	if err := chargeGenerationFrame(frames, 0); err != nil || frames[0] != 0 {
 		t.Fatalf("generation-0 frame billed against the budget: %v", err)
 	}
-	if err := chargeFrame(&frames, 2, 3); err != nil {
-		t.Fatalf("frame for another generation billed against the budget: %v", err)
+	if err := chargeGenerationFrame(frames, 3); err != nil || frames[3] != 1 {
+		t.Fatalf("other generation not billed separately: %v", err)
 	}
 	// Below the budget, frames are accepted and advance the counter.
-	var under uint32 = pipeV2MaxFramesPerGeneration - 1
-	if err := chargeFrame(&under, 2, 2); err != nil {
-		t.Fatalf("frame under the budget faulted: %v", err)
-	}
-	if under != pipeV2MaxFramesPerGeneration {
-		t.Fatalf("counter did not advance to the budget: %d", under)
+	under := map[uint32]uint32{2: pipeV2MaxFramesPerGeneration - 1}
+	if err := chargeGenerationFrame(under, 2); err != nil || under[2] != pipeV2MaxFramesPerGeneration {
+		t.Fatalf("frame under the budget: count %d, error %v", under[2], err)
 	}
 }
-
 func TestPipeOwnedStageCannotBeReleasedThroughArtifact(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "owned-stage")
 	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
