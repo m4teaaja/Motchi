@@ -230,9 +230,12 @@ int runRestartCase(const std::filesystem::path& root,unsigned serial,const Resta
     if(fixture&&c.fixture==RestartFixture::markerAndOld) fixture=protectedFile(dir/L"state-v1.json",oldBytes);
     if(!fixture) { std::wcerr<<L"BLOCKED: restart fixture setup; case="<<c.name<<L"\n"; return 2; }
     const std::wstring event=L"Local\\MotchiNativeTufRestart-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(serial);
+    // An event that already exists could be signalled and fake the checkpoint.
     HANDLE barrier=CreateEventW(nullptr,TRUE,FALSE,event.c_str());
+    const bool barrierExisted=barrier&&GetLastError()==ERROR_ALREADY_EXISTS;
     HANDLE release=CreateEventW(nullptr,TRUE,FALSE,(event+L"-release").c_str());
-    if(!barrier||!release) {
+    const bool releaseExisted=release&&GetLastError()==ERROR_ALREADY_EXISTS;
+    if(!barrier||!release||barrierExisted||releaseExisted) {
         if(barrier) CloseHandle(barrier);
         if(release) CloseHandle(release);
         std::wcerr<<L"BLOCKED: restart event setup; case="<<c.name<<L"\n"; return 2;
@@ -247,6 +250,8 @@ int runRestartCase(const std::filesystem::path& root,unsigned serial,const Resta
     const bool killed=started&&writer.terminateVerified(kRestartKillCode,writerExit);
     CloseHandle(release); CloseHandle(barrier);
     if(!parked||!killed) { std::wcerr<<L"FAIL: "<<c.name<<L": writer did not park and die with code 91; exit="<<writerExit<<L"\n"; return 1; }
+    // What the dead writer left behind, taken before any Load can change it.
+    const auto atDeath=committed(dir);
     RestartProcess reader;
     if(!reader.start(restartQuote(exe)+L" --restart-load "+restartQuote(dir.wstring()))) { std::wcerr<<L"FAIL: "<<c.name<<L": reader launch failed\n"; return 1; }
     if(WaitForSingleObject(reader.process,kRestartReadTimeoutMs)!=WAIT_OBJECT_0) {
@@ -258,12 +263,19 @@ int runRestartCase(const std::filesystem::path& root,unsigned serial,const Resta
     if(std::find(c.accepted.begin(),c.accepted.end(),readerExit)==c.accepted.end()) {
         std::wcerr<<L"FAIL: "<<c.name<<L": fresh Load exit "<<readerExit<<L" not accepted\n"; return 1;
     }
-    const auto now=committed(dir);
-    const auto markerFound=now.find(L"enrollment-v1.json");
-    const bool markerOk=c.markerPresent?(markerFound!=now.end()&&markerFound->second==marker):markerFound==now.end();
+    const auto markerFound=atDeath.find(L"enrollment-v1.json");
+    const bool markerOk=c.markerPresent?(markerFound!=atDeath.end()&&markerFound->second==marker):markerFound==atDeath.end();
     bool stateOk=false;
-    for(const auto choice:c.state) stateOk=stateOk||committedIs(now,L"state-v1.json",choice,oldBytes,freshBytes);
-    if(!markerOk||!stateOk) { std::wcerr<<L"FAIL: "<<c.name<<L": committed bytes not exact after restart\n"; return 1; }
+    DWORD expectedExit=0;
+    for(const auto choice:c.state) {
+        if(!committedIs(atDeath,L"state-v1.json",choice,oldBytes,freshBytes)) continue;
+        stateOk=true;
+        expectedExit=choice==Committed::old?kRestartOldCode:choice==Committed::fresh?kRestartNewCode:
+            restartFailureCode(Category::state_missing,Phase::locked_read);
+    }
+    if(!markerOk||!stateOk) { std::wcerr<<L"FAIL: "<<c.name<<L": committed bytes not exact after writer death\n"; return 1; }
+    if(readerExit!=expectedExit) { std::wcerr<<L"FAIL: "<<c.name<<L": fresh Load exit "<<readerExit<<L" does not match the bytes on disk\n"; return 1; }
+    if(committed(dir)!=atDeath) { std::wcerr<<L"FAIL: "<<c.name<<L": Load changed committed bytes\n"; return 1; }
     std::wcout<<L"PASS: "<<c.name<<L" (fresh Load exit "<<readerExit<<L")\n";
     return 0;
 }
