@@ -422,8 +422,8 @@ func TestDurableProviderAuditRefusalReturnsGenericAndRecoversDenial(t *testing.T
 	w := f.h.request("POST", qaPoll, jsonText(f.h.proof(c, nil, false)), "")
 	f.dropRefusal("refuse_provider_outage")
 	f.h.requireNotReady(w)
-	if w.Header().Get("Retry-After") == "10" {
-		t.Fatal("uncommitted provider denial advertised the terminal 10-second hint")
+	if got := w.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("uncommitted provider denial Retry-After = %q, want exact generic value 1", got)
 	}
 	if f.store.Ready(f.ctx) {
 		t.Fatal("terminal audit refusal did not fence the durable store")

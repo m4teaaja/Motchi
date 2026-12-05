@@ -540,7 +540,9 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 		if work.Phase == DiscordExchanging {
 			err := f.exchange(workCtx, &work, in.Verifier)
 			if err != nil {
-				f.cleanup(ctx, work.ID, "exchange_processing")
+				if !errors.Is(err, errProviderUnavailableUncommitted) {
+					f.cleanup(ctx, work.ID, "exchange_processing")
+				}
 				discordError(w, err)
 				return
 			}
@@ -559,7 +561,9 @@ func (s *Server) discordPoll(w http.ResponseWriter, r *http.Request) {
 			releaseLane = func() { s.authLane.ReleaseAndDispatch(laneID) }
 			out, err := f.issue(workCtx, work, s.Config.V2BindingKey, digest, in.Remember)
 			if err != nil {
-				f.cleanup(ctx, work.ID, "issuance_processing")
+				if !errors.Is(err, errProviderUnavailableUncommitted) {
+					f.cleanup(ctx, work.ID, "issuance_processing")
+				}
 				discordError(w, err)
 				return
 			}

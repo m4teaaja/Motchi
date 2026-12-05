@@ -9,6 +9,8 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -669,7 +671,15 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 	defer cancel()
 	result := error(ErrUnauth)
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
-		if !f.live(c) {
+		if c == nil || c.Epoch != f.epoch || c.Phase == DiscordTerminal {
+			return nil
+		}
+		_, livenessCause := f.livenessAt(c)
+		if livenessCause != "" {
+			if err := tx.Audit(f.audit(ctx, c, "discord.cleanup", "deny", livenessCause)); err != nil {
+				return err
+			}
+			c.Terminate()
 			return nil
 		}
 		if errors.Is(cause, ErrUnauth) || errors.Is(cause, ErrForbidden) {
@@ -695,15 +705,23 @@ func (f *DiscordV2) claimFailure(ctx context.Context, id string, cause error) er
 func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase DiscordPhase) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Second)
 	defer cancel()
-	var cleanupReason string
 	var committed bool
+	var outcome error
 	err := f.store.UpdateDiscord(ctx, DiscordSelector{ID: id}, func(c *DiscordClaim, tx DiscordTransaction) error {
 		if c == nil || c.Phase != phase {
 			return nil
 		}
+		if parent.Err() != nil {
+			outcome = ErrUnauth
+			return nil
+		}
 		now, cause := f.livenessAt(c)
 		if cause != "" {
-			cleanupReason = cause
+			if auditErr := tx.Audit(f.audit(ctx, c, "discord.cleanup", "deny", cause)); auditErr != nil {
+				return auditErr
+			}
+			c.Terminate()
+			outcome = ErrUnauth
 			return nil
 		}
 		if err := tx.Audit(f.auditAt(ctx, c, "discord.provider", "deny", "provider_unavailable", now.Lower)); err != nil {
@@ -713,18 +731,23 @@ func (f *DiscordV2) providerUnavailable(parent context.Context, id string, phase
 		committed = true
 		return nil
 	})
-	if cleanupReason != "" {
-		f.cleanup(ctx, id, cleanupReason)
-		return ErrUnauth
+	if outcome != nil {
+		return outcome
 	}
 	if err != nil || !committed {
-		return &APIError{Status: 503, Code: "not_ready"}
+		return errors.Join(&APIError{Status: 503, Code: "not_ready", RetryAfter: 1}, errProviderUnavailableUncommitted)
 	}
 	return &APIError{Status: 503, Code: "not_ready", RetryAfter: 10}
 }
 
+var errProviderUnavailableUncommitted = errors.New("provider outage terminal transition was not committed")
+
+// providerOutage reports whether a provider-seam error is an outage: the
+// client's unavailable category or a raw transport failure. Anything else,
+// including cancellation and unknown local errors, is not.
 func providerOutage(err error) bool {
-	return errors.Is(err, ErrUnavailable)
+	var transport net.Error
+	return errors.Is(err, ErrUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &transport)
 }
 
 func hwidDigest(key []byte, value string) string {

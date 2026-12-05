@@ -1,7 +1,10 @@
 package service
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -67,5 +70,73 @@ func TestDiscordClaimChangeIncludesCodeOnlyMutation(t *testing.T) {
 	after.Code = before.Code
 	if discordClaimChanged(before, after) {
 		t.Fatal("unchanged claim was recognized as mutated")
+	}
+}
+
+func TestProviderUnavailableRefusalUsesExactGenericRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	store := &cleanupJournalStore{claim: DiscordClaim{Challenge: Challenge{ID: "claim", ExpiresAt: now.Add(time.Minute)}, Epoch: "epoch", MonoUntil: time.Minute, Phase: DiscordExchanging}}
+	flow := &DiscordV2{store: newDurableV2Composition(store), epoch: "epoch",
+		qualifiedTime: func() (time.Time, time.Time, time.Duration, bool) { return now, now, 0, true }}
+	err := flow.providerUnavailable(context.Background(), "claim", DiscordExchanging)
+	var api *APIError
+	if !errors.As(err, &api) || api.Status != 503 || api.Code != "not_ready" || api.RetryAfter != 1 {
+		t.Fatalf("uncommitted outage response = %#v, want generic 503 not_ready Retry-After 1 (err %v)", api, err)
+	}
+	rr := httptest.NewRecorder()
+	discordError(rr, err)
+	if rr.Code != http.StatusServiceUnavailable || rr.Header().Get("Retry-After") != "1" {
+		t.Fatalf("generic outage wire response = %d Retry-After %q, want 503 and exact generic value 1", rr.Code, rr.Header().Get("Retry-After"))
+	}
+}
+
+type outageWaitStore struct {
+	*cleanupTestStore
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *outageWaitStore) UpdateDiscord(ctx context.Context, selector DiscordSelector, visit func(*DiscordClaim, DiscordTransaction) error) error {
+	close(s.entered)
+	<-s.release // Model a repository lock wait that does not observe request cancellation.
+	return s.cleanupTestStore.UpdateDiscord(ctx, selector, visit)
+}
+
+func TestProviderUnavailableChecksCancellationInsideSerializedTransition(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	base := &cleanupTestStore{claim: &DiscordClaim{Challenge: Challenge{ID: "claim", ExpiresAt: now.Add(time.Minute)}, Epoch: "epoch", MonoUntil: time.Minute, Phase: DiscordExchanging}}
+	store := &outageWaitStore{cleanupTestStore: base, entered: make(chan struct{}), release: make(chan struct{})}
+	flow := &DiscordV2{store: store, epoch: "epoch",
+		qualifiedTime: func() (time.Time, time.Time, time.Duration, bool) { return now, now, 0, true }}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- flow.providerUnavailable(ctx, "claim", DiscordExchanging) }()
+	<-store.entered
+	cancel()
+	close(store.release)
+	if err := <-done; !errors.Is(err, ErrUnauth) {
+		t.Fatalf("canceled outage transition = %v, want cancellation denial", err)
+	}
+	if base.claim.Phase != DiscordExchanging || len(base.audits) != 0 {
+		t.Fatalf("canceled transition changed claim/audit: phase=%v rows=%+v", base.claim.Phase, base.audits)
+	}
+}
+
+func TestExpiredWorkCancellationUsesAuditedLivenessCleanup(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	store := &cleanupTestStore{claim: &DiscordClaim{
+		Challenge: Challenge{ID: "claim", ExpiresAt: now}, Epoch: "epoch", Phase: DiscordExchanging,
+		MonoUntil: time.Second, Code: "disposable-code",
+	}}
+	flow := &DiscordV2{store: store, epoch: "epoch",
+		qualifiedTime: func() (time.Time, time.Time, time.Duration, bool) { return now, now, time.Second, true }}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // The original work context has already been canceled by its claim cutoff.
+	work := *store.claim
+	if err := flow.exchange(ctx, &work, "verifier"); !errors.Is(err, ErrUnauth) {
+		t.Fatalf("expired exchange = %v, want authentication failure", err)
+	}
+	if store.claim.Phase != DiscordTerminal || len(store.audits) != 1 || store.audits[0].Action != "discord.cleanup" || store.audits[0].Reason != "expired" {
+		t.Fatalf("expiry cleanup claim/audit = phase %v, rows %+v; want terminal and one audited expired cleanup", store.claim.Phase, store.audits)
 	}
 }

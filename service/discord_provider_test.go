@@ -1,0 +1,57 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+type providerRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f providerRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDiscordProviderClientClassifiesEveryOperation(t *testing.T) {
+	for _, operation := range []string{"redemption", "identity", "membership"} {
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			err    error
+			outage bool
+		}{
+			{name: "timeout", err: context.DeadlineExceeded, outage: true},
+			{name: "transport", err: io.ErrUnexpectedEOF, outage: true},
+			{name: "429", status: http.StatusTooManyRequests, body: "ignored", outage: true},
+			{name: "5xx", status: http.StatusBadGateway, body: "ignored", outage: true},
+			{name: "refused 3xx", status: http.StatusFound, outage: false},
+			{name: "malformed 200", status: http.StatusOK, body: `{"duplicate":1,"duplicate":2}`, outage: false},
+		} {
+			t.Run(operation+"/"+tc.name, func(t *testing.T) {
+				p := discordProvider{config: validFlowConfig(), http: &http.Client{Transport: providerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if tc.err != nil {
+						return nil, tc.err
+					}
+					return &http.Response{StatusCode: tc.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tc.body)), Request: r}, nil
+				})}}
+				var err error
+				switch operation {
+				case "redemption":
+					_, err = p.redeem(context.Background(), "code", strings.Repeat("a", 43))
+				case "identity":
+					_, err = p.Identity(context.Background(), "opaque-token")
+				case "membership":
+					_, err = p.Membership(context.Background(), "123456789012345678")
+				}
+				if got := providerOutage(err); got != tc.outage {
+					t.Fatalf("providerOutage(%v) = %t, want %t", err, got, tc.outage)
+				}
+				if tc.outage && !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("outage classified as %v, want ErrUnavailable", err)
+				}
+			})
+		}
+	}
+}
