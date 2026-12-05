@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check_matrix
 
@@ -41,6 +42,8 @@ def minimal_matrix():
             {"id": "s-two", "title": "two", "source": "fixture", "required": True,
              "window_modes": ["borderless"]},
             {"id": "s-opt", "title": "optional", "source": "fixture", "required": False},
+            {"id": "world-aligned-projection", "title": "world", "source": "fixture",
+             "required": False},
         ],
         "combinations": [
             combination("c-win", "windowed", "NVIDIA"),
@@ -77,9 +80,15 @@ class FixtureCase(unittest.TestCase):
     def set_matrix(self, doc):
         self.write_json(self.matrix_path, doc)
 
+    def profile_for(self, cid):
+        """The exact profile of a combination row in the fixture matrix on disk."""
+        doc = json.loads(self.matrix_path.read_text(encoding="utf-8"))
+        row = {item["id"]: item for item in doc["combinations"]}[cid]
+        return {dim: row[dim] for dim in check_matrix.DIMENSIONS}
+
     def evidence_bytes(self, cid, sid, **over):
         record = {"schema_version": 1, "artifact_sha256": CANDIDATE, "combination": cid,
-                  "scenario": sid, "profile": "fixture-profile", "outcome": "PASS",
+                  "scenario": sid, "profile": self.profile_for(cid), "outcome": "PASS",
                   "author": "alice", "assertions": [{"name": "checks", "result": "PASS"}]}
         record.update(over)
         return json.dumps(record).encode("utf-8")
@@ -102,10 +111,12 @@ class FixtureCase(unittest.TestCase):
         entry.update(over)
         return entry
 
-    def write_results(self, entries, candidate=CANDIDATE, feature_author=FEATURE_AUTHOR):
+    def write_results(self, entries, candidate=CANDIDATE, feature_author=FEATURE_AUTHOR,
+                      world_aligned=False):
         doc = {"schema_version": 1,
                "candidate": {"artifact_sha256": candidate, "label": "fixture candidate",
-                             "feature_author": feature_author},
+                             "feature_author": feature_author,
+                             "world_aligned_content": world_aligned},
                "results": entries}
         self.write_json(self.results_path, doc)
 
@@ -177,6 +188,7 @@ class CommittedMatrixTests(unittest.TestCase):
         fixture = FixtureCase()
         fixture.setUp()
         try:
+            fixture.set_matrix(raw)
             entries = []
             for sid, scenario in matrix["scenarios"].items():
                 if scenario["required"] and (scenario["window_modes"] is None
@@ -677,6 +689,132 @@ class StructuralTests(FixtureCase):
             "artifact_sha256": CANDIDATE, "label": "x", "feature_author": "c"},
             "results": [], "extra": 1})
         self.assert_invalid()
+
+
+class WorldAlignedStatementTests(FixtureCase):
+    """Finding 1: the candidate must state world_aligned_content either way."""
+
+    def _claim_windowed(self):
+        doc = minimal_matrix()
+        doc["combinations"][0]["claimed"] = True
+        doc["combinations"][0]["status"] = "NOT_RUN"
+        self.set_matrix(doc)
+
+    def test_missing_world_aligned_statement_is_invalid(self):
+        self._claim_windowed()
+        self.write_json(self.results_path, {"schema_version": 1, "candidate": {
+            "artifact_sha256": CANDIDATE, "label": "x", "feature_author": FEATURE_AUTHOR},
+            "results": [self.result("c-win", "s-one")]})
+        self.assert_invalid()
+
+    def test_non_boolean_world_aligned_statement_is_invalid(self):
+        for value in ("yes", 1, None):
+            with self.subTest(value=value):
+                self._claim_windowed()
+                self.write_json(self.results_path, {"schema_version": 1, "candidate": {
+                    "artifact_sha256": CANDIDATE, "label": "x", "feature_author": FEATURE_AUTHOR,
+                    "world_aligned_content": value}, "results": [self.result("c-win", "s-one")]})
+                self.assert_invalid()
+
+    def test_world_aligned_content_makes_scenario_mandatory(self):
+        self._claim_windowed()
+        self.write_results([self.result("c-win", "s-one")], world_aligned=True)
+        code, summary = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["claimable"], [])
+        self.assertEqual(summary["unbacked_claims"], ["c-win"])
+        combo = {item["id"]: item for item in summary["combinations"]}["c-win"]
+        self.assertEqual(combo["missing"], ["world-aligned-projection"])
+
+    def test_world_aligned_content_is_claimable_when_covered(self):
+        self._claim_windowed()
+        self.write_results([self.result("c-win", "s-one"),
+                            self.result("c-win", "world-aligned-projection")], world_aligned=True)
+        code, summary = self.check()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["claimable"], ["c-win"])
+
+    def test_scenario_stays_excluded_when_no_world_aligned_content(self):
+        self._claim_windowed()
+        self.write_results([self.result("c-win", "s-one")], world_aligned=False)
+        code, summary = self.check()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["claimable"], ["c-win"])
+
+
+class ProfileBindingTests(FixtureCase):
+    """Finding 2: a PASS profile must state the exact matrix row."""
+
+    def test_free_text_profile_is_unbacked(self):
+        self.assert_unbacked([self.result("c-win", "s-one",
+                                          evidence_over={"profile": "fixture-profile"})],
+                             "profile")
+
+    def test_profile_of_another_combination_is_unbacked(self):
+        self.assert_unbacked([self.result("c-win", "s-one",
+                                          evidence_over={"profile": self.profile_for("c-bl")})],
+                             "differs from the matrix combination")
+
+    def test_profile_version_must_match_exactly(self):
+        profile = self.profile_for("c-win")
+        profile["minecraft"] = "26.2"
+        self.assert_unbacked([self.result("c-win", "s-one", evidence_over={"profile": profile})],
+                             "minecraft differs")
+
+    def test_profile_must_state_every_matrix_dimension(self):
+        profile = self.profile_for("c-win")
+        del profile["java"]
+        self.assert_unbacked([self.result("c-win", "s-one", evidence_over={"profile": profile})],
+                             "exactly the matrix dimensions")
+
+    def test_profile_with_extra_field_is_unbacked(self):
+        profile = self.profile_for("c-win")
+        profile["notes"] = "x"
+        self.assert_unbacked([self.result("c-win", "s-one", evidence_over={"profile": profile})],
+                             "exactly the matrix dimensions")
+
+    def test_exact_matrix_profile_is_backed(self):
+        doc = minimal_matrix()
+        doc["combinations"][0]["claimed"] = True
+        doc["combinations"][0]["status"] = "NOT_RUN"
+        self.set_matrix(doc)
+        self.write_results([self.result("c-win", "s-one")])
+        code, summary = self.check()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["claimable"], ["c-win"])
+
+
+class BoundedRecordReadTests(FixtureCase):
+    """Finding 3: an oversized record is refused without a whole-file read."""
+
+    def test_oversized_sparse_record_is_refused_without_whole_file_read(self):
+        big_dir = self.results_dir / "big"
+        big_dir.mkdir()
+        big = big_dir / "huge.json"
+        with big.open("wb") as handle:
+            handle.seek(check_matrix.MAX_RECORD_BYTES * 4)
+            handle.write(b"x")
+        entry = self.result("c-win", "s-one")
+        entry["evidence"] = {"path": "big/huge.json", "sha256": ZERO}
+        target = big.resolve()
+        original = Path.read_bytes
+
+        def guarded_read(path):
+            if path.resolve() == target:
+                raise AssertionError("whole-file read of an oversized record")
+            return original(path)
+
+        with mock.patch.object(Path, "read_bytes", guarded_read):
+            self.write_results([entry])
+            code, summary = self.check()
+        self.assertEqual(code, 1)
+        self.assertEqual(summary["unbacked_passes"][0]["reason"], "evidence: file too large")
+
+    def test_record_exactly_at_the_limit_is_read_and_checked(self):
+        sha = self.write_bytes("edge.json", b"x" * check_matrix.MAX_RECORD_BYTES)
+        entry = self.result("c-win", "s-one")
+        entry["evidence"] = {"path": "edge.json", "sha256": sha}
+        self.assert_unbacked([entry], "evidence: malformed JSON")
 
 
 class OutputTests(FixtureCase):

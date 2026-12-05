@@ -8,11 +8,17 @@ option to load another matrix. A results file records one entry per
 
 - the candidate artifact SHA-256 on the entry, matching the candidate;
 - an evidence record (JSON) naming the same artifact, combination, scenario,
-  run author, profile and an outcome PASS with all assertions PASS, checked by
-  SHA-256 against the entry;
+  run author, and an outcome PASS with all assertions PASS, checked by
+  SHA-256 against the entry. Its profile is an object stating exactly the
+  matrix dimensions (OS, Minecraft, Java, launcher, GPU, window mode, monitors,
+  DPI scaling, channel), each equal to the value of the named matrix combination;
 - an approval record (JSON) naming the same artifact and the evidence SHA-256
   with verdict APPROVED and a reviewer that differs from both the run author
   and the feature author, checked by SHA-256 against the entry.
+
+The candidate states `world_aligned_content` (true or false, mandatory). When
+true, the optional scenario `world-aligned-projection` becomes required for
+every applicable combination; when false, it is excluded.
 
 A combination is claimable only when its declared status is not BLOCKED, no
 platform value is a placeholder, and every applicable required scenario is an
@@ -78,6 +84,8 @@ PINNED_REQUIRED_SCENARIOS = frozenset({
     "primary-install-unchanged",
 })
 PINNED_OPTIONAL_SCENARIOS = frozenset({"world-aligned-projection"})
+# Optional scenarios that become required when the candidate states the flag.
+CONDITIONAL_SCENARIOS = {"world-aligned-projection": "world_aligned_content"}
 
 DECLARED_STATUSES = frozenset({"BLOCKED", "NOT_RUN"})
 RESULT_STATUSES = frozenset({"PASS", "FAIL", "BLOCKED", "NOT_RUN"})
@@ -91,7 +99,7 @@ MATRIX_KEYS = frozenset({"schema_version", "title", "dimensions", "scenarios", "
 SCENARIO_KEYS = frozenset({"id", "title", "source", "required", "window_modes"})
 COMBINATION_KEYS = frozenset(DIMENSIONS) | frozenset({"id", "status", "claimed", "optional", "reason"})
 RESULTS_KEYS = frozenset({"schema_version", "candidate", "results"})
-CANDIDATE_KEYS = frozenset({"artifact_sha256", "label", "feature_author"})
+CANDIDATE_KEYS = frozenset({"artifact_sha256", "label", "feature_author", "world_aligned_content"})
 RESULT_KEYS = frozenset({"combination", "scenario", "status", "artifact_sha256", "author", "evidence", "approval"})
 REFERENCE_KEYS = frozenset({"path", "sha256"})
 EVIDENCE_KEYS = frozenset({"schema_version", "artifact_sha256", "combination", "scenario",
@@ -320,6 +328,8 @@ def parse_results(doc, matrix):
         "artifact_sha256": _digest(raw_candidate["artifact_sha256"], "candidate artifact_sha256"),
         "label": _text(raw_candidate["label"], "candidate label"),
         "feature_author": _text(raw_candidate["feature_author"], "candidate feature_author"),
+        "world_aligned_content": _flag(raw_candidate["world_aligned_content"],
+                                       "candidate world_aligned_content"),
     }
 
     raw_results = doc["results"]
@@ -375,7 +385,9 @@ def open_reference(results_dir: Path, relative: str, expected_sha256: str):
     try:
         if not current.resolve(strict=True).is_relative_to(results_dir.resolve()):
             return "path resolves outside the results directory", None
-        data = current.read_bytes()
+        # Read at most one byte past the limit, so an oversized file is never loaded whole.
+        with current.open("rb") as handle:
+            data = handle.read(MAX_RECORD_BYTES + 1)
     except OSError:
         return "file unreadable", None
     if len(data) > MAX_RECORD_BYTES:
@@ -395,7 +407,17 @@ def _exact_fields(record, keys):
     return None
 
 
-def validate_evidence(record, entry, candidate):
+def _profile_reason(profile, combination):
+    """The profile must state exactly the matrix dimensions and equal the named row."""
+    if not isinstance(profile, dict) or set(profile) != set(DIMENSIONS):
+        return "evidence profile must state exactly the matrix dimensions"
+    for dim in DIMENSIONS:
+        if profile[dim] != combination[dim]:
+            return "evidence profile " + dim + " differs from the matrix combination"
+    return None
+
+
+def validate_evidence(record, entry, candidate, combination):
     reason = _exact_fields(record, EVIDENCE_KEYS)
     if reason:
         return reason
@@ -409,8 +431,9 @@ def validate_evidence(record, entry, candidate):
         return "evidence names a different scenario"
     if not isinstance(record["author"], str) or record["author"] != entry["author"]:
         return "evidence author differs from the run entry"
-    if not isinstance(record["profile"], str) or not record["profile"].strip():
-        return "evidence profile missing"
+    reason = _profile_reason(record["profile"], combination)
+    if reason:
+        return reason
     if record["outcome"] != "PASS":
         return "evidence outcome is not PASS"
     assertions = record["assertions"]
@@ -447,7 +470,7 @@ def validate_approval(record, entry, candidate, evidence_sha256):
     return None
 
 
-def check_pass(entry, candidate, results_dir):
+def check_pass(entry, candidate, combination, results_dir):
     """Return None when a PASS entry is backed, otherwise the reason it is not."""
     if entry["artifact_sha256"] != candidate["artifact_sha256"]:
         return "artifact digest missing or different from the candidate"
@@ -466,7 +489,7 @@ def check_pass(entry, candidate, results_dir):
         record = parse_json_bytes(data, "evidence record")
     except InvalidInput as exc:
         return "evidence: " + str(exc)
-    reason = validate_evidence(record, entry, candidate)
+    reason = validate_evidence(record, entry, candidate, combination)
     if reason:
         return "evidence: " + reason
 
@@ -485,9 +508,11 @@ def check_pass(entry, candidate, results_dir):
 
 # ---------------------------------------------------------------- summary
 
-def _applies(scenario, combination) -> bool:
+def _applies(sid, scenario, combination, candidate) -> bool:
     if not scenario["required"]:
-        return False
+        flag = CONDITIONAL_SCENARIOS.get(sid)
+        if flag is None or candidate is None or not candidate[flag]:
+            return False
     modes = scenario["window_modes"]
     return modes is None or combination["window_mode"] in modes
 
@@ -498,7 +523,8 @@ def summarize(matrix, candidate, entries, results_dir, matrix_sha256, pinned):
     for entry in entries:
         if entry["status"] != "PASS":
             continue
-        reason = check_pass(entry, candidate, results_dir)
+        reason = check_pass(entry, candidate, matrix["combinations"][entry["combination"]],
+                            results_dir)
         if reason is None:
             accepted.add((entry["combination"], entry["scenario"]))
         else:
@@ -512,7 +538,7 @@ def summarize(matrix, candidate, entries, results_dir, matrix_sha256, pinned):
     for cid in sorted(matrix["combinations"]):
         combination = matrix["combinations"][cid]
         required = [sid for sid in sorted(matrix["scenarios"])
-                    if _applies(matrix["scenarios"][sid], combination)]
+                    if _applies(sid, matrix["scenarios"][sid], combination, candidate)]
         missing = [sid for sid in required if (cid, sid) not in accepted]
         placeholders = [dim for dim in DIMENSIONS if combination[dim].startswith(PLACEHOLDER_PREFIX)]
         is_claimable = (bool(required) and not missing and not placeholders
