@@ -276,7 +276,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
         return 0;
     }
     if (message == DM_GETDEFID) {
-        if (controller.view() == View::Dormant) return MAKELRESULT(kPrimary, DC_HASDEFID);
+        if (controller.view() == View::Dormant) {
+            // Enter follows the focused remembered action, never the interactive default.
+            const bool rememberedFocused = GetFocus() == GetDlgItem(window, kRemembered);
+            return MAKELRESULT(rememberedFocused ? kRemembered : kPrimary, DC_HASDEFID);
+        }
         if (controller.view() == View::SelectBuild) return MAKELRESULT(kPrimary, DC_HASDEFID);
         if (controller.recoveryActionsAvailable())
             return MAKELRESULT(controller.retryAvailable() ? kRetry : kContinue, DC_HASDEFID);

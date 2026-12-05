@@ -433,6 +433,30 @@ TEST_CASE("startup UI: remembered sign-in is keyboard reachable in tab order and
     CHECK(!IsWindow(window));
 }
 
+TEST_CASE("startup UI: Enter on the focused remembered button never starts interactive sign-in") {
+    FakeProvider provider;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    if (!window) return;
+    const HWND rememberedButton = button(window, L"Use remembered sign-in");
+    CHECK(rememberedButton != nullptr);
+    if (!rememberedButton) { DestroyWindow(window); return; }
+    SetFocus(rememberedButton);
+    MSG enter{};
+    enter.hwnd = rememberedButton;
+    enter.message = WM_KEYDOWN;
+    enter.wParam = VK_RETURN;
+    enter.lParam = 1;
+    CHECK(processStartupMessage(window, &enter));
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered);
+    CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
+    CHECK(!provider.remember);
+    DestroyWindow(window);
+}
+
 TEST_CASE("startup UI: remembered sign-in is hidden outside the Interactive dormant view") {
     FakeProvider provider;
     provider.pairReady = false;
