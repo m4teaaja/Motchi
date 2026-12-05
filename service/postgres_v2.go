@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,6 +76,8 @@ type PostgresV2Store struct {
 	ready     atomic.Bool
 	protected ProtectedCheckpoint
 	codes     map[string]string // single-process, short-lived OAuth codes; never persisted
+	// reservedAuditID is the highest event ID any preserved batch may occupy.
+	reservedAuditID uint64
 }
 
 func NewPostgresV2Store(db *sql.DB, checkpoint protectedCheckpointStore, journal DenialJournal) (*PostgresV2Store, error) {
@@ -704,32 +707,39 @@ func (p *PostgresV2Store) PreserveDenialsContext(ctx context.Context, records []
 	return p.preserveDenialsLocked(ctx, records, p.protected.Audit.LastEventID)
 }
 
-// preserveDenialsLocked journals staged denials during a primary outage. IDs
-// start above the protected checkpoint and above every entry already journaled,
-// so repeated batches in one outage never reuse an ID. Each record consumes one
-// ID in batch order, as the primary numbering does. A denial whose exact record
-// is already journaled is skipped. The caller holds p.mu.
+// preserveDenialsLocked journals staged denials during a primary outage. The
+// failed batch may already have committed in primary, so every position it holds
+// (allowed records included) stays reserved: later IDs start above the protected
+// checkpoint, every reservation and every journaled entry. A batch preserved a
+// second time adds nothing; identical records within one batch are all kept.
+// The caller holds p.mu.
 func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []DiscordAudit, last uint64) error {
-	// The caller may already be canceled (Commit's early-return path). The read
-	// is bounded on its own, so cancellation cannot drop a staged denial.
-	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalOperationTimeout)
-	journaled, err := p.journal.EntriesContext(readCtx)
-	cancel()
-	if err != nil {
+	var journaled []AuditEvent
+	if slices.ContainsFunc(records, func(record DiscordAudit) bool { return record.Outcome == "deny" }) {
+		// The caller may already be canceled (Commit's early-return path). The
+		// read is bounded on its own, so cancellation cannot drop a denial.
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), journalOperationTimeout)
+		entries, err := p.journal.EntriesContext(readCtx)
+		cancel()
+		if err != nil {
+			p.failClosed()
+			return ErrUnavailable
+		}
+		journaled = entries
+	}
+	last = max(last, p.reservedAuditID)
+	for _, entry := range journaled {
+		last = max(last, entry.ID)
+	}
+	if uint64(len(records)) > math.MaxUint64-last {
 		p.failClosed()
 		return ErrUnavailable
 	}
-	for _, entry := range journaled {
-		if entry.ID > last {
-			last = entry.ID
-		}
-	}
+	p.reservedAuditID = last + uint64(len(records))
+	// Each already journaled entry accounts for at most one record of this batch.
+	matched := make([]bool, len(journaled))
 	var first error
 	for _, record := range records {
-		if last == math.MaxUint64 {
-			first = ErrUnavailable
-			break
-		}
 		last++
 		if record.Outcome != "deny" {
 			continue
@@ -739,30 +749,28 @@ func (p *PostgresV2Store) preserveDenialsLocked(ctx context.Context, records []D
 			first = ErrUnavailable
 			break
 		}
-		if journaledDenial(journaled, record) {
+		if matchJournaledDenial(journaled, matched, record) {
 			continue
 		}
-		event := AuditEvent{ID: last, DiscordAudit: record}
-		if err := p.journal.Append(event); err != nil {
+		if err := p.journal.Append(AuditEvent{ID: last, DiscordAudit: record}); err != nil {
 			first = ErrUnavailable
 			break
 		}
-		journaled = append(journaled, event)
 	}
 	p.failClosed()
 	return first
 }
 
-// journaledDenial reports whether entries already hold record exactly.
-func journaledDenial(entries []AuditEvent, record DiscordAudit) bool {
-	for _, entry := range entries {
-		if entry.DiscordAudit == record {
+// matchJournaledDenial consumes one unmatched entry holding record exactly.
+func matchJournaledDenial(entries []AuditEvent, matched []bool, record DiscordAudit) bool {
+	for i, entry := range entries {
+		if !matched[i] && entry.DiscordAudit == record {
+			matched[i] = true
 			return true
 		}
 	}
 	return false
 }
-
 func (p *PostgresV2Store) Close(ctx context.Context) error {
 	if p == nil {
 		return nil

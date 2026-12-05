@@ -181,3 +181,47 @@ func TestPreserveBatchCanceledCallerStillJournals(t *testing.T) {
 		t.Fatalf("canceled caller journaled %+v, want the denial above checkpoint 5", entries[0])
 	}
 }
+
+// A failed batch may already have committed in primary, allowed records
+// included. Every position it consumed stays reserved, so a later denial cannot
+// collide with a primary row that was never journaled.
+func TestPreserveBatchReservesIDsOfAllowedRecords(t *testing.T) {
+	journal := NewMemoryDenialJournal(8)
+	store := preserveBatchStore(journal, 5)
+	ctx := context.Background()
+	observe := preserveBatchDenial("qa.observed")
+	observe.Outcome = "observe"
+	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{preserveBatchDenial("qa.mixed_first"), observe}); err != nil {
+		t.Fatalf("mixed batch: %v", err)
+	}
+	allow := preserveBatchDenial("qa.allow_only")
+	allow.Outcome = "allow"
+	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{allow}); err != nil {
+		t.Fatalf("allow-only batch: %v", err)
+	}
+	if err := store.PreserveDenialsContext(ctx, []DiscordAudit{preserveBatchDenial("qa.mixed_later")}); err != nil {
+		t.Fatalf("later denial: %v", err)
+	}
+	entries := requireJournalEntries(t, journal, 2)
+	// Floor 5: the first batch consumed 6 and 7, the allow-only batch 8.
+	if entries[0].ID != 6 || entries[1].ID != 9 {
+		t.Fatalf("journal IDs %d and %d, want 6 and 9", entries[0].ID, entries[1].ID)
+	}
+}
+
+// Two staged denials with identical fields are two denials. Repeating the same
+// batch still adds nothing.
+func TestPreserveIdenticalDenialsInOneBatchAreBothKept(t *testing.T) {
+	journal := NewMemoryDenialJournal(8)
+	store := preserveBatchStore(journal, 5)
+	denial := preserveBatchDenial("qa.twins")
+	for round := 1; round <= 2; round++ {
+		if err := store.PreserveDenialsContext(context.Background(), []DiscordAudit{denial, denial}); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		entries := requireJournalEntries(t, journal, 2)
+		if entries[0].ID >= entries[1].ID {
+			t.Fatalf("round %d: IDs %d then %d are not increasing", round, entries[0].ID, entries[1].ID)
+		}
+	}
+}
