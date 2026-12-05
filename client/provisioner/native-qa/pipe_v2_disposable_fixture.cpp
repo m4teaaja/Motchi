@@ -53,11 +53,18 @@ bool sendFrame(HANDLE h, WORD type, DWORD seq, DWORD gen, std::span<const Byte> 
     if (!payload.empty()) std::memcpy(copy.data(), payload.data(), payload.size());
     return transfer(h, f, true) && (payload.empty() || transfer(h, std::span<Byte>(copy).first(payload.size()), true));
 }
+// Generation class is checked after the header and before any payload byte is read:
+// HELLO and SHUTDOWN carry generation 0, every other frame carries a nonzero generation.
+bool generationClassOk(WORD type, DWORD generation) {
+    const bool zeroClass = type == MOTCHI_SP_V2_HELLO || type == MOTCHI_SP_V2_SHUTDOWN;
+    return zeroClass ? generation == 0 : generation != 0;
+}
 bool receive(HANDLE h, DWORD expectedSeq, Frame& f, std::array<Byte, MOTCHI_SP_V2_MAX_PAYLOAD>& p, DWORD& n) {
     if (!transfer(h, f, false)) return false;
     n = get<DWORD>(&f[20]);
     if (std::memcmp(f.data(), "MTSP", 4) || f[4] != 2 || f[5] != 0 || f[8] || f[9] || f[10] || f[11] ||
         get<DWORD>(&f[12]) != expectedSeq || n > p.size()) return false;
+    if (!generationClassOk(get<WORD>(&f[6]), get<DWORD>(&f[16]))) return false;
     if (n && !transfer(h, std::span<Byte>(p).first(n), false)) return false;
     return true;
 }
@@ -67,6 +74,7 @@ bool receiveUntil(HANDLE h, DWORD expectedSeq, Frame& f, std::array<Byte, MOTCHI
     n = get<DWORD>(&f[20]);
     if (std::memcmp(f.data(), "MTSP", 4) || f[4] != 2 || f[5] != 0 || f[8] || f[9] || f[10] || f[11] ||
         get<DWORD>(&f[12]) != expectedSeq || n > p.size()) return false;
+    if (!generationClassOk(get<WORD>(&f[6]), get<DWORD>(&f[16]))) return false;
     return !n || transferUntil(h, std::span<Byte>(p).first(n), deadline);
 }
 bool pair(HANDLE in, HANDLE out) {
@@ -101,7 +109,8 @@ bool lifecycle(HANDLE in, HANDLE out, std::string_view scenario) {
     if (is(f, 6, 0, 0)) { stopOnce(); return backendStopCount == 1; }
     if (!is(f, 3, 2, 4) || p[0] < 1 || p[0] > 3 || p[1] || p[2] || p[3]) return false;
     if (scenario == "failure") {
-        const std::array<Byte,24> error{0x5a,0x02,1,5};
+        // Golden unavailable-602 payload: code 602, retryable 1, stage 2, zero fill. Exact bytes are checked by the Python side.
+        const std::array<Byte,24> error{0x5a,0x02,1,2};
         if (!sendFrame(out, 0x8005, 3, 2, error)) return false;
         stopOnce();
     } else {
@@ -113,18 +122,26 @@ bool lifecycle(HANDLE in, HANDLE out, std::string_view scenario) {
         if (scenario == "cancel") {
             const auto deadline = GetTickCount64() + 2000;
             if (!receiveUntil(in, 4, f, p, n, deadline) || !is(f, 4, 2, 0)) return false;
+            // Cleanup is observable before the ACK: the stop must be counted here, before CANCELLED is written.
             stopOnce();
-            if (GetTickCount64() >= deadline || !sendFrame(out, 0x8007, 7, 2, {})) return false;
+            if (backendStopCount != 1 || GetTickCount64() >= deadline || !sendFrame(out, 0x8007, 7, 2, {})) return false;
         } else {
             constexpr char offerHex[] = "0100000002000000c800000000000000232323232323232323232323232323232323232323232323232323232323232345454545454545454545454545454545881300000000000080451d2ea2010000ec130000000000006400000000000000";
             std::array<Byte,96> offer{};
             for (std::size_t i=0;i<offer.size();++i) { unsigned v{}; if (sscanf_s(offerHex+i*2,"%2x",&v)!=1) return false; offer[i]=static_cast<Byte>(v); }
+            // The offer's signed monotonic deadline is 5100 ms of system uptime. The golden match proves wire bytes only;
+            // it does not show that the offer is still live when the launch is consumed.
             if (!sendFrame(out, 0x8006, 7, 2, offer)) return false;
-            if (!receive(in, 4, f, p, n) || !is(f, 5, 2, 4) || (p[0] != 2 && p[0] != 3)) return false;
+            // CONSUME_READY (sequence 4) must bind the single offer before READY_CONSUMED (0x8009, sequence 8) is written.
+            if (!receive(in, 4, f, p, n) || !is(f, MOTCHI_SP_V2_CONSUME_READY, 2, 16) ||
+                std::memcmp(p.data(), offer.data() + MOTCHI_SP_V2_OFFER_OFFSET_NONCE, 16) != 0) return false;
+            if (!sendFrame(out, 0x8009, 8, 2, std::span<const Byte>(p.data(), 16))) return false;
+            // The success trace reports a failed launch (2); a started outcome needs Runtime V1 readiness, which this fixture lacks.
+            if (!receive(in, 5, f, p, n) || !is(f, 5, 2, 4) || (p[0] != 2 && p[0] != 3)) return false;
             stopOnce();
         }
     }
-    if (!receive(in, scenario == "cancel" ? 5 : scenario == "failure" ? 4 : 5, f, p, n)) return false;
+    if (!receive(in, scenario == "cancel" ? 5 : scenario == "failure" ? 4 : 6, f, p, n)) return false;
     if (!is(f, 6, 0, 0)) return false;
     stopOnce();
     return backendStopped && backendStopCount == 1;
