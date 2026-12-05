@@ -10,7 +10,7 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 | 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN**: ordinary startup load in candidate; durability unqualified; MOT-004 target approved, not enforced | Luna, Sol | Carry TUF role expiry into the load, then custody integration; measure CPU time and boundaries |
 | 8 | DS-08 crash coverage | 2 | **PARTIAL**, in candidate | Haiku | Restart through the new ordinary load; kill after a failed replacement |
 | 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **CLOSED**: in candidate, Sol sign-off, hosted CI run 90 Windows job 96 of 97 (only the CFG/CET test failed) | Lead | none |
-| 7 | S13-B host event gate | 3 | **REDESIGN** | Haiku; Sol reviews | Implement the narrowed design below |
+| 7 | S13-B host event gate | 3 | **CLOSED** for synthetic scope: narrowed gate in candidate, Sol sign-off, 25 host tests PASS locally; no game host uses it yet | Lead | Confirm in hosted CI |
 | 9 | D3D12 device removal (R-S02-1) | 4 | **OPEN** | Haiku | Repeated device-removal stress test |
 | 5 | BLD-01: two PDBs differ between builds | 5 | **FAIL** | Owner decision, then Haiku | Decide PDB treatment; confirm or dismiss the one-time executable difference |
 | 10 | Test debt | 6 | **MOSTLY CLOSED**: exit-window regression and smoke folders in candidate | Lead | Remaining: desktop-host input bypass paths are only partly tested |
