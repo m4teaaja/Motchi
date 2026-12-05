@@ -42,6 +42,11 @@ type DiscordV2 struct {
 	observation      atomic.Uint64
 	epoch            string
 	closed           atomic.Bool
+	lifecycleMu      sync.Mutex
+	timerWG          sync.WaitGroup
+	shutdown         bool // guarded by lifecycleMu; set only by Close
+	timerBeforeRearm func()
+	timerAfterFunc   func(time.Duration, func())
 	clockUnavailable atomic.Bool
 	production       bool
 	fenceMu          sync.Mutex
@@ -168,7 +173,13 @@ func (f *DiscordV2) RepositoryAuthorized(qa bool) bool {
 // Close fences the clock epoch and erases all its browser claims. The caller
 // stops HTTP admission first and calls Close on service shutdown/clock reset.
 func (f *DiscordV2) Close(ctx context.Context) error {
+	f.lifecycleMu.Lock()
+	f.shutdown = true
 	f.closed.Store(true)
+	f.lifecycleMu.Unlock()
+	// Timer callbacks admitted before close may finish their repository work;
+	// callbacks not yet admitted observe closed and return without starting it.
+	f.timerWG.Wait()
 	return f.store.InvalidateDiscord(ctx, f.epoch)
 }
 
@@ -253,26 +264,60 @@ func (f *DiscordV2) challenge(ctx context.Context, in discordChallengeInput) (Ch
 		return Challenge{}, ErrUnavailable
 	}
 	// A helper that disappears must not leave a staged code resident indefinitely.
-	f.scheduleChallengeCleanup(claim, f.remaining(&claim))
+	f.scheduleChallengeCleanup(claim)
 	return c, nil
 }
 
-func (f *DiscordV2) scheduleChallengeCleanup(claim DiscordClaim, delay time.Duration) {
-	if delay <= 0 {
-		delay = time.Nanosecond
+func (f *DiscordV2) scheduleChallengeCleanup(claim DiscordClaim) {
+	f.lifecycleMu.Lock()
+	// A fenced flow still cleans its claims up; only Close stops timer work.
+	if f.shutdown {
+		f.lifecycleMu.Unlock()
+		return
 	}
-	time.AfterFunc(delay, func() {
-		reason, remaining := f.timerLiveness(&claim)
-		if reason == "" {
-			// A qualified bound may tighten after scheduling. Recheck at the
-			// remaining cutoff, which is already capped by MonoUntil.
-			if remaining > 0 {
-				f.scheduleChallengeCleanup(claim, remaining)
-			}
-			return
+	now, err := f.timeSample()
+	if err != nil {
+		f.lifecycleMu.Unlock()
+		reason := "flow_closed"
+		if f.clockUnavailable.Load() {
+			reason = "clock_unavailable"
 		}
 		f.cleanup(context.Background(), claim.ID, reason)
+		return
+	}
+	remaining := min(claim.ExpiresAt.Sub(now.Upper), claim.MonoUntil-now.Mono)
+	if remaining <= 0 {
+		f.lifecycleMu.Unlock()
+		f.cleanup(context.Background(), claim.ID, "expired")
+		return
+	}
+	afterFunc := f.timerAfterFunc
+	if afterFunc == nil {
+		afterFunc = func(delay time.Duration, callback func()) { time.AfterFunc(delay, callback) }
+	}
+	afterFunc(remaining, func() {
+		f.lifecycleMu.Lock()
+		if f.shutdown {
+			f.lifecycleMu.Unlock()
+			return
+		}
+		f.timerWG.Add(1)
+		f.lifecycleMu.Unlock()
+		defer f.timerWG.Done()
+
+		reason, _ := f.timerLiveness(&claim)
+		if reason != "" {
+			f.cleanup(context.Background(), claim.ID, reason)
+			return
+		}
+		if f.timerBeforeRearm != nil {
+			f.timerBeforeRearm()
+		}
+		// Re-sample from the original claim cutoffs at registration time. A
+		// delayed callback cannot push the timer past either cutoff.
+		f.scheduleChallengeCleanup(claim)
 	})
+	f.lifecycleMu.Unlock()
 }
 
 func (f *DiscordV2) remaining(c *DiscordClaim) time.Duration {
@@ -351,7 +396,9 @@ func (f *DiscordV2) cleanup(parent context.Context, id, reason string) {
 	})
 	if err != nil {
 		// An unconfirmed cleanup fences all claims in this epoch.
+		f.lifecycleMu.Lock()
 		f.closed.Store(true)
+		f.lifecycleMu.Unlock()
 		if !packageDurableV2(f.store) {
 			// The in-memory QA adapter has no durable guard or authority. Keep
 			// the historical best-effort credential erasure when its audit sink

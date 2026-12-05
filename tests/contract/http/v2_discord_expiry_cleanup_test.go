@@ -29,11 +29,11 @@ func TestV2DiscordExpiryCleanupGolden(t *testing.T) {
 	if golden.ExpiryPollDenial != (discordStartAuditTuple{"discord.poll", "deny", "spent_or_expired"}) {
 		t.Fatalf("expiry poll denial = %+v", golden.ExpiryPollDenial)
 	}
-	if golden.FailedPollCleanup != "handler_attempts_cleanup_with_observed_liveness_cause_event_only_if_matching_nonterminal_claim_is_terminalized" {
+	if golden.FailedPollCleanup != "committed_transition_event_requires_terminalization; rolled_back_cleanup_denial_may_be_recovered_from_journal_while_claim_remains_nonterminal_and_proves_only_an_attempt" {
 		t.Fatalf("failed poll cleanup = %q", golden.FailedPollCleanup)
 	}
 	wantSemantics := struct{ Reasons, EventCondition, CommittedDenialOrIssuance, CommittedIssuanceCheckpointFailure, FlowAfterSuccessOrNoOp string }{
-		"attempt_categories", "separate_transaction_finds_and_terminalizes_matching_nonterminal_claim",
+		"attempt_categories", "committed_transition_event_requires_same_transaction_to_terminalize_matching_nonterminal_claim; recovered_denial_after_rollback_proves_only_attempt_and_claim_may_remain_nonterminal; timer_reason_is_observed_expired_flow_closed_or_clock_unavailable",
 		"later_cleanup_noop_no_event", "may_fence_store_before_cleanup_no_event",
 		"may_be_open_or_already_fenced_by_clock_failure",
 	}

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -11,6 +12,16 @@ type cleanupTestStore struct {
 	V2Repository
 	claim  *DiscordClaim
 	audits []DiscordAudit
+}
+
+type cleanupCloseStore struct {
+	*cleanupTestStore
+	invalidated int
+}
+
+func (s *cleanupCloseStore) InvalidateDiscord(context.Context, string) error {
+	s.invalidated++
+	return nil
 }
 
 type cleanupFailStore struct {
@@ -178,6 +189,11 @@ func TestDiscordChallengeAfterFuncEmitsRuntimeCleanupReason(t *testing.T) {
 				fences: make(map[string]struct{}), qualifiedTime: clock}
 			completed := make(chan struct{})
 			flow.cleanupAttempt = func(string, string) { close(completed) }
+			// The flow_closed case fences the flow before the callback runs.
+			var fire func()
+			if reason == "flow_closed" {
+				flow.timerAfterFunc = func(_ time.Duration, callback func()) { fire = callback }
+			}
 			key := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
 			challenge, err := flow.challenge(context.Background(), discordChallengeInput{Operation: "discord", Key: key,
 				PKCE: strPtr(key), Start: strPtr(key), Confirm: strPtr(key)})
@@ -186,6 +202,7 @@ func TestDiscordChallengeAfterFuncEmitsRuntimeCleanupReason(t *testing.T) {
 			}
 			if reason == "flow_closed" {
 				flow.closed.Store(true)
+				fire()
 			}
 			select {
 			case <-completed:
@@ -240,6 +257,94 @@ func TestDiscordChallengeTimerRearmsWhenQualifiedCutoffTightens(t *testing.T) {
 	}
 	if len(store.audits) != 1 || store.audits[0].Reason != "expired" {
 		t.Fatalf("cleanup audits = %+v, want one expired event", store.audits)
+	}
+}
+
+func TestDiscordTimerRearmCannotRegisterAfterClose(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	store := &cleanupCloseStore{cleanupTestStore: &cleanupTestStore{}}
+	flow := &DiscordV2{store: store, epoch: "epoch", fences: make(map[string]struct{}),
+		qualifiedTime: func() (time.Time, time.Time, time.Duration, bool) { return now, now, 0, true }}
+	type scheduled struct {
+		delay time.Duration
+		fn    func()
+	}
+	var timers []scheduled
+	flow.timerAfterFunc = func(delay time.Duration, fn func()) { timers = append(timers, scheduled{delay, fn}) }
+	claim := DiscordClaim{Challenge: Challenge{ID: "claim", ExpiresAt: now.Add(time.Minute)}, Epoch: "epoch", Phase: DiscordStaged, MonoUntil: time.Minute}
+	flow.scheduleChallengeCleanup(claim)
+	if len(timers) != 1 {
+		t.Fatalf("initial timer registrations = %d, want one", len(timers))
+	}
+	var attempts atomic.Int32
+	flow.cleanupAttempt = func(string, string) { attempts.Add(1) }
+	entered, release := make(chan struct{}), make(chan struct{})
+	flow.timerBeforeRearm = func() { close(entered); <-release }
+	callbackDone := make(chan struct{})
+	go func() { timers[0].fn(); close(callbackDone) }()
+	<-entered // callback passed its closed check, immediately before re-arm
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- flow.Close(context.Background()) }()
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while an admitted timer callback was paused: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(release)
+	<-callbackDone
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	if len(timers) != 1 {
+		t.Fatalf("timer registrations after Close = %d, want only the initial timer", len(timers))
+	}
+	if got := attempts.Load(); got != 0 {
+		t.Fatalf("cleanup attempts after Close = %d, want none", got)
+	}
+	if store.invalidated != 1 || len(store.audits) != 0 {
+		t.Fatalf("close/timer repository effects = invalidated %d, audits %d", store.invalidated, len(store.audits))
+	}
+}
+
+func TestDiscordTimerRearmSamplesOriginalCutoffAtRegistration(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	mono := time.Duration(0)
+	clock := func() (time.Time, time.Time, time.Duration, bool) { return now, now, mono, true }
+	store := &cleanupTestStore{claim: &DiscordClaim{Challenge: Challenge{ID: "claim", ExpiresAt: now.Add(time.Minute)},
+		Epoch: "epoch", Phase: DiscordStaged, MonoUntil: time.Minute}}
+	flow := &DiscordV2{store: store, epoch: "epoch", fences: make(map[string]struct{}), qualifiedTime: clock}
+	type scheduled struct {
+		delay time.Duration
+		fn    func()
+	}
+	var timers []scheduled
+	flow.timerAfterFunc = func(delay time.Duration, fn func()) { timers = append(timers, scheduled{delay, fn}) }
+	claim := *store.claim
+	flow.scheduleChallengeCleanup(claim)
+	if len(timers) != 1 || timers[0].delay != time.Minute {
+		t.Fatalf("initial timer = %+v", timers)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	flow.timerBeforeRearm = func() { close(entered); <-release }
+	completed := make(chan string, 1)
+	flow.cleanupAttempt = func(_, reason string) { completed <- reason }
+	mono = time.Minute - 5*time.Second
+	done := make(chan struct{})
+	go func() { timers[0].fn(); close(done) }()
+	<-entered // liveness saw five seconds remaining
+	mono = time.Minute + time.Second
+	close(release)
+	<-done
+	if len(timers) != 1 {
+		t.Fatalf("cutoff-past re-arm registered another timer: %d timers", len(timers))
+	}
+	select {
+	case reason := <-completed:
+		if reason != "expired" {
+			t.Fatalf("immediate cleanup reason = %q, want expired", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cutoff-past callback did not clean up immediately")
 	}
 }
 

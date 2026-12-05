@@ -64,9 +64,9 @@ The golden `discord-start-binding-v1.json` pins the tuple, no accepted-time adva
 
 ## Amendment 2026-12-05 · Cleanup audit reasons
 
-**Expiry poll tuple correction:** a successful expiry poll terminates the claim in its poll transaction and emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup tuple. If that poll transaction fails, the handler attempts cleanup with the observed liveness cause; a cleanup event exists only if that separate transaction terminalizes the matching nonterminal claim.
+**Expiry poll tuple correction:** a successful expiry poll terminates the claim in its poll transaction and emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup tuple. If that poll transaction fails, the handler attempts cleanup with the observed liveness cause; a committed cleanup event exists only if that separate transaction terminalizes the matching nonterminal claim; a denial recovered from the journal after rollback proves only the attempt.
 
-The expiry timer stages `discord.cleanup` / `deny` / `expired` for a changed claim in its own flow epoch. A successful expiry poll emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup event. Liveness cause is `expired`, `flow_closed` or `clock_unavailable`, based on the observed cause rather than `remaining() == 0`. Error-path cleanup attempts name the operation being terminated, without advancing accepted time:
+When timer cleanup commits a `DiscordTerminal` transition for a matching claim, it commits `discord.cleanup` / `deny` with the observed liveness cause (`expired`, `flow_closed` or `clock_unavailable`) in the same transaction. If cleanup rolls back but its staged denial is recovered from the journal, the claim may remain nonterminal; that recovered denial proves only that cleanup was attempted. A successful expiry poll emits only `discord.poll` / `deny` / `spent_or_expired`; it does not emit a second cleanup event. Liveness cause is `expired`, `flow_closed` or `clock_unavailable`, based on the observed cause rather than `remaining() == 0`. Error-path cleanup attempts name the operation being terminated, without advancing accepted time:
 
 | Cleanup caller | Attempt reason |
 | --- | --- |
