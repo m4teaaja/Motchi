@@ -35,11 +35,16 @@ FetchContent_Declare(nlohmann_json
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)
 
-add_executable(native_tuf_profile_test verifier.cpp metadata.cpp state/state.cpp)
-target_compile_definitions(native_tuf_profile_test PRIVATE SODIUM_STATIC)
-target_include_directories(native_tuf_profile_test SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
-target_link_libraries(native_tuf_profile_test PRIVATE
+add_library(native_tuf_verifier STATIC verifier.cpp metadata.cpp state/state.cpp)
+target_compile_definitions(native_tuf_verifier PRIVATE SODIUM_STATIC)
+target_include_directories(native_tuf_verifier PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(native_tuf_verifier SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
+target_link_libraries(native_tuf_verifier PUBLIC nlohmann_json::nlohmann_json PRIVATE
     motchi_hardening
-    nlohmann_json::nlohmann_json
     "${MOTCHI_SODIUM_LIBRARY}"
     advapi32)
+
+add_executable(native_tuf_profile_test verifier_cli.cpp)
+target_compile_definitions(native_tuf_profile_test PRIVATE SODIUM_STATIC)
+target_include_directories(native_tuf_profile_test SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
+target_link_libraries(native_tuf_profile_test PRIVATE motchi_hardening native_tuf_verifier)

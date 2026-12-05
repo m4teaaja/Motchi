@@ -356,6 +356,13 @@ func assertGoSignatureFailure(t *testing.T, err error, phase string) {
 	}
 }
 
+func assertGoMetadataFailure(t *testing.T, err error, phase string) {
+	t.Helper()
+	if err == nil || !errors.Is(err, tuf.ErrMetadata) || !strings.Contains(err.Error(), "TUF "+phase+":") {
+		t.Fatalf("Go oracle error = %v; want metadata rejection in %s phase", err, phase)
+	}
+}
+
 func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 	exe := os.Getenv("MOTCHI_NATIVE_TUF_AGGREGATE_EXE")
 	if exe == "" {
@@ -417,6 +424,37 @@ func TestAggregateAuthorizedSignatureWork(t *testing.T) {
 			Root []byte `json:"Root"`
 		}{Root: root3}},
 	}, Final: aggregateFinal{Bundle: bundle, Host: host, Requested: name, Now: aggregateNow}}
+	// Keep the raw-NUL cases beside the oracle comparison so both request JSON
+	// and decoded metadata bytes are checked against Go's rejection behavior.
+	nulMetadataRequest := request
+	nulMetadataRequest.Final.Bundle.Timestamp = append(append([]byte{}, bundle.Timestamp...), 0, '{', '}')
+	_, nulGoErr := tuf.VerifyRotation(identity1, root1, root2)
+	if nulGoErr != nil {
+		t.Fatalf("Go rejected valid rotation before metadata NUL case: %v", nulGoErr)
+	}
+	_, nulGoErr = tuf.VerifyApplicable(identity3, nulMetadataRequest.Final.Bundle, host, name, aggregateNow)
+	assertGoMetadataFailure(t, nulGoErr, "timestamp")
+	nulNative := runAggregateNative(t, exe, nulMetadataRequest)
+	if nulNative.Accepted || nulNative.Stage != "metadata" || nulNative.Phase != "timestamp" ||
+		nulNative.Error != "metadata" || nulNative.Activated {
+		t.Fatalf("metadata NUL native result = %+v; want metadata/timestamp rejection", nulNative)
+	}
+	requestRaw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	malformedRequest := append(append([]byte{}, requestRaw...), 0, '{', '}')
+	if err := json.Unmarshal(malformedRequest, new(any)); err == nil {
+		t.Fatal("Go accepted a request containing a raw NUL suffix")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "--aggregate-work")
+	cmd.Dir = t.TempDir()
+	cmd.Stdin = strings.NewReader(string(malformedRequest))
+	if output, err := cmd.Output(); err == nil {
+		t.Fatalf("native accepted raw NUL request suffix, output %s", output)
+	}
 	got := runAggregateNative(t, exe, request)
 	const wantSignatureChecks = 22
 	const wantSignedBytesChecked = 58504
