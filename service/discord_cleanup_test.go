@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
 	"testing"
 	"time"
 )
@@ -80,7 +81,14 @@ func (s *cleanupTestStore) UpdateDiscord(_ context.Context, _ DiscordSelector, v
 	return nil
 }
 
+func (s *cleanupTestStore) CreateDiscord(_ context.Context, claim DiscordClaim, _ time.Time, _ time.Duration) error {
+	s.claim = &claim
+	return nil
+}
+
 func TestDiscordCleanupEmitsEveryRuntimeReason(t *testing.T) {
+	// This verifies cleanup's tuple formatting for caller-supplied reasons. It
+	// does not prove that any production call site supplies those reasons.
 	reasons := []string{
 		"expired", "flow_closed", "clock_unavailable", "exchange_processing",
 		"lane_refused", "issuance_processing", "request_termination",
@@ -143,6 +151,60 @@ func TestDiscordCleanupTimerObservesNoOpAttempts(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscordChallengeAfterFuncEmitsRuntimeCleanupReason(t *testing.T) {
+	for _, reason := range []string{"expired", "flow_closed", "clock_unavailable"} {
+		t.Run(reason, func(t *testing.T) {
+			now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+			var samples int
+			clock := func() (time.Time, time.Time, time.Duration, bool) {
+				samples++
+				switch samples {
+				case 1:
+					return now, now, 0, true
+				case 2:
+					return now, now, claimLifetime - 5*time.Millisecond, true
+				case 3:
+					if reason == "clock_unavailable" {
+						return time.Time{}, time.Time{}, 0, false
+					}
+					return now, now, claimLifetime, true
+				default:
+					return now, now, claimLifetime, true
+				}
+			}
+			store := &cleanupTestStore{claim: nil}
+			flow := &DiscordV2{store: store, provider: discordProvider{config: validFlowConfig()}, epoch: "epoch",
+				fences: make(map[string]struct{}), qualifiedTime: clock}
+			key := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+			challenge, err := flow.challenge(context.Background(), discordChallengeInput{Operation: "discord", Key: key,
+				PKCE: strPtr(key), Start: strPtr(key), Confirm: strPtr(key)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reason == "flow_closed" {
+				flow.closed.Store(true)
+			}
+			deadline := time.After(time.Second)
+			for len(store.audits) == 0 {
+				select {
+				case <-deadline:
+					t.Fatal("challenge AfterFunc did not commit cleanup")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if store.claim.ID != challenge.ID || len(store.audits) != 1 {
+				t.Fatalf("timer claim/audits = %q/%d", store.claim.ID, len(store.audits))
+			}
+			e := store.audits[0]
+			if e.Action != "discord.cleanup" || e.Outcome != "deny" || e.Reason != reason || e.RequestID != "" {
+				t.Fatalf("timer cleanup tuple = %+v", e)
+			}
+		})
+	}
+}
+
+func strPtr(value string) *string { return &value }
 
 func TestDiscordLivenessCauseIsSpecific(t *testing.T) {
 	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
