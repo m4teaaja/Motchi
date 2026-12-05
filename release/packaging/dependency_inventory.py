@@ -30,9 +30,11 @@ NATIVE_QA_CMAKE = "client/provisioner/native-qa/CMakeLists.txt"
 NATIVE_QA_LOCK = "client/provisioner/native-qa/dependency-lock.json"
 NATIVE_QA_CONSUMER = "native QA helper (client/provisioner/native-qa)"
 NATIVE_QA_LOCK_READ = re.compile(
-    r'(?i)\bfile\s*\(\s*READ\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/dependency-lock\.json"\s+\w+\s*\)')
+    r'(?im)^[ \t]*file\s*\(\s*READ\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/dependency-lock\.json"\s+\w+\s*\)')
 NATIVE_QA_ARCHIVE_NAMES = {"libsodium": "libsodium-1.0.22-msvc.zip", "nlohmann_json": "json.tar.xz"}
 CMAKE_BRACKET_OPEN = re.compile(r"#\[(=*)\[")
+CMAKE_BRACKET_ARGUMENT = re.compile(r"\[(=*)\[")
+URL_HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*")
 SODIUM_VERSION = "1.0.22"
 NLOHMANN_VERSION = "3.12.0"
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -117,7 +119,7 @@ def go_dependencies(root: Path, module_dir: str) -> list[dict[str, str]]:
 
 
 def cmake_active_text(text: str) -> str:
-    """Return CMake text without bracket and line comments; quoted arguments are kept verbatim."""
+    """Return CMake text without comments and bracket arguments; quoted arguments are kept verbatim."""
     out: list[str] = []
     pos, length, in_quote = 0, len(text), False
     while pos < length:
@@ -135,6 +137,12 @@ def cmake_active_text(text: str) -> str:
             in_quote = True
             out.append(char)
             pos += 1
+        elif char == "[" and (bracket := CMAKE_BRACKET_ARGUMENT.match(text, pos)):
+            end = text.find("]" + bracket.group(1) + "]", bracket.end())
+            if end < 0:
+                raise InventoryError("unterminated CMake bracket argument")
+            pos = end + len(bracket.group(1)) + 2
+            out.append(" ")
         elif char == "#":
             bracket = CMAKE_BRACKET_OPEN.match(text, pos)
             if bracket:
@@ -195,7 +203,7 @@ def native_qa_archive_url(lock: dict, key: str, version: str) -> str:
         parts = urlsplit(value)
     except ValueError as exc:
         raise InventoryError(f"malformed native QA pin {key}.archive in {NATIVE_QA_LOCK}") from exc
-    if (parts.scheme != "https" or not parts.netloc or parts.query or parts.fragment
+    if (parts.scheme != "https" or not URL_HOST.fullmatch(parts.netloc) or parts.query or parts.fragment
             or PurePosixPath(parts.path).name != expected):
         raise InventoryError(f"malformed native QA pin {key}.archive in {NATIVE_QA_LOCK}: expected an https URL for {expected}")
     return value
@@ -305,9 +313,9 @@ def build_inventory(root: Path) -> dict:
     native_readme_rel = NATIVE_README_REL
     native_readme = require_file(root, native_readme_rel)
     readme_text = native_readme.read_text(encoding="utf-8")
-    sodium_archive = re.search(r"source archive SHA-256 ([0-9a-f]{64})", readme_text)
-    sodium_library = re.search(r"static libsodium\.lib SHA-256 ([0-9a-f]{64})", readme_text)
-    sodium_license = re.search(r"upstream ISC license SHA-256 ([0-9a-f]{64})", readme_text)
+    sodium_archive = re.search(r"source archive SHA-256 ([0-9a-f]{64})(?![0-9A-Za-z])", readme_text)
+    sodium_library = re.search(r"static libsodium\.lib SHA-256 ([0-9a-f]{64})(?![0-9A-Za-z])", readme_text)
+    sodium_license = re.search(r"upstream ISC license SHA-256 ([0-9a-f]{64})(?![0-9A-Za-z])", readme_text)
     if not (sodium_archive and sodium_library and sodium_license):
         raise InventoryError(f"tracked libsodium {SODIUM_VERSION} pins missing or malformed in {native_readme_rel}: "
                              "source archive, static library and license digests are required")

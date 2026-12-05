@@ -186,6 +186,32 @@ class DependencyInventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(InventoryError, "tracked libsodium 1.0.22 pins missing or malformed"):
                     build_inventory(root)
 
+    def test_lock_read_inside_bracket_argument_is_rejected(self):
+        temp, root = self.fixture()
+        with temp:
+            self.write_text(root, self.NATIVE_QA_CMAKE,
+                            'message([=[\nfile(READ "${CMAKE_CURRENT_SOURCE_DIR}/dependency-lock.json" x)\n]=])\n')
+            with self.assertRaisesRegex(InventoryError, "no active read"):
+                build_inventory(root)
+
+    def test_overlong_readme_digest_is_rejected(self):
+        for digest in ("d", "e", "f"):
+            temp, root = self.fixture()
+            with temp, self.subTest(digest=digest):
+                self.replace_in(root, self.README, digest * 64, digest * 65)
+                with self.assertRaisesRegex(InventoryError, "missing or malformed"):
+                    build_inventory(root)
+
+    def test_archive_url_with_invalid_host_is_rejected(self):
+        for host in ("bad host", "user@download.libsodium.org", "-bad.example"):
+            temp, root = self.fixture()
+            with temp, self.subTest(host=host):
+                lock = copy.deepcopy(NATIVE_QA_LOCK)
+                lock["libsodium"]["archive"] = "https://" + host + "/libsodium-1.0.22-msvc.zip"
+                self.write_native_qa_lock(root, lock)
+                with self.assertRaisesRegex(InventoryError, "malformed native QA pin"):
+                    build_inventory(root)
+
     def test_commented_native_qa_lock_read_is_rejected(self):
         temp, root = self.fixture()
         with temp:
