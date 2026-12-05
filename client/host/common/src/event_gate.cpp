@@ -78,17 +78,21 @@ SurfaceResult FrameGate::surface(const SurfaceFacts& facts) noexcept {
         return facts.window != approvedWindow_ ? SurfaceResult::RestartRequired : SurfaceResult::Rejected;
     }
     CallScope call(*this);
+    const bool wasBusy = busy();
+    const bool accepted = !closeLatched_;
+    if (accepted) {
+        // Newest wins. Stored before cancel(), whose callbacks may report a newer fact.
+        pendingSurface_ = facts;
+        havePendingSurface_ = true;
+        surfaceResult_ = SurfaceResult::Deferred;
+    }
     // A loss reaches Session even while a close is latched, so capture is not held until it runs.
-    if (busy() && lost(facts)) {
+    if (wasBusy && lost(facts)) {
         SessionScope dispatch(*this);
         session_.cancel();
     }
-    if (closeLatched_) return SurfaceResult::Rejected;
-    // Newest wins.
-    pendingSurface_ = facts;
-    havePendingSurface_ = true;
-    surfaceResult_ = SurfaceResult::Deferred;
-    if (busy() || settling_) return SurfaceResult::Deferred;
+    if (!accepted) return SurfaceResult::Rejected;
+    if (wasBusy || busy() || settling_) return SurfaceResult::Deferred;
     return settle();
 }
 
@@ -127,7 +131,9 @@ void FrameGate::pump() noexcept {
     // The wake is consumed here. A busy gate delivers nothing until it goes idle.
     CallScope call(*this);
     wakePosted_ = false;
-    if (!busy() && !settling_) (void)settle();
+    // A wake swallowed by a busy gate is owed: the scope end or the outermost return replays it.
+    if (busy() || settling_) wakeOwed_ = true;
+    else (void)settle();
 }
 
 void FrameGate::deliver(const SurfaceFacts& facts) noexcept {
@@ -163,7 +169,7 @@ void FrameGate::deliver(const SurfaceFacts& facts) noexcept {
 void FrameGate::leftOutermostCall() noexcept {
     if (busy() || settling_) return;
     if (closeLatched_) (void)settle();
-    else if (havePendingSurface_) postWake();
+    else if (havePendingSurface_ || wakeOwed_) postWake();
 }
 
 void FrameGate::postWake() noexcept {
@@ -196,12 +202,13 @@ SurfaceResult FrameGate::settle() noexcept {
     // Close has priority over the trailing pump, also when the delivery or the pump asked for it.
     runLatchedClose();
     if (!busy()) {
+        wakeOwed_ = false;
         SessionScope dispatch(*this);
         session_.pump();
     }
     runLatchedClose();
     settling_ = false;
-    if (havePendingSurface_ || closeLatched_) postWake();
+    if (havePendingSurface_ || closeLatched_ || wakeOwed_) postWake();
     return delivered;
 }
 bool FrameGate::teardownPermitted() const noexcept {

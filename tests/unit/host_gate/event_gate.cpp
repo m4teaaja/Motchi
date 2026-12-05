@@ -51,6 +51,7 @@ struct Runtime {
     bool closeInSurface = false;
     std::function<void()> duringSurface;
     std::function<void()> duringFrame;
+    std::function<void()> duringInput;
 
     static motchi_rt_status MOTCHI_RT_CALL query(const motchi_rt_query_info* info, motchi_rt_query_result* out) {
         auto& self = *current;
@@ -97,7 +98,9 @@ struct Runtime {
         return MOTCHI_RT_OK;
     }
     static motchi_rt_status MOTCHI_RT_CALL input(motchi_rt_instance* instance, const motchi_rt_input_batch* batch) {
-        get(instance).calls.push_back(batch->events[0].kind == MOTCHI_RT_INPUT_CANCEL ? "input:cancel" : "input");
+        auto& self = get(instance);
+        self.calls.push_back(batch->events[0].kind == MOTCHI_RT_INPUT_CANCEL ? "input:cancel" : "input");
+        if (self.duringInput) self.duringInput();
         batch->dispositions[0] = MOTCHI_RT_DISPOSITION_CONSUMED;
         return MOTCHI_RT_OK;
     }
@@ -496,9 +499,43 @@ void surfaceReturnsItsOwnResult() {
     CHECK(f.gate.surface(Fixture::facts(1200)) == SurfaceResult::Published);
     CHECK(!f.window.onAcquire);
 }
+// A newer fact reported from the cancel callback must not be overwritten by the older loss.
+void newerFactFromCancelWins() {
+    Fixture f; f.holdCapture();
+    f.window.onRestore = [&] {
+        f.window.onRestore = {};
+        CHECK(f.gate.surface(Fixture::facts(1500)) == SurfaceResult::Deferred);
+    };
+    {
+        auto blocked = f.gate.blockingScope();
+        CHECK(f.gate.surface(Fixture::facts(1400, false)) == SurfaceResult::Deferred);
+    }
+    exact(f.runtime.calls, {"input:cancel", "capture", "surface:1500:3"});
+}
+
+// A wake consumed while a Session call is on the stack is posted again when the call returns.
+void busyPumpWakeIsReplayed() {
+    Fixture f; f.start();
+    CHECK(f.gate.surface(Fixture::facts(1100)) == SurfaceResult::Published);
+    size_t posted = 0;
+    f.runtime.duringInput = [&] {
+        f.runtime.duringInput = {};
+        f.runtime.host->capture_intent(f.runtime.host->context, 0, MOTCHI_RT_CAPTURE_INTENT_ACQUIRE);
+        f.gate.pump();
+        posted = f.window.calls.size();
+    };
+    motchi_rt_input_event event{};
+    event.kind = MOTCHI_RT_INPUT_KEY; event.code = 65; event.value = 1;
+    (void)f.gate.input(event);
+    CHECK(f.window.calls.size() == posted + 1 && f.window.calls.back() == "wake");
+    f.gate.pump();
+    CHECK(f.window.calls.back() == "acquire");
+}
 }  // namespace
 
 int main() {
+    newerFactFromCancelWins();
+    busyPumpWakeIsReplayed();
     consumedWakeWithNothingPending();
     inputDoesNotDeliverBeforeWake();
     closeDuringDeliveryHasPriority();

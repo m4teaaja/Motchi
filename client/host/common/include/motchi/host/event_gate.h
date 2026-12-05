@@ -131,6 +131,7 @@ private:
     uint32_t callDepth_ = 0;
     bool settling_ = false;
     bool wakePosted_ = false;
+    bool wakeOwed_ = false;
     bool havePendingSurface_ = false;
     bool havePublishedSurface_ = false;
     bool closeLatched_ = false;
