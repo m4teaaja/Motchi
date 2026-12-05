@@ -216,17 +216,21 @@ int main() {
         std::filesystem::remove_all(directory);
     }
     {
-        // Expiry that arrives while the last cancellation check runs must still
-        // stop the rename.
+        // After the final expiry evaluation no caller code may run before the
+        // rename: time spent in it could carry the metadata past its expiry.
         const auto directory=newDirectory(++id);
         if(!protectedDirectory(directory)) { std::cerr<<"BLOCKED: protected late-expiry fixture setup\n"; return 2; }
-        bool atBoundary=false, expiredNow=false;
-        auto late=optionsFor([&](Boundary at){ if(at==Boundary::before_replace_boundary) atBoundary=true; return false; });
-        late.cancelled=[&] { if(atBoundary) expiredNow=true; return false; };
-        late.expired=[&] { return expiredNow; };
-        const auto result=Publish(directory,L"state-v1.json",{'{','}'},late);
-        if(!expectedFailure(result,Category::expired)||std::filesystem::exists(directory/L"state-v1.json")) {
-            std::cerr<<"expiry during the final cancellation check did not stop publication\n"; return 1;
+        bool atBoundary=false, expiryEvaluated=false, replaced=false, calledAfterExpiry=false;
+        auto late=optionsFor([&](Boundary at){
+            if(at==Boundary::before_replace_boundary) atBoundary=true;
+            if(at==Boundary::after_replace) replaced=true;
+            return false;
+        });
+        late.cancelled=[&] { if(expiryEvaluated&&!replaced) calledAfterExpiry=true; return false; };
+        late.expired=[&] { if(atBoundary&&!replaced) expiryEvaluated=true; return false; };
+        (void)Publish(directory,L"state-v1.json",{'{','}'},late);
+        if(!expiryEvaluated||!replaced||calledAfterExpiry) {
+            std::cerr<<"caller code ran between the final expiry evaluation and the rename\n"; return 1;
         }
         std::filesystem::remove_all(directory);
     }
