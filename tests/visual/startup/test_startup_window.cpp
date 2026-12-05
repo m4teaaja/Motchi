@@ -340,6 +340,160 @@ TEST_CASE("startup UI: Remember Me defaults off and an explicit choice is sent a
     CHECK(!IsWindow(window));
 }
 
+TEST_CASE("startup UI: remembered sign-in requests Remembered without remember and ignores the checkbox") {
+    FakeProvider provider;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    // The standalone shell presets Interactive, so the remembered action is available in the dormant view.
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    if (!window) return;
+    CHECK(controller.view() == View::Dormant);
+    const HWND rememberedButton = button(window, L"Use remembered sign-in");
+    CHECK(rememberedButton != nullptr);
+    CHECK(rememberedButton && (GetWindowLongPtrW(rememberedButton, GWL_STYLE) & WS_VISIBLE) != 0);
+    CHECK(rememberedButton && IsWindowEnabled(rememberedButton));
+    const HWND checkbox = button(window, L"Remember Me on this device");
+    CHECK(checkbox != nullptr);
+    if (checkbox) SendMessageW(checkbox, BM_SETCHECK, BST_CHECKED, 0);
+    click(window, L"Use remembered sign-in");
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered);
+    CHECK(!controller.rememberRequested());
+    CHECK(provider.authCalls == 1);
+    CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
+    CHECK(!provider.remember);
+    CHECK(rememberedButton && (GetWindowLongPtrW(rememberedButton, GWL_STYLE) & WS_VISIBLE) == 0);
+    SendMessageW(window, WM_CLOSE, 0, 0);
+    arbitrateHostAndRefresh(window, controller);
+    CHECK(deliverV2Cancelled(controller, fakeClock));
+    CHECK(controller.cancellation()->acknowledged(controller.generation()));
+    controller.cancellation()->recordHostRetirement(controller.generation());
+    (void)controller.poll();
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    CHECK(!IsWindow(window));
+}
+
+TEST_CASE("startup UI: remembered sign-in is keyboard reachable in tab order and activates on Space") {
+    FakeProvider provider;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    if (!window) return;
+    const HWND checkbox = button(window, L"Remember Me on this device");
+    const HWND rememberedButton = button(window, L"Use remembered sign-in");
+    const HWND primary = button(window, L"Continue securely");
+    CHECK(checkbox && rememberedButton && primary);
+    if (!checkbox || !rememberedButton || !primary) {
+        DestroyWindow(window);
+        return;
+    }
+    // The dormant view's tab stops are the checkbox, the remembered action, then the primary action.
+    const std::vector<int> expectedOrder{GetDlgCtrlID(checkbox), GetDlgCtrlID(rememberedButton), GetDlgCtrlID(primary)};
+    std::vector<int> tabOrder;
+    const HWND first = GetNextDlgTabItem(window, nullptr, FALSE);
+    HWND item = first;
+    while (item && tabOrder.size() < 16) {
+        if (item == checkbox || item == rememberedButton || item == primary) tabOrder.push_back(GetDlgCtrlID(item));
+        item = GetNextDlgTabItem(window, item, FALSE);
+        if (item == first) break;
+    }
+    CHECK(tabOrder == expectedOrder);
+    SetFocus(rememberedButton);
+    CHECK(GetFocus() == rememberedButton);
+    // Space is the standard push-button activation key: it presses the focused control, not the default one.
+    MSG space{};
+    space.hwnd = rememberedButton;
+    space.message = WM_KEYDOWN;
+    space.wParam = VK_SPACE;
+    space.lParam = 1;
+    CHECK(processStartupMessage(window, &space));
+    MSG spaceUp{};
+    spaceUp.hwnd = rememberedButton;
+    spaceUp.message = WM_KEYUP;
+    spaceUp.wParam = VK_SPACE;
+    spaceUp.lParam = 1;
+    CHECK(processStartupMessage(window, &spaceUp));
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Remembered);
+    CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
+    CHECK(!provider.remember);
+    SendMessageW(window, WM_CLOSE, 0, 0);
+    arbitrateHostAndRefresh(window, controller);
+    CHECK(deliverV2Cancelled(controller, fakeClock));
+    CHECK(controller.cancellation()->acknowledged(controller.generation()));
+    controller.cancellation()->recordHostRetirement(controller.generation());
+    (void)controller.poll();
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    CHECK(!IsWindow(window));
+}
+
+TEST_CASE("startup UI: remembered sign-in is hidden outside the Interactive dormant view") {
+    FakeProvider provider;
+    provider.pairReady = false;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Remembered, false));
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    if (!window) return;
+    CHECK(controller.view() == View::AwaitingPair);
+    const HWND rememberedButton = button(window, L"Use remembered sign-in");
+    CHECK(rememberedButton != nullptr);
+    CHECK(rememberedButton && (GetWindowLongPtrW(rememberedButton, GWL_STYLE) & WS_VISIBLE) == 0);
+    DestroyWindow(window);
+    // The error view after a failed interactive attempt must not offer the remembered action either.
+    FakeProvider errorProvider;
+    now = 0;
+    StartupController errorController(errorProvider, fakeClock, &errorProvider);
+    HWND errorWindow = makeErrorWindow(errorController);
+    CHECK(errorWindow != nullptr);
+    if (!errorWindow) return;
+    const HWND hidden = button(errorWindow, L"Use remembered sign-in");
+    CHECK(hidden != nullptr);
+    CHECK(hidden && (GetWindowLongPtrW(hidden, GWL_STYLE) & WS_VISIBLE) == 0);
+    SendMessageW(errorWindow, WM_CLOSE, 0, 0);
+    arbitrateHostAndRefresh(errorWindow, errorController);
+}
+
+TEST_CASE("startup UI: a failed remembered attempt returns through Retry to an Interactive request") {
+    FakeProvider provider;
+    now = 100;
+    StartupController controller(provider, fakeClock, &provider);
+    CHECK(controller.setAuthenticationRequest(AuthenticationRequestMode::Interactive, false));
+    HWND window = createStartupWindow(GetModuleHandleW(nullptr), &controller, nullptr, {}, false);
+    CHECK(window != nullptr);
+    if (!window) return;
+    click(window, L"Use remembered sign-in");
+    if (controller.view() != View::Authenticating) {
+        DestroyWindow(window);
+        return;
+    }
+    CHECK(provider.authMode == AuthenticationRequestMode::Remembered);
+    const auto generation = controller.generation();
+    CHECK(controller.failed(generation, {MOTCHI_STARTUP_ERR_AUTHENTICATION_FAILED, true, Stage::None}) ==
+        EventResult::Applied);
+    controller.cancellation()->recordHelperRetirement(generation);
+    controller.cancellation()->recordHostRetirement(generation);
+    refreshStartupWindow(window);
+    pumpMessages(window);
+    CHECK(controller.view() == View::Error);
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive);
+    CHECK(IsWindowEnabled(button(window, L"Retry")));
+    click(window, L"Retry");
+    CHECK(controller.view() == View::Authenticating);
+    CHECK(controller.authenticationRequestMode() == AuthenticationRequestMode::Interactive);
+    CHECK(provider.authMode == AuthenticationRequestMode::Interactive);
+    CHECK(!provider.remember);
+    CHECK(provider.authCalls == 2);
+    DestroyWindow(window);
+}
+
 TEST_CASE("startup UI: error state exposes exactly the three named actions, no credential controls, and countdown") {
     FakeProvider provider;
     now = 0;
