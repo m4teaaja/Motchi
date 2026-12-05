@@ -124,10 +124,20 @@ def stream_names(path: Path) -> list[str]:
         find_close(handle)
 
 
+def refuse_named_streams(path: Path, label: str) -> None:
+    try:
+        names = stream_names(path)
+    except OSError as exc:
+        raise CompareError(f"cannot enumerate alternate data streams: {label} ({exc.strerror})") from exc
+    if any(name != WINDOWS_DEFAULT_STREAM for name in names):
+        raise CompareError(f"alternate data stream refused: {label}")
+
+
 def scan(root: Path) -> dict[str, tuple]:
     """Return {relative path: (kind, identity)} for every entry under root; refuse anything out of contract."""
     records: dict[str, tuple] = {}
     seen: dict[str, str] = {}
+    refuse_named_streams(root, "input root")
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
         listed = [(name, "dir") for name in dirnames] + [(name, "file") for name in filenames]
         for name, kind in listed:
@@ -148,12 +158,7 @@ def scan(root: Path) -> dict[str, tuple]:
                 raise CompareError(f"more than {MAX_FILES} files or directories in input")
             if kind == "file" and st.st_size > MAX_FILE_BYTES:
                 raise CompareError(f"file above 1 GiB refused: {rel}")
-            try:
-                names = stream_names(full)
-            except OSError as exc:
-                raise CompareError(f"cannot enumerate alternate data streams: {rel} ({exc.strerror})") from exc
-            if any(name != WINDOWS_DEFAULT_STREAM for name in names):
-                raise CompareError(f"alternate data stream refused: {rel}")
+            refuse_named_streams(full, rel)
             records[rel] = (kind, identity(st))
     return records
 

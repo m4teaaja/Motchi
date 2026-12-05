@@ -331,6 +331,22 @@ class ReproCompareTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("alternate data stream refused: bin", err)
 
+    @unittest.skipUnless(os.name == "nt", "NTFS alternate data streams exist only on Windows")
+    def test_alternate_data_stream_on_input_root_refused(self):
+        for side in ("first", "second"):
+            with self.subTest(side=side):
+                first = self.tree(f"a_{side}", {"x.txt": b"x"})
+                second = self.tree(f"b_{side}", {"x.txt": b"x"})
+                target = first if side == "first" else second
+                try:
+                    with open(str(target) + ":note", "wb") as handle:
+                        handle.write(b"hidden")
+                except OSError:
+                    self.skipTest("cannot create an alternate data stream on an input root here")
+                code, _, err = self.compare(first, second)
+                self.assertEqual(code, 2)
+                self.assertIn("alternate data stream refused: input root", err)
+
     def test_stream_enumeration_failure_fails_closed(self):
         first = self.tree("a", {"x.txt": b"x"})
         second = self.tree("b", {"x.txt": b"x"})
