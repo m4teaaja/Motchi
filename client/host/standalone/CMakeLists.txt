@@ -10,4 +10,5 @@ target_link_libraries(motchi_standalone_desktop PUBLIC motchi_host_common motchi
 add_executable(motchi_standalone WIN32 src/main.cpp)
 target_link_libraries(motchi_standalone PRIVATE motchi_hardening motchi_standalone_runtime
     motchi_standalone_desktop motchi_runtime_core shell32 ole32)
-set_target_properties(motchi_standalone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin")
+set_target_properties(motchi_standalone PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin"
+    PDB_OUTPUT_DIRECTORY "${MOTCHI_SYMBOL_DIR}")

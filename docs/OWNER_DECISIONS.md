@@ -130,3 +130,10 @@ Priorities, rules and the live list of the ten problems: [blocker campaign](BLOC
 - Choosing H2 is not a blanket approval of unreviewed game hooks or unsafe bootstrap mechanisms. Concrete interfaces are specified separately and independently reviewed.
 - **MOT-004:** the [proposed values](development/proposals/MOT-004_BUDGET_PROPOSAL.md) are approved as a provisional qualification target. The contract steward reviews them. CPU time, repeatability, boundary cases and sufficient reserve still have to be proven.
 - OD-01 and the documented README risk decision are unchanged.
+
+## 2026-12-05 · Symbol files (BLD-01)
+
+- PDB files are excluded from the distribution package and from the mandatory byte-for-byte reproducibility comparison.
+- PDB files are archived separately and access-protected, uniquely bound to build, commit and the matching EXE or DLL.
+- The exception is recorded in [ADR-005](architecture/decisions/ADR-005-release.md). EXE, DLL and other shipped files keep the existing reproducibility requirements.
+- The observed 73-byte executable difference is investigated separately. No further work on PDB byte identity is needed.

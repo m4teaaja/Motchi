@@ -4,13 +4,16 @@
 Each directory becomes a manifest of its entries, sorted by relative POSIX path:
 regular files (size and SHA-256) and directories, with no timestamps, absolute
 paths or user names. Exit status: 0 when the manifests are identical, 1 when they
-differ (the JSON names the missing, extra and changed entries), 2 when an input or
-the output is refused. "missing" lists entries present only in --first; "extra"
+differ (directory-only differences can still exit 1 with a report), 2 when an
+input or the output is refused. File-set mismatches exit 2 before a report.
+"missing" lists entries present only in --first; "extra"
 lists entries present only in --second; directory names end in "/". Changed PE
 files are diagnosed by region (COFF TimeDateStamp, optional header CheckSum, debug
 directory and CodeView data, Authenticode certificate table, other bytes), but no
-difference is ever treated as acceptable: PLAN permits exemptions only under an
-ADR, and none exists.
+difference is ever treated as acceptable. ADR-005's 2026-12-05 amendment excludes
+PDBs from distribution and comparison and keeps all other shipped files subject to
+byte-for-byte comparison. An explicit --inventory must name the complete expected
+file set for both trees.
 
 Inputs are refused for symbolic links or reparse points anywhere in the path,
 links inside the tree, non-default NTFS alternate data streams (or a failed
@@ -34,7 +37,7 @@ import stat
 import struct
 import sys
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 SCHEMA = 1
@@ -50,6 +53,8 @@ STREAM_NAME_OFFSET = 8
 DEBUG_ENTRY_BYTES = 28
 MAX_DEBUG_ENTRIES = 64
 MAX_REGIONS = 512
+REPOSITORY_INVENTORY = Path(__file__).with_name("windows-msvc-release-ship-inventory.txt")
+CANONICAL_INVENTORY = REPOSITORY_INVENTORY
 CODEVIEW_TYPE = 2
 CODEVIEW_HEADER_BYTES = 24
 DIRECTORY_SECURITY = 4
@@ -192,6 +197,10 @@ def hash_file(full: Path, rel: str, expected: tuple) -> tuple[str, int]:
 def read_tree(directory: str) -> tuple[Path, dict[str, tuple], list[dict]]:
     root = Path(directory).resolve()
     snapshot = scan(root)
+    for rel, (kind, _) in sorted(snapshot.items()):
+        if kind == "file" and rel.casefold().endswith(".pdb"):
+            # Symbols are not distributed or compared (ADR-005); finding one here means the tree is wrong.
+            raise CompareError(f"symbol file in distribution tree: {rel}")
     entries: list[dict] = []
     for rel, (kind, ident) in sorted(snapshot.items()):
         if kind == "dir":
@@ -202,6 +211,46 @@ def read_tree(directory: str) -> tuple[Path, dict[str, tuple], list[dict]]:
     if not any(entry["kind"] == "file" for entry in entries):
         raise CompareError(f"directory has no files: {directory}")
     return root, snapshot, entries
+
+
+def read_inventory(path: str) -> tuple[set[str], str]:
+    """Read a non-empty UTF-8 inventory of canonical relative POSIX file paths."""
+    try:
+        raw = Path(path).read_bytes()
+        canonical = CANONICAL_INVENTORY.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise CompareError(f"cannot read inventory: {path}") from exc
+    if raw != canonical:
+        raise CompareError("inventory does not match the committed Windows MSVC release ship inventory")
+    paths: set[str] = set()
+    casefolded: set[str] = set()
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line or line.strip() != line:
+            raise CompareError(f"invalid inventory entry on line {line_number}")
+        item = PurePosixPath(line)
+        if ("\\" in line or item.is_absolute() or item.as_posix() != line
+                or any(part in ("", ".", "..") for part in item.parts)):
+            raise CompareError(f"invalid inventory path on line {line_number}")
+        folded = line.casefold()
+        if line in paths or folded in casefolded:
+            raise CompareError(f"duplicate inventory path on line {line_number}")
+        paths.add(line)
+        casefolded.add(folded)
+    if not paths:
+        raise CompareError("expected ship inventory is empty")
+    if CANONICAL_INVENTORY == REPOSITORY_INVENTORY and (
+            len(paths) != 15 or sum(path.lower().endswith(".exe") for path in paths) != 3
+            or sum(path.lower().endswith(".lib") for path in paths) != 12):
+        raise CompareError("committed expected ship inventory must contain 3 EXEs and 12 static libraries")
+    return paths, hashlib.sha256(raw).hexdigest()
+
+
+def check_inventory(snapshot: dict[str, tuple], expected: set[str], label: str) -> None:
+    actual = {path for path, (kind, _) in snapshot.items() if kind == "file"}
+    missing, extra = sorted(expected - actual), sorted(actual - expected)
+    if missing or extra:
+        raise CompareError(f"{label} file set differs from expected ship inventory; missing={missing}; extra={extra}")
 
 
 def manifest_digest(entries: list[dict]) -> str:
@@ -387,9 +436,12 @@ def label(entry: dict) -> str:
     return entry["path"] + ("/" if entry["kind"] == "dir" else "")
 
 
-def build_document(first: str, second: str) -> dict:
+def build_document(first: str, second: str, inventory: str) -> dict:
+    expected, inventory_digest = read_inventory(inventory)
     first_root, first_snapshot, first_entries = read_tree(first)
     second_root, second_snapshot, second_entries = read_tree(second)
+    check_inventory(first_snapshot, expected, "first")
+    check_inventory(second_snapshot, expected, "second")
     first_map = {entry["path"]: entry for entry in first_entries}
     second_map = {entry["path"]: entry for entry in second_entries}
     missing = sorted(label(first_map[path]) for path in set(first_map) - set(second_map))
@@ -411,7 +463,7 @@ def build_document(first: str, second: str) -> dict:
     if scan(first_root) != first_snapshot or scan(second_root) != second_snapshot:
         raise CompareError("input changed during comparison")
     identical = not (missing or extra or changed)
-    return {"schema": SCHEMA, "scope": SCOPE,
+    return {"schema": SCHEMA, "scope": SCOPE, "inventory_sha256": inventory_digest,
             "result": "identical" if identical else "different",
             "first_manifest_sha256": manifest_digest(first_entries),
             "second_manifest_sha256": manifest_digest(second_entries),
@@ -431,11 +483,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--first", required=True, help="first unsigned build output directory")
     parser.add_argument("--second", required=True, help="second unsigned build output directory")
+    parser.add_argument("--inventory", required=True,
+                        help="required expected ship file inventory (use windows-msvc-release-ship-inventory.txt)")
     parser.add_argument("--output", help="create this new JSON report file; default is stdout")
     args = parser.parse_args(argv)
     try:
         check_layout(args.first, args.second, args.output)
-        document = build_document(args.first, args.second)
+        document = build_document(args.first, args.second, args.inventory)
         rendered = json.dumps(document, indent=2, sort_keys=True) + "\n"
         if args.output:
             write_report(args.output, rendered)

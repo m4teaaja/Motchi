@@ -67,4 +67,5 @@ target_link_libraries(motchi_startup_shell PUBLIC comctl32 user32 gdi32 PRIVATE 
 add_executable(motchi_standalone_startup WIN32 src/startup_main.cpp)
 target_link_libraries(motchi_standalone_startup PRIVATE motchi_hardening motchi_startup_shell
     shell32 ole32 bcrypt)
-set_target_properties(motchi_standalone_startup PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin")
+set_target_properties(motchi_standalone_startup PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${MOTCHI_SHIP_DIR}/bin"
+    PDB_OUTPUT_DIRECTORY "${MOTCHI_SYMBOL_DIR}")

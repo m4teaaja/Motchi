@@ -5,6 +5,8 @@
 
 set(MOTCHI_SHIP_DIR "${CMAKE_BINARY_DIR}/ship")
 set(MOTCHI_TEST_DIR "${CMAKE_BINARY_DIR}/test")
+# Linker PDBs of shipped images stay outside the distribution tree (ADR-005, 2026-12-05).
+set(MOTCHI_SYMBOL_DIR "${CMAKE_BINARY_DIR}/symbols")
 
 function(_motchi_guard_shipping_dir)
     file(RELATIVE_PATH _rel "${CMAKE_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}")
