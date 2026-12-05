@@ -1,14 +1,28 @@
 #!/usr/bin/env python3
-"""Check the approved-host game QA compatibility matrix against recorded results.
+"""Check the approved-host game QA compatibility matrix against recorded evidence.
 
-The matrix lists required scenarios and claimed combinations. A results file
-records one cell per (combination, scenario). A cell counts as PASS only when
-its artifact digest matches the candidate, a reviewer other than the author is
-recorded, and its evidence file exists inside the results directory with the
-recorded SHA-256. A combination is claimable only when every applicable
-required scenario is an accepted PASS and no dimension is a placeholder.
+The checker reads the committed matrix, which is pinned by SHA-256 below, and
+the required scenario and platform sets are fixed in this file. The CLI has no
+option to load another matrix. A results file records one entry per
+(combination, scenario). A PASS entry needs:
 
-This checker never runs a game. It uses only the standard library.
+- the candidate artifact SHA-256 on the entry, matching the candidate;
+- an evidence record (JSON) naming the same artifact, combination, scenario,
+  run author, profile and an outcome PASS with all assertions PASS, checked by
+  SHA-256 against the entry;
+- an approval record (JSON) naming the same artifact and the evidence SHA-256
+  with verdict APPROVED and a reviewer that differs from both the run author
+  and the feature author, checked by SHA-256 against the entry.
+
+A combination is claimable only when its declared status is not BLOCKED, no
+platform value is a placeholder, and every applicable required scenario is an
+accepted PASS.
+
+Limitation: the checker verifies digests, field bindings and name inequality
+only. It cannot prove the identity of a person or their independence. It never
+replaces human review.
+
+Standard library only. This checker never runs a game.
 
 Exit codes: 0 valid and nothing unbacked; 1 a PASS or a support claim is not
 backed by evidence; 2 invalid input.
@@ -29,51 +43,122 @@ EXIT_UNBACKED = 1
 EXIT_INVALID = 2
 
 DEFAULT_MATRIX = Path(__file__).resolve().parent / "matrix.json"
+PINNED_MATRIX_SHA256 = "e3a1f0593706e3455f197e22e3024800b7298792e87f37f1c21d6fcbd6f3ee3c"
 
-DIMENSIONS = ("os", "minecraft", "java", "launcher", "gpu", "window_mode", "monitors", "dpi_scaling", "channel")
-PLACEHOLDER_VALUES = frozenset({"UNRECORDED"})
+PINNED_DIMENSIONS = {
+    "os": frozenset({"Windows 10 x64", "Windows 11 x64"}),
+    "minecraft": frozenset({"26.3"}),
+    "java": frozenset({"25"}),
+    "launcher": frozenset({"UNRECORDED-LANE-A", "UNRECORDED-LANE-B"}),
+    "gpu": frozenset({"NVIDIA", "AMD", "Intel"}),
+    "window_mode": frozenset({"windowed", "borderless", "exclusive"}),
+    "monitors": frozenset({"single", "multiple"}),
+    "dpi_scaling": frozenset({"100%", "125%", "150%", "200%"}),
+    "channel": frozenset({"Stable", "Beta", "Dev"}),
+}
+DIMENSIONS = tuple(sorted(PINNED_DIMENSIONS))
+PLACEHOLDER_PREFIX = "UNRECORDED"
+
+PINNED_REQUIRED_SCENARIOS = frozenset({
+    "od01-single-jvm-argument", "od01-temporary-suspension", "od01-verified-temporary-loader",
+    "od01-current-authorization", "od01-fresh-signed-runtime", "od01-verified-native-provisioning",
+    "od01-normal-resume-and-cleanup", "startup-recovery-actions", "startup-retry-bounded",
+    "startup-continue-without-motchi", "startup-exit-safe-abort", "startup-init-fault",
+    "startup-interrupt-exit", "startup-unattended-bounded", "unsupported-profile-rejection",
+    "faulty-signed-packaging-rejected", "main-menu-and-world", "stop-during-load-and-in-world",
+    "no-unload-while-active", "surface-events-non-reentrant", "focus-cursor-ime-capture",
+    "benign-activity-idle-return", "od09-diagnostic-render-component",
+    "overlay-clickgui-open-closed", "overlay-repeated-open-close",
+    "clickgui-visibility-never-suspends-rendering", "session-long-operation", "screen-transitions",
+    "resize", "fullscreen-transitions", "minimize-restore", "device-loss-in-game",
+    "nested-frames-world-load-save-disconnect", "shutdown-cleanup",
+    "fullscreen-frame-accurate-capture", "perf-soak-budgets",
+    "q15-mixed-dpi-resolution-comparison", "q15-per-process-accounting",
+    "q15-instrumentation-separation", "q15-matched-vanilla-baseline",
+    "primary-install-unchanged",
+})
+PINNED_OPTIONAL_SCENARIOS = frozenset({"world-aligned-projection"})
+
 DECLARED_STATUSES = frozenset({"BLOCKED", "NOT_RUN"})
 RESULT_STATUSES = frozenset({"PASS", "FAIL", "BLOCKED", "NOT_RUN"})
+
+MAX_MATRIX_BYTES = 512 * 1024
+MAX_RESULTS_BYTES = 4 * 1024 * 1024
+MAX_RECORD_BYTES = 256 * 1024
+MAX_INTEGER_DIGITS = 32
 
 MATRIX_KEYS = frozenset({"schema_version", "title", "dimensions", "scenarios", "combinations"})
 SCENARIO_KEYS = frozenset({"id", "title", "source", "required", "window_modes"})
 COMBINATION_KEYS = frozenset(DIMENSIONS) | frozenset({"id", "status", "claimed", "optional", "reason"})
 RESULTS_KEYS = frozenset({"schema_version", "candidate", "results"})
-CANDIDATE_KEYS = frozenset({"artifact_sha256", "label"})
-RESULT_KEYS = frozenset({"combination", "scenario", "status", "artifact_sha256", "author", "reviewer", "evidence"})
-EVIDENCE_KEYS = frozenset({"path", "sha256"})
+CANDIDATE_KEYS = frozenset({"artifact_sha256", "label", "feature_author"})
+RESULT_KEYS = frozenset({"combination", "scenario", "status", "artifact_sha256", "author", "evidence", "approval"})
+REFERENCE_KEYS = frozenset({"path", "sha256"})
+EVIDENCE_KEYS = frozenset({"schema_version", "artifact_sha256", "combination", "scenario",
+                           "profile", "outcome", "author", "assertions"})
+ASSERTION_KEYS = frozenset({"name", "result"})
+APPROVAL_KEYS = frozenset({"schema_version", "artifact_sha256", "evidence_sha256", "verdict", "reviewer"})
 
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
+
+IDENTITY_LIMITATION = (
+    "The checker verifies digests, field bindings and name inequality only. It cannot prove "
+    "the identity of a person or their independence, and it never replaces human review."
+)
 
 
 class InvalidInput(Exception):
     """A structural problem in an input file. The checker exits with code 2."""
 
 
-def _reject_duplicate_keys(pairs):
+# ---------------------------------------------------------------- strict JSON
+
+def _no_duplicate_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise InvalidInput("duplicate key in JSON object: " + key)
+            raise InvalidInput("duplicate key in JSON object")
         result[key] = value
     return result
 
 
 def _reject_constant(name):
-    raise InvalidInput("non-standard JSON constant: " + name)
+    raise InvalidInput("non-standard JSON constant")
 
 
-def load_json(path: Path, label: str):
+def _bounded_int(text):
+    if len(text.lstrip("-")) > MAX_INTEGER_DIGITS:
+        raise InvalidInput("integer literal exceeds the digit limit")
+    return int(text)
+
+
+def parse_json_bytes(data: bytes, label: str):
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        raise InvalidInput("cannot read " + label + " file") from None
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InvalidInput(label + " is not valid UTF-8") from None
     try:
-        return json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_constant)
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys,
+                          parse_constant=_reject_constant, parse_int=_bounded_int)
     except json.JSONDecodeError as exc:
         raise InvalidInput("malformed JSON in " + label + " at line " + str(exc.lineno)) from None
+    except RecursionError:
+        raise InvalidInput(label + " nesting is too deep") from None
+    except ValueError:
+        raise InvalidInput("invalid number in " + label) from None
 
+
+def read_limited(path: Path, label: str, limit: int) -> bytes:
+    try:
+        if path.stat().st_size > limit:
+            raise InvalidInput(label + " file is too large")
+        return path.read_bytes()
+    except OSError:
+        raise InvalidInput("cannot read " + label + " file") from None
+
+
+# ------------------------------------------------------------ field validators
 
 def _object(value, allowed, required, where):
     if not isinstance(value, dict):
@@ -132,7 +217,20 @@ def _relative_path(value, where):
     return value
 
 
-def parse_matrix(doc):
+def _reference(raw, where):
+    """A file reference {path, sha256}; both may be null (incomplete, never PASS)."""
+    if raw is None:
+        return None
+    _object(raw, REFERENCE_KEYS, REFERENCE_KEYS, where)
+    path = raw["path"]
+    if path is not None:
+        path = _relative_path(path, where)
+    return {"path": path, "sha256": _digest(raw["sha256"], where + " sha256", True)}
+
+
+# ------------------------------------------------------------------- matrix
+
+def parse_matrix(doc, pinned: bool = True):
     _object(doc, MATRIX_KEYS, MATRIX_KEYS, "matrix")
     _schema_version(doc, "matrix")
     _text(doc["title"], "matrix title")
@@ -147,6 +245,8 @@ def parse_matrix(doc):
         if len(set(items)) != len(items):
             raise InvalidInput("dimension " + dim + " has duplicate values")
         values[dim] = frozenset(items)
+        if pinned and values[dim] != PINNED_DIMENSIONS[dim]:
+            raise InvalidInput("dimension " + dim + " differs from the pinned platform values")
 
     raw_scenarios = doc["scenarios"]
     if not isinstance(raw_scenarios, list) or not raw_scenarios:
@@ -157,7 +257,7 @@ def parse_matrix(doc):
         _object(raw, SCENARIO_KEYS, SCENARIO_KEYS - {"window_modes"}, where)
         sid = _identifier(raw["id"], where)
         if sid in scenarios:
-            raise InvalidInput("duplicate scenario id: " + sid)
+            raise InvalidInput("duplicate scenario id")
         modes = None
         if "window_modes" in raw:
             raw_modes = raw["window_modes"]
@@ -167,12 +267,18 @@ def parse_matrix(doc):
             if len(set(items)) != len(items) or not set(items) <= values["window_mode"]:
                 raise InvalidInput(where + ": window_modes must be unique window_mode values")
             modes = frozenset(items)
+        required = _flag(raw["required"], where + " required")
         scenarios[sid] = {
             "title": _text(raw["title"], where + " title"),
             "source": _text(raw["source"], where + " source"),
-            "required": _flag(raw["required"], where + " required"),
+            "required": required,
             "window_modes": modes,
         }
+    if pinned:
+        required_ids = {sid for sid, item in scenarios.items() if item["required"]}
+        optional_ids = {sid for sid, item in scenarios.items() if not item["required"]}
+        if required_ids != PINNED_REQUIRED_SCENARIOS or optional_ids != PINNED_OPTIONAL_SCENARIOS:
+            raise InvalidInput("scenario set differs from the pinned required set")
     if not any(item["required"] for item in scenarios.values()):
         raise InvalidInput("matrix has no required scenario")
 
@@ -185,7 +291,7 @@ def parse_matrix(doc):
         _object(raw, COMBINATION_KEYS, COMBINATION_KEYS, where)
         cid = _identifier(raw["id"], where)
         if cid in combinations:
-            raise InvalidInput("duplicate combination id: " + cid)
+            raise InvalidInput("duplicate combination id")
         entry = {"id": cid}
         for dim in DIMENSIONS:
             value = _text(raw[dim], where + " " + dim)
@@ -204,6 +310,8 @@ def parse_matrix(doc):
     return {"scenarios": scenarios, "combinations": combinations}
 
 
+# ------------------------------------------------------------------ results
+
 def parse_results(doc, matrix):
     _object(doc, RESULTS_KEYS, RESULTS_KEYS, "results")
     _schema_version(doc, "results")
@@ -211,6 +319,7 @@ def parse_results(doc, matrix):
     candidate = {
         "artifact_sha256": _digest(raw_candidate["artifact_sha256"], "candidate artifact_sha256"),
         "label": _text(raw_candidate["label"], "candidate label"),
+        "feature_author": _text(raw_candidate["feature_author"], "candidate feature_author"),
     }
 
     raw_results = doc["results"]
@@ -233,24 +342,19 @@ def parse_results(doc, matrix):
         status = raw["status"]
         if not isinstance(status, str) or status not in RESULT_STATUSES:
             raise InvalidInput(where + ": unknown status")
-        evidence = None
-        if raw["evidence"] is not None:
-            raw_evidence = _object(raw["evidence"], EVIDENCE_KEYS, EVIDENCE_KEYS, where + " evidence")
-            path = raw_evidence["path"]
-            if path is not None:
-                path = _relative_path(path, where)
-            evidence = {"path": path, "sha256": _digest(raw_evidence["sha256"], where + " evidence sha256", True)}
         entries.append({
             "combination": cid,
             "scenario": sid,
             "status": status,
             "artifact_sha256": _digest(raw["artifact_sha256"], where + " artifact_sha256", True),
             "author": _text(raw["author"], where + " author", True),
-            "reviewer": _text(raw["reviewer"], where + " reviewer", True),
-            "evidence": evidence,
+            "evidence": _reference(raw["evidence"], where + " evidence"),
+            "approval": _reference(raw["approval"], where + " approval"),
         })
     return candidate, entries
 
+
+# ------------------------------------------------------------- record checks
 
 def _is_link(path: Path) -> bool:
     if path.is_symlink():
@@ -259,45 +363,127 @@ def _is_link(path: Path) -> bool:
     return bool(is_junction and is_junction())
 
 
-def check_evidence(results_dir: Path, relative: str, expected_sha256: str):
-    """Return None when the evidence file is valid, otherwise a short reason."""
+def open_reference(results_dir: Path, relative: str, expected_sha256: str):
+    """Return (reason, data). reason is None when the file is valid."""
     current = results_dir
     for part in relative.split("/"):
         current = current / part
         if _is_link(current):
-            return "evidence path crosses a symlink or junction"
+            return "path crosses a symlink or junction", None
     if not current.is_file():
-        return "evidence file missing"
+        return "file missing", None
     try:
-        inside = current.resolve(strict=True).is_relative_to(results_dir.resolve())
-        digest = hashlib.sha256(current.read_bytes()).hexdigest()
+        if not current.resolve(strict=True).is_relative_to(results_dir.resolve()):
+            return "path resolves outside the results directory", None
+        data = current.read_bytes()
     except OSError:
-        return "evidence file unreadable"
-    if not inside:
-        return "evidence path resolves outside the results directory"
-    if digest != expected_sha256:
-        return "evidence sha256 does not match the file"
-    return None
+        return "file unreadable", None
+    if len(data) > MAX_RECORD_BYTES:
+        return "file too large", None
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        return "sha256 does not match the file", None
+    return None, data
 
 
 def _norm(name: str) -> str:
     return name.strip().casefold()
 
 
+def _exact_fields(record, keys):
+    if not isinstance(record, dict) or set(record) != set(keys):
+        return "record fields do not match the required set"
+    return None
+
+
+def validate_evidence(record, entry, candidate):
+    reason = _exact_fields(record, EVIDENCE_KEYS)
+    if reason:
+        return reason
+    if type(record["schema_version"]) is not int or record["schema_version"] != SCHEMA_VERSION:
+        return "unsupported record schema_version"
+    if record["artifact_sha256"] != candidate["artifact_sha256"]:
+        return "evidence names a different artifact"
+    if record["combination"] != entry["combination"]:
+        return "evidence names a different combination"
+    if record["scenario"] != entry["scenario"]:
+        return "evidence names a different scenario"
+    if not isinstance(record["author"], str) or record["author"] != entry["author"]:
+        return "evidence author differs from the run entry"
+    if not isinstance(record["profile"], str) or not record["profile"].strip():
+        return "evidence profile missing"
+    if record["outcome"] != "PASS":
+        return "evidence outcome is not PASS"
+    assertions = record["assertions"]
+    if not isinstance(assertions, list) or not assertions:
+        return "evidence has no assertions"
+    for item in assertions:
+        if _exact_fields(item, ASSERTION_KEYS) or not isinstance(item["name"], str) \
+                or not item["name"].strip() or item["result"] != "PASS":
+            return "evidence assertion is malformed or not PASS"
+    return None
+
+
+def validate_approval(record, entry, candidate, evidence_sha256):
+    reason = _exact_fields(record, APPROVAL_KEYS)
+    if reason:
+        return reason
+    if type(record["schema_version"]) is not int or record["schema_version"] != SCHEMA_VERSION:
+        return "unsupported record schema_version"
+    if record["artifact_sha256"] != candidate["artifact_sha256"]:
+        return "approval names a different artifact"
+    if record["evidence_sha256"] != evidence_sha256:
+        return "approval names a different evidence digest"
+    if record["verdict"] == "REJECTED":
+        return "approval verdict is REJECTED"
+    if record["verdict"] != "APPROVED":
+        return "approval verdict is not APPROVED"
+    reviewer = record["reviewer"]
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        return "approval reviewer missing"
+    if _norm(reviewer) == _norm(entry["author"]):
+        return "reviewer is the run author"
+    if _norm(reviewer) == _norm(candidate["feature_author"]):
+        return "reviewer is the feature author"
+    return None
+
+
 def check_pass(entry, candidate, results_dir):
-    """Return None when a PASS cell is backed, otherwise the reason it is not."""
+    """Return None when a PASS entry is backed, otherwise the reason it is not."""
     if entry["artifact_sha256"] != candidate["artifact_sha256"]:
         return "artifact digest missing or different from the candidate"
-    author, reviewer = entry["author"], entry["reviewer"]
-    if author is None or reviewer is None:
-        return "author or reviewer missing"
-    if _norm(author) == _norm(reviewer):
-        return "reviewer is the author"
-    evidence = entry["evidence"]
+    if entry["author"] is None:
+        return "run author missing"
+    evidence, approval = entry["evidence"], entry["approval"]
     if evidence is None or evidence["path"] is None or evidence["sha256"] is None:
         return "evidence reference incomplete"
-    return check_evidence(results_dir, evidence["path"], evidence["sha256"])
+    if approval is None or approval["path"] is None or approval["sha256"] is None:
+        return "approval reference incomplete"
 
+    reason, data = open_reference(results_dir, evidence["path"], evidence["sha256"])
+    if reason:
+        return "evidence: " + reason
+    try:
+        record = parse_json_bytes(data, "evidence record")
+    except InvalidInput as exc:
+        return "evidence: " + str(exc)
+    reason = validate_evidence(record, entry, candidate)
+    if reason:
+        return "evidence: " + reason
+
+    reason, data = open_reference(results_dir, approval["path"], approval["sha256"])
+    if reason:
+        return "approval: " + reason
+    try:
+        record = parse_json_bytes(data, "approval record")
+    except InvalidInput as exc:
+        return "approval: " + str(exc)
+    reason = validate_approval(record, entry, candidate, evidence["sha256"])
+    if reason:
+        return "approval: " + reason
+    return None
+
+
+# ---------------------------------------------------------------- summary
 
 def _applies(scenario, combination) -> bool:
     if not scenario["required"]:
@@ -306,7 +492,7 @@ def _applies(scenario, combination) -> bool:
     return modes is None or combination["window_mode"] in modes
 
 
-def summarize(matrix, candidate, entries, results_dir):
+def summarize(matrix, candidate, entries, results_dir, matrix_sha256, pinned):
     accepted = set()
     unbacked_passes = []
     for entry in entries:
@@ -328,8 +514,9 @@ def summarize(matrix, candidate, entries, results_dir):
         required = [sid for sid in sorted(matrix["scenarios"])
                     if _applies(matrix["scenarios"][sid], combination)]
         missing = [sid for sid in required if (cid, sid) not in accepted]
-        placeholders = [dim for dim in DIMENSIONS if combination[dim] in PLACEHOLDER_VALUES]
-        is_claimable = bool(required) and not missing and not placeholders
+        placeholders = [dim for dim in DIMENSIONS if combination[dim].startswith(PLACEHOLDER_PREFIX)]
+        is_claimable = (bool(required) and not missing and not placeholders
+                        and combination["status"] != "BLOCKED")
         if is_claimable:
             claimable.append(cid)
         if combination["claimed"]:
@@ -352,6 +539,9 @@ def summarize(matrix, candidate, entries, results_dir):
     return {
         "schema_version": SCHEMA_VERSION,
         "valid": True,
+        "matrix_sha256": matrix_sha256,
+        "matrix_pinned": pinned,
+        "identity_limitation": IDENTITY_LIMITATION,
         "candidate": candidate,
         "results_recorded": len(entries),
         "accepted_passes": len(accepted),
@@ -364,29 +554,45 @@ def summarize(matrix, candidate, entries, results_dir):
     }
 
 
-def run(matrix_path: Path, results_path: Path | None = None):
-    """Validate inputs and return (exit_code, summary). Never raises for bad input."""
+def _invalid(message):
+    return EXIT_INVALID, {"schema_version": SCHEMA_VERSION, "valid": False,
+                          "error": message, "exit_code": EXIT_INVALID}
+
+
+def run(matrix_path: Path, results_path: Path | None = None, *, pinned: bool = True):
+    """Validate inputs and return (exit_code, summary). Never raises for input.
+
+    pinned=True is the only mode the CLI uses. pinned=False exists for the unit
+    tests, which supply fixture matrices; it is not exposed on the command line.
+    """
     try:
-        matrix = parse_matrix(load_json(matrix_path, "matrix"))
+        matrix_bytes = read_limited(matrix_path, "matrix", MAX_MATRIX_BYTES)
+        matrix_sha256 = hashlib.sha256(matrix_bytes).hexdigest()
+        if pinned and matrix_sha256 != PINNED_MATRIX_SHA256:
+            raise InvalidInput("matrix digest does not match the pinned committed matrix")
+        matrix = parse_matrix(parse_json_bytes(matrix_bytes, "matrix"), pinned=pinned)
         if results_path is None:
             candidate, entries, results_dir = None, [], None
         else:
-            candidate, entries = parse_results(load_json(results_path, "results"), matrix)
+            results_bytes = read_limited(results_path, "results", MAX_RESULTS_BYTES)
+            candidate, entries = parse_results(parse_json_bytes(results_bytes, "results"), matrix)
             results_dir = results_path.resolve().parent
+        summary = summarize(matrix, candidate, entries, results_dir, matrix_sha256, pinned)
     except InvalidInput as exc:
-        return EXIT_INVALID, {"schema_version": SCHEMA_VERSION, "valid": False,
-                              "error": str(exc), "exit_code": EXIT_INVALID}
-    summary = summarize(matrix, candidate, entries, results_dir)
+        return _invalid(str(exc))
+    except Exception:  # defensive: malformed input must never produce a traceback
+        return _invalid("input could not be evaluated")
     return summary["exit_code"], summary
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Check the approved-host game QA matrix against results.")
-    parser.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX, help="matrix JSON file")
+    parser = argparse.ArgumentParser(
+        description="Check the approved-host game QA matrix against evidence. "
+                    "The committed matrix is always used.")
     parser.add_argument("--results", type=Path, default=None,
                         help="results JSON file; evidence paths resolve inside its directory")
     args = parser.parse_args(argv)
-    code, summary = run(args.matrix, args.results)
+    code, summary = run(DEFAULT_MATRIX, args.results, pinned=True)
     print(json.dumps(summary, sort_keys=True, indent=2))
     return code
 
