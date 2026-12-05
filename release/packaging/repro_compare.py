@@ -4,8 +4,9 @@
 Each directory becomes a manifest of its entries, sorted by relative POSIX path:
 regular files (size and SHA-256) and directories, with no timestamps, absolute
 paths or user names. Exit status: 0 when the manifests are identical, 1 when they
-differ (the JSON names the missing, extra and changed entries), 2 when an input or
-the output is refused. "missing" lists entries present only in --first; "extra"
+differ (directory-only differences can still exit 1 with a report), 2 when an
+input or the output is refused. File-set mismatches exit 2 before a report.
+"missing" lists entries present only in --first; "extra"
 lists entries present only in --second; directory names end in "/". Changed PE
 files are diagnosed by region (COFF TimeDateStamp, optional header CheckSum, debug
 directory and CodeView data, Authenticode certificate table, other bytes), but no
