@@ -63,3 +63,11 @@ motchi_add_gpu_test(integration_overlay
                     window-event-disable-unhook-honors-retry-deadline
                     out-of-memory-backoff idle-ignores-unrelated-foreground wait-accounting
     NO_GPU_CASES create-validation window-event-lifecycle)
+
+# R-S02-1: repeated device removal at four points (idle, frames in flight, surface change, during stop) with
+# leak and hang bounds. Each cycle is a fresh overlay; the per-case timeout (120 s) is the registration default.
+motchi_add_gpu_test(integration_device_removal_stress
+    SOURCES test_device_removal_stress.cpp
+    LIBS motchi_runtime_overlay
+    CASES device-removal-stress
+    NO_GPU_CASES process-sampler-fail-closed)
