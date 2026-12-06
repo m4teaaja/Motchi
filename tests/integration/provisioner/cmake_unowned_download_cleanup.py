@@ -2,8 +2,10 @@
 """Prove default nlohmann download is skipped when extraction is unowned."""
 from __future__ import annotations
 
-import http.server
+import contextlib
+import ctypes
 import hashlib
+import http.server
 import json
 import pathlib
 import shutil
@@ -29,13 +31,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def main() -> int:
-    if len(sys.argv) != 9:
-        raise SystemExit("usage: CMAKE REPO_ROOT OUTPUT_DIR SODIUM_ARCHIVE NLohmann_ARCHIVE NINJA CL LINK")
-    cmake, repo_raw, output_raw, sodium, _nlohmann_raw, ninja, cl, linker = sys.argv[1:]
-    repo = pathlib.Path(repo_raw).resolve()
-    output = pathlib.Path(output_raw).resolve()
-    source = repo / "client/provisioner/native-qa"
+@contextlib.contextmanager
+def workspace_drive_alias(root: pathlib.Path):
+    """Temporarily alias the same workspace root to bound nested CMake paths."""
+    if sys.platform != "win32":
+        yield root
+        return
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetLogicalDrives.restype = ctypes.c_uint32
+    drives = kernel32.GetLogicalDrives()
+    for index in range(25, 1, -1):
+        if drives & (1 << index):
+            continue
+        drive = f"{chr(ord('A') + index)}:"
+        mapped = subprocess.run(["subst", drive, str(root)], capture_output=True, text=True)
+        if mapped.returncode != 0:
+            continue
+        try:
+            yield pathlib.Path(drive + "\\")
+        finally:
+            removed = subprocess.run(["subst", drive, "/d"], capture_output=True, text=True)
+            if removed.returncode != 0:
+                raise RuntimeError(f"temporary workspace drive alias cleanup failed: {removed.stderr}")
+        return
+    raise RuntimeError("no unused drive letter is available for the bounded CMake fixture")
+
+
+def run_probes(cmake: str, source: pathlib.Path, output: pathlib.Path,
+               sodium: str, ninja: str, cl: str, linker: str) -> None:
     with tempfile.TemporaryDirectory(prefix="unowned-download-", dir=output) as temp:
         probe_root = pathlib.Path(temp)
         build = probe_root / "build"
@@ -97,6 +120,20 @@ def main() -> int:
             server.server_close()
             if thread.ident is not None:
                 thread.join(timeout=2)
+
+
+def main() -> int:
+    if len(sys.argv) != 9:
+        raise SystemExit("usage: CMAKE REPO_ROOT OUTPUT_DIR SODIUM_ARCHIVE NLohmann_ARCHIVE NINJA CL LINK")
+    cmake, repo_raw, output_raw, sodium, _nlohmann_raw, ninja, cl, linker = sys.argv[1:]
+    repo = pathlib.Path(repo_raw).resolve()
+    output = pathlib.Path(output_raw).resolve()
+    relative_output = output.relative_to(repo)
+    source = repo / "client/provisioner/native-qa"
+    with workspace_drive_alias(repo) as alias:
+        # The alias points into this same repository; only nested temporary
+        # paths use it. The caller's main helper and pairing paths stay canonical.
+        run_probes(cmake, source, alias / relative_output, sodium, ninja, cl, linker)
     return 0
 
 
