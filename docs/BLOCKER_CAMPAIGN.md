@@ -6,7 +6,7 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 
 | # | Problem | Priority | Status | Responsible | Next step |
 | --- | --- | --- | --- | --- | --- |
-| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**: the helper CFG/CET gate remains open. Test-only helper-side lifecycle component is integrated at `3b16e77`; its exact-commit native CTest is **PASS (6/6)** and independent Sol review is **REVIEWED_PASS**. No S06 acceptance or hosted CI result for the new candidate is claimed. Historical run [#95](https://github.com/m4teaaja/Motchi/actions/runs/47668771699) for `e376168` also failed `python-tests` (`test_case_collision_refused` diagnostic mismatch); that finding must be rechecked on the new candidate. | Codex; Sol reviews | Push the assigned candidate, inspect exact-SHA CI, fix the CFG/CET failure and any reproduced Python test failure, then continue enrolled candidate provisioning |
+| 3 | Go helper lacks CFG/CET; CI red | 1 | **FAIL**: the helper CFG/CET gate remains open. Test-only helper-side lifecycle component is integrated at `3b16e77`; its exact-commit native CTest is **PASS (6/6)** and independent Sol review is **REVIEWED_PASS**. The assigned candidate `3f57048` includes a scoped Python fixture correction, independently reviewed **REVIEWED_PASS**; Windows packaging tests passed 74 with 2 filesystem skips, but the case-collision test itself skipped locally. The exact-SHA hosted CI run exists, but its final result is **BLOCKED** from this session because approved GitHub read access could not be safely re-established. | Codex; Sol reviews | Restore approved GitHub read access, inspect exact-SHA CI; keep the shipping gate FAIL pending a qualified helper architecture and separately approved cutover |
 | 4 | Native trust-state durability; MOT-004 budget | 2 | **OPEN**: ordinary startup load in candidate; durability unqualified; MOT-004 target approved, not enforced | Luna | MOT-004 boundary measurements (running); then TUF role expiry in the load |
 | 8 | DS-08 crash coverage | 2 | **PARTIAL**: restart after killed and refused publications in candidate (10 cases, Sol sign-off, local). Marker/record refusal, power loss and symlink/owner fixtures open or BLOCKED | Lead | Confirm in hosted CI; remaining cases need a qualified host |
 | 6 | CE-10: release of a UI-consumed key could reach the host | 3 | **CLOSED**: in candidate, Sol sign-off, hosted CI run 90 Windows job 96 of 97 (only the CFG/CET test failed) | Lead | none |
@@ -18,6 +18,10 @@ Listed in the owner's priority order. "Candidate" is `codex/integration-trial-s0
 | 2 | Minecraft host interface | owner | **SPEC DRAFT REVIEWED** (H2); no hook approved | Owner reads; steward decides window destruction while quarantined | [H2 specification](development/proposals/MINECRAFT_H2_INTERFACE_SPEC.md); next a synthetic harness under `tests/` once the owner accepts the draft |
 
 Priority 7 of the decision (full integration and acceptance of the corrected components) follows once items 3, 4 and 7 are in the candidate.
+
+## Go helper CFG/CET root cause · 2026-12-06
+
+The exact shipping target is produced by a custom pinned Go 1.27.4 build with `CGO_ENABLED=0` and the internal linker. The native CMake `/guard:cf` and `/CETCOMPAT` settings do not reach this command. CFG needs compiler-inserted indirect-call checks as well as linker metadata; relabeling the PE or using an external linker cannot add checks to already compiled Go calls. A CET compatibility mark alone is not runtime compatibility evidence. No safe flag-only fix was identified. Keep the helper gate **FAIL** and do not cut over the test-only native verifier/helper. Closure requires a supported compiler/runtime path with qualified CFG and CET behavior, exact-package gates, independent review and a separately approved cutover. The scoped feasibility review made no source changes or builds.
 
 ## S13-B root cause and narrowed design
 
