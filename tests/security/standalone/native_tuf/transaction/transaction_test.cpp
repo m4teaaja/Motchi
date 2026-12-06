@@ -2,9 +2,12 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <aclapi.h>
+#include <objbase.h>
+#include <winioctl.h>
 #include <algorithm>
 #include <array>
 #include <condition_variable>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -89,6 +92,220 @@ PublishOptions restartPublishOptions(std::function<bool(Boundary)> inject) {
         [](const std::optional<std::vector<std::uint8_t>>&) { return std::optional<Failure>{}; },std::move(inject)};
 }
 LoadOptions restartLoadOptions() { return options(); }
+
+// Keep the actual reparse point above the tested leaf directory.
+struct JunctionHandle final {
+    explicit JunctionHandle(HANDLE value) : value(value) {}
+    JunctionHandle(const JunctionHandle&) = delete;
+    JunctionHandle& operator=(const JunctionHandle&) = delete;
+    ~JunctionHandle() { if (value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    HANDLE value;
+};
+
+HANDLE openJunctionDirectory(const std::filesystem::path& path, DWORD access, DWORD flags) {
+    return CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | flags, nullptr);
+}
+
+bool ordinaryDirectory(const std::filesystem::path& path) {
+    const auto attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+        (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
+}
+
+bool directLocalNtfs(const std::filesystem::path& path) {
+    if (!ordinaryDirectory(path)) return false;
+    const auto volume = path.root_path();
+    std::array<wchar_t, 16> fileSystem{};
+    if (GetDriveTypeW(volume.c_str()) != DRIVE_FIXED ||
+        !GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, nullptr,
+            fileSystem.data(), static_cast<DWORD>(fileSystem.size())) ||
+        std::wstring_view(fileSystem.data()) != L"NTFS") return false;
+    JunctionHandle handle(openJunctionDirectory(path, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT));
+    std::array<wchar_t, MAX_PATH> resolved{};
+    const auto length = GetFinalPathNameByHandleW(handle.value, resolved.data(),
+        static_cast<DWORD>(resolved.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    return length > 0 && length < resolved.size() &&
+        std::wstring_view(resolved.data(), length) == L"\\\\?\\" + path.native();
+}
+
+DWORD setMountPoint(const std::filesystem::path& alias, const std::filesystem::path& target) {
+    // Mount-point form of REPARSE_DATA_BUFFER. Offsets and lengths are in bytes.
+    struct MountPointData final {
+        DWORD tag{IO_REPARSE_TAG_MOUNT_POINT};
+        WORD dataLength{}, reserved{}, substituteOffset{}, substituteLength{}, printOffset{}, printLength{};
+        std::array<wchar_t, 2 * MAX_PATH + 8> names{};
+    } data;
+    constexpr auto headerBytes = offsetof(MountPointData, names);
+    constexpr std::size_t commonHeaderBytes = 8;
+    static_assert(headerBytes == 16);
+    const auto substitute = L"\\??\\" + target.native();
+    const auto& print = target.native();
+    const auto printIndex = substitute.size() + 1;
+    const auto nameCount = printIndex + print.size() + 1;
+    if (nameCount > data.names.size()) return ERROR_BUFFER_OVERFLOW;
+    std::copy(substitute.begin(), substitute.end(), data.names.begin());
+    std::copy(print.begin(), print.end(), data.names.data() + printIndex);
+    data.substituteLength = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+    data.printOffset = static_cast<WORD>(printIndex * sizeof(wchar_t));
+    data.printLength = static_cast<WORD>(print.size() * sizeof(wchar_t));
+    const auto bytes = headerBytes + nameCount * sizeof(wchar_t);
+    data.dataLength = static_cast<WORD>(bytes - commonHeaderBytes);
+
+    JunctionHandle handle(openJunctionDirectory(alias, GENERIC_WRITE, FILE_FLAG_OPEN_REPARSE_POINT));
+    if (handle.value == INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD returned{};
+    if (!DeviceIoControl(handle.value, FSCTL_SET_REPARSE_POINT, &data, static_cast<DWORD>(bytes),
+            nullptr, 0, &returned, nullptr)) return GetLastError();
+    return ERROR_SUCCESS;
+}
+
+bool isMountPoint(const std::filesystem::path& alias) {
+    JunctionHandle handle(openJunctionDirectory(alias, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT));
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    return GetFileInformationByHandleEx(handle.value, FileAttributeTagInfo, &info, sizeof(info)) &&
+        (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ==
+            (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) &&
+        info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+bool matchesDirectory(const std::filesystem::path& alias, const std::filesystem::path& expected) {
+    JunctionHandle reached(openJunctionDirectory(alias, FILE_READ_ATTRIBUTES, 0));
+    JunctionHandle direct(openJunctionDirectory(expected, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT));
+    FILE_ID_INFO actualId{}, directId{};
+    return GetFileInformationByHandleEx(reached.value, FileIdInfo, &actualId, sizeof(actualId)) &&
+        GetFileInformationByHandleEx(direct.value, FileIdInfo, &directId, sizeof(directId)) &&
+        actualId.VolumeSerialNumber == directId.VolumeSerialNumber &&
+        std::equal(std::begin(actualId.FileId.Identifier), std::end(actualId.FileId.Identifier),
+            std::begin(directId.FileId.Identifier));
+}
+
+int runAncestorJunction(const std::filesystem::path& output) {
+    if (!directLocalNtfs(output)) {
+        std::cerr << "BLOCKED: junction fixture requires an existing direct local NTFS output directory\n";
+        return 2;
+    }
+    GUID id{};
+    std::array<wchar_t, 39> guid{};
+    if (FAILED(CoCreateGuid(&id)) || StringFromGUID2(id, guid.data(), static_cast<int>(guid.size())) == 0) {
+        std::cerr << "BLOCKED: junction fixture identity unavailable\n";
+        return 2;
+    }
+    const auto owned = output / (std::wstring(L"ds08-junction-") + guid.data());
+    if (!CreateDirectoryW(owned.c_str(), nullptr)) {
+        std::cerr << "BLOCKED: could not create fresh junction fixture root (" << GetLastError() << ")\n";
+        return 2;
+    }
+
+    const auto target = owned / L"destination", state = target / L"state", alias = owned / L"alias";
+    bool targetCreated = false, stateCreated = false, aliasCreated = false;
+    auto run = [&] {
+        if (!protectedDirectoryAcl(owned) || !(targetCreated = CreateDirectoryW(target.c_str(), nullptr) != FALSE) ||
+            !(stateCreated = CreateDirectoryW(state.c_str(), nullptr) != FALSE) || !protectedDirectoryAcl(state)) {
+            std::cerr << "BLOCKED: could not prepare private junction fixture directories\n";
+            return 2;
+        }
+        const auto marker = markerFixture(), original = oldFixture(), intended = freshFixture();
+        if (marker.empty() || original.empty() || intended.empty() || original == intended ||
+            !protectedFile(state / L"enrollment-v1.json", marker) ||
+            !protectedFile(state / L"state-v1.json", original)) {
+            std::cerr << "FAIL: missing, identical or unwritable junction fixture records\n";
+            return 1;
+        }
+        const auto direct = Load(state, options());
+        if (!direct.value || direct.failure || direct.value->state.record != jsonOf(original) ||
+            committed(state) != std::map<std::wstring, std::vector<std::uint8_t>>{
+                {L"enrollment-v1.json", marker}, {L"state-v1.json", original}}) {
+            std::cerr << "FAIL: direct-path positive Load control failed\n";
+            return 1;
+        }
+        const auto baseline = snapshot(state);
+        if (!(aliasCreated = CreateDirectoryW(alias.c_str(), nullptr) != FALSE)) {
+            std::cerr << "BLOCKED: could not create junction directory (" << GetLastError() << ")\n";
+            return 2;
+        }
+        const auto error = setMountPoint(alias, target);
+        if (error != ERROR_SUCCESS) {
+            std::cerr << "BLOCKED: host refused NTFS mount-point creation (" << error << ")\n";
+            return 2;
+        }
+        const auto throughAlias = alias / L"state";
+        if (!isMountPoint(alias) || !matchesDirectory(alias, target) || !ordinaryDirectory(throughAlias) ||
+            !matchesDirectory(throughAlias, state)) {
+            std::cerr << "FAIL: mount-point tag or resolved target identity did not match the owned fixture\n";
+            return 1;
+        }
+
+        bool loadLocked = false;
+        auto loadOptions = options();
+        loadOptions.afterLockAcquired = [&] { loadLocked = true; };
+        const auto loaded = Load(throughAlias, loadOptions);
+        const auto expected = Phase::secure_open_read_decode_validate;
+        if (!failure(loaded, Category::state_corrupt, expected) || loadLocked ||
+            loaded.failure->diagnosticReopen != DiagnosticReopen::not_attempted || snapshot(state) != baseline) {
+            std::cerr << "FAIL: ordinary Load through junction did not reject before lock with exact target bytes\n";
+            return 1;
+        }
+
+        bool publishAdmitted = false;
+        auto publishOptions = restartPublishOptions([&](Boundary) { publishAdmitted = true; return false; });
+        publishOptions.validateLocked = [&](const std::optional<std::vector<std::uint8_t>>&) {
+            publishAdmitted = true;
+            return std::optional<Failure>{};
+        };
+        const auto published = Publish(throughAlias, L"state-v1.json", intended, publishOptions);
+        if (published.value || !published.failure || published.failure->category != Category::state_corrupt ||
+            published.failure->phase != expected || publishAdmitted ||
+            published.failure->diagnosticReopen != DiagnosticReopen::not_attempted || snapshot(state) != baseline) {
+            std::cerr << "FAIL: Publish through junction did not reject before lock with exact target bytes\n";
+            return 1;
+        }
+        const auto reopened = Load(state, options());
+        if (!reopened.value || reopened.failure || reopened.value->state.record != jsonOf(original) ||
+            snapshot(state) != baseline) {
+            std::cerr << "FAIL: direct target state changed after junction refusals\n";
+            return 1;
+        }
+        return 0;
+    };
+
+    int result = 1;
+    try {
+        result = run();
+    } catch (const std::exception& exception) {
+        std::cerr << "FAIL: junction fixture exception: " << exception.what() << "\n";
+    }
+
+    // Remove the link itself before touching any direct target name. Cleanup
+    // uses only owned paths and a finite list of expected files, never recursion.
+    if (!ordinaryDirectory(owned) || (aliasCreated && !RemoveDirectoryW(alias.c_str())) ||
+        (targetCreated && !ordinaryDirectory(target)) || (stateCreated && !ordinaryDirectory(state))) {
+        std::cerr << "FAIL: could not safely clean the owned junction fixture\n";
+        return 1;
+    }
+    if (stateCreated) {
+        for (const auto* name : {L"state-v1.lock", L"state-v1.json", L"enrollment-v1.json"}) {
+            if (!DeleteFileW((state / name).c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                std::cerr << "FAIL: could not clean an owned junction fixture file\n";
+                return 1;
+            }
+        }
+        if (!RemoveDirectoryW(state.c_str())) {
+            std::cerr << "FAIL: junction target directory did not cleanly empty\n";
+            return 1;
+        }
+    }
+    if ((targetCreated && !RemoveDirectoryW(target.c_str())) || !RemoveDirectoryW(owned.c_str())) {
+        std::cerr << "FAIL: owned junction fixture root did not cleanly empty\n";
+        return 1;
+    }
+    if (result == 0) {
+        std::cout << "PASS: NTFS ancestor junction tag 0xA0000003 and target verified; direct Load succeeded; "
+                     "aliased Load/Publish rejected as STATE_CORRUPT/SECURE_OPEN_READ_DECODE_VALIDATE; "
+                     "no lock admission or diagnostic reopen, exact target bytes preserved, owned fixture removed\n";
+    }
+    return result;
+}
 struct RestartAttributes final {
     std::vector<std::uint8_t> storage;
     LPPROC_THREAD_ATTRIBUTE_LIST list{nullptr};
@@ -304,6 +521,8 @@ int runRestartCases(const std::filesystem::path& root) {
 
 int wmain(int argc,wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--ancestor-junction")
+        return runAncestorJunction(std::filesystem::current_path() / L"out");
     if(argc>1) return restartChildMain(argc,argv);
     unsigned id=0; auto root=std::filesystem::current_path()/L"out"/L"native-tuf-transaction"/std::to_wstring(GetCurrentProcessId());
     const auto missing=caseDir(root,++id);

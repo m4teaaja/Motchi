@@ -67,6 +67,13 @@ if(BUILD_TESTING)
         WORKING_DIRECTORY "${MOTCHI_REPO_ROOT}"
         TIMEOUT 120
         LABELS "security;native_tuf;ds08")
+    add_test(NAME native_tuf_transaction_ancestor_junction
+        COMMAND native_tuf_transaction_test --ancestor-junction)
+    set_tests_properties(native_tuf_transaction_ancestor_junction PROPERTIES
+        WORKING_DIRECTORY "${MOTCHI_REPO_ROOT}"
+        TIMEOUT 20
+        SKIP_RETURN_CODE 2
+        LABELS "security;native_tuf;ds08")
 endif()
 
 file(SHA256 "${MOTCHI_REPO_ROOT}/build/toolchains/toolchain-lock.json" MOTCHI_TOOLCHAIN_LOCK_SHA256)
