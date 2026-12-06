@@ -32,7 +32,7 @@ Assert-NoReparseComponents (Split-Path -Parent $out)
 if (Test-Path -LiteralPath $out) { throw 'Refusing a reused native QA output directory' }
 New-Item -ItemType Directory -Path $out | Out-Null
 $evidencePath = Join-Path $out 'smoke-evidence.txt'
-@("Scope: Windows x64 native QA synthetic verifier and owned startup smoke",
+@("Scope: Windows x64 native QA synthetic verifier, Pipe V2 lifecycle and owned startup smoke",
   "Output directory: $out",
   "Run ID: $runId") | Set-Content -LiteralPath $evidencePath -Encoding utf8
 $dependency = Get-Content (Join-Path $root 'client/provisioner/native-qa/dependency-lock.json') -Raw | ConvertFrom-Json
@@ -297,6 +297,9 @@ try {
     & .\motchi_provisioner.exe --synthetic-verifier-self-test
     if ($LASTEXITCODE) { throw 'Synthetic verifier positive/rejection path failed' }
     'PASS helper synthetic verifier self-test' | Add-Content -LiteralPath $evidencePath -Encoding utf8
+    & .\motchi_provisioner.exe --pipe-v2-lifecycle-self-test
+    if ($LASTEXITCODE) { throw 'Native helper Pipe V2 lifecycle path failed' }
+    'PASS helper Pipe V2 lifecycle self-test' | Add-Content -LiteralPath $evidencePath -Encoding utf8
     $hex = (Get-FileHash .\motchi_provisioner.exe).Hash
     $bytes = ($hex -split '(..)' | Where-Object { $_ } | ForEach-Object { "0x$_" }) -join ','
     $length = (Get-Item .\motchi_provisioner.exe).Length
