@@ -364,24 +364,27 @@ void runCycle(HostWindow& host, StressPoint point) {
         }
         case StressPoint::DuringStop: {
             // Observe an actual submitted frame behind the blocked queue, then observe stop enter its GPU idle wait.
-            StressQueueBlocker blocker;
+            struct StopQueueState {
+                StressQueueBlocker blocker;
+                std::atomic<uint64_t> presentsAtSubmit{0};
+                std::atomic<bool> queued{false};
+            };
+            auto queueState = std::make_shared<StopQueueState>();
             ComPtr<ID3D12Device5> deviceToRemove;
             {
                 ComPtr<ID3D12Device> device = f.gpu.device();
                 REQUIRE(device && SUCCEEDED(device.As(&deviceToRemove)));
             }
-            std::atomic<uint64_t> presentsAtSubmit{0};
-            std::atomic<bool> queued{false};
-            f.content.onNextBuild([&f, &blocker, &presentsAtSubmit, &queued] {
-                if (blocker.block(f.gpu.device().Get(), f.gpu.queue().Get())) {
-                    presentsAtSubmit = f.c().presents;
-                    queued = true;
+            f.content.onNextBuild([&f, queueState] {
+                if (queueState->blocker.block(f.gpu.device().Get(), f.gpu.queue().Get())) {
+                    queueState->presentsAtSubmit = f.c().presents;
+                    queueState->queued = true;
                 }
             });
             f.ov->invalidate();
             REQUIRE(waitUntil([&] {
-                const uint64_t before = presentsAtSubmit.load();
-                return queued.load() && f.c().presents > before;
+                const uint64_t before = queueState->presentsAtSubmit.load();
+                return queueState->queued.load() && f.c().presents > before;
             }, 5000));
             REQUIRE(f.ov->requestStop(MOTCHI_RT_STOP_HOST_SHUTDOWN) == MOTCHI_RT_OK);
             REQUIRE(waitUntil([&] { return traceContains(*f.ov, TraceKind::GpuIdleWaitBegin); }, 10000));
@@ -398,7 +401,7 @@ void runCycle(HostWindow& host, StressPoint point) {
                 15000));
             CHECK(r == MOTCHI_RT_OK);
             CHECK(st.state == MOTCHI_RT_STATE_STOPPED);
-            blocker.release();
+            queueState->blocker.release();
             break;
         }
     }
