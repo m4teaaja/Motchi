@@ -228,7 +228,9 @@ class ReproCompareTests(unittest.TestCase):
         if len(os.listdir(root)) < 2:
             self.skipTest("filesystem cannot hold names that differ only by case")
         other = self.tree("other", {"x.txt": b"x"})
-        code, _, err = self.compare(root, other)
+        inventory = self.base / "case-inventory.txt"
+        inventory.write_text("Readme.txt\n", encoding="utf-8")
+        code, _, err = self.compare(root, other, inventory=inventory)
         self.assertEqual(code, 2)
         self.assertIn("differ only by case", err)
 
