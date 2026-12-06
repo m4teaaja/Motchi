@@ -57,13 +57,16 @@ Assert-PinnedFile $cmake $lock.tools.cmake.cmake_exe_sha256 'CMake'
 Assert-PinnedFile $ninja $lock.tools.ninja.ninja_exe_sha256 'Ninja'
 $cl = (Get-Command cl.exe -ErrorAction Stop).Source
 $link = (Get-Command link.exe -ErrorAction Stop).Source
+$dumpbin = Join-Path (Split-Path -Parent $cl) 'dumpbin.exe'
 Assert-PinnedFile $cl $lock.tools.msvc.cl_x64_sha256 'MSVC compiler'
 Assert-PinnedFile $link $lock.tools.msvc.link_x64_sha256 'MSVC linker'
+if (!(Test-Path -LiteralPath $dumpbin)) { throw 'MSVC dumpbin.exe adjacent to the pinned compiler is unavailable' }
 $toolchainEvidence = @(
     "CMake: $cmake SHA256 $((Get-FileHash -LiteralPath $cmake).Hash)",
     "Ninja: $ninja SHA256 $((Get-FileHash -LiteralPath $ninja).Hash)",
     "MSVC cl: $cl SHA256 $((Get-FileHash -LiteralPath $cl).Hash)",
     "MSVC link: $link SHA256 $((Get-FileHash -LiteralPath $link).Hash)",
+    "MSVC dumpbin: $dumpbin SHA256 $((Get-FileHash -LiteralPath $dumpbin).Hash)",
     "Windows SDK: $($env:WindowsSDKVersion.TrimEnd('\'))",
     "PowerShell: $($PSVersionTable.PSVersion)")
 $toolchainEvidence | Add-Content -LiteralPath $evidencePath -Encoding utf8
@@ -293,6 +296,30 @@ try {
     & $ctest --test-dir "$out/native-helper" --no-tests=error --output-on-failure --verbose
     if ($LASTEXITCODE) { throw 'Native verifier positive/rejection tests failed' }
     'PASS CTest native verifier positive/rejection cases' | Add-Content -LiteralPath $evidencePath -Encoding utf8
+    $cfgProbePath = Join-Path $out 'native-helper/native_cfg_runtime_probe.exe'
+    foreach ($image in @(
+        @{ Name = 'native QA helper'; Path = (Join-Path $out 'native-helper/motchi_provisioner.exe') },
+        @{ Name = 'synthetic CFG probe'; Path = $cfgProbePath }
+    )) {
+        $disassembly = (& $dumpbin /nologo /disasm $image.Path 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin disassembly failed for $($image.Name): $disassembly" }
+        if ($disassembly -notmatch '(?i)__guard_(check|dispatch)_icall_fptr') {
+            throw "No compiler CFG indirect-call thunk was found in $($image.Name) disassembly"
+        }
+        "PASS compiler CFG indirect-call thunk found in $($image.Name) disassembly; image SHA256 $((Get-FileHash -LiteralPath $image.Path).Hash)" |
+            Add-Content -LiteralPath $evidencePath -Encoding utf8
+    }
+    $cfgProbeOutput = (& $cfgProbePath 2>&1 | Out-String)
+    $cfgProbeStatus = $LASTEXITCODE
+    if ($cfgProbeStatus -notin @(0,77)) { throw "Native CFG runtime probe failed with exit $cfgProbeStatus`: $cfgProbeOutput" }
+    $cfgProbeOutput | Add-Content -LiteralPath $evidencePath -Encoding utf8
+    if ($cfgProbeStatus -eq 77) {
+        'BLOCKED native CFG invalid-target runtime enforcement; current process policy is disabled or unavailable (compile-time thunk and valid-target checks passed)' |
+            Add-Content -LiteralPath $evidencePath -Encoding utf8
+    } else {
+        'PASS native CFG runtime enforcement rejected the invalid synthetic target in the owned child' |
+            Add-Content -LiteralPath $evidencePath -Encoding utf8
+    }
     Copy-Item "$out/native-helper/motchi_provisioner.exe" .\motchi_provisioner.exe
     & .\motchi_provisioner.exe --synthetic-verifier-self-test
     if ($LASTEXITCODE) { throw 'Synthetic verifier positive/rejection path failed' }

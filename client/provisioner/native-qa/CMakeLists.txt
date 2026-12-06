@@ -231,6 +231,13 @@ target_include_directories(native_pipe_v2_lifecycle_test PRIVATE "${CMAKE_CURREN
 target_link_libraries(native_pipe_v2_lifecycle_test PRIVATE motchi_hardening)
 add_test(NAME native_pipe_v2_lifecycle_test COMMAND native_pipe_v2_lifecycle_test)
 
+# Test-only runtime probe: compiler-guarded synthetic indirect calls and
+# read-only process/hardware CET capability reporting. Never linked into helper.
+add_executable(native_cfg_runtime_probe cfg_runtime_probe.cpp)
+target_link_libraries(native_cfg_runtime_probe PRIVATE motchi_hardening)
+add_test(NAME native_cfg_runtime_probe COMMAND native_cfg_runtime_probe)
+set_tests_properties(native_cfg_runtime_probe PROPERTIES SKIP_RETURN_CODE 77)
+
 # Counterfactuals compile the same component with one invariant bypassed;
 # CTest expects each corresponding test executable to reject that behavior.
 foreach(mutation IN ITEMS cleanup expiry read_gate)
