@@ -22,22 +22,33 @@ def sequence(frame, number):
     return frame[:12] + struct.pack("<I", number) + frame[16:]
 
 
-def exchange(name, request, expected, success):
+def pair_context():
     clock = ctypes.windll.kernel32.GetTickCount64
     clock.restype = ctypes.c_ulonglong
     start = clock()
     context = struct.pack("<4sHHQQQII16sI", b"MTSC", 1, 60, start, start + 10000,
                           17, 1, 1, os.urandom(16), 0)
+    return bytearray(context), start
+
+
+def exchange(name, request, expected, success, context=None, malformed_context=False):
+    if context is None:
+        context, _ = pair_context()
     with subprocess.Popen([helper], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
-            response, errors = child.communicate(context + vectors["hello"] + request, timeout=5)
+            response, errors = child.communicate(bytes(context) + vectors["hello"] + request, timeout=5)
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
             raise
-        ack = b"MTHA" + struct.pack("<HH", 1, 68) + context[8:56] + struct.pack("<I", child.pid) + bytes(8)
-        if response != ack + vectors["hello-ack"] + expected or errors or (child.returncode == 0) != success:
+        if malformed_context and (response.startswith(b"MTHA") or child.returncode in (None, 0)):
+            raise RuntimeError(f"{name}: malformed pair context received an MTHA acknowledgement or exited successfully")
+        ack = b"" if malformed_context else (
+            b"MTHA" + struct.pack("<HH", 1, 68) + bytes(context[8:56]) +
+            struct.pack("<I", child.pid) + bytes(8))
+        expected_response = b"" if malformed_context else ack + vectors["hello-ack"] + expected
+        if response != expected_response or errors or (child.returncode == 0) != success:
             raise RuntimeError(name)
     print("PASS", name)
 
@@ -47,6 +58,39 @@ for mode in ("remember-off", "remember-on", "remembered"):
 for invalid in ("bad-mode", "bad-remember", "remembered-flag-on", "auth-reserved", "wrong-minor",
                 "auth-short-length", "auth-eof", "auth-oversize", "auth-generation-zero"):
     exchange(invalid, sequence(vectors[invalid], 2), b"", False)
+
+# The 60-byte MTSC context is a local native-process handshake, not a Pipe V2
+# frame. Mutate one field at a time and require rejection before any MTHA ACK.
+context_cases = []
+for name, offset, fmt, value in (
+        ("magic", 0, "<4s", b"NOPE"),
+        ("version", 4, "<H", 2),
+        ("declared-size", 6, "<H", 59),
+        ("host-start-zero", 8, "<Q", 0),
+        ("pair-id-zero", 24, "<Q", 0),
+        ("generation-zero", 32, "<I", 0),
+        ("profile-zero", 36, "<I", 0),
+        ("reserved-nonzero", 56, "<I", 1)):
+    context, _ = pair_context()
+    struct.pack_into(fmt, context, offset, value)
+    context_cases.append((f"context-{name}", context))
+
+context, start = pair_context()
+if start <= 10000:
+    raise RuntimeError("Cannot form an independently expired pair context with a valid nonzero start on this host")
+struct.pack_into("<Q", context, 8, start - 10000)
+struct.pack_into("<Q", context, 16, start - 5000)
+context_cases.append(("context-expired-deadline", context))
+context, start = pair_context()
+struct.pack_into("<Q", context, 16, start + 120001)
+context_cases.append(("context-deadline-over-120s", context))
+context, _ = pair_context()
+context[40:56] = bytes(16)
+context_cases.append(("context-zero-pair-nonce", context))
+
+for name, context in context_cases:
+    exchange(name, b"", b"", False, context=context, malformed_context=True)
+
 exchange("shutdown", sequence(vectors["shutdown"], 2), b"", True)
 exchange("EOF", b"", b"", False)
 
