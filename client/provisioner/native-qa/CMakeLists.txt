@@ -221,3 +221,42 @@ target_include_directories(native_handoff_verifier_test SYSTEM PRIVATE "${MOTCHI
 target_link_libraries(native_handoff_verifier_test PRIVATE motchi_hardening nlohmann_json::nlohmann_json
     "${MOTCHI_SODIUM_LIBRARY}" advapi32)
 add_test(NAME native_handoff_verifier_test COMMAND native_handoff_verifier_test)
+
+# Helper-side Pipe V2 lifecycle component and its injected backend tests.
+add_executable(native_pipe_v2_lifecycle_test
+    pipe_v2_lifecycle.cpp
+    pipe_v2_lifecycle_test.cpp)
+target_include_directories(native_pipe_v2_lifecycle_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(native_pipe_v2_lifecycle_test PRIVATE motchi_hardening)
+add_test(NAME native_pipe_v2_lifecycle_test COMMAND native_pipe_v2_lifecycle_test)
+
+# Counterfactuals compile the same component with one invariant bypassed;
+# CTest expects each corresponding test executable to reject that behavior.
+foreach(mutation IN ITEMS cleanup expiry read_gate)
+    add_executable(native_pipe_v2_mutation_${mutation}
+        pipe_v2_lifecycle.cpp
+        pipe_v2_lifecycle_test.cpp)
+    target_include_directories(native_pipe_v2_mutation_${mutation} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(native_pipe_v2_mutation_${mutation} PRIVATE MOTCHI_MUTATE_${mutation}=1)
+    target_link_libraries(native_pipe_v2_mutation_${mutation} PRIVATE motchi_hardening)
+    add_test(NAME native_pipe_v2_mutation_${mutation} COMMAND native_pipe_v2_mutation_${mutation})
+    set_tests_properties(native_pipe_v2_mutation_${mutation} PROPERTIES WILL_FAIL TRUE)
+endforeach()
+
+# Terminality counterfactual preserves expiry rejection and cleanup, but restores
+# the prior active state. Its selected regression tests must report their exact
+# assertion markers; an arbitrary nonzero exit is not accepted as evidence.
+add_executable(native_pipe_v2_mutation_expiry_terminality
+    pipe_v2_lifecycle.cpp
+    pipe_v2_lifecycle_test.cpp)
+target_include_directories(native_pipe_v2_mutation_expiry_terminality PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_definitions(native_pipe_v2_mutation_expiry_terminality PRIVATE MOTCHI_MUTATE_expiry_terminality=1)
+target_link_libraries(native_pipe_v2_mutation_expiry_terminality PRIVATE motchi_hardening)
+add_test(NAME native_pipe_v2_mutation_expiry_offer_terminality
+    COMMAND native_pipe_v2_mutation_expiry_terminality --counterfactual-offer)
+set_tests_properties(native_pipe_v2_mutation_expiry_offer_terminality PROPERTIES
+    PASS_REGULAR_EXPRESSION "COUNTERFACTUAL_CONFIRMED: REGRESSION: expired offer allowed a second offer in the same generation")
+add_test(NAME native_pipe_v2_mutation_expiry_consume_terminality
+    COMMAND native_pipe_v2_mutation_expiry_terminality --counterfactual-consume)
+set_tests_properties(native_pipe_v2_mutation_expiry_consume_terminality PROPERTIES
+    PASS_REGULAR_EXPRESSION "COUNTERFACTUAL_CONFIRMED: REGRESSION: clock rollback revived an expired offer")
