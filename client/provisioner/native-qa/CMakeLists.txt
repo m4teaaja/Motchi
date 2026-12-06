@@ -203,6 +203,7 @@ add_library(nlohmann_json::nlohmann_json ALIAS motchi_pinned_nlohmann)
 
 add_executable(motchi_provisioner
     unenrolled_qa_helper.cpp
+    pipe_v2_lifecycle.cpp
     synthetic_verifier.cpp)
 target_compile_definitions(motchi_provisioner PRIVATE SODIUM_STATIC)
 target_include_directories(motchi_provisioner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../contracts/startup/include")

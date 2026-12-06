@@ -9,6 +9,7 @@
 #include <sodium.h>
 #include <nlohmann/json.hpp>
 #include "motchi/startup_pipe_v2.h"
+#include "pipe_v2_lifecycle.hpp"
 #include "synthetic_verifier.hpp"
 
 namespace {
@@ -120,11 +121,55 @@ bool syntheticVerifierSelfTest() {
     const bool rejectedMutation = !verifySyntheticTarget(descriptor, mutated, publicKey);
     return positive && rejectedMutation;
 }
+
+class SelfTestBackend final : public motchi::provisioner::qa::PipeV2Backend {
+public:
+    bool cleanup() override {
+        ++cleanupCalls;
+        return true;
+    }
+    bool readPayload() override {
+        ++readCalls;
+        return true;
+    }
+
+    unsigned cleanupCalls{};
+    unsigned readCalls{};
+};
+
+bool pipeV2LifecycleSelfTest() {
+    using namespace motchi::provisioner::qa;
+    std::int64_t now = 100;
+    SelfTestBackend consumeBackend;
+    PipeV2Lifecycle consume([&] { return now; }, consumeBackend);
+    if (consume.begin(1) != LifecycleResult::accepted ||
+        consume.offer(1, 200) != LifecycleResult::accepted ||
+        consume.consume(1) != LifecycleResult::accepted ||
+        consume.state() != LifecycleState::consumed || consumeBackend.readCalls != 1 ||
+        consumeBackend.cleanupCalls != 0) return false;
+
+    SelfTestBackend expiredBackend;
+    PipeV2Lifecycle expired([&] { return now; }, expiredBackend);
+    if (expired.begin(2) != LifecycleResult::accepted ||
+        expired.offer(2, now) != LifecycleResult::expired ||
+        expired.offer(2, now + 100) != LifecycleResult::wrong_state ||
+        expired.state() != LifecycleState::failed || expiredBackend.readCalls != 0 ||
+        expiredBackend.cleanupCalls != 1) return false;
+
+    SelfTestBackend cancelBackend;
+    PipeV2Lifecycle cancel([&] { return now; }, cancelBackend);
+    return cancel.begin(3) == LifecycleResult::accepted &&
+        cancel.cancel(3) == LifecycleResult::accepted &&
+        cancel.state() == LifecycleState::cancelled && cancelBackend.cleanupCalls == 1 &&
+        cancelBackend.readCalls == 0;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--synthetic-verifier-self-test")
         return syntheticVerifierSelfTest() ? 0 : 3;
+    if (argc == 2 && std::string_view(argv[1]) == "--pipe-v2-lifecycle-self-test")
+        return pipeV2LifecycleSelfTest() ? 0 : 4;
     if (argc != 1) return 2;
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
