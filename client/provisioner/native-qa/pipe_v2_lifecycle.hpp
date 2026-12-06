@@ -33,6 +33,7 @@ private:
     std::uint32_t generation_{};
     std::int64_t expiresAtMs_{};
     LifecycleResult expire(LifecycleState retryState);
+    LifecycleResult readPayload();
 };
 
 } // namespace motchi::provisioner::qa

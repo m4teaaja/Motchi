@@ -30,6 +30,14 @@ LifecycleResult PipeV2Lifecycle::expire(LifecycleState retryState) {
     return LifecycleResult::expired;
 }
 
+LifecycleResult PipeV2Lifecycle::readPayload() {
+    if (backend_.readPayload()) return LifecycleResult::accepted;
+    state_ = LifecycleState::cancelling;
+    const bool cleaned = backend_.cleanup();
+    state_ = cleaned ? LifecycleState::failed : LifecycleState::quarantined;
+    return LifecycleResult::backend_failure;
+}
+
 LifecycleResult PipeV2Lifecycle::offer(std::uint32_t generation, std::int64_t expiresAtMs) {
     if (state_ != LifecycleState::running) return LifecycleResult::wrong_state;
     if (generation != generation_) return LifecycleResult::wrong_generation;
@@ -67,24 +75,14 @@ LifecycleResult PipeV2Lifecycle::consume(std::uint32_t generation) {
     // consume calls cannot retire or read the same generation concurrently.
     state_ = LifecycleState::consuming;
 #if defined(MOTCHI_MUTATE_read_gate)
-    const bool read = backend_.readPayload();
-    if (!read) {
-        state_ = LifecycleState::cancelling;
-        const bool cleaned = backend_.cleanup();
-        state_ = cleaned ? LifecycleState::failed : LifecycleState::quarantined;
-        return LifecycleResult::backend_failure;
-    }
+    if (readPayload() != LifecycleResult::accepted) return LifecycleResult::backend_failure;
 #endif
 #if !defined(MOTCHI_MUTATE_expiry)
     if (clock_() >= expiresAtMs_) return expire(LifecycleState::offered);
 #endif
 #if !defined(MOTCHI_MUTATE_read_gate)
     // The offer must still be live before the backend can touch any payload bytes.
-    const bool read = backend_.readPayload();
-    if (!read) {
-        state_ = LifecycleState::failed;
-        return LifecycleResult::backend_failure;
-    }
+    if (readPayload() != LifecycleResult::accepted) return LifecycleResult::backend_failure;
 #endif
     state_ = LifecycleState::consumed;
     return LifecycleResult::accepted;
