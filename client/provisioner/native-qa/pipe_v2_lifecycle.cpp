@@ -18,7 +18,7 @@ LifecycleResult PipeV2Lifecycle::expire(LifecycleState retryState) {
     state_ = LifecycleState::cancelling;
     const bool cleaned = backend_.cleanup();
     if (!cleaned) {
-        state_ = LifecycleState::failed;
+        state_ = LifecycleState::quarantined;
         return LifecycleResult::backend_failure;
     }
 #if defined(MOTCHI_MUTATE_expiry_terminality)
@@ -33,6 +33,7 @@ LifecycleResult PipeV2Lifecycle::expire(LifecycleState retryState) {
 LifecycleResult PipeV2Lifecycle::offer(std::uint32_t generation, std::int64_t expiresAtMs) {
     if (state_ != LifecycleState::running) return LifecycleResult::wrong_state;
     if (generation != generation_) return LifecycleResult::wrong_generation;
+    state_ = LifecycleState::offering;
     if (expiresAtMs <= clock_()) return expire(LifecycleState::running);
     expiresAtMs_ = expiresAtMs;
     state_ = LifecycleState::offered;
@@ -40,7 +41,8 @@ LifecycleResult PipeV2Lifecycle::offer(std::uint32_t generation, std::int64_t ex
 }
 
 LifecycleResult PipeV2Lifecycle::cancel(std::uint32_t generation) {
-    if (state_ != LifecycleState::running && state_ != LifecycleState::offered)
+    if (state_ != LifecycleState::running && state_ != LifecycleState::offered &&
+        state_ != LifecycleState::quarantined)
         return LifecycleResult::wrong_state;
     if (generation != generation_) return LifecycleResult::wrong_generation;
 #if defined(MOTCHI_MUTATE_cleanup)
@@ -50,7 +52,7 @@ LifecycleResult PipeV2Lifecycle::cancel(std::uint32_t generation) {
     state_ = LifecycleState::cancelling;
     const bool cleaned = backend_.cleanup();
     if (!cleaned) {
-        state_ = LifecycleState::failed;
+        state_ = LifecycleState::quarantined;
         return LifecycleResult::backend_failure;
     }
     state_ = LifecycleState::cancelled;
@@ -61,10 +63,15 @@ LifecycleResult PipeV2Lifecycle::cancel(std::uint32_t generation) {
 LifecycleResult PipeV2Lifecycle::consume(std::uint32_t generation) {
     if (state_ != LifecycleState::offered) return LifecycleResult::wrong_state;
     if (generation != generation_) return LifecycleResult::wrong_generation;
+    // Reserve the transition before invoking injected code. Reentrant cancel or
+    // consume calls cannot retire or read the same generation concurrently.
+    state_ = LifecycleState::consuming;
 #if defined(MOTCHI_MUTATE_read_gate)
     const bool read = backend_.readPayload();
     if (!read) {
-        state_ = LifecycleState::failed;
+        state_ = LifecycleState::cancelling;
+        const bool cleaned = backend_.cleanup();
+        state_ = cleaned ? LifecycleState::failed : LifecycleState::quarantined;
         return LifecycleResult::backend_failure;
     }
 #endif

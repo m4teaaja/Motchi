@@ -1,6 +1,7 @@
 #include "pipe_v2_lifecycle.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -15,6 +16,8 @@ void require(bool condition, const char* message) {
 struct FakeBackend final : PipeV2Backend {
     PipeV2Lifecycle* lifecycle{};
     bool cleanupResult{true};
+    bool readResult{true};
+    std::function<void()> readHook;
     int cleanupCalls{};
     int readCalls{};
     bool cleanupObservedBeforeCancelled{};
@@ -23,20 +26,28 @@ struct FakeBackend final : PipeV2Backend {
         cleanupObservedBeforeCancelled = lifecycle->state() == LifecycleState::cancelling;
         return cleanupResult;
     }
-    bool readPayload() override { ++readCalls; return true; }
+    bool readPayload() override { ++readCalls; if (readHook) readHook(); return readResult; }
 };
 }
 
 int main(int argc, char** argv) {
     const bool runAll = argc == 1;
+    const bool counterfactualCleanup = argc == 2 && std::string_view(argv[1]) == "--counterfactual-cleanup";
+    const bool counterfactualExpiry = argc == 2 && std::string_view(argv[1]) == "--counterfactual-expiry";
+    const bool counterfactualReadGate = argc == 2 && std::string_view(argv[1]) == "--counterfactual-read-gate";
     const bool counterfactualOffer = argc == 2 && std::string_view(argv[1]) == "--counterfactual-offer";
     const bool counterfactualConsume = argc == 2 && std::string_view(argv[1]) == "--counterfactual-consume";
+    const bool runCancel = runAll || counterfactualCleanup;
     const bool runExpiredOffer = runAll || counterfactualOffer ||
         (argc == 2 && std::string_view(argv[1]) == "--expired-offer");
-    const bool runExpiredConsume = runAll || counterfactualConsume ||
+    const bool runExpiredConsume = runAll || counterfactualConsume || counterfactualExpiry || counterfactualReadGate ||
         (argc == 2 && std::string_view(argv[1]) == "--expired-consume");
-    if (!runExpiredOffer && !runExpiredConsume) return 2;
-    const char* expectedCounterfactual = counterfactualOffer
+    if (!runCancel && !runExpiredOffer && !runExpiredConsume) return 2;
+    const char* expectedCounterfactual = counterfactualCleanup
+        ? "cleanup did not precede CANCELLED state"
+        : counterfactualExpiry ? "consume accepted at expiry equality"
+        : counterfactualReadGate ? "payload read occurred after expiry rejection"
+        : counterfactualOffer
         ? "REGRESSION: expired offer allowed a second offer in the same generation"
         : counterfactualConsume ? "REGRESSION: clock rollback revived an expired offer" : nullptr;
     try {
@@ -62,10 +73,15 @@ int main(int argc, char** argv) {
         require(cleanupFailure.begin(15) == LifecycleResult::accepted, "expiry cleanup failure begin failed");
         require(cleanupFailure.offer(15, now) == LifecycleResult::backend_failure,
                 "expiry cleanup failure was not reported");
-        require(cleanupFailure.state() == LifecycleState::failed,
-                "expiry cleanup failure did not leave the generation terminal");
+        require(cleanupFailure.state() == LifecycleState::quarantined,
+                "expiry cleanup failure was not quarantined");
         require(cleanupFailureBackend.cleanupCalls == 1,
                 "expiry cleanup failure did not make exactly one cleanup attempt");
+        cleanupFailureBackend.cleanupResult = true;
+        require(cleanupFailure.cancel(15) == LifecycleResult::accepted &&
+                cleanupFailure.state() == LifecycleState::cancelled &&
+                cleanupFailureBackend.cleanupCalls == 2,
+                "expiry quarantine could not be retired on cleanup retry");
     }
 
     if (runExpiredConsume) {
@@ -90,6 +106,7 @@ int main(int argc, char** argv) {
                 "expired consume did not clean up its backend exactly once");
     }
 
+    if (runCancel) {
     now = 100;
     FakeBackend backend;
     PipeV2Lifecycle lifecycle([&] { return now; }, backend);
@@ -119,8 +136,14 @@ int main(int argc, char** argv) {
     failedBackend.lifecycle = &failed;
     require(failed.begin(11) == LifecycleResult::accepted, "failure test begin failed");
     require(failed.cancel(11) == LifecycleResult::backend_failure, "cleanup failure was ignored");
-    require(failed.state() == LifecycleState::failed, "cleanup failure reached CANCELLED");
+    require(failed.state() == LifecycleState::quarantined, "cleanup failure was not quarantined");
+    failedBackend.cleanupResult = true;
+    require(failed.cancel(11) == LifecycleResult::accepted, "quarantined cleanup could not be retried");
+    require(failed.state() == LifecycleState::cancelled && failedBackend.cleanupCalls == 2,
+            "successful quarantine retry did not retire the backend");
+    }
 
+    if (runAll) {
     FakeBackend successBackend;
     PipeV2Lifecycle success([&] { return now; }, successBackend);
     successBackend.lifecycle = &success;
@@ -129,6 +152,54 @@ int main(int argc, char** argv) {
     require(success.consume(13) == LifecycleResult::accepted, "valid offer consume failed");
     require(successBackend.readCalls == 1 && success.state() == LifecycleState::consumed,
             "valid offer did not read once and consume");
+
+    FakeBackend reentrantBackend;
+    PipeV2Lifecycle reentrant([&] { return now; }, reentrantBackend);
+    reentrantBackend.lifecycle = &reentrant;
+    require(reentrant.begin(17) == LifecycleResult::accepted, "reentrant test begin failed");
+    require(reentrant.offer(17, 300) == LifecycleResult::accepted, "reentrant test offer failed");
+    LifecycleResult nestedCancel = LifecycleResult::accepted;
+    LifecycleResult nestedConsume = LifecycleResult::accepted;
+    reentrantBackend.readHook = [&] {
+        nestedCancel = reentrant.cancel(17);
+        nestedConsume = reentrant.consume(17);
+    };
+    require(reentrant.consume(17) == LifecycleResult::accepted, "reserved consume did not complete");
+    require(nestedCancel == LifecycleResult::wrong_state,
+            "reentrant cancellation was accepted during payload read");
+    require(nestedConsume == LifecycleResult::wrong_state,
+            "reentrant consume was accepted during payload read");
+    require(reentrant.state() == LifecycleState::consumed && reentrantBackend.readCalls == 1 &&
+            reentrantBackend.cleanupCalls == 0,
+            "reentrant cancellation overwrote or duplicated consume");
+
+    FakeBackend readFailureBackend;
+    readFailureBackend.readResult = false;
+    PipeV2Lifecycle readFailure([&] { return now; }, readFailureBackend);
+    readFailureBackend.lifecycle = &readFailure;
+    require(readFailure.begin(19) == LifecycleResult::accepted, "read-failure test begin failed");
+    require(readFailure.offer(19, 300) == LifecycleResult::accepted, "read-failure test offer failed");
+    require(readFailure.consume(19) == LifecycleResult::backend_failure,
+            "payload read failure was not reported");
+    require(readFailureBackend.cleanupCalls == 1 && readFailure.state() == LifecycleState::failed,
+            "payload read failure did not clean up before terminal failure");
+
+    FakeBackend quarantineBackend;
+    quarantineBackend.readResult = false;
+    quarantineBackend.cleanupResult = false;
+    PipeV2Lifecycle quarantine([&] { return now; }, quarantineBackend);
+    quarantineBackend.lifecycle = &quarantine;
+    require(quarantine.begin(21) == LifecycleResult::accepted, "quarantine test begin failed");
+    require(quarantine.offer(21, 300) == LifecycleResult::accepted, "quarantine test offer failed");
+    require(quarantine.consume(21) == LifecycleResult::backend_failure,
+            "failed read and cleanup were not reported");
+    require(quarantine.state() == LifecycleState::quarantined && quarantineBackend.cleanupCalls == 1,
+            "failed cleanup did not remain quarantined");
+    quarantineBackend.cleanupResult = true;
+    require(quarantine.cancel(21) == LifecycleResult::accepted &&
+            quarantine.state() == LifecycleState::cancelled && quarantineBackend.cleanupCalls == 2,
+            "quarantined backend could not be safely retired on retry");
+    }
     if (expectedCounterfactual) {
         std::cerr << "COUNTERFACTUAL_MISSING: targeted regression did not fail as expected\n";
         return 1;

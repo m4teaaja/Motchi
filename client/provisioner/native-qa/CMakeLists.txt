@@ -239,9 +239,20 @@ foreach(mutation IN ITEMS cleanup expiry read_gate)
     target_include_directories(native_pipe_v2_mutation_${mutation} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_definitions(native_pipe_v2_mutation_${mutation} PRIVATE MOTCHI_MUTATE_${mutation}=1)
     target_link_libraries(native_pipe_v2_mutation_${mutation} PRIVATE motchi_hardening)
-    add_test(NAME native_pipe_v2_mutation_${mutation} COMMAND native_pipe_v2_mutation_${mutation})
-    set_tests_properties(native_pipe_v2_mutation_${mutation} PROPERTIES WILL_FAIL TRUE)
+    if(mutation STREQUAL "read_gate")
+        set(mutation_argument "read-gate")
+    else()
+        set(mutation_argument "${mutation}")
+    endif()
+    add_test(NAME native_pipe_v2_mutation_${mutation}
+        COMMAND native_pipe_v2_mutation_${mutation} --counterfactual-${mutation_argument})
 endforeach()
+set_tests_properties(native_pipe_v2_mutation_cleanup PROPERTIES
+    PASS_REGULAR_EXPRESSION "COUNTERFACTUAL_CONFIRMED: cleanup did not precede CANCELLED state")
+set_tests_properties(native_pipe_v2_mutation_expiry PROPERTIES
+    PASS_REGULAR_EXPRESSION "COUNTERFACTUAL_CONFIRMED: consume accepted at expiry equality")
+set_tests_properties(native_pipe_v2_mutation_read_gate PROPERTIES
+    PASS_REGULAR_EXPRESSION "COUNTERFACTUAL_CONFIRMED: payload read occurred after expiry rejection")
 
 # Terminality counterfactual preserves expiry rejection and cleanup, but restores
 # the prior active state. Its selected regression tests must report their exact

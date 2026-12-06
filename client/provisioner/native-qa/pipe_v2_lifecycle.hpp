@@ -5,7 +5,7 @@
 
 namespace motchi::provisioner::qa {
 
-enum class LifecycleState { idle, running, offered, cancelling, cancelled, consumed, failed };
+enum class LifecycleState { idle, running, offering, offered, consuming, cancelling, quarantined, cancelled, consumed, failed };
 enum class LifecycleResult { accepted, wrong_state, wrong_generation, expired, backend_failure };
 
 class PipeV2Backend {
