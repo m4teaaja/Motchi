@@ -42,7 +42,10 @@ function Add-SdkFileCheck([string] $Name, [string] $Path, [string] $ExpectedHash
     $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
     $actualVersion = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path).FileVersion
     $hashMatch = $actualHash -eq $ExpectedHash.ToLowerInvariant()
-    $versionMatch = $actualVersion -eq $ExpectedVersion
+    # Windows SDK resources may append the build label to FileVersion even
+    # when the locked executable bytes and numeric version are exact.
+    $versionMatch = $actualVersion -eq $ExpectedVersion -or
+        ($actualVersion.StartsWith("$ExpectedVersion (") -and $actualVersion.EndsWith(')'))
     $checks[$Name] = [ordered]@{
         present = $true
         fileVersion = $actualVersion
