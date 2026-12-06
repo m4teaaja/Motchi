@@ -9,7 +9,7 @@ from unittest import mock
 from release.packaging import symbol_archive
 
 
-def build_pe(guid=b"G" * 16, age=1):
+def build_pe(guid=b"G" * 16, age=1, record_size=32, pdb_path=b"app.pdb\0"):
     data = bytearray(0x300)
     data[:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, 0x40)
@@ -19,11 +19,11 @@ def build_pe(guid=b"G" * 16, age=1):
     struct.pack_into("<I", data, 0x58 + 92, 16)
     struct.pack_into("<II", data, 0xB8 + 6 * 8, 0x1000, 28)
     struct.pack_into("<8sIIII", data, 0x138, b".text", 0x200, 0x1000, 0x200, 0x200)
-    struct.pack_into("<IIHHIIII", data, 0x200, 0, 0, 0, 0, 2, 28, 0x1040, 0x240)
+    struct.pack_into("<IIHHIIII", data, 0x200, 0, 0, 0, 0, 2, record_size, 0x1040, 0x240)
     data[0x240:0x244] = b"RSDS"
     data[0x244:0x254] = guid
     struct.pack_into("<I", data, 0x254, age)
-    data[0x258:0x260] = b"app.pdb\0"
+    data[0x258:0x258 + len(pdb_path)] = pdb_path
     return bytes(data)
 
 
@@ -121,6 +121,14 @@ class SymbolArchiveTests(unittest.TestCase):
         self.pdb.write_bytes(b"not a pdb")
         with self.assertRaisesRegex(symbol_archive.ArchiveError, "not MSF"):
             self.create()
+
+    def test_codeview_header_without_path_is_refused(self):
+        with self.assertRaisesRegex(symbol_archive.ArchiveError, "NUL-terminated"):
+            symbol_archive._pe_codeview(build_pe(record_size=24, pdb_path=b""))
+
+    def test_codeview_truncated_unterminated_path_is_refused(self):
+        with self.assertRaisesRegex(symbol_archive.ArchiveError, "NUL-terminated"):
+            symbol_archive._pe_codeview(build_pe(record_size=28, pdb_path=b"app."))
 
 
 if __name__ == "__main__":
