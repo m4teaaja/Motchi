@@ -44,7 +44,7 @@ struct Runtime {
     uint8_t disposition = MOTCHI_RT_DISPOSITION_PASS;
     bool alive = false;
     motchi_rt_status stopResult = MOTCHI_RT_PENDING;
-    std::array<motchi_rt_frame_sample, 4> samples{};
+    std::array<motchi_rt_frame_sample, 8> samples{};
     size_t sampleCount = 0;
 
     static inline Runtime* current = nullptr;
@@ -666,6 +666,9 @@ void reviewWindow() {
     const HWND hwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, wc.lpszClassName, L"",
         WS_POPUP, -10000, -10000, 300, 200, nullptr, nullptr, module, &desktop);
     CHECK(hwnd != nullptr && desktop.window == hwnd);
+    const HWND otherHwnd = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
+        WS_POPUP, -9000, -9000, 100, 100, nullptr, nullptr, module, nullptr);
+    CHECK(otherHwnd != nullptr);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     platform.active = hwnd;
     CHECK(desktop.session.start(reinterpret_cast<uintptr_t>(hwnd), "C:\\MotchiTest", 100) == MOTCHI_RT_PENDING);
@@ -698,6 +701,33 @@ void reviewWindow() {
                  MAKELPARAM(static_cast<WORD>(-9850), static_cast<WORD>(-9900)));
     CHECK(runtime.mouseBreaks == mouseBreaks + 1);
     CHECK(runtime.mouseBreakX == 0.5f && runtime.mouseBreakY == 0.5f);
+
+    // Reacquire in the synthetic host, then model another window taking capture.
+    platform.current = original;
+    platform.active = hwnd;
+    SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+    tick();
+    runtime.intent(MOTCHI_RT_CAPTURE_INTENT_ACQUIRE, runtime.epoch);
+    tick();
+    CHECK(platform.lease == hwnd && desktop.cursorLease && platform.current != original);
+    SendMessageW(hwnd, WM_CHAR, 0xd83d, 0x00010001);
+    CHECK(desktop.surrogate == 0xd83d);
+    const auto cancelsBeforeCaptureLoss = runtime.cancels;
+    const auto releasesBeforeCaptureLoss = platform.restores;
+    platform.lease = otherHwnd;
+    CHECK(platform.active == hwnd);
+    SendMessageW(hwnd, WM_CAPTURECHANGED, 0, reinterpret_cast<LPARAM>(otherHwnd));
+    CHECK(desktop.surrogate == 0);
+    tick();
+    CHECK(runtime.cancels == cancelsBeforeCaptureLoss + 1);
+    CHECK(!desktop.cursorLease && desktop.previousCursor == nullptr);
+    CHECK(platform.current == original);
+    CHECK(platform.lease == otherHwnd && platform.restores == releasesBeforeCaptureLoss);
+    platform.active = nullptr;
+    SendMessageW(hwnd, WM_ACTIVATE, WA_INACTIVE, 0);
+    tick();
+    CHECK(DestroyWindow(otherHwnd));
+
     CHECK(desktop.timerInterval == 0);
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
     tick();
