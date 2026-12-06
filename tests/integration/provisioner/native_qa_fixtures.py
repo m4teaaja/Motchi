@@ -60,8 +60,7 @@ for invalid in ("bad-mode", "bad-remember", "remembered-flag-on", "auth-reserved
     exchange(invalid, sequence(vectors[invalid], 2), b"", False)
 
 # The 60-byte MTSC context is a local native-process handshake, not a Pipe V2
-# frame. Mutate one field per case, except expiry, which moves both timestamps
-context_cases = []
+# frame. Mutate one field per case, except expiry, which moves both timestamps\n# into the past while preserving start < deadline; require rejection before ACK.\ncontext_cases = []
 for name, offset, fmt, value in (
         ("magic", 0, "<4s", b"NOPE"),
         ("version", 4, "<H", 2),
