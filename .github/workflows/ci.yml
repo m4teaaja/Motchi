@@ -118,7 +118,7 @@ jobs:
         shell: pwsh
         run: |
           $log = 'out/ds08-native-tuf-transaction.log'
-          ctest --test-dir out/build/ds08-native-tuf-transaction -C Release -R '^native_tuf_transaction_restart$' --no-tests=error --output-on-failure --verbose --output-junit out/ds08-native-tuf-transaction.xml 2>&1 | Tee-Object -FilePath $log
+          ctest --test-dir out/build/ds08-native-tuf-transaction -C Release -R '^native_tuf_transaction_restart$' --no-tests=error --output-on-failure --verbose --output-junit "${{ github.workspace }}/out/ds08-native-tuf-transaction.xml" 2>&1 | Tee-Object -FilePath $log
           $code = $LASTEXITCODE
           if ($code -ne 0) { throw "DS-08 transaction CTest failed with exit code $code" }
       - name: Packaging graph (CMake file API) with rejected fixtures
