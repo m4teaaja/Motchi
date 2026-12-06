@@ -62,10 +62,15 @@ ui.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
 ui.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 
 with subprocess.Popen([startup]) as host:
+    continue_clicked = [False]
+
     def close_error(window, unused):
         owner = wintypes.DWORD()
         ui.GetWindowThreadProcessId(window, ctypes.byref(owner))
         if owner.value != host.pid:
+            return True
+        title = ctypes.create_unicode_buffer(128)
+        if not ui.GetWindowTextW(window, title, len(title)) or title.value != "Motchi startup":
             return True
         status = ui.GetDlgItem(window, 102)
         message = ctypes.create_unicode_buffer(512)
@@ -74,6 +79,13 @@ with subprocess.Popen([startup]) as host:
                                              2, 500, ctypes.byref(copied)):
             if "Motchi could not connect" in message.value:
                 return not ui.PostMessageW(window, 0x111, 107, ui.GetDlgItem(window, 107))  # Host's Exit action.
+        if not continue_clicked[0]:
+            button = ui.GetDlgItem(window, 104)  # Host's initial Continue securely action.
+            label = ctypes.create_unicode_buffer(128)
+            if button and ui.IsWindowVisible(button) and ui.GetWindowTextW(button, label, len(label)) and \
+                    label.value == "Continue securely":
+                if ui.SendMessageTimeoutW(button, 0x00F5, 0, 0, 2, 500, ctypes.byref(copied)):
+                    continue_clicked[0] = True
         return True
     check = callback_type(close_error)
     try:
