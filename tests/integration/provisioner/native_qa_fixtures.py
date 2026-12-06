@@ -63,6 +63,8 @@ ui.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.D
 
 with subprocess.Popen([startup]) as host:
     continue_clicked = [False]
+    error_before_continue = [False]
+    exit_sent = [False]
 
     def close_error(window, unused):
         owner = wintypes.DWORD()
@@ -78,7 +80,15 @@ with subprocess.Popen([startup]) as host:
         if status and ui.SendMessageTimeoutW(status, 13, len(message), ctypes.addressof(message),
                                              2, 500, ctypes.byref(copied)):
             if "Motchi could not connect" in message.value:
-                return not ui.PostMessageW(window, 0x111, 107, ui.GetDlgItem(window, 107))  # Host's Exit action.
+                if not continue_clicked[0]:
+                    error_before_continue[0] = True
+                    return False
+                exit_button = ui.GetDlgItem(window, 107)
+                exit_label = ctypes.create_unicode_buffer(128)
+                if exit_button and ui.IsWindowVisible(exit_button) and \
+                        ui.GetWindowTextW(exit_button, exit_label, len(exit_label)) and exit_label.value == "Exit":
+                    exit_sent[0] = bool(ui.PostMessageW(window, 0x111, 107, exit_button))
+                    return not exit_sent[0]
         if not continue_clicked[0]:
             button = ui.GetDlgItem(window, 104)  # Host's initial Continue securely action.
             label = ctypes.create_unicode_buffer(128)
@@ -92,10 +102,20 @@ with subprocess.Popen([startup]) as host:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and host.poll() is None:
             if not ui.EnumWindows(check, 0):
+                if error_before_continue[0]:
+                    raise RuntimeError("Startup showed the expected error before Continue securely was confirmed")
+                if exit_sent[0]:
+                    break
                 break
             time.sleep(0.05)
         else:
+            if not continue_clicked[0]:
+                raise RuntimeError("Owned startup did not confirm the Continue securely action")
             raise RuntimeError("Owned startup did not show the expected recoverable error")
+        if not continue_clicked[0]:
+            raise RuntimeError("Startup Exit flow was reached without a confirmed Continue securely action")
+        if not exit_sent[0]:
+            raise RuntimeError("Expected error-602 window did not accept its owned Exit action")
         if host.wait(timeout=5) != 1:
             raise RuntimeError("Unexpected standalone abort outcome")
     finally:
