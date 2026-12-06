@@ -81,6 +81,46 @@ jobs:
       - name: CTest (contract, unit, WARP GPU, PE hardening, rejected fixture; gpu-hw excluded by preset)
         shell: pwsh
         run: ctest --preset windows-msvc-ci --output-junit "${{ github.workspace }}/out/ctest-windows-msvc-ci.xml"
+      - name: Verify exact locked toolchain for DS-08 transaction test
+        id: ds08_toolchain
+        if: ${{ always() && !cancelled() }}
+        shell: pwsh
+        run: ./build/ci/verify-ds08-native-toolchain.ps1
+      - name: Configure isolated DS-08 transaction restart test
+        id: ds08_configure
+        if: ${{ always() && !cancelled() && steps.ds08_toolchain.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $cmake = (Get-Command cmake -CommandType Application -ErrorAction Stop).Source
+          $ninja = (Get-Command ninja -CommandType Application -ErrorAction Stop).Source
+          $cl = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
+          $link = (Get-Command link.exe -CommandType Application -ErrorAction Stop).Source
+          & $cmake -S tests/security/standalone/native_tuf/transaction -B out/build/ds08-native-tuf-transaction -G Ninja `
+            "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_BUILD_TYPE=Release" "-DCMAKE_CXX_COMPILER=$cl" "-DCMAKE_LINKER=$link"
+          if ($LASTEXITCODE -ne 0) { throw "DS-08 transaction configure failed with exit code $LASTEXITCODE" }
+      - name: Verify the fetched DS-08 JSON archive bytes
+        id: ds08_dependency
+        if: ${{ always() && !cancelled() && steps.ds08_configure.outcome == 'success' }}
+        timeout-minutes: 2
+        shell: pwsh
+        run: ./build/ci/verify-ds08-native-toolchain.ps1 -VerifyDependencyArchive
+      - name: Build isolated DS-08 transaction restart test
+        id: ds08_build
+        if: ${{ always() && !cancelled() && steps.ds08_dependency.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: pwsh
+        run: cmake --build out/build/ds08-native-tuf-transaction --config Release --target native_tuf_transaction_test
+      - name: Run bounded DS-08 transaction restart CTest
+        id: ds08_test
+        if: ${{ always() && !cancelled() && steps.ds08_build.outcome == 'success' }}
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $log = 'out/ds08-native-tuf-transaction.log'
+          ctest --test-dir out/build/ds08-native-tuf-transaction -C Release -R '^native_tuf_transaction_restart$' --no-tests=error --output-on-failure --verbose --output-junit out/ds08-native-tuf-transaction.xml 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { throw "DS-08 transaction CTest failed with exit code $code" }
       - name: Packaging graph (CMake file API) with rejected fixtures
         shell: pwsh
         run: ./build/ci/foundation/run-foundation-checks.ps1 -Check cmake-graph -BuildDir out/build/windows-msvc-ci
@@ -99,6 +139,10 @@ jobs:
           path: |
             out/build/windows-msvc-ci/toolchain-identity.json
             out/ctest-windows-msvc-ci.xml
+            out/ds08-native-tuf-toolchain.json
+            out/build/ds08-native-tuf-transaction/ds08-transaction-inputs.json
+            out/ds08-native-tuf-transaction.log
+            out/ds08-native-tuf-transaction.xml
           retention-days: 14
           if-no-files-found: warn
 
