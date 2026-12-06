@@ -162,8 +162,10 @@ def _pe_codeview(image: bytes) -> tuple[bytes, int]:
             continue
         need(pointer, size)
         data = image[pointer:pointer + size]
-        if len(data) < 24 or data[:4] != b"RSDS":
-            raise ArchiveError("CodeView entry is not an RSDS record")
+        if len(data) < 25 or data[:4] != b"RSDS" or b"\0" not in data[24:]:
+            raise ArchiveError("CodeView RSDS record lacks a NUL-terminated PDB pathname")
+        if data[24] == 0:
+            raise ArchiveError("CodeView RSDS record has an empty PDB pathname")
         found.append((data[4:20], struct.unpack_from("<I", data, 20)[0]))
     if len(found) != 1:
         raise ArchiveError("PE image must contain exactly one CodeView RSDS record")
@@ -279,8 +281,6 @@ def create_archive(*, image_path: Path, pdb_path: Path, destination: Path,
     }
     encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
     destination.parent.mkdir(parents=False, exist_ok=True)
-    # Stage beside the destination, then publish with an exclusive hard link so
-    # a racing/pre-existing destination is never overwritten.
     fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
     temporary = Path(temporary_name)
     try:
