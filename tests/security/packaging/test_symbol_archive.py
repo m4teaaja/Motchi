@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -77,6 +78,7 @@ class SymbolArchiveTests(unittest.TestCase):
         args.update(changes)
         return symbol_archive.create_archive(**args)
 
+    @unittest.skipUnless(os.name == "nt", "MSVC symbol archive publication is Windows-only")
     def test_archive_binds_exact_image_and_pdb_identity(self):
         manifest = self.create()
         self.assertEqual(manifest["image"]["sha256"], __import__("hashlib").sha256(self.image.read_bytes()).hexdigest())
@@ -100,6 +102,7 @@ class SymbolArchiveTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.create()
 
+    @unittest.skipUnless(os.name == "nt", "MSVC symbol archive publication is Windows-only")
     def test_preexisting_destination_is_never_overwritten(self):
         destination = self.archive_dir / "archive.zip"
         destination.write_bytes(b"keep")
@@ -121,6 +124,7 @@ class SymbolArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(symbol_archive.ArchiveError, "outside the shipping"):
             self.create(pdb_path=in_ship)
 
+    @unittest.skipUnless(os.name == "nt", "MSVC symbol archive publication is Windows-only")
     def test_invalid_archive_write_leaves_no_partial_destination(self):
         original = symbol_archive._rename_staged_windows_file
 
@@ -134,6 +138,7 @@ class SymbolArchiveTests(unittest.TestCase):
         self.assertEqual((self.archive_dir / "archive.zip").read_bytes(), b"keep")
         self.assertEqual(list(self.archive_dir.glob(".archive.zip.*.tmp")), [])
 
+    @unittest.skipUnless(os.name == "nt", "MSVC symbol archive publication is Windows-only")
     def test_locked_ancestors_and_staging_file_resist_namespace_swaps(self):
         original = symbol_archive._rename_staged_windows_file
         moved_parent = self.root / "archive-output-moved"
