@@ -10,6 +10,9 @@ qualify a release.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
+import ctypes.wintypes
 import hashlib
 import json
 import os
@@ -17,7 +20,7 @@ import re
 import stat
 import struct
 import sys
-import tempfile
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -224,11 +227,221 @@ def _safe_field(value: str, label: str, pattern: str | None = None) -> str:
 
 
 def _within(child: Path, parent: Path) -> bool:
+    if os.name == "nt":
+        child_parts = tuple(part.casefold() for part in child.parts)
+        parent_parts = tuple(part.casefold() for part in parent.parts)
+        return len(child_parts) >= len(parent_parts) and child_parts[:len(parent_parts)] == parent_parts
     try:
         child.relative_to(parent)
         return True
     except ValueError:
         return False
+
+
+def _extended_windows_path(path: Path) -> str:
+    value = str(path)
+    if value.startswith("\\\\") or not re.match(r"^[A-Za-z]:\\", value):
+        raise ArchiveError("symbol archives require a local drive path")
+    return "\\\\?\\" + value
+
+
+def _directory_chains_overlap(destination_ids: list[tuple[int, int, int]],
+                              shipping_ids: list[tuple[int, int, int]]) -> bool:
+    return (destination_ids[-1] in shipping_ids or shipping_ids[-1] in destination_ids)
+
+
+@contextlib.contextmanager
+def _lock_windows_directory_chains(*directories: Path):
+    """Pin every path component against rename/reparse substitution until publication ends."""
+    if os.name != "nt":
+        raise ArchiveError("handle-bound symbol publication requires Windows")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [ctypes.c_wchar_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+                            ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+                            ctypes.wintypes.HANDLE]
+    create_file.restype = ctypes.wintypes.HANDLE
+    get_info = kernel32.GetFileInformationByHandleEx
+    get_info.argtypes = [ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.wintypes.DWORD]
+    get_info.restype = ctypes.wintypes.BOOL
+    get_file_info = kernel32.GetFileInformationByHandle
+    get_file_info.argtypes = [ctypes.wintypes.HANDLE, ctypes.c_void_p]
+    get_file_info.restype = ctypes.wintypes.BOOL
+    get_drive_type = kernel32.GetDriveTypeW
+    get_drive_type.argtypes = [ctypes.c_wchar_p]
+    get_drive_type.restype = ctypes.wintypes.UINT
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.wintypes.HANDLE]
+    close_handle.restype = ctypes.wintypes.BOOL
+    invalid = ctypes.c_void_p(-1).value
+    share_read_write = 0x1 | 0x2  # FILE_SHARE_READ | FILE_SHARE_WRITE; omit FILE_SHARE_DELETE.
+    flags = 0x02000000 | 0x00200000  # FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+    file_read_attributes = 0x80
+    file_attribute_directory = 0x10
+    file_attribute_reparse_point = 0x400
+
+    class AttributeTag(ctypes.Structure):
+        _fields_ = [("attributes", ctypes.wintypes.DWORD), ("tag", ctypes.wintypes.DWORD)]
+
+    class FileTime(ctypes.Structure):
+        _fields_ = [("low", ctypes.wintypes.DWORD), ("high", ctypes.wintypes.DWORD)]
+
+    class FileInformation(ctypes.Structure):
+        _fields_ = [("attributes", ctypes.wintypes.DWORD), ("creation", FileTime),
+                    ("last_access", FileTime), ("last_write", FileTime),
+                    ("volume_serial", ctypes.wintypes.DWORD), ("size_high", ctypes.wintypes.DWORD),
+                    ("size_low", ctypes.wintypes.DWORD), ("links", ctypes.wintypes.DWORD),
+                    ("index_high", ctypes.wintypes.DWORD), ("index_low", ctypes.wintypes.DWORD)]
+
+    handles = []
+    try:
+        chains = []
+        for requested in directories:
+            absolute = Path(os.path.abspath(requested))
+            if not re.fullmatch(r"[A-Za-z]:", absolute.drive):
+                raise ArchiveError("symbol archives require a local drive path")
+            if get_drive_type(absolute.anchor) != 3:  # DRIVE_FIXED; avoid remote/removable namespace semantics.
+                raise ArchiveError("symbol archives require a fixed local volume")
+            components = [Path(absolute.anchor)]
+            current = Path(absolute.anchor)
+            for part in absolute.parts[1:]:
+                current /= part
+                components.append(current)
+            chain = []
+            for component in components:
+                access = file_read_attributes
+                handle = create_file(_extended_windows_path(component), access,
+                                     share_read_write, None, 3, flags, None)  # OPEN_EXISTING
+                if handle == invalid:
+                    error = ctypes.get_last_error()
+                    raise OSError(error, f"cannot pin directory component {component}")
+                handles.append(handle)
+                info = AttributeTag()
+                if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                    error = ctypes.get_last_error()
+                    raise OSError(error, f"cannot inspect directory component {component}")
+                if not info.attributes & file_attribute_directory or info.attributes & file_attribute_reparse_point:
+                    raise ArchiveError(f"non-directory or reparse point in directory chain: {component}")
+                chain.append(handle)
+            chains.append(chain)
+        if len(chains) != 2:
+            raise ArchiveError("destination and shipping directory chains are required")
+
+        def directory_ids(chain):
+            identities = []
+            for handle in chain:
+                info = FileInformation()
+                if not get_file_info(handle, ctypes.byref(info)):
+                    error = ctypes.get_last_error()
+                    raise OSError(error, "cannot identify a pinned directory component")
+                identities.append((info.volume_serial, info.index_high, info.index_low))
+            return identities
+
+        destination_ids = directory_ids(chains[0])
+        shipping_ids = directory_ids(chains[1])
+        if _directory_chains_overlap(destination_ids, shipping_ids):
+            raise ArchiveError("archive destination aliases or overlaps the shipping tree")
+        yield
+    finally:
+        for handle in reversed(handles):
+            close_handle(handle)
+
+
+def _publish_windows_archive(destination: Path, build_id: str, manifest: dict,
+                             pdb: bytes) -> None:
+    """Stage and publish while the destination and shipping namespaces stay pinned."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [ctypes.c_wchar_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+                            ctypes.c_void_p, ctypes.wintypes.DWORD, ctypes.wintypes.DWORD,
+                            ctypes.wintypes.HANDLE]
+    create_file.restype = ctypes.wintypes.HANDLE
+    duplicate_handle = kernel32.DuplicateHandle
+    duplicate_handle.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE, ctypes.wintypes.HANDLE,
+                                 ctypes.POINTER(ctypes.wintypes.HANDLE), ctypes.wintypes.DWORD,
+                                 ctypes.wintypes.BOOL, ctypes.wintypes.DWORD]
+    duplicate_handle.restype = ctypes.wintypes.BOOL
+    get_current_process = kernel32.GetCurrentProcess
+    get_current_process.restype = ctypes.wintypes.HANDLE
+    set_info = kernel32.SetFileInformationByHandle
+    set_info.argtypes = [ctypes.wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.wintypes.DWORD]
+    set_info.restype = ctypes.wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.wintypes.HANDLE]
+    close_handle.restype = ctypes.wintypes.BOOL
+    invalid = ctypes.c_void_p(-1).value
+
+    temporary_name = f".{destination.name}.{uuid.uuid4().hex}.tmp"
+    temporary = destination.parent / temporary_name
+    file_handle = create_file(_extended_windows_path(temporary), 0xC0000000 | 0x00010000,
+                              0x1 | 0x2, None, 1, 0x100 | 0x00200000, None)
+    if file_handle == invalid:
+        error = ctypes.get_last_error()
+        raise OSError(error, "cannot exclusively create the archive staging file")
+
+    duplicate = ctypes.wintypes.HANDLE()
+    fd = None
+    published = False
+    try:
+        process = get_current_process()
+        if not duplicate_handle(process, file_handle, process, ctypes.byref(duplicate), 0, False, 2):
+            error = ctypes.get_last_error()
+            raise OSError(error, "cannot retain archive staging handle")
+        import msvcrt
+        fd = msvcrt.open_osfhandle(int(duplicate.value), os.O_RDWR | os.O_BINARY)
+        duplicate = ctypes.wintypes.HANDLE()  # fd now owns the duplicate.
+        with os.fdopen(fd, "w+b") as output:
+            fd = None
+            encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
+                archive.writestr("manifest.json", encoded)
+                archive.writestr(f"symbols/{build_id}.pdb", pdb)
+            output.flush()
+            os.fsync(output.fileno())
+
+        _rename_staged_windows_file(file_handle, temporary, destination, set_info)
+        published = True
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if duplicate.value:
+            close_handle(duplicate)
+        if not published:
+            class FileDispositionInfo(ctypes.Structure):
+                _fields_ = [("delete_file", ctypes.wintypes.BOOL)]
+
+            disposition = FileDispositionInfo(True)
+            if not set_info(file_handle, 4, ctypes.byref(disposition), ctypes.sizeof(disposition)):
+                error = ctypes.get_last_error()
+                close_handle(file_handle)
+                raise OSError(error, "archive staging cleanup failed; staging file remains outside ship tree")
+        close_handle(file_handle)
+
+
+def _rename_staged_windows_file(file_handle, temporary: Path, destination: Path, set_info) -> None:
+    """Atomically rename the retained staging file to its absolute destination."""
+    # A NULL RootDirectory selects the absolute destination. Every ancestor in
+    # both trees is held open without FILE_SHARE_DELETE, so those path components
+    # cannot be renamed or substituted meanwhile. The source handle likewise
+    # denies delete sharing, pinning the staging pathname until this rename.
+    name_bytes = _extended_windows_path(destination).encode("utf-16-le")
+
+    class FileRenameInfo(ctypes.Structure):
+        _fields_ = [("replace_if_exists", ctypes.c_byte),
+                    ("root_directory", ctypes.wintypes.HANDLE),
+                    ("file_name_length", ctypes.wintypes.DWORD),
+                    ("file_name", ctypes.wintypes.WCHAR * 1)]
+
+    name_offset = FileRenameInfo.file_name.offset
+    buffer = ctypes.create_string_buffer(name_offset + len(name_bytes) + 2)
+    rename_info = ctypes.cast(buffer, ctypes.POINTER(FileRenameInfo)).contents
+    rename_info.replace_if_exists = 0
+    rename_info.root_directory = None
+    rename_info.file_name_length = len(name_bytes)
+    ctypes.memmove(ctypes.addressof(buffer) + name_offset, name_bytes, len(name_bytes))
+    if not set_info(file_handle, 3, buffer, len(buffer)):  # FileRenameInfo; no replacement.
+        error = ctypes.get_last_error()
+        raise OSError(error, "cannot atomically publish the archive without replacement")
 
 
 def create_archive(*, image_path: Path, pdb_path: Path, destination: Path,
@@ -257,8 +470,6 @@ def create_archive(*, image_path: Path, pdb_path: Path, destination: Path,
     _directory_path(destination.parent)
     if _within(destination, ship_root) or _within(ship_root, destination):
         raise ArchiveError("archive destination must be separate from shipping tree")
-    if destination.exists() or destination.is_symlink():
-        raise ArchiveError("archive destination already exists")
     manifest = {
         "schema": 1,
         "build_id": build_id,
@@ -279,24 +490,14 @@ def create_archive(*, image_path: Path, pdb_path: Path, destination: Path,
             "codeview_age": pdb_age,
         },
     }
-    encoded = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
-    destination.parent.mkdir(parents=False, exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
-    temporary = Path(temporary_name)
-    try:
-        with os.fdopen(fd, "w+b") as output:
-            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
-                archive.writestr("manifest.json", encoded)
-                archive.writestr(f"symbols/{build_id}.pdb", pdb)
-            output.flush()
-            os.fsync(output.fileno())
-        os.link(temporary, destination)
-        return manifest
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    # Keep both namespaces pinned throughout the final collision check, staging,
+    # atomic publication and handle-based cleanup. The final rename uses the
+    # retained staging-file handle; its absolute destination ancestors stay pinned.
+    with _lock_windows_directory_chains(destination.parent, ship_root):
+        if destination.exists() or destination.is_symlink():
+            raise ArchiveError("archive destination already exists")
+        _publish_windows_archive(destination, build_id, manifest, pdb)
+    return manifest
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -48,8 +48,10 @@ class SymbolArchiveTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.ship = self.root / "ship"
         self.symbols = self.root / "symbols"
+        self.archive_dir = self.root / "archive-output"
         self.ship.mkdir()
         self.symbols.mkdir()
+        self.archive_dir.mkdir()
         self.image = self.ship / "app.exe"
         self.pdb = self.symbols / "app.pdb"
         self.image.write_bytes(build_pe())
@@ -58,9 +60,18 @@ class SymbolArchiveTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_directory_identity_overlap_detects_alias_and_nested_tree(self):
+        common = (1, 0, 1)
+        shipping = (1, 0, 2)
+        destination = (1, 0, 3)
+        nested = (1, 0, 4)
+        self.assertTrue(symbol_archive._directory_chains_overlap([common, shipping], [common, shipping]))
+        self.assertTrue(symbol_archive._directory_chains_overlap([common, shipping, destination], [common, shipping]))
+        self.assertFalse(symbol_archive._directory_chains_overlap([common, destination], [common, shipping, nested]))
+
     def create(self, destination=None, **changes):
         args = dict(image_path=self.image, pdb_path=self.pdb,
-                    destination=destination or self.root / "archive.zip",
+                    destination=destination or self.archive_dir / "archive.zip",
                     ship_root=self.ship, build_id="build-123",
                     source_commit="a" * 40, toolchain="MSVC 14.44 / SDK 10.0.26100.0")
         args.update(changes)
@@ -70,7 +81,7 @@ class SymbolArchiveTests(unittest.TestCase):
         manifest = self.create()
         self.assertEqual(manifest["image"]["sha256"], __import__("hashlib").sha256(self.image.read_bytes()).hexdigest())
         self.assertEqual(manifest["pdb"]["codeview_guid"], "47" * 16)
-        with zipfile.ZipFile(self.root / "archive.zip") as archive:
+        with zipfile.ZipFile(self.archive_dir / "archive.zip") as archive:
             self.assertEqual(set(archive.namelist()), {"manifest.json", "symbols/build-123.pdb"})
             self.assertEqual(json.loads(archive.read("manifest.json")), manifest)
             self.assertEqual(archive.read("symbols/build-123.pdb"), self.pdb.read_bytes())
@@ -79,7 +90,7 @@ class SymbolArchiveTests(unittest.TestCase):
         self.pdb.write_bytes(build_pdb(guid=b"X" * 16))
         with self.assertRaisesRegex(symbol_archive.ArchiveError, "does not match"):
             self.create()
-        self.assertFalse((self.root / "archive.zip").exists())
+        self.assertFalse((self.archive_dir / "archive.zip").exists())
         self.pdb.write_bytes(build_pdb(age=2))
         with self.assertRaisesRegex(symbol_archive.ArchiveError, "does not match"):
             self.create()
@@ -90,7 +101,7 @@ class SymbolArchiveTests(unittest.TestCase):
             self.create()
 
     def test_preexisting_destination_is_never_overwritten(self):
-        destination = self.root / "archive.zip"
+        destination = self.archive_dir / "archive.zip"
         destination.write_bytes(b"keep")
         with self.assertRaisesRegex(symbol_archive.ArchiveError, "already exists"):
             self.create(destination)
@@ -111,11 +122,36 @@ class SymbolArchiveTests(unittest.TestCase):
             self.create(pdb_path=in_ship)
 
     def test_invalid_archive_write_leaves_no_partial_destination(self):
-        with mock.patch.object(symbol_archive.os, "link", side_effect=OSError("publish failed")):
-            with self.assertRaisesRegex(OSError, "publish failed"):
+        original = symbol_archive._rename_staged_windows_file
+
+        def collide_then_publish(file_handle, temporary, destination, set_info):
+            destination.write_bytes(b"keep")
+            original(file_handle, temporary, destination, set_info)
+
+        with mock.patch.object(symbol_archive, "_rename_staged_windows_file", side_effect=collide_then_publish):
+            with self.assertRaisesRegex(OSError, "atomically publish"):
                 self.create()
-        self.assertFalse((self.root / "archive.zip").exists())
-        self.assertEqual(list(self.root.glob(".archive.zip.*.tmp")), [])
+        self.assertEqual((self.archive_dir / "archive.zip").read_bytes(), b"keep")
+        self.assertEqual(list(self.archive_dir.glob(".archive.zip.*.tmp")), [])
+
+    def test_locked_ancestors_and_staging_file_resist_namespace_swaps(self):
+        original = symbol_archive._rename_staged_windows_file
+        moved_parent = self.root / "archive-output-moved"
+        moved_temp = self.root / "staging-moved.tmp"
+
+        def attack_then_publish(file_handle, temporary, destination, set_info):
+            with self.assertRaises(OSError):
+                self.archive_dir.rename(moved_parent)
+            with self.assertRaises(OSError):
+                temporary.rename(moved_temp)
+            original(file_handle, temporary, destination, set_info)
+
+        with mock.patch.object(symbol_archive, "_rename_staged_windows_file", side_effect=attack_then_publish):
+            self.create()
+        self.assertTrue((self.archive_dir / "archive.zip").is_file())
+        self.assertFalse((self.ship / "archive.zip").exists())
+        self.assertFalse(moved_parent.exists())
+        self.assertFalse(moved_temp.exists())
 
     def test_corrupt_msf_is_refused(self):
         self.pdb.write_bytes(b"not a pdb")
