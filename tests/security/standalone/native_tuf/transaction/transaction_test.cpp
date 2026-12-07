@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 using namespace motchi::native_tuf::store;
 namespace {
@@ -84,6 +85,121 @@ std::vector<std::uint8_t> markerFixture() { return read(fixtures/L"enrollment"/L
 std::vector<std::uint8_t> oldFixture() { return read(fixtures/L"valid"/L"minimal.json"); }
 std::vector<std::uint8_t> freshFixture() { return read(fixtures/L"valid"/L"populated.json"); }
 motchi::native_tuf::codec::Json jsonOf(const std::vector<std::uint8_t>& bytes) { return motchi::native_tuf::codec::Json::parse(std::string(bytes.begin(),bytes.end())); }
+struct LoadExpectation final {
+    std::optional<Failure> failure;
+    bool markerAccepted{true};
+};
+
+// The hooks distinguish malformed markers rejected during secure open from
+// record and binding failures reached after both files have been read.
+int checkFixtureLoad(const std::filesystem::path& root, unsigned id, std::string_view name,
+                     const std::vector<std::uint8_t>& marker, const std::vector<std::uint8_t>& record,
+                     LoadOptions load, const LoadExpectation& expected) {
+    const auto dir = caseDir(root,id);
+    std::error_code ec;
+    if (marker.empty() || record.empty() || !std::filesystem::create_directory(dir,ec) ||
+        !writePair(dir,marker,record)) {
+        std::cerr << "BLOCKED: fixture setup for " << name << '\n';
+        return 2;
+    }
+    const std::map<std::wstring,std::vector<std::uint8_t>> bytes{
+        {L"enrollment-v1.json",marker},{L"state-v1.json",record}
+    };
+    if (committed(dir) != bytes) {
+        std::cerr << "BLOCKED: staged fixture bytes differ for " << name << '\n';
+        return 2;
+    }
+
+    unsigned markerReads = 0, decodes = 0, clockReads = 0;
+    load.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    load.afterMarkerRead = [&]{ ++markerReads; };
+    load.afterDecode = [&]{ ++decodes; };
+    const auto trustedNow = load.trustedNowUnixNano;
+    load.trustedNowUnixNano = [&]{ ++clockReads; return trustedNow(); };
+    const auto result = Load(dir,load);
+    if (committed(dir) != bytes) {
+        std::cerr << "FAIL: Load changed committed fixture bytes for " << name << '\n';
+        return 1;
+    }
+
+    const bool correctResult = expected.failure
+        ? failure(result,expected.failure->category,expected.failure->phase)
+        : result.value && !result.failure && result.value->state.record == jsonOf(record) &&
+          std::holds_alternative<motchi::native_tuf::codec::NormalOperations>(result.value->state.restriction);
+    const unsigned expectedDecode = expected.markerAccepted ? 1 : 0;
+    if (!correctResult || markerReads != expectedDecode || decodes != expectedDecode ||
+        clockReads != (expected.failure ? 0u : 1u)) {
+        std::cerr << "FAIL: fixture Load " << name
+                  << "; afterMarkerRead=" << markerReads << ", afterDecode=" << decodes
+                  << ", clock reads=" << clockReads;
+        if (result.failure)
+            std::cerr << ", category=" << static_cast<int>(result.failure->category)
+                      << ", phase=" << static_cast<int>(result.failure->phase);
+        std::cerr << '\n';
+        return 1;
+    }
+    std::cout << "PASS fixture Load " << name << " (" << dir.filename().string()
+              << "); committed bytes unchanged\n";
+    return 0;
+}
+
+int runFixtureLoads(const std::filesystem::path& root, unsigned& id) {
+    const auto marker = markerFixture();
+    const auto minimal = oldFixture();
+    constexpr Failure corrupt{Category::state_corrupt,Phase::secure_open_read_decode_validate};
+    constexpr Failure binding{Category::state_binding,Phase::operation_binding};
+    const std::pair<const char*,LoadExpectation> records[]{
+        {"valid/minimal.json",{}},
+        {"valid/populated.json",{}},
+        {"invalid/duplicate_key--schema.json",{corrupt}},
+        {"invalid/inconsistent_relationship--ordinal.json",{corrupt}},
+        {"invalid/noncanonical--whitespace.json",{corrupt}},
+        {"invalid/unknown_field--schema.json",{corrupt}},
+        {"invalid/wrong_environment--binding.json",{binding}},
+        {"invalid/wrong_root--binding.json",{binding}},
+        {"invalid/wrong_type--environment.json",{corrupt}},
+        {"invalid/wrong_version--schema.json",{corrupt}},
+    };
+    for (const auto& [name,expected] : records) {
+        if (const int code = checkFixtureLoad(root,++id,name,marker,read(fixtures/name),options(),expected))
+            return code;
+    }
+    constexpr const char* invalidMarkers[]{
+        "enrollment/invalid/duplicate_key.json",
+        "enrollment/invalid/missing_field.json",
+        "enrollment/invalid/noncanonical.json",
+        "enrollment/invalid/oversized.json",
+        "enrollment/invalid/root_length_out_of_bound.json",
+        "enrollment/invalid/trailing_newline.json",
+        "enrollment/invalid/unknown_key.json",
+        "enrollment/invalid/wrong_environment.json",
+        "enrollment/invalid/wrong_type.json",
+    };
+    for (const auto* name : invalidMarkers) {
+        if (const int code = checkFixtureLoad(root,++id,name,read(fixtures/name),minimal,options(),{corrupt,false}))
+            return code;
+    }
+
+    // Prove the lagging pair reaches the store's restriction check as a successful codec result.
+    auto rotated = options();
+    const motchi::native_tuf::codec::Identity successor{2,std::string(64,'b'),3000};
+    rotated.authenticatedRootChain.push_back(successor);
+    const auto lagging = motchi::native_tuf::codec::LoadState(
+        marker,minimal,rotated.clock,rotated.requestedEnvironment,rotated.authenticatedRootChain);
+    if (!lagging.value || lagging.failure ||
+        !std::holds_alternative<motchi::native_tuf::codec::RotateRootOnly>(lagging.value->restriction)) {
+        std::cerr << "FAIL: lagging record did not decode as RotateRootOnly\n";
+        return 1;
+    }
+    if (const int code = checkFixtureLoad(root,++id,"lagging root",marker,minimal,rotated,{binding}))
+        return code;
+
+    auto head = jsonOf(minimal);
+    head["root"] = {{"length",successor.length},{"sha256",successor.sha256},{"version",successor.version}};
+    const auto headBytes = head.dump();
+    return checkFixtureLoad(root,++id,"current root after rotation",marker,
+                            {headBytes.begin(),headBytes.end()},rotated,{});
+}
 PublishOptions restartPublishOptions(std::function<bool(Boundary)> inject) {
     return {std::chrono::steady_clock::now()+std::chrono::seconds(2),[]{return false;},[]{return true;},[]{return false;},
         [](const std::optional<std::vector<std::uint8_t>>&) { return std::optional<Failure>{}; },std::move(inject)};
@@ -306,6 +422,13 @@ int wmain(int argc,wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
     if(argc>1) return restartChildMain(argc,argv);
     unsigned id=0; auto root=std::filesystem::current_path()/L"out"/L"native-tuf-transaction"/std::to_wstring(GetCurrentProcessId());
+    std::error_code rootError;
+    if (!std::filesystem::create_directories(root,rootError)) {
+        std::cerr << "BLOCKED: could not create a fresh transaction root for PID " << GetCurrentProcessId() << '\n';
+        return 2;
+    }
+    std::cout << "Disposable transaction root out/native-tuf-transaction/" << GetCurrentProcessId() << '\n';
+    if (const int code = runFixtureLoads(root,id)) return code;
     const auto missing=caseDir(root,++id);
     if(!protectedDirectory(missing)) { std::cout<<"BLOCKED: removed-directory fixture ACL setup\n"; return 2; }
     std::filesystem::remove_all(missing);
@@ -327,16 +450,11 @@ int wmain(int argc,wchar_t** argv) {
     if(!failure(wrongResult,Category::state_binding,Phase::operation_binding)||committed(dir)!=committedBefore) { std::cerr<<"wrong environment was not STATE_BINDING/OPERATION_BINDING\n"; return 1; }
     auto emptyEnvironment=options(); emptyEnvironment.requestedEnvironment.clear();
     if(!failure(Load(dir,emptyEnvironment),Category::state_binding,Phase::operation_binding)||committed(dir)!=committedBefore) { std::cerr<<"empty requested environment bypassed operation binding\n"; return 1; }
-    auto rotateOnly=options(); rotateOnly.authenticatedRootChain.push_back({2,std::string(64,'b'),3000});
-    if(!failure(Load(dir,rotateOnly),Category::state_binding,Phase::operation_binding)||committed(dir)!=committedBefore) { std::cerr<<"ordinary load accepted a RotateRootOnly state\n"; return 1; }
-    const auto wrongCurrentRoot=caseDir(root,++id);
-    if(!writePair(wrongCurrentRoot,marker,read(fixtures/L"invalid"/L"wrong_root--binding.json"))||!unchangedFailure(wrongCurrentRoot,options(),Category::state_binding,Phase::operation_binding)) { std::cerr<<"wrong current record root was not STATE_BINDING\n"; return 1; }
     auto wrongRoot=options(); wrongRoot.authenticatedRootChain.front().length++;
     if(!failure(Load(dir,wrongRoot),Category::state_binding,Phase::operation_binding)||committed(dir)!=committedBefore) { std::cerr<<"wrong current/initial root binding was not STATE_BINDING\n"; return 1; }
     const auto corrupt=caseDir(root,++id); if(!writePair(corrupt,marker,{'{'} )||!unchangedFailure(corrupt,options(),Category::state_corrupt,Phase::secure_open_read_decode_validate)) { std::cerr<<"corrupt/truncated input was accepted\n"; return 1; }
     const auto malformed=caseDir(root,++id); if(!writePair(malformed,marker,{'x','x','x'})||!unchangedFailure(malformed,options(),Category::state_corrupt,Phase::secure_open_read_decode_validate)) { std::cerr<<"corrupt input was accepted\n"; return 1; }
     const auto oversizedRecord=caseDir(root,++id); if(!writePair(oversizedRecord,marker,std::vector<std::uint8_t>(65537,' '))||!unchangedFailure(oversizedRecord,options(),Category::state_corrupt,Phase::secure_open_read_decode_validate)) { std::cerr<<"oversized record was accepted\n"; return 1; }
-    const auto oversizedMarker=caseDir(root,++id); if(!protectedDirectory(oversizedMarker)||!protectedFile(oversizedMarker/L"enrollment-v1.json",std::vector<std::uint8_t>(513,' '))||!protectedFile(oversizedMarker/L"state-v1.json",record)||!unchangedFailure(oversizedMarker,options(),Category::state_corrupt,Phase::secure_open_read_decode_validate)) { std::cerr<<"oversized marker was accepted\n"; return 1; }
     auto implausible=options(); implausible.trustedNowUnixNano=[]{return std::optional<std::int64_t>{1800000000000000001LL};};
     if(!unchangedFailure(dir,implausible,Category::clock_untrusted,Phase::clock_evaluation)) { std::cerr<<"implausible live clock accepted\n"; return 1; }
     auto regressing=options(); regressing.trustedNowUnixNano=[]{return std::optional<std::int64_t>{1790000000000000000LL};};

@@ -37,7 +37,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_test(NAME native_tuf_transaction_restart COMMAND native_tuf_transaction_test)
     set_tests_properties(native_tuf_transaction_restart PROPERTIES
-        WORKING_DIRECTORY "${MOTCHI_REPO_ROOT}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
         TIMEOUT 120
         LABELS "security;native_tuf;ds08")
 endif()
