@@ -95,7 +95,8 @@ files; archive source paths and exact tool hashes are recorded in smoke evidence
 pwsh -NoProfile -File tests/integration/provisioner/native-qa-smoke.ps1 -SodiumArchiveSource $SodiumArchiveSource -NlohmannArchiveSource $NlohmannArchiveSource
 ```
 
-Final full smoke **PASS**: all 9/9 CTests; all 14 pipe/process fixtures; helper
+Final full smoke **PASS**: all 9/9 CTests; 14 base pipe/process fixtures plus 11
+malformed-context cases (25 total); helper
 verifier/lifecycle self-tests; native pairing; standalone startup error 602 and
 Exit. PE scan: 9 QA images / 0 failures before CTest, then exactly 3 composed
 images / 0 failures with hashes unchanged by scanning. CFG runtime enforcement
