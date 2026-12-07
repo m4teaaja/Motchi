@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -95,11 +96,21 @@ NativeResult runVector(const Json& input) {
     };
     try {
         const auto adaptedState = trust::StateFromGoJson(result.state);
-        const auto clock = trust::ClockFromGoJson(input.at("clock"));
-        const auto operationNow = trust::GoTimeToUnixNano(input.at("now").get<std::string>());
-        if (!adaptedState || !clock || !operationNow) return fail("clock", "clock");
+        if (!adaptedState) return fail("metadata", "metadata");
         result.state = *adaptedState;
-        const std::string environment = input.at("host").at("Environment").get<std::string>();
+        std::optional<trust::ClockPolicy> clock;
+        std::optional<std::int64_t> operationNow;
+        const auto readClock = [&]() {
+            try {
+                clock = trust::ClockFromGoJson(input.at("clock"));
+                operationNow = trust::GoTimeToUnixNano(input.at("now").get<std::string>());
+                return clock.has_value() && operationNow.has_value();
+            } catch (const std::exception&) {
+                clock.reset();
+                operationNow.reset();
+                return false;
+            }
+        };
         MetadataIdentity enrolled = MetadataIdentity::fromJson(result.state.at("root"));
         const auto before = input.find("rootBefore");
         if (before != input.end() && !before->is_null() && before->is_string()
@@ -107,7 +118,9 @@ NativeResult runVector(const Json& input) {
             try {
                 const auto rotation = motchi::native_tuf::rotateMetadata(input, enrolled);
                 if (rotation.previousRoot.toJson() != enrolled.toJson()) throw VerificationError("rotation", "binding");
-                const auto rotated = trust::rotateRoot(result.state, *clock, *operationNow, environment,
+                if (!readClock()) return fail("rotation", "clock");
+                const std::string stateEnvironment = result.state.at("environment").get<std::string>();
+                const auto rotated = trust::rotateRoot(result.state, *clock, *operationNow, stateEnvironment,
                     trust::AuthenticatedRootRotation{rotation.previousRoot.toJson(), rotation.nextRoot.toJson()});
                 if (!rotated.accepted) return fail("rotation", rotated.error);
                 result.state = rotated.state;
@@ -117,6 +130,8 @@ NativeResult runVector(const Json& input) {
             }
         }
 
+        if ((!clock || !operationNow) && !readClock()) return fail("clock", "clock");
+        const std::string environment = input.at("host").at("Environment").get<std::string>();
         const std::int64_t lastTrusted = result.state.at("lastTrustedUnixNano").get<std::int64_t>();
         const auto effectiveNano = trust::effectiveTrustedNano(*clock, *operationNow, lastTrusted);
         if (!effectiveNano) return fail("clock", "clock");

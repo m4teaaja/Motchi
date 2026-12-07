@@ -26,3 +26,15 @@ results produced by Go `TestNativeVerifierParityCorpus`. The separate
 `authenticated` member models the already-authenticated provider output and
 is consumed as input by this state-only test; expected results are used only
 for comparison.
+
+## Coverage limits
+
+The pure state test verifies that a consecutive authenticated root rotation
+commits under the persisted state's environment and that a later wrong-host
+preflight rejection retains that committed state. The composed post-rotation
+rejection path is **NOT_RUN**: the current Go parity oracle compares against
+pre-rotation state bytes for rejected cases. Extending that fixture is
+cross-owner work for S05 and is not included here. Likewise, the missing
+assignment-custom check currently has a local error-classification
+self-check, but no signed Go/native parity vector; adding that vector requires
+the S05-owned fixture and review.

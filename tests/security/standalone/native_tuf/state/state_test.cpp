@@ -112,6 +112,22 @@ int main(int argc, char** argv) {
         require(!rejectedRotation.accepted && rejectedRotation.error == "rollback" && rejectedRotation.state == expiryState,
                 "non-consecutive root result reset or partially changed trust state");
 
+        Json nextRoot = expiryState.at("root");
+        nextRoot["version"] = nextRoot.at("version").get<std::int64_t>() + 1;
+        std::string nextDigest = nextRoot.at("sha256").get<std::string>();
+        nextDigest[0] = nextDigest[0] == '0' ? '1' : '0';
+        nextRoot["sha256"] = nextDigest;
+        const Outcome committedRotation = rotateRoot(expiryState, expiryClock, *rotationNow,
+            expiryState.at("environment").get<std::string>(),
+            AuthenticatedRootRotation{expiryState.at("root"), nextRoot});
+        require(committedRotation.accepted && committedRotation.state.at("root") == nextRoot,
+                "authenticated root rotation did not persist using the stored environment");
+        const auto wrongHost = checkApplicable(committedRotation.state, expiryClock, *rotationNow,
+            "staging", expiryVerified);
+        require(!wrongHost.accepted && wrongHost.error == "invalid" &&
+                    wrongHost.state == committedRotation.state,
+                "wrong host environment did not reject after retaining the committed root rotation");
+
         const auto beforeUnixNanoRange = GoTimeToInstant("1450-01-01T00:00:00Z");
         const auto afterUnixNanoRange = GoTimeToInstant("2500-01-01T00:00:00Z");
         require(beforeUnixNanoRange && afterUnixNanoRange && beforeUnixNanoRange->unixSeconds < 0 &&
