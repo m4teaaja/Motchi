@@ -32,3 +32,12 @@ add_executable(native_tuf_transaction_test ../store/store.cpp ../codec/codec.cpp
 target_include_directories(native_tuf_transaction_test PRIVATE ../store ../codec)
 target_link_libraries(native_tuf_transaction_test PRIVATE motchi_hardening nlohmann_json::nlohmann_json advapi32 ole32 shell32)
 target_compile_definitions(native_tuf_transaction_test PRIVATE MOTCHI_STORE_TESTING=1 MOTCHI_CODEC_TESTING=1 MOTCHI_TRANSACTION_FIXTURES="${MOTCHI_REPO_ROOT}/contracts/artifact/fixtures/standalone-qa-state-v1")
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME native_tuf_transaction_restart COMMAND native_tuf_transaction_test)
+    set_tests_properties(native_tuf_transaction_restart PROPERTIES
+        WORKING_DIRECTORY "${MOTCHI_REPO_ROOT}"
+        TIMEOUT 120
+        LABELS "security;native_tuf;ds08")
+endif()
