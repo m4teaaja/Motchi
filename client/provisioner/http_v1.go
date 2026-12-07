@@ -223,11 +223,38 @@ func singleTarget(data []byte, channel Channel) (string, error) {
 	if json.Unmarshal(data, &doc) != nil {
 		return "", failure(StageVerifyMetadata, CodeMetadataInvalid, nil)
 	}
-	if len(doc.Signed.Targets) == 1 {
-		for key := range doc.Signed.Targets {
-			if name, ok := strings.CutPrefix(key, string(channel)+"/"); ok && validTargetName(name) {
-				return name, nil
+	// S07 publishes a signed runtime target alongside its regular-target
+	// assignment companion named <runtime-target>.assignment.json. Treat only
+	// that exact pair as one selectable runtime; every other unexpected entry
+	// or multiple runtime candidates remains ambiguous and fails closed.
+	prefix := string(channel) + "/"
+	candidates := make(map[string]struct{})
+	companions := make([]string, 0)
+	for key := range doc.Signed.Targets {
+		name, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			return "", failure(StageVerifyMetadata, CodeNoTarget, nil)
+		}
+		if base, companion := strings.CutSuffix(name, ".assignment.json"); companion {
+			if !validTargetName(base) {
+				return "", failure(StageVerifyMetadata, CodeNoTarget, nil)
 			}
+			companions = append(companions, base)
+			continue
+		}
+		if !validTargetName(name) {
+			return "", failure(StageVerifyMetadata, CodeNoTarget, nil)
+		}
+		candidates[name] = struct{}{}
+	}
+	for _, base := range companions {
+		if _, ok := candidates[base]; !ok {
+			return "", failure(StageVerifyMetadata, CodeNoTarget, nil)
+		}
+	}
+	if len(candidates) == 1 {
+		for name := range candidates {
+			return name, nil
 		}
 	}
 	return "", failure(StageVerifyMetadata, CodeNoTarget, nil)
