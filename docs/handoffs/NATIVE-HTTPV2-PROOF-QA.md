@@ -1,16 +1,16 @@
 # Native HTTP V2 proof QA parity
 
-**Disposition:** focused native QA package complete; no S06 product gate advanced. **Assigned branch:** `codex/native-httpv2-proof-qa`. **Tested source base:** `4d6752e722b7f7d757a0fc527868fd92f754b644`. Changes are isolated to the native QA subtree and this handoff. No shared contract, fixture, service, network client, OAuth flow, helper target, or shipping target was changed.
+**Disposition:** focused native QA package complete; no S06 product gate advanced. **Assigned branch:** `codex/native-httpv2-proof-qa`. **Original source base:** `4d6752e722b7f7d757a0fc527868fd92f754b644`. This review correction is based on package commit `fb27a3ffdeeae41a3cd1626f9f14c633382302a7`. Changes remain isolated to the native QA subtree and this handoff. No shared contract, fixture, service, network client, OAuth flow, helper target, or shipping target was changed.
 
 ## Implementation and provenance
 
 Added an independently authored test-only C++20 transcript composer following [HTTP V2](../../contracts/http/HTTP_V2.md) and the existing Go `HTTPV2Authenticator.proof` field order. Every field is encoded as a two-byte big-endian length and its original bytes; ASCII fields are kept byte-exact and non-ASCII is rejected. Challenge ID, nonce, state, public key, context, and signature inputs use strict canonical unpadded base64url decoding with exact decoded lengths. The CTest target composes the existing QA-only DPAPI `credential_store.*` implementation and is not linked into `motchi_provisioner` or a shipping graph.
 
-The test reads the existing `contracts/http/fixtures/v2/proofs.json`; no golden or protocol code was copied or changed. It compares both Discord and refresh transcript hex and verifies each golden Ed25519 signature with its fixture public key. It then creates and reloads a key in a newly created disposable test-output root, signs and verifies one Discord and one refresh transcript, and confirms that the original signature fails after changing issuer, audience, operation, challenge ID, nonce, state, expiry text, embedded public key, or context. Negative checks reject a wrong decoded length, padded/noncanonical base64url, invalid alphabet, and a field exceeding the u16 length bound.
+The test also matches the Go `tests/contract/http/v2_proof_test.go::proofContext` derivations: SHA-256 of exact verifier bytes for Discord, and SHA-256 of the strictly decoded predecessor token bytes for refresh. Both derived contexts match the fixture context; changing either source changes the digest, and malformed, padded, wrong-length predecessor encodings are rejected. The test reads the existing `contracts/http/fixtures/v2/proofs.json`; no golden or protocol code was copied or changed. It compares both transcript hex values and verifies each golden Ed25519 signature with its fixture public key. It creates and reloads a key in a fresh disposable root, signs and verifies one Discord and one refresh transcript, and confirms the original signature fails after changing issuer, audience, operation, challenge ID, nonce, state, expiry text, embedded public key, or context. Other negatives reject a wrong decoded challenge length, padded/noncanonical base64url, invalid alphabet, and a field exceeding the u16 length bound.
 
 ## Verification
 
-**Focused CTest: PASS (1/1).** Final configure: **PASS**. Focused target compile/link: **PASS**. The first configure attempt failed before compilation because the shell command replaced the initialized MSVC `PATH`; rerunning with delayed PATH expansion succeeded. This was an invocation issue, not a source or test failure. No dependency was downloaded or installed.
+**Focused CTest: PASS (1/1) on two consecutive runs from the same unchanged build directory.** Both runs reported zero failed assertions, used distinct 128-bit random roots generated at test runtime, and removed each root after `Store` destruction. Target compile/link: **PASS**. No dependency was downloaded or installed.
 
 Reproduction from the repository root, using the existing archives whose hashes match `client/provisioner/native-qa/dependency-lock.json`:
 
@@ -21,20 +21,24 @@ cmake -S client/provisioner/native-qa -B out/httpv2-proof-qa/build -G Ninja `
   -DMOTCHI_SODIUM_ARCHIVE="$env:MOTCHI_SODIUM_ARCHIVE" `
   -DMOTCHI_NLOHMANN_ARCHIVE="$env:MOTCHI_NLOHMANN_ARCHIVE"
 cmake --build out/httpv2-proof-qa/build --config Release --target native_http_v2_proof_qa_test --parallel 2
-ctest --test-dir out/httpv2-proof-qa/build -R native_http_v2_proof_qa_test --output-on-failure
+ctest --test-dir out/httpv2-proof-qa/build -R native_http_v2_proof_qa_test --verbose --output-on-failure
+ctest --test-dir out/httpv2-proof-qa/build -R native_http_v2_proof_qa_test --verbose --output-on-failure
 ```
 
-The fresh output directory was `out/httpv2-proof-qa/build/httpv2-proof-disposable-ba9343b4caf105ef57d80f95`. The test confirmed the directory did not exist before it created it. `git diff --check`: **PASS**.
+CTest passes only the existing build directory. At runtime the test generates 16 random bytes for the immediate child directory name, verifies that the path is absolute, normalized, under the build root, and within Store's 180-character bound, then requires the path to be absent and `create_directory` to succeed atomically before Store access. It refuses to open Store if freshness or path validation fails. After `store.reset()`, cleanup checks that the exact path is still a normal directory under the same build root and removes only that root; a scope guard retries cleanup if normal test flow exits early. The two verified runtime roots were `httpv2-proof-disposable-85e5565e92e0c8f73dfa8dd8b7cf7ace` and `httpv2-proof-disposable-f3d678756cb87aa3560bde22fbabe6c9`. Both logs report cleanup `removed`.
 
-**Local PE import/hardening check: PASS for this test executable.** `dumpbin /headers /loadconfig` reports x64, Guard CF with a populated 142-entry function table, CET-compatible metadata, ASLR and DEP. Its imports are `ADVAPI32.dll`, `CRYPT32.dll`, and `KERNEL32.dll`; no WinHTTP, WinINet, WinSock, or URLMon import is present. This is static image metadata/import evidence only, not runtime mitigation qualification.
+One root from the pre-review fixed-at-configure test, `out/httpv2-proof-qa/build/httpv2-proof-disposable-ba9343b4caf105ef57d80f95`, remains in the ignored build directory. Its exact resolved location and contents (only the prior run's lock file and DPAPI key in ordinary directories) were inspected. The automatic filesystem review rejected attempts to remove that older root. The current test does not touch it because it was not created by the current run. `git diff --check`: **PASS**.
+
+**Local PE import/hardening check: PASS for this test executable.** The current `dumpbin` line reports `147` in its hexadecimal load-config format (`0x147`, decimal 327) Guard CF entries. It also reports x64, CET-compatible metadata, ASLR and DEP. Imports are `ADVAPI32.dll`, `CRYPT32.dll`, and `KERNEL32.dll`; no WinHTTP, WinINet, WinSock, or URLMon import is present. This is static image metadata/import evidence only, not runtime mitigation qualification.
 
 | Evidence | SHA-256 |
 | --- | --- |
-| `out/httpv2-proof-qa/build/native_http_v2_proof_qa_test.exe` | `D0A829A7C143A37AC9FA7392B36CBCAFDA31405D80B6EF43E70D87D11E9919E9` |
-| `out/httpv2-proof-qa/build.log` | `A6CC5FEFFB5AF562BB9B7E97B27AE0BC68768BEB372E69C15C7DE2DE595178D7` |
-| `out/httpv2-proof-qa/ctest.log` | `61C47FE75DE0228B0053654451AD611FA17C465683A4D12C64DEF03C69810C0D` |
-| `out/httpv2-proof-qa/pe-hardening.log` | `98BEB1D9F40C7688902534B8BDBA131785E5EBFC3DF98A2EDF823DB674AD82A2` |
-| `out/httpv2-proof-qa/pe-imports.log` | `97FECB0EBFB12F8C5EC997437A7445ACA9B9504BE58279D2406DCEE7A0B017C0` |
+| `out/httpv2-proof-qa/build/native_http_v2_proof_qa_test.exe` | `FE739ED8EA262D524984BBB51C18FAA8736D40DC38F2D33C6D60B39AC69FBBFF` |
+| `out/httpv2-proof-qa/build.log` | `6A5EB8EF904504AD5729D19387CDE2302511DD74FD38D0D0CE983547C88AB2C0` |
+| `out/httpv2-proof-qa/ctest-run-1.log` · result SHA | `64FD72BE4883F965FAE794614900D0EE26616A225B7513D759661ADB0765DBA6` |
+| `out/httpv2-proof-qa/ctest-run-2.log` · result SHA | `E0FC42CD4BC6104B314FEC8AD532C8E5FBF9608A4F53D0FFAC141E8A8F6DBF43` |
+| `out/httpv2-proof-qa/pe-hardening.log` | `9E02ECE76B1D2CAE002ED3F0A68994F203A75212F18FCDEFC487F388C0740073` |
+| `out/httpv2-proof-qa/pe-imports.log` | `506503259076848CC926E56B03D46C58E0366DF0163FD596EFD0A80C9F5F3E0E` |
 | Existing golden fixture `contracts/http/fixtures/v2/proofs.json` | `66C9D83C4BEE5C8385B3EB840BE26BC229EAD858AD95CC89F5DE2E9209FF15A1` |
 
 ## Toolchain and input identity
@@ -54,13 +58,13 @@ Changed source SHA-256 values:
 
 | File | SHA-256 |
 | --- | --- |
-| `client/provisioner/native-qa/CMakeLists.txt` | `5A42555D6653151CEE5271DA6B94CB1DEB8EDCAB75038CFDD65FB43DBEE3F50A` |
-| `client/provisioner/native-qa/http_v2_proof_qa.hpp` | `E51F55D47879D589543AB26C839374F0807034B756B30D182511951B24C81125` |
-| `client/provisioner/native-qa/http_v2_proof_qa.cpp` | `9B5D224294BB39551F991F59F90EC9150FD579A1579C3581EEAB85C95B8685F8` |
-| `client/provisioner/native-qa/http_v2_proof_qa_test.cpp` | `E75E11C8A6E3DC0AE90ABA343B83AEF1E42BB1A9B8E6CBE3165D786BCE6EFF1A` |
+| `client/provisioner/native-qa/CMakeLists.txt` | `2BF99566DCA4E7787AD1E4E15A5BB4EFB19644A8E4F0A47A8D701EE7BA4CD5A5` |
+| `client/provisioner/native-qa/http_v2_proof_qa.hpp` | `DC97114481A235CCAE8798EF77C318D56CFF0BEDDE73AA83E4FA06AB4B241950` |
+| `client/provisioner/native-qa/http_v2_proof_qa.cpp` | `B1F25596173823505F90FEB2625BE3DF08D76F71719542AA47E0B773B4335230` |
+| `client/provisioner/native-qa/http_v2_proof_qa_test.cpp` | `F955AFB6DCE42C75F56841DA8061163EACA4FF14CB5B5DED1C89996C167C2709` |
 
 ## Limits and next step
 
 This evidence is one local Windows host and a test-only signer/store composition. It does not establish HTTP behavior, provider parity or acceptance, enrollment, server acceptance, production authentication, native provider qualification, cutover, S06 acceptance, or runtime CFG/CET enforcement. Full native QA CTest was not run. Existing Go golden generation was not executed in this run; the checked-in shared golden transcript and signature vectors were consumed directly. The existing session gate and PLAN status remain unchanged.
 
-Rollback: revert the single package commit; remove the ignored `out/httpv2-proof-qa/` run directory if desired. Next step: independent review of this exact commit and its focused evidence. No push or merge is part of this package.
+Rollback: revert the package commits; remove the ignored `out/httpv2-proof-qa/` outputs through an approved cleanup path. Next step: independent review of the exact follow-up commit and its refreshed evidence. No push or merge is part of this package.

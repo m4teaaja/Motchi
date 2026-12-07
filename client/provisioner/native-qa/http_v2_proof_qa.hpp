@@ -26,6 +26,11 @@ bool build_transcript(const Fields& fields, std::vector<unsigned char>& output);
 bool decode_base64url_exact(const std::string& encoded, std::size_t expected,
                             std::vector<unsigned char>& output);
 
+// Match the existing Go proofContext derivation for Discord and refresh.
+bool derive_operation_context(const std::string& operation, const std::string& verifier,
+                              const std::string& predecessor,
+                              std::array<unsigned char, 32>& output);
+
 std::string lowercase_hex(const std::vector<unsigned char>& bytes);
 
 } // namespace motchi::http_v2_proof_qa

@@ -72,6 +72,23 @@ bool decode_base64url_exact(const std::string& encoded, std::size_t expected,
     return true;
 }
 
+bool derive_operation_context(const std::string& operation, const std::string& verifier,
+                              const std::string& predecessor,
+                              std::array<unsigned char, 32>& output) {
+    output.fill(0);
+    if (operation == "discord") {
+        return crypto_hash_sha256(output.data(),
+            reinterpret_cast<const unsigned char*>(verifier.data()), verifier.size()) == 0;
+    }
+    if (operation != "refresh") return false;
+    std::vector<unsigned char> decoded;
+    if (!decode_base64url_exact(predecessor, 32, decoded)) return false;
+    const auto status = crypto_hash_sha256(output.data(), decoded.data(), decoded.size());
+    sodium_memzero(decoded.data(), decoded.size());
+    if (status != 0) output.fill(0);
+    return status == 0;
+}
+
 std::string lowercase_hex(const std::vector<unsigned char>& bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string result(bytes.size() * 2, '\0');
