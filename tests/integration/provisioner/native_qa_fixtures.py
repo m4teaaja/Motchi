@@ -10,9 +10,10 @@ import subprocess
 import time
 
 if len(sys.argv) != 3:
-    raise SystemExit("usage: native_qa_fixtures.py <fresh-helper.exe> <fresh-startup.exe>")
+    raise SystemExit("usage: native_qa_fixtures.py <fresh-helper.exe> <fresh-startup.exe|--helper-only>")
 helper = Path(sys.argv[1]).resolve(strict=True)
-startup = Path(sys.argv[2]).resolve(strict=True)
+helper_only = sys.argv[2] == "--helper-only"
+startup = None if helper_only else Path(sys.argv[2]).resolve(strict=True)
 root = Path(__file__).resolve().parents[3]
 vectors = {v["name"]: bytes.fromhex(v["wire"]) for v in json.loads(
     (root / "contracts/startup/fixtures/pipe-v2/frames.json").read_text())}
@@ -22,11 +23,11 @@ def sequence(frame, number):
     return frame[:12] + struct.pack("<I", number) + frame[16:]
 
 
-def pair_context():
+def pair_context(lifetime_ms=10000):
     clock = ctypes.windll.kernel32.GetTickCount64
     clock.restype = ctypes.c_ulonglong
     start = clock()
-    context = struct.pack("<4sHHQQQII16sI", b"MTSC", 1, 60, start, start + 10000,
+    context = struct.pack("<4sHHQQQII16sI", b"MTSC", 1, 60, start, start + lifetime_ms,
                           17, 1, 1, os.urandom(16), 0)
     return bytearray(context), start
 
@@ -55,6 +56,38 @@ def exchange(name, request, expected, success, context=None, malformed_context=F
 
 for mode in ("remember-off", "remember-on", "remembered"):
     exchange(mode, vectors[mode], sequence(vectors["unavailable-602"], 2), True)
+
+# The helper offers lifecycle generation 1 after HELLO, then consumes the
+# DEVICE_AUTH frame. Hold back the frame until the pair deadline has
+# passed. The helper must retire the generation before attempting the payload
+# read, so it exits while the client has sent only the 24-byte frame header.
+context, start = pair_context(lifetime_ms=3000)
+deadline = struct.unpack_from("<Q", context, 16)[0]
+with subprocess.Popen([helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE) as child:
+    try:
+        child.stdin.write(bytes(context) + vectors["hello"])
+        child.stdin.flush()
+        response = child.stdout.read(68 + len(vectors["hello-ack"]))
+        ack = (b"MTHA" + struct.pack("<HH", 1, 68) + bytes(context[8:56]) +
+               struct.pack("<I", child.pid) + bytes(8))
+        if response != ack + vectors["hello-ack"]:
+            raise RuntimeError("expiry composition: HELLO handshake did not complete")
+        auth_header = sequence(vectors["remember-off"], 2)[:24]
+        while ctypes.windll.kernel32.GetTickCount64() < deadline:
+            time.sleep(0.01)
+        child.stdin.write(auth_header)
+        child.stdin.flush()
+        if child.wait(timeout=2) != 1:
+            raise RuntimeError("expiry composition: helper did not reject before reading DEVICE_AUTH payload")
+        if child.stdout.read() or child.stderr.read():
+            raise RuntimeError("expiry composition: helper emitted bytes after expired consume")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+print("PASS lifecycle composed with expired DEVICE_AUTH before payload access")
+
 for invalid in ("bad-mode", "bad-remember", "remembered-flag-on", "auth-reserved", "wrong-minor",
                 "auth-short-length", "auth-eof", "auth-oversize", "auth-generation-zero"):
     exchange(invalid, sequence(vectors[invalid], 2), b"", False)
@@ -94,6 +127,10 @@ for name, context in context_cases:
 
 exchange("shutdown", sequence(vectors["shutdown"], 2), b"", True)
 exchange("EOF", b"", b"", False)
+
+if helper_only:
+    raise SystemExit(0)
+assert startup is not None
 
 # Address only a top-level window belonging to the test's own process.
 ui = ctypes.windll.user32

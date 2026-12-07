@@ -45,7 +45,7 @@ Header header(std::uint16_t type, Byte sequence, Byte generation, Byte size) {
             sequence,0,0,0, generation,0,0,0, size,0,0,0};
 }
 
-bool pair(HANDLE in, HANDLE out) {
+bool pair(HANDLE in, HANDLE out, std::int64_t& expiresAtMs) {
     std::array<Byte,68> ack{};
     if (!transfer(in, std::span(ack).first<60>(), false)) return false;
     const auto start = little<ULONGLONG>(&ack[8]);
@@ -57,6 +57,7 @@ bool pair(HANDLE in, HANDLE out) {
         !little<ULONGLONG>(&ack[24]) || !little<DWORD>(&ack[32]) ||
         little<DWORD>(&ack[36]) != 1 || little<DWORD>(&ack[56]) ||
         std::all_of(ack.begin()+40, ack.begin()+56, [](Byte b){return b == 0;})) return false;
+    expiresAtMs = static_cast<std::int64_t>(deadline);
     std::memcpy(ack.data(), "MTHA", 4);
     ack[6] = static_cast<Byte>(ack.size());
     const DWORD pid = GetCurrentProcessId();
@@ -66,17 +67,51 @@ bool pair(HANDLE in, HANDLE out) {
     return sent;
 }
 
+class PipeRequestBackend final : public motchi::provisioner::qa::PipeV2Backend {
+public:
+    PipeRequestBackend(HANDLE input, HANDLE output) : input_(input), output_(output) {}
+
+    bool cleanup() override {
+        retired_ = true;
+        SecureZeroMemory(payload_.data(), payload_.size());
+        if (input_ != INVALID_HANDLE_VALUE && CloseHandle(input_)) input_ = INVALID_HANDLE_VALUE;
+        if (output_ != INVALID_HANDLE_VALUE && CloseHandle(output_)) output_ = INVALID_HANDLE_VALUE;
+        return input_ == INVALID_HANDLE_VALUE && output_ == INVALID_HANDLE_VALUE;
+    }
+
+    bool readPayload() override {
+        return !retired_ && transfer(input_, payload_, false);
+    }
+
+    const std::array<Byte,4>& payload() const noexcept { return payload_; }
+
+private:
+    HANDLE input_;
+    HANDLE output_;
+    std::array<Byte,4> payload_{};
+    bool retired_{};
+};
+
 bool serve(HANDLE in, HANDLE out) {
     Header frame{};
-    std::array<Byte,4> payload{};
-    if (!pair(in,out) || !transfer(in,frame,false) ||
+    std::int64_t expiresAtMs{};
+    if (!pair(in,out,expiresAtMs)) return false;
+    PipeRequestBackend backend(in, out);
+    using namespace motchi::provisioner::qa;
+    PipeV2Lifecycle lifecycle([] { return static_cast<std::int64_t>(GetTickCount64()); }, backend);
+    std::array<Byte,4> helloPayload{};
+    if (lifecycle.begin(1) != LifecycleResult::accepted || !transfer(in,frame,false) ||
         frame != header(MOTCHI_SP_V2_HELLO,1,0,4) ||
-        !transfer(in,payload,false) || payload != std::array<Byte,4>{}) return false;
+        !transfer(in,helloPayload,false) || helloPayload != std::array<Byte,4>{}) return false;
     frame = header(MOTCHI_SP_V2_HELLO_ACK,1,0,8);
     std::array<Byte,8> caps{};
-    if (!transfer(out,frame,true) || !transfer(out,caps,true) || !transfer(in,frame,false)) return false;
-    if (frame == header(MOTCHI_SP_V2_SHUTDOWN,2,0,0)) return true;
-    if (frame != header(MOTCHI_SP_V2_DEVICE_AUTH,2,1,4) || !transfer(in,payload,false)) return false;
+    if (!transfer(out,frame,true) || !transfer(out,caps,true) ||
+        lifecycle.offer(1, expiresAtMs) != LifecycleResult::accepted || !transfer(in,frame,false)) return false;
+    if (frame == header(MOTCHI_SP_V2_SHUTDOWN,2,0,0))
+        return lifecycle.cancel(1) == LifecycleResult::accepted;
+    if (frame != header(MOTCHI_SP_V2_DEVICE_AUTH,2,1,4) ||
+        lifecycle.consume(1) != LifecycleResult::accepted) return false;
+    const auto& payload = backend.payload();
     if ((payload[0] != 1 && payload[0] != 2) || payload[1] > 1 ||
         (payload[0] == 2 && payload[1]) || payload[2] || payload[3]) return false;
     frame = header(MOTCHI_SP_V2_ERROR,2,1,MOTCHI_SP_V2_PAYLOAD_ERROR);
