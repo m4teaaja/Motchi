@@ -2,4 +2,5 @@
 .
 service
 tests/integration/service
+tests/integration/slice
 tests/security/service
