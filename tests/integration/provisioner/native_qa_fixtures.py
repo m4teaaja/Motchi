@@ -148,8 +148,8 @@ def exchange(name, request, expected, success, context=None, malformed_context=F
 for mode in ("remember-off", "remember-on", "remembered"):
     exchange(mode, vectors[mode], sequence(vectors["unavailable-602"], 2), True)
 
-# A delayed HELLO body must expire before HELLO_ACK can be published. This
-# catches the old ordering where ACK was written before offer validation.
+# An incomplete HELLO must expire before the helper publishes HELLO_ACK.
+# This exercises the bounded read deadline for the HELLO payload.
 context, _ = pair_context(lifetime_ms=3000)
 hello_deadline = struct.unpack_from("<Q", context, 16)[0]
 child = subprocess.Popen([helper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -172,7 +172,7 @@ finally:
         child.kill()
     child.wait()
     close_child_streams(child)
-print("PASS HELLO offer deadline precedes HELLO_ACK")
+print("PASS incomplete HELLO expires before HELLO_ACK")
 
 # The helper must remain alive while waiting for DEVICE_AUTH, then retire the
 # offered generation at expiry when the header has not arrived.
