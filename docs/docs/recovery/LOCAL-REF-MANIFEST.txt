@@ -1,0 +1,459 @@
+# Motchi local reference and WIP preservation manifest
+
+Created 2026-12-07 Europe/Berlin. Parent objects are retained by backup/emergency/all-local-refs-20261207.
+Content review: local-only commit high-confidence private-key/token/credential-URL scan returned no matches; 9 dirty source/document snapshots scanned likewise.
+Git remote: https://github.com/m4teaaja/Motchi.git (private).
+
+## Local branch refs
+branch|backup/SVC-01-03-service-wip-history 2937493fc97e5877f1a605da8deef6f17337205c
+branch|codex/branch-hygiene-audit ebc1da1ef9bd927f4ea78e63fced7f76052d640e
+branch|codex/branch-hygiene-proposal-review-fix ae8e0d301ba7f8ab24e021251fd5d52f596d5b29
+branch|codex/branch-hygiene-queue 53f7c408188fd2b317a9b19dc0f1ef2d89e4a489
+branch|codex/branch-hygiene-remote-delta 1c52c1590ef3d5de69e68b6fd95939c86be9fb7b
+branch|codex/branch-hygiene-svc-head-update 0066c85e041d895b05d2f4e77295f6f89fd8337e
+branch|codex/campaign-ds08-hosted-test 3f68f8000d6963d3f0dcd64fecf8c0b6a675e7c0
+branch|codex/campaign-host-capture-loss-test ad2a587eadeeabb2db067e527092cea8ff0f43dc
+branch|codex/campaign-python-case-collision 3f57048b07973af9d2fcebec57ecad692c71a945
+branch|codex/dev-bootstrap-blockers 5680ffa1e0396f0a4861cc2ec46378ba8196c04d
+branch|codex/discord-admin-mock-boundaries 3569f236f3515b9f61240680f9cfff16da419567
+branch|codex/discord-admin-mock-final-review 577b0ea641b363d09d49d658e9cab425bc71329b
+branch|codex/discord-admin-mock-review 2df36755163450c6f351aab2da8be5d90496f182
+branch|codex/ds08-junction-fixture bd13986fea63c96c204eede27928970f112e6edb
+branch|codex/integration-development-candidate f3b7d537d178905a30c9c33950a92beb6b33b712
+branch|codex/integration-trial-s05-s08 915d035078d75d7d57761666c716b32d9a2c3e08
+branch|codex/mot-001-cfg-cet-evidence f6b32035b1ff997dcdbf27108c505115299c2872
+branch|codex/mot-001-hardening-next 44544ce78ea6404b8cdac5f1bb4219e508fa1fd2
+branch|codex/mot-001-s06-msvc-helper 25177df598ae329c5b0835ea9509b9bed4f3bbb5
+branch|codex/mot-001-s06-rework e7f3a731aa67e58c51b147cf853932ae23b8563c
+branch|codex/mot-002-deterministic-coalescing 86083669aa9ed780534025e67fa2e8af1b327f4f
+branch|codex/mot-002-deterministic-coalescing-v2 08ead229ce881ed6a92c1576f4f7af00342f7620
+branch|codex/mot-002-renderer-regression 08ead229ce881ed6a92c1576f4f7af00342f7620
+branch|codex/mot-003-runtime-lifecycle f5236633c6202569d38aae05c780261d5f23a7dd
+branch|codex/mot-003-worker-io-cancel 79a0d6d65f1a166a995df76ed8f1ce3cd7d50a8c
+branch|codex/mot-004-boundary-vectors f3b7d537d178905a30c9c33950a92beb6b33b712
+branch|codex/mot-004-memory-characterization b83b442f7ddc1965c76d20229f088135fed355ae
+branch|codex/mot-004-native-durable-state 37e04e525e1c914a9abd620c43d03e33b53980bb
+branch|codex/mot-004-native-workload 45c2d7b482f6e149ec00b5bb15436d207624b9d4
+branch|codex/mot-004-noncanonical-key-rework 11e1528f6b42ca1b75d97b45e610fc435baaf58b
+branch|codex/mot-004-whole-graph-negatives 1a391e8856fb4e4a05afd2260e67f165bedad6f7
+branch|codex/mot-005-006-python-ci 34a4067933bd3b3eea5d9ecaa35715ad92d475ba
+branch|codex/mot-007-source-reconciliation 8c4b50817f674e91476ce03bdb9a8359abc28648
+branch|codex/mot-008-guardv2-lock 4fe2fb8406a3443b88a4d0530278e0c21493877f
+branch|codex/mot-008-guardv2-lock-testfix 82d3e5bc3071dc20965cdda75259c1e0c30a55cb
+branch|codex/mot-008-panicnil-recovery 91c894eab8090e175d0c32a366745c8b22302b96
+branch|codex/mot-008-pg-regression 7ad477bd284a8b71e903565d348391fb2da21956
+branch|codex/mot-008-postgres-panic-denial-fix 082184515478a21251069b0ce24ffe813d0cbdf0
+branch|codex/mot-008-subst-cleanup-rework 0ebe5e9105f8de68be0c4b20f153201770780956
+branch|codex/mot004-current-candidate 7a21bc0254af81ed96ddfb68cac8a0ba0f7ca5b6
+branch|codex/mot004-reference-measure 54098f37d4b801aec22c67d8186d866a14dcead7
+branch|codex/native-credential-store-qa e75de09bda5fe69df195346027141ac8092670d3
+branch|codex/native-helper-qualification b27660804d47463707a020af9b3b5f45c3c884b9
+branch|codex/native-httpv2-proof-qa 90e520abba3baeae0cae938a56597c1de7b03fe7
+branch|codex/native-pipe-compose e51f75d82e14bc5927be9a3789f2411d1cfcdd4d
+branch|codex/native-provider-transaction e8b31235f2d51246d619d05799a742af01c8cbee
+branch|codex/native-trust-state-ctest f84d551204551b8226a7b48528b259bf1f1e9b6d
+branch|codex/native-trustload-parity 981f35cd97e0c9919d8928792b22275d1343c201
+branch|codex/orchestrator-transfer f5633ab8946d27241e0267e75961fc995e8fe511
+branch|codex/provisioner-http-v2-fixes 470d07b97f5e97da241deeac4728d35952496070
+branch|codex/provisioner-json-scan-bounds f448e119b7b4a578dc36b8a1c5d8965da375c83c
+branch|codex/provisioner-nested-token-redaction 48ac2ed42c454bc56697dc68c530121921327b0e
+branch|codex/provisioner-surrogate-validation 6bacb163fee0ef02f0dc4037003c8f600b2acf89
+branch|codex/provisioner-token-cleanup-followup 76161d219ecb321da17a34408f02f2dc0cd4c434
+branch|codex/provisioner-wire-scan-rework 00c6b9653f34d11ca4859da0c0389ff0fd08f681
+branch|codex/s00-consolidated-development-candidate dfcf1536a0c040cb40f6636c05ed16e5f43c4543
+branch|codex/s00-helper-pe-hardening 46222ebccc9bdc3f11c37aa6d6e6ca0c0f26768d
+branch|codex/s00-s09-evidence-reconciliation 0caca6d0aae64edf7774b4a6353583da08fd85af
+branch|codex/s02-device-removal b4a384495786140e3a1df4c99a90bbb9424c1f0b
+branch|codex/s02-idle-foreground c4228cabaec5bf135a6f8a066aab857b3cced87f
+branch|codex/s02-lifecycle-correction 2c0f0a303dd6b24641a909a9f2a46d2d70a9cded
+branch|codex/s02-lifecycle-correction-review 0bec88f2d205576a7e96998b30b2faed054c191a
+branch|codex/s02-lifecycle-final-review f53d3709a501b216ec63829853cd60d743ddd380
+branch|codex/s02-lifecycle-independent-review 788bfafafc55880a5b309afde51980433337808e
+branch|codex/s02-lifecycle-lifetime-review f3b604f87995e89c6cedaa81ebebc534cf35669b
+branch|codex/s04-consumed-break 0af21ef0ffb8ea23065a7947160ac96812ba708a
+branch|codex/s05-701-verifier a61e2831c930b5064d5e77defaa0352e1195d281
+branch|codex/s05-durable-state-specification 4f8b99faec82718c33b1379d9d10657b4df76cc5
+branch|codex/s05-native-load de66220e5a743e4dfc4c9b2af48e304b3f83a867
+branch|codex/s05-native-state-schema 4baf48194ba737f0682d4ed48b61800a803b32c2
+branch|codex/s05-rel02-go-qualification 14eb6e2828f6acdd16374c79090b4bea1ef45469
+branch|codex/s05b-native-state-codec df8d4d84e086cc828cd40aec1dba659633489bd2
+branch|codex/s05c-native-state-store f8160f150d88cd785060af54fda36ba54d951744
+branch|codex/s06-mot004-measure 6f942dc296b8e62b67af29ab432ba3f13b483a7c
+branch|codex/s06-native-helper-verifier 79bea93fc97266f392929b2d49e7ca3c82c184e8
+branch|codex/s06-native-lifecycle 82d26d97611cde94c9409120f546e2802b7c08d4
+branch|codex/s06-native-verifier 595a3d795538678c924fa1651de8e8f5af9082ae
+branch|codex/s06-pipe-v2-lifecycle-component 6809d5cad7874d42f816a6064ef1d20d13a83efd
+branch|codex/s06-pipe-v2-lifecycle-rework 3b16e77086778486007e17726de29605cb9fe418
+branch|codex/s06-provision-gap c27f560f1f9633b6f43fded8fa2c472e6df13357
+branch|codex/s07-browser-bind-audit 8fb40a085fae35907e6b629ea5b2472afe5439ba
+branch|codex/s07-discord-admin-bot-design b69e16cb71c382feb4adbcb4ff49d7cbf6a75573
+branch|codex/s07b-denial-preservation 7d8c252ed5b3089f057f562200dfb44fb69fcba8
+branch|codex/s07c-single-row-writes 9a00e1fd7d23d9beaa60b402fc9d462c5146f28d
+branch|codex/s07d-token-index aa5aa6871951bffca05b0ec9b0197ca9fd61563c
+branch|codex/s07e-callback-audit 4da968eeff0e9b1bdead7c153b4f7657873fde50
+branch|codex/s07f-expiry-cleanup-audit ee47fdf2570204957b2d0f514ac3051d52332238
+branch|codex/s08-smoke-debt b499a2f78bd542851298091d08f80b306f995c4b
+branch|codex/s08-startup-gap da395f1afedc7cf2349089f5fb0e96b77100d90a
+branch|codex/s09-aggregate-work-final-review abd44fc0089ade8f4bd310ba4f8f26f56d694b0f
+branch|codex/s09-aggregate-work-qualification 81b71fb77b735c415dff2db66f2569e100b15a2c
+branch|codex/s09-aggregate-work-review 8a52ed8fdd00014ee4f8c8c407c7d1d9023c3008
+branch|codex/s09-authorized-ordinal-fixture 7205390f982c8ec89ca4d3362884093fe04eec03
+branch|codex/s09-ds08-restart 887ef8ef90f28df44aa68cf0a86be1a49017cca4
+branch|codex/s09-ds08-store-crash c434c2dafecad8fa1cb19030bffeb3dd1abe3795
+branch|codex/s09-durable-slice 756545cda69306d694b1edeea12ceab22c4a4fa1
+branch|codex/s09-native-composed-parity 75d97bcbd5e53faf2bdefb0e031fd1d962fe5b57
+branch|codex/s09-native-parity-review f7e81d7ec1c906c9ce6de830adb08df4ad48e656
+branch|codex/s09-native-provider-audit 35978ca553e861b067658477d2cc1120ebb6d02d
+branch|codex/s09-native-state-qual b26c0f6460f424b981bc84fa7ed9fc33bae86bd1
+branch|codex/s09-native-tuf-compatibility 86b7a7c3b3966b35384f2b1685a2910c8cd3bf8f
+branch|codex/s09-native-tuf-extend d4c8a748b275d0f559522c23bd29d732b8224328
+branch|codex/s09-native-tuf-feasibility bc03d582108a6e83d77cb07ace1d5db63926e545
+branch|codex/s09-native-tuf-hardening c0a2e3f67fbdf224ffea7e8ab3bdf52aa3e25122
+branch|codex/s09-native-tuf-high-key-workload 67aa7f7e1549ad5ea46bbaa807c1d084aad69a20
+branch|codex/s09-native-tuf-independent-review cf4a1be8981db4e8e7ef7da4241db8624d6432cf
+branch|codex/s09-native-tuf-regression-corpus 2780d3029439325b8218fe55c5d15808682e6112
+branch|codex/s09-process-failure 83d2f2babe37b148e0f80be28ab22a23ecde8743
+branch|codex/s09-s00-steward-review 79b3c249b3de93f7d4243adca5d7ed2c951f27dc
+branch|codex/s09-s05-consumer-review 3bdde5e0c670fa68ea1d5f03d85fb887057ae2b7
+branch|codex/s09-s11-consumer-review 4495acad63a7b0426348d503bcf68426ac3828d0
+branch|codex/s09-s12-completion dfd1f0346254db02050b985a8814d30eddcf2846
+branch|codex/s09-s12-independent-review 0010f3083a253789f84210bc08d7a067c53ea16d
+branch|codex/s09-strict-ed25519 dde44fec06b4807e04734082b3690ae5eca58e4b
+branch|codex/s09a-701-contract a61e2831c930b5064d5e77defaa0352e1195d281
+branch|codex/s09a-701-error701 6634a84d5f3b7515c3c0334a41d14f278566a0a6
+branch|codex/s11-dependency-inventory db23270095fe8899a4bcf0b0f751010041942c8d
+branch|codex/s11-dependency-inventory-final-review 0ff9113d7394993451a3eda92d5bf1afb047476d
+branch|codex/s11-dependency-inventory-review 7e942c7b3108af2e4bc027cdaf30647b727e1d26
+branch|codex/s11-deterministic-build 79856ef4cb642adeec9708b5f5066a182cbe3580
+branch|codex/s11-exactsha-qualification 4c8401f1b83641016af96619724af12bce0cc720
+branch|codex/s11-go-licenses-review 723fe2e6395a1d0d00e0a9ed9fd0415275731bdf
+branch|codex/s11-native-qa-inventory 897bc321e6a4d144947a616fd48ac625e648d387
+branch|codex/s11-pdb-policy f3b09e3345f0b475f2ea4ba2d9b5c20e9d62341d
+branch|codex/s11-repro-check 427e8e5ef7403e74f6442ae8e6ecb0f6fb8cda56
+branch|codex/s11-symbol-archive-tool 3db44b5cde0062bfa640e233f1b3939c88da785c
+branch|codex/s12-standalone-recovery-review 8f1dfb3fa0dd78099a2806166b2c83a6f85dac3d
+branch|codex/s13-compat-matrix c76ec26ecda0676a0270b4f905718b718536d8e2
+branch|codex/s13-host-gate 42e2a42739215905cb720313d7600282729d8c0c
+branch|codex/s13-host-input 6b44672efef74290a0a203379ecab2dbe2934750
+branch|codex/s13-status-reconciliation df5c19856963b223b3c699a819b98e36d67729f1
+branch|codex/s13a-supported-host-decision 5db357425834f9ea9a52ee6a6cf1d6dd0050c31f
+branch|codex/standalone-release 23fccf23332e0bbee08dede7df55e4bdf02c114c
+branch|codex/standalone-s07 4c1290eaecc1a81587b095bf9759b92f3afeeb8a
+branch|codex/standalone-windows 173e4c77ece9f66343834fe8e79959ba17e439ff
+branch|codex/svc-03-clean-publication 994d29043dd544a2db389addcfa70c0669f6855f
+branch|codex/svc-03-committed-header-fix 0b4d7aa3a2c26d547f3968e11523f296c9c29417
+branch|codex/svc-03-delivery-coverage 4f97539814f2b6262c6befc825c7261e24346790
+branch|codex/svc-03-delivery-review-fixes 8840beae8b303cc4e6f8b91199f70b0b0b8b7093
+branch|codex/svc-03-header-log-redaction 3a815c0e3d29a7c96e3ab0ac3a291a01ce194046
+branch|codex/svc-03-pg-durable-audit cdabf6736643c6e8da7cebe760f2a9a408207992
+branch|codex/svc-03-pg-regression-run 4ce9febc13536047347c2b334101109ccd68dd6c
+branch|codex/svc-03-pg-review-fixes dba153a4295d9f5a73bc74586d228659a4039b34
+branch|codex/svc-03-pg-token-epoch-fix 597c35a07acb8730f6dcd4a87af88fa1834b9582
+branch|codex/svc-03-test-log-redaction d07d99b13698d642206f2f5fbed4bae543e7cc94
+branch|codex/svc-07-durable-browser-bind-fix 7002b3309f0f5a6b355b044305aa1da6faab78ec
+branch|codex/windows-stage-root-ci-failure cbc0c0249182a9d0274706f1cfdd6e615034ba3b
+branch|codex/windows-tempdir-harness-fix d4cd0a518023841c73d5a60ae7b0ddeca35268db
+branch|docs/OD01-feasibility 77fbdb5b7f4519f34c6d96746c93bad3b415f24a
+branch|docs/native-game-integration-findings e17acd56aa20244b0277b37ed0ed27364dbabf0e
+branch|feature/CONTRACT-runtime-v1-errata a2e6ca993f59643ae441f11791bf82c7f4000a6a
+branch|feature/CONTRACT-startup-service-proposal 2ceb03b23efc416047b9acddb175916e958b7bc5
+branch|feature/FND-01-02-foundation d51fc38f156814dbc9758bca7e253a4e9c13abe9
+branch|feature/GFX-01-02-renderer 19aa55928fe6278aca588b4581ae1c4f3d654337
+branch|feature/HOST-01-02-host 62a6ebf3afd4d178d8dbab8908716e35f8a44a0e
+branch|feature/HOST-OD09-overlay-lifetime 358b1abfe29872fcfa356d3a033f1bb573b003d3
+branch|feature/INT-01-02-s09-recovery 1f00da7bd2ef263f637707efa95d54560cc3c054
+branch|feature/INT-09a-slice 602129e2bc09fc267baeb413fd68d65880eb520d
+branch|feature/MOD-01-02-model-config 75ee4657c54340fee4546d6668937366a850b839
+branch|feature/PRV-01-02-provision 8688eea7ba1b2e1bdd27140345478eb728d492a3
+branch|feature/REL-01-02-release c591569dcc9d369132a5d256cfc6949e06238d69
+branch|feature/S00-overnight-checkpoint 54ac431fd0206ef409ba46a23136ed10fd038de6
+branch|feature/S02-idle-regression-closure be1715a8c6ff337a7acb71ef106c22a9ab1bcb7d
+branch|feature/S02-window-event-lifecycle 0a1376506ef96a793468d7dd1f2396c05b8705ab
+branch|feature/SVC-01-03-service 2937493fc97e5877f1a605da8deef6f17337205c
+branch|feature/SVC-01-03-service-v2 2f4934099665933298895976b685b110ab8bf29c
+branch|feature/SVC-04-proxy-ingress feb7d4466ff4d31cce580e1d5fc7cf55b19c6df7
+branch|feature/UI-01-02-clickgui 164686e6fb24487de9e7da21fb8ca24bcee130b6
+branch|feature/UX-01-02-startup 29cbd1f3aac3876de2b7016551154d0c213ca37f
+branch|fix/CI-nested-go-modules 7727cf0d23de8038a20126be017bc4a1ffcb0921
+branch|fix/MOT-004-s09-timestamp-parity 20c3452216a167820657c3ecafefa73828884fcf
+branch|fix/S00-ci-gate-negative-probe f0e680a154c101e8ac4877866a3900858e8fae01
+branch|fix/S02-idle-wakeup f164304f2fe558a0da238508e2684b945b981f83
+branch|integration/autonomous-dev ccbeb02cceb06219fc245025fed5176945754567
+branch|integration/standalone-s09 33a76e6429731d3050236afaaaae131c945f7f35
+branch|main ceef71955c6612724e297537649b522ffc653d3c
+
+## Worktree inventory
+worktree|path=C:/Users/mateaaja/Documents/Motchi|branch=refs/heads/main|head=ceef71955c6612724e297537649b522ffc653d3c|dirty_entries=1|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/campaign-ds08-hosted-test/Motchi|branch=refs/heads/codex/campaign-ds08-hosted-test|head=3f68f8000d6963d3f0dcd64fecf8c0b6a675e7c0|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/motchi-ds08-junction-fixture/Motchi|branch=refs/heads/codex/ds08-junction-fixture|head=bd13986fea63c96c204eede27928970f112e6edb|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/motchi-mot004-current-candidate/Motchi|branch=refs/heads/codex/mot004-current-candidate|head=7a21bc0254af81ed96ddfb68cac8a0ba0f7ca5b6|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/motchi-mot004-reference-measure/Motchi|branch=refs/heads/codex/mot004-reference-measure|head=54098f37d4b801aec22c67d8186d866a14dcead7|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/motchi-native-helper-qualification/Motchi|branch=refs/heads/codex/native-helper-qualification|head=b27660804d47463707a020af9b3b5f45c3c884b9|dirty_entries=2|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/motchi-s11-exactsha-qualification/Motchi|branch=refs/heads/codex/s11-exactsha-qualification|head=4c8401f1b83641016af96619724af12bce0cc720|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/native-credential-store/Motchi|branch=refs/heads/codex/native-credential-store-qa|head=e75de09bda5fe69df195346027141ac8092670d3|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/native-httpv2-proof/Motchi|branch=refs/heads/codex/native-httpv2-proof-qa|head=90e520abba3baeae0cae938a56597c1de7b03fe7|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/native-pipe-compose/Motchi|branch=refs/heads/codex/native-pipe-compose|head=e51f75d82e14bc5927be9a3789f2411d1cfcdd4d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/native-provider-transaction/Motchi|branch=refs/heads/codex/native-provider-transaction|head=e8b31235f2d51246d619d05799a742af01c8cbee|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/native-trust-state-ctest/Motchi|branch=refs/heads/codex/native-trust-state-ctest|head=f84d551204551b8226a7b48528b259bf1f1e9b6d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/.codex/worktrees/native-trustload-parity/Motchi|branch=refs/heads/codex/native-trustload-parity|head=981f35cd97e0c9919d8928792b22275d1343c201|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/branch-hygiene-audit|branch=refs/heads/codex/branch-hygiene-audit|head=ebc1da1ef9bd927f4ea78e63fced7f76052d640e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/branch-hygiene-proposal-review-fix|branch=refs/heads/codex/branch-hygiene-proposal-review-fix|head=ae8e0d301ba7f8ab24e021251fd5d52f596d5b29|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/branch-hygiene-queue|branch=refs/heads/codex/branch-hygiene-queue|head=53f7c408188fd2b317a9b19dc0f1ef2d89e4a489|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/branch-hygiene-remote-delta|branch=refs/heads/codex/branch-hygiene-remote-delta|head=1c52c1590ef3d5de69e68b6fd95939c86be9fb7b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/branch-hygiene-svc-head-update|branch=refs/heads/codex/branch-hygiene-svc-head-update|head=0066c85e041d895b05d2f4e77295f6f89fd8337e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/campaign-host-capture-loss-test|branch=refs/heads/codex/campaign-host-capture-loss-test|head=ad2a587eadeeabb2db067e527092cea8ff0f43dc|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/campaign-python-case-collision|branch=refs/heads/codex/campaign-python-case-collision|head=3f57048b07973af9d2fcebec57ecad692c71a945|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/candidate-verify-0774326|branch=(detached)|head=07743261f8fa700130573b4fd58187f2d32366cb|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/ci-smoke|branch=(detached)|head=180a66bf4637a55349a2d27faa04ab51b7da0c3e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/contract-runtime-v1-errata|branch=refs/heads/feature/CONTRACT-runtime-v1-errata|head=a2e6ca993f59643ae441f11791bf82c7f4000a6a|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/contract-startup-service-proposal|branch=refs/heads/feature/CONTRACT-startup-service-proposal|head=2ceb03b23efc416047b9acddb175916e958b7bc5|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/dev-bootstrap-blockers|branch=refs/heads/codex/dev-bootstrap-blockers|head=5680ffa1e0396f0a4861cc2ec46378ba8196c04d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/discord-admin-mock-boundaries|branch=refs/heads/codex/discord-admin-mock-boundaries|head=3569f236f3515b9f61240680f9cfff16da419567|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/discord-admin-mock-final-review|branch=refs/heads/codex/discord-admin-mock-final-review|head=577b0ea641b363d09d49d658e9cab425bc71329b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/discord-admin-mock-review|branch=refs/heads/codex/discord-admin-mock-review|head=2df36755163450c6f351aab2da8be5d90496f182|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/docs-native-game-integration-findings|branch=refs/heads/docs/native-game-integration-findings|head=e17acd56aa20244b0277b37ed0ed27364dbabf0e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-FND-01-02-foundation|branch=refs/heads/feature/FND-01-02-foundation|head=d51fc38f156814dbc9758bca7e253a4e9c13abe9|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-GFX-01-02-renderer|branch=refs/heads/feature/GFX-01-02-renderer|head=19aa55928fe6278aca588b4581ae1c4f3d654337|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-HOST-01-02-host|branch=refs/heads/feature/HOST-01-02-host|head=62a6ebf3afd4d178d8dbab8908716e35f8a44a0e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-HOST-OD09-overlay-lifetime|branch=refs/heads/feature/HOST-OD09-overlay-lifetime|head=358b1abfe29872fcfa356d3a033f1bb573b003d3|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-INT-09a-slice|branch=refs/heads/feature/INT-09a-slice|head=602129e2bc09fc267baeb413fd68d65880eb520d|dirty_entries=11|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-MOD-01-02-model-config|branch=refs/heads/feature/MOD-01-02-model-config|head=75ee4657c54340fee4546d6668937366a850b839|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-PRV-01-02-provision|branch=refs/heads/feature/PRV-01-02-provision|head=8688eea7ba1b2e1bdd27140345478eb728d492a3|dirty_entries=3|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-REL-01-02-release|branch=refs/heads/feature/REL-01-02-release|head=c591569dcc9d369132a5d256cfc6949e06238d69|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-SVC-01-03-service|branch=refs/heads/feature/SVC-01-03-service-v2|head=2f4934099665933298895976b685b110ab8bf29c|dirty_entries=13|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-UI-01-02-clickgui|branch=refs/heads/feature/UI-01-02-clickgui|head=164686e6fb24487de9e7da21fb8ca24bcee130b6|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/feature-UX-01-02-startup|branch=refs/heads/feature/UX-01-02-startup|head=29cbd1f3aac3876de2b7016551154d0c213ca37f|dirty_entries=1|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/fix-CI-nested-go-modules|branch=refs/heads/fix/CI-nested-go-modules|head=7727cf0d23de8038a20126be017bc4a1ffcb0921|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/fix-S02-idle-wakeup|branch=refs/heads/fix/S02-idle-wakeup|head=f164304f2fe558a0da238508e2684b945b981f83|dirty_entries=1|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/integration|branch=refs/heads/integration/autonomous-dev|head=ccbeb02cceb06219fc245025fed5176945754567|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/integration-trial-s05-s08|branch=refs/heads/codex/integration-trial-s05-s08|head=915d035078d75d7d57761666c716b32d9a2c3e08|dirty_entries=1|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-001-cfg-cet-evidence|branch=refs/heads/codex/mot-001-cfg-cet-evidence|head=f6b32035b1ff997dcdbf27108c505115299c2872|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-001-hardening-next|branch=refs/heads/codex/mot-001-hardening-next|head=44544ce78ea6404b8cdac5f1bb4219e508fa1fd2|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-001-s06-msvc-helper|branch=refs/heads/codex/mot-001-s06-msvc-helper|head=25177df598ae329c5b0835ea9509b9bed4f3bbb5|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-001-s06-rework|branch=refs/heads/codex/mot-001-s06-rework|head=e7f3a731aa67e58c51b147cf853932ae23b8563c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-002-deterministic-coalescing|branch=refs/heads/codex/mot-002-deterministic-coalescing|head=86083669aa9ed780534025e67fa2e8af1b327f4f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-002-deterministic-coalescing-v2|branch=refs/heads/codex/mot-002-deterministic-coalescing-v2|head=08ead229ce881ed6a92c1576f4f7af00342f7620|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-002-renderer-regression|branch=refs/heads/codex/mot-002-renderer-regression|head=08ead229ce881ed6a92c1576f4f7af00342f7620|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-003-runtime-lifecycle|branch=refs/heads/codex/mot-003-runtime-lifecycle|head=f5236633c6202569d38aae05c780261d5f23a7dd|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-003-worker-io-cancel|branch=refs/heads/codex/mot-003-worker-io-cancel|head=79a0d6d65f1a166a995df76ed8f1ce3cd7d50a8c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-boundary-vectors|branch=refs/heads/codex/mot-004-boundary-vectors|head=f3b7d537d178905a30c9c33950a92beb6b33b712|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-memory-characterization|branch=refs/heads/codex/mot-004-memory-characterization|head=b83b442f7ddc1965c76d20229f088135fed355ae|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-native-durable-state|branch=refs/heads/codex/mot-004-native-durable-state|head=37e04e525e1c914a9abd620c43d03e33b53980bb|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-native-workload|branch=refs/heads/codex/mot-004-native-workload|head=45c2d7b482f6e149ec00b5bb15436d207624b9d4|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-noncanonical-key-rework|branch=refs/heads/codex/mot-004-noncanonical-key-rework|head=11e1528f6b42ca1b75d97b45e610fc435baaf58b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-s09-timestamp-parity|branch=refs/heads/fix/MOT-004-s09-timestamp-parity|head=20c3452216a167820657c3ecafefa73828884fcf|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-004-whole-graph-negatives|branch=refs/heads/codex/mot-004-whole-graph-negatives|head=1a391e8856fb4e4a05afd2260e67f165bedad6f7|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-005-006-python-ci|branch=refs/heads/codex/mot-005-006-python-ci|head=34a4067933bd3b3eea5d9ecaa35715ad92d475ba|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-007-branch-audit|branch=(detached)|head=54ac431fd0206ef409ba46a23136ed10fd038de6|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-007-source-reconciliation|branch=refs/heads/codex/mot-007-source-reconciliation|head=8c4b50817f674e91476ce03bdb9a8359abc28648|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-008-guardv2-lock|branch=refs/heads/codex/mot-008-guardv2-lock|head=4fe2fb8406a3443b88a4d0530278e0c21493877f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-008-guardv2-lock-testfix|branch=refs/heads/codex/mot-008-guardv2-lock-testfix|head=82d3e5bc3071dc20965cdda75259c1e0c30a55cb|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-008-panicnil-recovery|branch=refs/heads/codex/mot-008-panicnil-recovery|head=91c894eab8090e175d0c32a366745c8b22302b96|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-008-pg-regression|branch=refs/heads/codex/mot-008-pg-regression|head=7ad477bd284a8b71e903565d348391fb2da21956|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-008-postgres-panic-denial-fix|branch=refs/heads/codex/mot-008-postgres-panic-denial-fix|head=082184515478a21251069b0ce24ffe813d0cbdf0|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/mot-008-subst-cleanup-rework|branch=refs/heads/codex/mot-008-subst-cleanup-rework|head=0ebe5e9105f8de68be0c4b20f153201770780956|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/motchi-combined-candidate|branch=refs/heads/codex/integration-development-candidate|head=f3b7d537d178905a30c9c33950a92beb6b33b712|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/orchestrator-transfer|branch=refs/heads/codex/orchestrator-transfer|head=f5633ab8946d27241e0267e75961fc995e8fe511|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/provisioner-http-v2-fixes|branch=refs/heads/codex/provisioner-http-v2-fixes|head=470d07b97f5e97da241deeac4728d35952496070|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/provisioner-json-scan-bounds|branch=refs/heads/codex/provisioner-json-scan-bounds|head=f448e119b7b4a578dc36b8a1c5d8965da375c83c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/provisioner-nested-token-redaction|branch=refs/heads/codex/provisioner-nested-token-redaction|head=48ac2ed42c454bc56697dc68c530121921327b0e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/provisioner-surrogate-validation|branch=refs/heads/codex/provisioner-surrogate-validation|head=6bacb163fee0ef02f0dc4037003c8f600b2acf89|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/provisioner-token-cleanup-followup|branch=refs/heads/codex/provisioner-token-cleanup-followup|head=76161d219ecb321da17a34408f02f2dc0cd4c434|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/provisioner-wire-scan-rework|branch=refs/heads/codex/provisioner-wire-scan-rework|head=00c6b9653f34d11ca4859da0c0389ff0fd08f681|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/research-od01-feasibility|branch=refs/heads/docs/OD01-feasibility|head=77fbdb5b7f4519f34c6d96746c93bad3b415f24a|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot004-noncanonical-key-sol|branch=(detached)|head=11e1528f6b42ca1b75d97b45e610fc435baaf58b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot004-whole-graph-negatives|branch=(detached)|head=1a391e8856fb4e4a05afd2260e67f165bedad6f7|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot008-panicnil-handoff-sol|branch=(detached)|head=8d231e46d5c196657b973dd409ce025675b27f99|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot008-panicnil-sol|branch=(detached)|head=8c2bbd7f3a5d8183d86f23d88231213db2832884|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot008-postgres-panic-denial|branch=(detached)|head=082184515478a21251069b0ce24ffe813d0cbdf0|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot008-postgres-v2|branch=(detached)|head=9fc47384ea4d795e3b2ea4aa49e28ef1e257ef9b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot008-subst-cleanup|branch=(detached)|head=0ebe5e9105f8de68be0c4b20f153201770780956|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-mot008-windows-temp-root|branch=(detached)|head=9fc47384ea4d795e3b2ea4aa49e28ef1e257ef9b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/review-native-parity|branch=refs/heads/codex/s09-native-parity-review|head=f7e81d7ec1c906c9ce6de830adb08df4ad48e656|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s00-consolidated-development-candidate|branch=refs/heads/codex/s00-consolidated-development-candidate|head=dfcf1536a0c040cb40f6636c05ed16e5f43c4543|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s00-helper-pe-hardening|branch=refs/heads/codex/s00-helper-pe-hardening|head=46222ebccc9bdc3f11c37aa6d6e6ca0c0f26768d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/S00-overnight-checkpoint|branch=refs/heads/feature/S00-overnight-checkpoint|head=54ac431fd0206ef409ba46a23136ed10fd038de6|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s00-s09-evidence-reconciliation|branch=refs/heads/codex/s00-s09-evidence-reconciliation|head=0caca6d0aae64edf7774b4a6353583da08fd85af|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-device-removal|branch=refs/heads/codex/s02-device-removal|head=b4a384495786140e3a1df4c99a90bbb9424c1f0b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-idle-foreground|branch=refs/heads/codex/s02-idle-foreground|head=c4228cabaec5bf135a6f8a066aab857b3cced87f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/S02-idle-regression-closure|branch=refs/heads/feature/S02-idle-regression-closure|head=be1715a8c6ff337a7acb71ef106c22a9ab1bcb7d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-lifecycle-correction|branch=refs/heads/codex/s02-lifecycle-correction|head=2c0f0a303dd6b24641a909a9f2a46d2d70a9cded|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-lifecycle-correction-review|branch=refs/heads/codex/s02-lifecycle-correction-review|head=0bec88f2d205576a7e96998b30b2faed054c191a|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-lifecycle-final-review|branch=refs/heads/codex/s02-lifecycle-final-review|head=f53d3709a501b216ec63829853cd60d743ddd380|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-lifecycle-independent-review|branch=refs/heads/codex/s02-lifecycle-independent-review|head=788bfafafc55880a5b309afde51980433337808e|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s02-lifecycle-lifetime-review|branch=refs/heads/codex/s02-lifecycle-lifetime-review|head=f3b604f87995e89c6cedaa81ebebc534cf35669b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/S02-window-event-lifecycle|branch=refs/heads/feature/S02-window-event-lifecycle|head=0a1376506ef96a793468d7dd1f2396c05b8705ab|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s04-consumed-break|branch=refs/heads/codex/s04-consumed-break|head=0af21ef0ffb8ea23065a7947160ac96812ba708a|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s05-701-verifier|branch=refs/heads/codex/s05-701-verifier|head=a61e2831c930b5064d5e77defaa0352e1195d281|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s05-native-load|branch=refs/heads/codex/s05-native-load|head=de66220e5a743e4dfc4c9b2af48e304b3f83a867|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s05-native-state-schema|branch=refs/heads/codex/s05-native-state-schema|head=4baf48194ba737f0682d4ed48b61800a803b32c2|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s05-rel02-go-qualification|branch=refs/heads/codex/s05-rel02-go-qualification|head=14eb6e2828f6acdd16374c79090b4bea1ef45469|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s05b-native-state-codec|branch=refs/heads/codex/s05b-native-state-codec|head=df8d4d84e086cc828cd40aec1dba659633489bd2|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s05c-native-state-store|branch=refs/heads/codex/s05c-native-state-store|head=f8160f150d88cd785060af54fda36ba54d951744|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-mot004-measure|branch=refs/heads/codex/s06-mot004-measure|head=6f942dc296b8e62b67af29ab432ba3f13b483a7c|dirty_entries=2|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-native-helper-qa|branch=(detached)|head=4d8b221db73e4e557021c586c4a5adb3536168f8|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-native-helper-verifier|branch=refs/heads/codex/s06-native-helper-verifier|head=79bea93fc97266f392929b2d49e7ca3c82c184e8|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-native-lifecycle|branch=refs/heads/codex/s06-native-lifecycle|head=82d26d97611cde94c9409120f546e2802b7c08d4|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-native-verifier|branch=refs/heads/codex/s06-native-verifier|head=595a3d795538678c924fa1651de8e8f5af9082ae|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-pipe-v2-lifecycle-component|branch=refs/heads/codex/s06-pipe-v2-lifecycle-component|head=6809d5cad7874d42f816a6064ef1d20d13a83efd|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-pipe-v2-lifecycle-rework|branch=refs/heads/codex/s06-pipe-v2-lifecycle-rework|head=3b16e77086778486007e17726de29605cb9fe418|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s06-provision-gap|branch=refs/heads/codex/s06-provision-gap|head=c27f560f1f9633b6f43fded8fa2c472e6df13357|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07-browser-bind-audit|branch=refs/heads/codex/s07-browser-bind-audit|head=8fb40a085fae35907e6b629ea5b2472afe5439ba|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07-discord-admin-bot-design|branch=refs/heads/codex/s07-discord-admin-bot-design|head=b69e16cb71c382feb4adbcb4ff49d7cbf6a75573|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07-ingress-isolation|branch=refs/heads/feature/SVC-04-proxy-ingress|head=feb7d4466ff4d31cce580e1d5fc7cf55b19c6df7|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07b-denial-preservation|branch=refs/heads/codex/s07b-denial-preservation|head=7d8c252ed5b3089f057f562200dfb44fb69fcba8|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07c-single-row-writes|branch=refs/heads/codex/s07c-single-row-writes|head=9a00e1fd7d23d9beaa60b402fc9d462c5146f28d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07d-token-index|branch=refs/heads/codex/s07d-token-index|head=aa5aa6871951bffca05b0ec9b0197ca9fd61563c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07e-callback-audit|branch=refs/heads/codex/s07e-callback-audit|head=4da968eeff0e9b1bdead7c153b4f7657873fde50|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s07f-expiry-cleanup-audit|branch=refs/heads/codex/s07f-expiry-cleanup-audit|head=ee47fdf2570204957b2d0f514ac3051d52332238|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s08-smoke-debt|branch=refs/heads/codex/s08-smoke-debt|head=b499a2f78bd542851298091d08f80b306f995c4b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s08-startup-gap|branch=refs/heads/codex/s08-startup-gap|head=da395f1afedc7cf2349089f5fb0e96b77100d90a|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-aggregate-work-final-review|branch=refs/heads/codex/s09-aggregate-work-final-review|head=abd44fc0089ade8f4bd310ba4f8f26f56d694b0f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-aggregate-work-qualification|branch=refs/heads/codex/s09-aggregate-work-qualification|head=81b71fb77b735c415dff2db66f2569e100b15a2c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-aggregate-work-review|branch=refs/heads/codex/s09-aggregate-work-review|head=8a52ed8fdd00014ee4f8c8c407c7d1d9023c3008|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-authorized-ordinal-fixture|branch=refs/heads/codex/s09-authorized-ordinal-fixture|head=7205390f982c8ec89ca4d3362884093fe04eec03|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-ds08-restart|branch=refs/heads/codex/s09-ds08-restart|head=887ef8ef90f28df44aa68cf0a86be1a49017cca4|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-ds08-store-crash|branch=refs/heads/codex/s09-ds08-store-crash|head=c434c2dafecad8fa1cb19030bffeb3dd1abe3795|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-durable-slice|branch=refs/heads/codex/s09-durable-slice|head=756545cda69306d694b1edeea12ceab22c4a4fa1|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-full-parity-oracle|branch=(detached)|head=6c10712a78453d591ce30a6fda096c932b74cdfb|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-composed-parity|branch=refs/heads/codex/s09-native-composed-parity|head=75d97bcbd5e53faf2bdefb0e031fd1d962fe5b57|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-provider-audit|branch=refs/heads/codex/s09-native-provider-audit|head=35978ca553e861b067658477d2cc1120ebb6d02d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-state-qual|branch=refs/heads/codex/s09-native-state-qual|head=b26c0f6460f424b981bc84fa7ed9fc33bae86bd1|dirty_entries=76|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-compatibility|branch=refs/heads/codex/s09-native-tuf-compatibility|head=86b7a7c3b3966b35384f2b1685a2910c8cd3bf8f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-extend|branch=refs/heads/codex/s09-native-tuf-extend|head=d4c8a748b275d0f559522c23bd29d732b8224328|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-feasibility|branch=refs/heads/codex/s09-native-tuf-feasibility|head=bc03d582108a6e83d77cb07ace1d5db63926e545|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-hardening|branch=refs/heads/codex/s09-native-tuf-hardening|head=c0a2e3f67fbdf224ffea7e8ab3bdf52aa3e25122|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-high-key-workload|branch=refs/heads/codex/s09-native-tuf-high-key-workload|head=67aa7f7e1549ad5ea46bbaa807c1d084aad69a20|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-independent-review|branch=refs/heads/codex/s09-native-tuf-independent-review|head=cf4a1be8981db4e8e7ef7da4241db8624d6432cf|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-native-tuf-regression-corpus|branch=refs/heads/codex/s09-native-tuf-regression-corpus|head=2780d3029439325b8218fe55c5d15808682e6112|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-process-failure|branch=refs/heads/codex/s09-process-failure|head=83d2f2babe37b148e0f80be28ab22a23ecde8743|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-recovery|branch=refs/heads/feature/INT-01-02-s09-recovery|head=1f00da7bd2ef263f637707efa95d54560cc3c054|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-s00-steward-review|branch=refs/heads/codex/s09-s00-steward-review|head=79b3c249b3de93f7d4243adca5d7ed2c951f27dc|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-s05-consumer-review|branch=refs/heads/codex/s09-s05-consumer-review|head=3bdde5e0c670fa68ea1d5f03d85fb887057ae2b7|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-s11-consumer-review|branch=refs/heads/codex/s09-s11-consumer-review|head=4495acad63a7b0426348d503bcf68426ac3828d0|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-s12-completion|branch=refs/heads/codex/s09-s12-completion|head=dfd1f0346254db02050b985a8814d30eddcf2846|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-s12-independent-review|branch=refs/heads/codex/s09-s12-independent-review|head=0010f3083a253789f84210bc08d7a067c53ea16d|dirty_entries=1|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09-strict-ed25519|branch=refs/heads/codex/s09-strict-ed25519|head=dde44fec06b4807e04734082b3690ae5eca58e4b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09a-701-contract|branch=refs/heads/codex/s09a-701-contract|head=a61e2831c930b5064d5e77defaa0352e1195d281|dirty_entries=30|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s09a-701-error701|branch=refs/heads/codex/s09a-701-error701|head=6634a84d5f3b7515c3c0334a41d14f278566a0a6|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-dependency-inventory|branch=refs/heads/codex/s11-dependency-inventory|head=db23270095fe8899a4bcf0b0f751010041942c8d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-dependency-inventory-final-review|branch=refs/heads/codex/s11-dependency-inventory-final-review|head=0ff9113d7394993451a3eda92d5bf1afb047476d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-dependency-inventory-review|branch=refs/heads/codex/s11-dependency-inventory-review|head=7e942c7b3108af2e4bc027cdaf30647b727e1d26|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-deterministic-build|branch=refs/heads/codex/s11-deterministic-build|head=79856ef4cb642adeec9708b5f5066a182cbe3580|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-go-licenses-review|branch=refs/heads/codex/s11-go-licenses-review|head=723fe2e6395a1d0d00e0a9ed9fd0415275731bdf|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-native-qa-inventory|branch=refs/heads/codex/s11-native-qa-inventory|head=897bc321e6a4d144947a616fd48ac625e648d387|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-pdb-policy|branch=refs/heads/codex/s11-pdb-policy|head=f3b09e3345f0b475f2ea4ba2d9b5c20e9d62341d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-repro-check|branch=refs/heads/codex/s11-repro-check|head=427e8e5ef7403e74f6442ae8e6ecb0f6fb8cda56|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s11-symbol-archive-tool|branch=refs/heads/codex/s11-symbol-archive-tool|head=3db44b5cde0062bfa640e233f1b3939c88da785c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s12-standalone-recovery-review|branch=refs/heads/codex/s12-standalone-recovery-review|head=8f1dfb3fa0dd78099a2806166b2c83a6f85dac3d|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s13-compat-matrix|branch=refs/heads/codex/s13-compat-matrix|head=c76ec26ecda0676a0270b4f905718b718536d8e2|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s13-host-gate|branch=refs/heads/codex/s13-host-gate|head=42e2a42739215905cb720313d7600282729d8c0c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s13-host-input|branch=refs/heads/codex/s13-host-input|head=6b44672efef74290a0a203379ecab2dbe2934750|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s13-status-reconciliation|branch=refs/heads/codex/s13-status-reconciliation|head=df5c19856963b223b3c699a819b98e36d67729f1|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/s13a-supported-host-decision|branch=refs/heads/codex/s13a-supported-host-decision|head=5db357425834f9ea9a52ee6a6cf1d6dd0050c31f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/standalone-release|branch=refs/heads/codex/standalone-release|head=23fccf23332e0bbee08dede7df55e4bdf02c114c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/standalone-s07|branch=refs/heads/codex/standalone-s07|head=4c1290eaecc1a81587b095bf9759b92f3afeeb8a|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/standalone-s09|branch=refs/heads/integration/standalone-s09|head=33a76e6429731d3050236afaaaae131c945f7f35|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/standalone-windows|branch=refs/heads/codex/standalone-windows|head=173e4c77ece9f66343834fe8e79959ba17e439ff|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-clean-publication|branch=refs/heads/codex/svc-03-clean-publication|head=994d29043dd544a2db389addcfa70c0669f6855f|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-committed-header-fix|branch=refs/heads/codex/svc-03-committed-header-fix|head=0b4d7aa3a2c26d547f3968e11523f296c9c29417|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-delivery-coverage|branch=refs/heads/codex/svc-03-delivery-coverage|head=4f97539814f2b6262c6befc825c7261e24346790|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-delivery-review-fixes|branch=refs/heads/codex/svc-03-delivery-review-fixes|head=8840beae8b303cc4e6f8b91199f70b0b0b8b7093|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-header-log-redaction|branch=refs/heads/codex/svc-03-header-log-redaction|head=3a815c0e3d29a7c96e3ab0ac3a291a01ce194046|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-pg-durable-audit|branch=refs/heads/codex/svc-03-pg-durable-audit|head=cdabf6736643c6e8da7cebe760f2a9a408207992|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-pg-regression-run|branch=refs/heads/codex/svc-03-pg-regression-run|head=4ce9febc13536047347c2b334101109ccd68dd6c|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-pg-review-fixes|branch=refs/heads/codex/svc-03-pg-review-fixes|head=dba153a4295d9f5a73bc74586d228659a4039b34|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-pg-token-epoch-fix|branch=refs/heads/codex/svc-03-pg-token-epoch-fix|head=597c35a07acb8730f6dcd4a87af88fa1834b9582|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-03-test-log-redaction|branch=refs/heads/codex/svc-03-test-log-redaction|head=d07d99b13698d642206f2f5fbed4bae543e7cc94|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/svc-07-durable-browser-bind-fix|branch=refs/heads/codex/svc-07-durable-browser-bind-fix|head=7002b3309f0f5a6b355b044305aa1da6faab78ec|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/windows-stage-root-ci-failure|branch=refs/heads/codex/windows-stage-root-ci-failure|head=cbc0c0249182a9d0274706f1cfdd6e615034ba3b|dirty_entries=0|snapshot=
+worktree|path=C:/Users/mateaaja/Documents/Motchi-worktrees/windows-tempdir-harness-fix|branch=refs/heads/codex/windows-tempdir-harness-fix|head=d4cd0a518023841c73d5a60ae7b0ddeca35268db|dirty_entries=0|snapshot=
+
+## Dirty-worktree snapshots
+snapshot|path=C:\Users\mateaaja\Documents\Motchi|parent=ceef71955c6612724e297537649b522ffc653d3c|commit=c901138cf6b0cd2f01c187001c6f9a10ad91c4ac|included_files=1
+file|NEW_ORCHESTRATOR.md
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\feature-INT-09a-slice|parent=602129e2bc09fc267baeb413fd68d65880eb520d|commit=f7592c7e483a5a13cc488085a2e14ae13b15b5f9|included_files=11
+file|build/ci/foundation/go-modules.txt
+file|docs/handoffs/S09.md
+file|docs/handoffs/S09a.md
+file|tests/integration/slice/go.mod
+file|tests/integration/slice/go.sum
+file|tests/integration/slice/harness_test.go
+file|tests/integration/slice/pipe_test.go
+file|tests/integration/slice/qa_fakes_test.go
+file|tests/integration/slice/qa_repo_test.go
+file|tests/integration/slice/slice_test.go
+file|tests/integration/slice/tuf_test.go
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\feature-PRV-01-02-provision|parent=8688eea7ba1b2e1bdd27140345478eb728d492a3|commit=786baf90aea3ce3a59e31a2605c7cdb0420441fb|included_files=3
+file|client/provisioner/http_v1.go
+file|client/provisioner/http_v1_test.go
+file|docs/handoffs/S06.md
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\feature-SVC-01-03-service|parent=2f4934099665933298895976b685b110ab8bf29c|commit=60b033a7c3c15f0b14e1279acf095b1744db5da0|included_files=13
+file|docs/handoffs/S07.md
+file|service/admin.go
+file|service/audit.go
+file|service/audit_journal.go
+file|service/audit_journal_recovery_test.go
+file|service/migrations/005_support_decision_state.sql
+file|service/postgres.go
+file|tests/integration/service/audit_policy_test.go
+file|tests/integration/service/identity_test.go
+file|tests/integration/service/postgres_adapter_test.go
+file|tests/integration/service/v2_auth_test.go
+file|tests/integration/service/v2_security_test.go
+file|tests/security/service/audit_journal_test.go
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\feature-UX-01-02-startup|parent=29cbd1f3aac3876de2b7016551154d0c213ca37f|commit=a91cda14ca101eae239d17e01045dd8ce2b2ed48|included_files=1
+file|docs/handoffs/S08.md
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\fix-S02-idle-wakeup|parent=f164304f2fe558a0da238508e2684b945b981f83|commit=a960c486918a57a5e5ecd8ec8bb3ac09f302a118|included_files=1
+file|docs/handoffs/S02.md
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\s06-mot004-measure|parent=6f942dc296b8e62b67af29ab432ba3f13b483a7c|commit=0d8fc9a011e2143d4e698548fafaa1f5496c5ebb|included_files=2
+file|docs/quality/runs/standalone/native-tuf-mot004-boundaries.md
+file|tests/security/standalone/native_tuf/measure/README.md
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\s09-s12-independent-review|parent=0010f3083a253789f84210bc08d7a067c53ea16d|commit=5eb0f917a882b2ff8111cb59101cf0d4f475edfb|included_files=1
+file|docs/quality/runs/standalone/S09-S12-INDEPENDENT-REVIEW.md
+snapshot|path=C:\Users\mateaaja\Documents\Motchi-worktrees\s09a-701-contract|parent=a61e2831c930b5064d5e77defaa0352e1195d281|commit=bd6da10b02b076db812285f7b315474b9b39737d|included_files=30
+file|contracts/artifact/ASSIGNMENT_TARGET_CUSTOM_V1.md
+file|contracts/artifact/assignment-target-custom-v1.schema.json
+file|contracts/artifact/fixtures/assignment-target-custom/companion.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/duplicate_key--applicability-expiry.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/expired--past-applicability.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/expired--trusted-now-equality.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--channel-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--companion-digest-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--companion-length-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--companion-path-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--environment-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--evidence-digest-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--fractional-second.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--promotion-ordinal-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--runtime-digest-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--runtime-length-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--runtime-name-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--signed-role-name-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--signed-role-version-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--source-commit-binding.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/invalid_value--timezone-offset.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/missing_field--no-applicability-expiry.json
+file|contracts/artifact/fixtures/assignment-target-custom/invalid/unknown_field--unrecognized-descriptor.json
+file|contracts/artifact/fixtures/assignment-target-custom/valid/applicability-earlier-than-tuf-expiry.json
+file|contracts/artifact/fixtures/assignment-target-custom/valid/applicability-later-than-tuf-expiry.json
+file|contracts/artifact/fixtures/assignment-target-custom/valid/equal-to-future-tuf-expiry.json
+file|docs/architecture/decisions/ADR-005-release.md
+file|docs/handoffs/S00.md
+file|tests/contract/artifact/assignment_target_custom.go
+file|tests/contract/artifact/assignment_target_custom_test.go
+
+## Excluded untracked/generated data
+C:\Users\mateaaja\.codex\worktrees\motchi-native-helper-qualification\Motchi: two generated Python __pycache__ .pyc files; omitted as reproducible caches.
+C:\Users\mateaaja\Documents\Motchi-worktrees\integration-trial-s05-s08: generated Python __pycache__ .pyc; omitted as reproducible cache. Handoff itself is preserved in recovery-docs branch.
+C:\Users\mateaaja\Documents\Motchi-worktrees\s09-native-state-qual\out-native-state: 76 untracked generated dependency/build entries under _deps/out-native-state; omitted as reproducible build cache/artifacts. Protected HTTP-V2 testroot was not read or modified.
+
+## External checkpoint bundles (local-only at inventory time)
+C:\Users\mateaaja\Documents\Motchi-checkpoints\native-provider-0828870-59aa43476e2d409eabceddd1ba5d6861\codex-integration-trial-s05-s08.bundle | sha256=88339c4620e5910adcb0ab04ddacdf8a204cc8423aee94f1d7afcf4e866c555a | 3174068 bytes
+C:\Users\mateaaja\Documents\Motchi-checkpoints\native-provider-981f35-6ae0e7b4bcf64cc598d4b75ab82e7983\codex-integration-trial-s05-s08.bundle | sha256=b8785ff78468508ab5d8394b85ddf56d14c875b8fb115fc8badf149eb7194be7 | 3092037 bytes
+C:\Users\mateaaja\Documents\Motchi-checkpoints\native-provider-a14ce71-eee1c76659d24d27988c6d8dd2167400\codex-integration-trial-s05-s08.bundle | sha256=7e7e30bdcfab8936ce0b571f7c281945c7279a58a8428e89febdb3b6a1a85bd7 | 3177457 bytes
+C:\Users\mateaaja\Documents\Motchi-checkpoints\s09-native-composed-75d97bc-20261207\codex-s09-native-composed-parity.bundle | sha256=04a8a5c5848fa8cae9845d330c98ce6030f5e66b0a76baaa6633772fb7152bf8 | 1778619 bytes
+Current candidate/S09 are now independently on GitHub; older bundles remain local and should be copied by owner to encrypted external storage if retained as checkpoints.
+
+## Non-Git state not uploaded
+Ignored .env, credentials, signing keys, QA identity stores/databases, local runtime settings and protected HTTP-V2 testroot are intentionally not uploaded. The repository root has ignored .env; keep it off GitHub. Obtain credentials via authorized providers. Back up the protected testroot only with its approved mechanism.
