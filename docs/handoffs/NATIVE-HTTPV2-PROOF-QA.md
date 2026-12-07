@@ -65,7 +65,7 @@ Changed source SHA-256 values:
 
 ## Candidate integration evidence
 
-At exact candidate `e76df1dcb6010f4b49dea2cb87b6409528c48477`, the isolated target rebuilt and CTest passed 1/1 with zero failed assertions and `disposable root cleanup=removed`. Candidate executable SHA-256: `8B3C5BCD405203C602998580D834DE2C37D6C9BFDD1BAB9FA2A19EB05686E974`; CTest `LastTest.log` SHA-256: `50DFDC56D25CF2FF22811D86793AA4026E7435D6C07CF42E698242B531AA38BB`.
+At exact candidate `e76df1dcb6010f4b49dea2cb87b6409528c48477`, the isolated target rebuilt and CTest passed 1/1 with zero failed assertions and `disposable root cleanup=removed`. Candidate executable SHA-256: `8B3C5BCD405203C602998580D834DE2C37D6C9BFDD1BAB9FA2A19EB05686E974`; CTest `LastTest.log` SHA-256: `50DFDC56D25CF2FF22811D86793AA4026E7435D6C07CF42E698242B531AA38BB`. Candidate-only PE review: x64, CFG, CET-compatible static metadata, ASLR and DEP PASS; the Guard CF count is shown by dumpbin as hexadecimal `147` (327 decimal). Imports are only ADVAPI32/CRYPT32/KERNEL32, with no network DLLs. `pe-hardening.log` SHA-256 `4759A8B36826DDAE56929F74F97A875DF3B7F56C8FF7EC77489314196E959127`; `pe-imports.log` SHA-256 `D5350B27AB72FEAE330D994C53297C30F199709664D25C2EB54B74329584C2A5`. This is static image evidence only and does not qualify runtime CET.
 
 ## Limits and next step
 
