@@ -220,6 +220,25 @@ target_link_libraries(native_credential_store_test PRIVATE motchi_hardening "${M
 add_test(NAME native_credential_store_test COMMAND native_credential_store_test "${CMAKE_BINARY_DIR}")
 set_tests_properties(native_credential_store_test PROPERTIES TIMEOUT 30)
 
+# Test-only HTTP V2 proof transcript parity. This target composes the frozen
+# transcript with the existing QA credential store and is never linked to the
+# helper or any shipping target.
+add_executable(native_http_v2_proof_qa_test
+    credential_store.cpp
+    http_v2_proof_qa.cpp
+    http_v2_proof_qa_test.cpp)
+target_compile_definitions(native_http_v2_proof_qa_test PRIVATE SODIUM_STATIC)
+target_include_directories(native_http_v2_proof_qa_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(native_http_v2_proof_qa_test SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
+target_include_directories(native_http_v2_proof_qa_test SYSTEM PRIVATE "${nlohmann_include}")
+target_link_libraries(native_http_v2_proof_qa_test PRIVATE motchi_hardening "${MOTCHI_SODIUM_LIBRARY}" advapi32 crypt32)
+string(RANDOM LENGTH 24 ALPHABET 0123456789abcdef proof_run_id)
+add_test(NAME native_http_v2_proof_qa_test
+    COMMAND native_http_v2_proof_qa_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../contracts/http/fixtures/v2/proofs.json"
+        "${CMAKE_BINARY_DIR}/httpv2-proof-disposable-${proof_run_id}")
+set_tests_properties(native_http_v2_proof_qa_test PROPERTIES TIMEOUT 30)
+
 add_executable(native_handoff_verifier_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/security/handoff/native_verifier_test.cpp"
     synthetic_verifier.cpp)
