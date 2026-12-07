@@ -343,6 +343,14 @@ int wmain(int argc,wchar_t** argv) {
     if(!unchangedFailure(dir,regressing,Category::clock_untrusted,Phase::clock_evaluation)) { std::cerr<<"excessively regressing live clock accepted\n"; return 1; }
     const auto expiring=caseDir(root,++id); const auto populated=read(fixtures/L"valid"/L"populated.json");
     if(!writePair(expiring,marker,populated)) return 2;
+    auto oneNanosecondBeforeExpiry=options();
+    oneNanosecondBeforeExpiry.trustedNowUnixNano=[]{return std::optional<std::int64_t>{1798547399999999999LL};};
+    const auto expiryBoundaryBytes=committed(expiring);
+    const auto justBeforeExpiry=Load(expiring,oneNanosecondBeforeExpiry);
+    if(!justBeforeExpiry.value||justBeforeExpiry.failure||committed(expiring)!=expiryBoundaryBytes) {
+        std::cerr<<"applicability expiry was rejected one nanosecond before its boundary or Load changed committed bytes\n"; return 1;
+    }
+    std::cout<<"PASS applicability expiry one nanosecond before boundary; committed bytes unchanged\n";
     auto atExpiry=options(); atExpiry.trustedNowUnixNano=[]{return std::optional<std::int64_t>{1798547400000000000LL};};
     if(!unchangedFailure(expiring,atExpiry,Category::expired,Phase::clock_evaluation)) { std::cerr<<"applicability expiry equality accepted\n"; return 1; }
     // An expiry far outside the nanosecond range is expired, not wrapped into the future.
