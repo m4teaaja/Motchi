@@ -1,4 +1,5 @@
 #include "metadata.hpp"
+#include "raw_json.hpp"
 
 #include <sodium.h>
 
@@ -44,12 +45,12 @@ struct Budget {
 class StrictSax final : public nlohmann::json_sax<Json> {
 public:
     explicit StrictSax(Budget& budget) : budget_(budget) {}
-    bool null() override { return event(); }
-    bool boolean(bool) override { return event(); }
-    bool number_integer(number_integer_t) override { return event(); }
-    bool number_unsigned(number_unsigned_t) override { return event(); }
-    bool number_float(number_float_t, const string_t&) override { return event(); }
-    bool string(string_t&) override { return event(); }
+    bool null() override { return scalar(); }
+    bool boolean(bool) override { return scalar(); }
+    bool number_integer(number_integer_t) override { return scalar(); }
+    bool number_unsigned(number_unsigned_t) override { return scalar(); }
+    bool number_float(number_float_t, const string_t&) override { return scalar(); }
+    bool string(string_t&) override { return scalar(); }
     bool binary(binary_t&) override { failed_ = true; return false; }
     bool start_object(std::size_t) override { return start(true); }
     bool key(string_t& value) override {
@@ -85,6 +86,13 @@ private:
             return false;
         }
         return true;
+    }
+    bool scalar() {
+        if (frames_.size() + 1U > kMaxJsonDepth) {
+            failed_ = true;
+            return false;
+        }
+        return event();
     }
     bool start(bool object) {
         if (!event() || frames_.size() + 1U > kMaxJsonDepth) {
@@ -349,11 +357,11 @@ bool parseTime(std::string_view text, ParsedTime& result) {
     const std::chrono::year_month_day calendar{std::chrono::year{year},
         std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
     if (!calendar.ok()) return false;
-    const auto wall = std::chrono::sys_days{calendar}.time_since_epoch()
-        + std::chrono::hours{hour} + std::chrono::minutes{minute}
-        + std::chrono::seconds{second} - std::chrono::minutes{offsetMinutes}
-        + std::chrono::nanoseconds{nanos};
-    result.instant = EffectiveTime{std::chrono::duration_cast<std::chrono::nanoseconds>(wall)};
+    const auto wallSeconds = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::sys_days{calendar}.time_since_epoch()).count()
+        + static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(minute) * 60
+        + second - static_cast<std::int64_t>(offsetMinutes) * 60;
+    result.instant = EffectiveTime{wallSeconds, nanos};
     result.year = year;
     result.month = month;
     result.day = day;
@@ -765,6 +773,17 @@ Document parseDocument(Bytes bytes, std::size_t maximum, std::string_view expect
         std::move(signatures), expires, version};
 }
 
+std::string_view rawTargetCustom(const Document& document, std::string_view targetPath,
+                                 std::string_view phase) {
+    const std::string_view bytes(reinterpret_cast<const char*>(document.bytes.data()), document.bytes.size());
+    const auto signedPart = rawJsonMember(bytes, "signed");
+    const auto targets = signedPart ? rawJsonMember(*signedPart, "targets") : std::nullopt;
+    const auto target = targets ? rawJsonMember(*targets, targetPath) : std::nullopt;
+    const auto custom = target ? rawJsonMember(*target, "custom") : std::nullopt;
+    if (!custom) reject(phase, "metadata");
+    return *custom;
+}
+
 struct KeyMaterial {
     std::string type;
     std::string scheme;
@@ -996,6 +1015,24 @@ std::string requiredDigest(const Json& file, std::string_view phase) {
     return encodeHex(bytes);
 }
 
+std::map<std::string, std::string> requiredTargetHashes(const Json& file,
+                                                        std::string_view phase) {
+    const auto hashes = file.find("hashes");
+    if (hashes == file.end() || !hashes->is_object()) reject(phase, "target");
+    std::map<std::string, std::string> result;
+    for (auto it = hashes->begin(); it != hashes->end(); ++it) {
+        if (!it.value().is_string()) reject(phase, "target");
+        const std::string expected = asciiLowerHex(it.value().get_ref<const std::string&>());
+        if (expected.empty() && !it.value().get_ref<const std::string&>().empty()) reject(phase, "target");
+        if (it.key() == "sha256" && expected.size() != crypto_hash_sha256_BYTES * 2U) {
+            reject(phase, "target");
+        }
+        result.emplace(it.key(), expected);
+    }
+    if (!result.contains("sha256")) reject(phase, "target");
+    return result;
+}
+
 bool validEnvironment(std::string_view value) {
     return value == "local" || value == "test" || value == "staging" || value == "production";
 }
@@ -1054,13 +1091,16 @@ struct TargetCustom {
     std::int64_t promotion{};
 };
 
-TargetCustom validateTargetCustom(const Json& entry, const Json& targetIdentity,
-                                  const Host& host, std::string_view phase) {
+TargetCustom validateTargetCustom(const Json& entry, std::string_view rawCustom,
+                                  const Json& targetIdentity, const Host& host,
+                                  std::string_view phase) {
     const auto custom = entry.find("custom");
     if (custom == entry.end() || custom->is_null()) reject(phase, "target");
-    const std::string raw = custom->dump();
-    if (raw.size() > kMaxCustomBytes + 64U || !custom->is_object() || custom->size() != 1U
-        || !custom->contains("motchi")) reject("custom", "invalid");
+    const auto rawInner = rawJsonMember(rawCustom, "motchi");
+    if (rawCustom.size() > kMaxCustomBytes + 64U || !custom->is_object() || custom->size() != 1U
+        || !custom->contains("motchi") || !rawInner || rawInner->size() > kMaxCustomBytes) {
+        reject("custom", "invalid");
+    }
     const Json& c = custom->at("motchi");
     if (!c.is_object() || c.size() != 12U) reject("custom", "invalid");
     static const std::set<std::string> fields{"schema", "environment", "product", "artifactKind",
@@ -1158,13 +1198,13 @@ struct Applicability {
 };
 
 Applicability validateAssignmentCustom(const Json& assignmentEntry,
+        std::string_view rawCustom,
         const Json& assignmentIdentity, const Json& targetIdentity,
         const TargetCustom& custom, const MetadataIdentity& channelRole,
         const Host& host, EffectiveTime now) {
     const auto customField = assignmentEntry.find("custom");
     if (customField == assignmentEntry.end() || customField->is_null()) reject("assignment-custom", "invalid");
-    const std::string raw = customField->dump();
-    if (raw.size() > kMaxCustomBytes || !customField->is_object() || customField->size() != 1U
+    if (rawCustom.size() > kMaxCustomBytes || !customField->is_object() || customField->size() != 1U
         || !customField->contains("motchi")) reject("assignment-custom", "invalid");
     const Json& d = customField->at("motchi");
     if (!d.is_object() || d.size() != 11U) reject("assignment-custom", "invalid");
@@ -1313,7 +1353,8 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
     if (targetEntry == targetEntries.end() || targetEntry->is_null()) reject("target", "target");
     const Json& entry = *targetEntry;
     const std::int64_t targetLength = integerField(entry, "length", "target");
-    const std::string targetDigest = requiredDigest(entry, "target");
+    const auto targetHashes = requiredTargetHashes(entry, "target");
+    const std::string targetDigest = targetHashes.at("sha256");
     const auto customField = entry.find("custom");
     if (targetLength < 1 || targetLength > static_cast<std::int64_t>(kMaxArtifactBytes)
         || customField == entry.end() || customField->is_null()) reject("target", "target");
@@ -1321,7 +1362,8 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
     Json unusedTarget;
     const MetadataIdentity targetPolicyPlaceholder{1, targetDigest, targetLength};
     (void)validTargetIdentity(targetPolicyPlaceholder, targetJson, "target", unusedTarget);
-    const TargetCustom custom = validateTargetCustom(entry, targetJson, host, "target");
+    const TargetCustom custom = validateTargetCustom(entry,
+        rawTargetCustom(channel, repoPath, "target"), targetJson, host, "target");
     const MetadataIdentity rootIdentity = identity(root.bytes, root.version);
     const MetadataIdentity timestampIdentity = metaIdentity(timestamp);
     const MetadataIdentity snapshotIdentity = metaIdentity(snapshot);
@@ -1348,7 +1390,8 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
         reject("assignment", "invalid");
     }
     Json assignmentJson = typedIdentity(assignmentPath, assignmentDigest, assignmentLength);
-    const Applicability applicability = validateAssignmentCustom(*assignmentEntry, assignmentJson,
+    const Applicability applicability = validateAssignmentCustom(*assignmentEntry,
+        rawTargetCustom(channel, assignmentPath, "assignment"), assignmentJson,
         targetJson, custom, channelIdentity, host, now);
     applicabilityJson = applicability.json;
     expires = earliest(std::move(expires), applicability.expires);
@@ -1359,7 +1402,7 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
         {"applicability", applicabilityJson},
         {"roles", roleFloorsJson(rootIdentity, timestamp, snapshot, targets, channel)},
         {"expires", expires.canonical}};
-    return VerifiedTarget{std::move(verified), repoPath, targetDigest, targetLength};
+    return VerifiedTarget{std::move(verified), repoPath, targetDigest, targetHashes, targetLength};
 }
 
 Document openRoot(const Bytes& raw, const MetadataIdentity& enrolled, Budget& budget,
@@ -1452,6 +1495,11 @@ void verifyBytes(std::string_view repoPath, std::span<const unsigned char> paylo
                 const VerifiedTarget& verified) {
     if (repoPath != verified.repoPath || payload.size() != static_cast<std::size_t>(verified.length)
         || sha256(payload) != verified.sha256) reject("payload", "target");
+    for (const auto& [algorithm, expected] : verified.hashes) {
+        const std::string actual = algorithm == "sha256" ? sha256(payload)
+            : algorithm == "sha512" ? sha512(payload) : std::string{};
+        if (actual.empty() || actual != expected) reject("payload", "target");
+    }
 }
 
 void verifyParserBounds() {

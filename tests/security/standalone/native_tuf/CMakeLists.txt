@@ -35,6 +35,8 @@ FetchContent_Declare(nlohmann_json
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(nlohmann_json)
 
+# This executable is only a composed Go-oracle comparator. It is not linked
+# into any runtime, helper, installer, or shipping target.
 add_executable(native_tuf_profile_test verifier.cpp metadata.cpp)
 target_compile_definitions(native_tuf_profile_test PRIVATE SODIUM_STATIC)
 target_include_directories(native_tuf_profile_test SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
@@ -43,3 +45,5 @@ target_link_libraries(native_tuf_profile_test PRIVATE
     nlohmann_json::nlohmann_json
     "${MOTCHI_SODIUM_LIBRARY}"
     advapi32)
+
+add_custom_target(native_tuf_composed_parity DEPENDS native_tuf_profile_test)

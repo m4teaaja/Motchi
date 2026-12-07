@@ -114,6 +114,8 @@ type repositoryOptions struct {
 	omitRuntime            bool
 	applicabilityExpires   time.Time
 	mutateAssignmentCustom func(*policy.AssignmentTargetCustom)
+	editRuntimeEntry       func(*metadata.TargetFiles)
+	editChannelBytes       func([]byte) []byte
 }
 
 func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) repository {
@@ -145,6 +147,9 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 	must(t, err)
 	customRaw := json.RawMessage(custom)
 	entry.Custom = &customRaw
+	if opts.editRuntimeEntry != nil {
+		opts.editRuntimeEntry(entry)
+	}
 	bundle := tuf.Bundle{Root: fixtureRoot(t, keys, keys["root"], keys["root"][:2], 1)}
 	top := metadata.Targets(now.Add(time.Hour))
 	top.Signed.Version = opts.version
@@ -199,6 +204,9 @@ func makeRepository(t *testing.T, keys keyring, opts repositoryOptions) reposito
 		}
 		raw := encode(t, channel, signers...)
 		if role == "dev" {
+			if opts.editChannelBytes != nil {
+				raw = opts.editChannelBytes(raw)
+			}
 			bundle.Channel = raw
 		}
 		roleVersion := opts.version

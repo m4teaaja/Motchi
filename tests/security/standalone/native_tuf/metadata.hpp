@@ -3,7 +3,9 @@
 #include <nlohmann/json.hpp>
 
 #include <chrono>
+#include <compare>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -12,7 +14,11 @@
 namespace motchi::native_tuf {
 
 using Json = nlohmann::json;
-using EffectiveTime = std::chrono::sys_time<std::chrono::nanoseconds>;
+struct EffectiveTime {
+    std::int64_t unixSeconds{};
+    std::int32_t nanoseconds{};
+    friend auto operator<=>(const EffectiveTime&, const EffectiveTime&) = default;
+};
 
 EffectiveTime parseEffectiveTime(const Json& value);
 
@@ -35,6 +41,7 @@ struct VerifiedTarget {
     Json goJson;
     std::string repoPath;
     std::string sha256;
+    std::map<std::string, std::string> hashes;
     std::int64_t length{};
 };
 
