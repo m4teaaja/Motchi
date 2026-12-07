@@ -2,12 +2,14 @@ package service_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -45,14 +47,34 @@ type testJournalCheckpoint struct {
 	value svc.JournalCheckpoint
 }
 
-func (c *testJournalCheckpoint) Load() (svc.JournalCheckpoint, error) {
-	c.mu.Lock()
+func lockJournalCheckpoint(ctx context.Context, mu *sync.Mutex) bool {
+	for {
+		if mu.TryLock() {
+			if ctx.Err() != nil {
+				mu.Unlock()
+				return false
+			}
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		runtime.Gosched()
+	}
+}
+
+func (c *testJournalCheckpoint) Load(ctx context.Context) (svc.JournalCheckpoint, error) {
+	if !lockJournalCheckpoint(ctx, &c.mu) {
+		return svc.JournalCheckpoint{}, ctx.Err()
+	}
 	defer c.mu.Unlock()
 	return c.value, nil
 }
 
-func (c *testJournalCheckpoint) Advance(expected, next svc.JournalCheckpoint) error {
-	c.mu.Lock()
+func (c *testJournalCheckpoint) Advance(ctx context.Context, expected, next svc.JournalCheckpoint) error {
+	if !lockJournalCheckpoint(ctx, &c.mu) {
+		return ctx.Err()
+	}
 	defer c.mu.Unlock()
 	if c.value != expected {
 		return svc.ErrConflict

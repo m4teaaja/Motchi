@@ -246,7 +246,7 @@ func TestV2CompositionRequiresDurableOrExplicitQAWiring(t *testing.T) {
 		// QA acknowledgement) hold together.
 		{"development-without-flag", "development", false, true, 404, "not_found", 603},
 		{"production-with-flag", "production", true, true, 404, "not_found", 603},
-		{"development-flag-without-wiring", "development", true, false, 404, "not_found", 603},
+		{"development-flag-without-wiring", "development", true, false, 503, "not_ready", 602},
 		{"development-flag-with-wiring", "development", true, true, 401, "unauthenticated", 302},
 	}
 	for _, tc := range cases {
@@ -254,13 +254,24 @@ func TestV2CompositionRequiresDurableOrExplicitQAWiring(t *testing.T) {
 			h := newAuthTest(t)
 			h.cfg.Environment = tc.env
 			h.cfg.V2QARepository = tc.qaFlag
+			h.server.Config.ListenerMode = svc.PublicListenerV2
 			h.server.Config.V2QA = tc.serverQA
 			flow, err := svc.NewDiscordV2QA(h.cfg, h.repo, h.discord, h.transport, h.clock.now)
 			if err != nil {
 				t.Fatal(err)
 			}
 			h.server.DiscordV2 = flow
-			checkV2Wire(t, h.protected("GET", qaMe, "", ""), tc.status, tc.errCode, tc.startup)
+			response := h.protected("GET", qaMe, "", "")
+			if !tc.serverQA {
+				// The public listener rejects an unauthorized V2 composition before
+				// the QA route envelope is built.
+				expectStatus(t, response, tc.status)
+				if body := dto[map[string]string](t, response); body["error"] != tc.errCode {
+					t.Fatalf("public composition error=%q, want %q", body["error"], tc.errCode)
+				}
+				return
+			}
+			checkV2Wire(t, response, tc.status, tc.errCode, tc.startup)
 		})
 	}
 }

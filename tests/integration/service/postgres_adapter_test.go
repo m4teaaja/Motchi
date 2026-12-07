@@ -117,7 +117,7 @@ func TestPostgresIssueRetiresOccupiedRefreshSlotBeforeInsert(t *testing.T) {
 
 func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransaction(t *testing.T) {
 	c := &clock{now: time.Unix(1000, 0)}
-	actorQuery := "SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled"
+	actorQuery := "SELECT s.account_id,s.device_id,s.epoch,a.epoch,s.expires_at,s.revoked,a.disabled,d.revoked,d.hwid_reset_pending,COALESCE(d.hwid_signal,'') FROM access_sessions s JOIN accounts a ON a.discord_id=s.account_id JOIN devices d ON d.device_id=s.device_id AND d.account_id=s.account_id WHERE s.token_digest=$1 AND a.discord_id=$2 FOR UPDATE OF s,d"
 	accountLocks := []sqlStep{
 		{query: "SELECT discord_id FROM accounts WHERE discord_id=$1 FOR UPDATE", args: 1, row: []driver.Value{"admin"}, check: func(a []driver.NamedValue) error {
 			if a[0].Value != "admin" {
@@ -134,7 +134,7 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	}
 	t.Run("actor-revoked", func(t *testing.T) {
 		steps := append([]sqlStep(nil), accountLocks...)
-		steps = append(steps, sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+		steps = append(steps, sqlStep{query: actorQuery, args: 2,
 			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Minute), true, false, false, false, "signal"},
 			check: func(args []driver.NamedValue) error {
 				if string(args[0].Value.([]byte)) != strings.Repeat("d", 32) || args[1].Value != "admin" {
@@ -154,7 +154,7 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	})
 	t.Run("subject-generation-changed", func(t *testing.T) {
 		steps := append([]sqlStep(nil), accountLocks...)
-		steps = append(steps, sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+		steps = append(steps, sqlStep{query: actorQuery, args: 2,
 			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Minute), false, false, false, false, "signal"}},
 		)
 		steps = append(steps, sqlStep{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1", args: 1,
@@ -172,7 +172,7 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	t.Run("actor-expiry-rechecked-after-account-locks", func(t *testing.T) {
 		steps := append([]sqlStep(nil), accountLocks...)
 		steps[1].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
-		steps = append(steps, sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+		steps = append(steps, sqlStep{query: actorQuery, args: 2,
 			row: []driver.Value{"admin", "admin-device", int64(1), int64(1), time.Unix(1060, 0), false, false, false, false, "signal"}})
 		script := &sqlScript{steps: steps}
 		db := sql.OpenDB(script)
@@ -189,7 +189,7 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 		steps := append([]sqlStep(nil), accountLocks...)
 		steps[1].check = func([]driver.NamedValue) error { c.now = c.Now().Add(2 * time.Minute); return nil }
 		steps = append(steps,
-			sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+			sqlStep{query: actorQuery, args: 2,
 				row: []driver.Value{"admin", "admin-device", int64(1), int64(1), time.Unix(5000, 0), false, false, false, false, "signal"}},
 			sqlStep{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1", args: 1, row: []driver.Value{int64(2), false}},
 		)
@@ -206,10 +206,10 @@ func TestPostgresResetHWIDRevalidatesActorSessionAndSubjectGenerationInTransacti
 	t.Run("caller-built-decision-is-not-authorized", func(t *testing.T) {
 		steps := append([]sqlStep(nil), accountLocks...)
 		steps = append(steps,
-			sqlStep{query: actorQuery + " FOR UPDATE OF s,d", args: 2,
+			sqlStep{query: actorQuery, args: 2,
 				row: []driver.Value{"admin", "admin-device", int64(1), int64(1), c.Now().Add(time.Hour), false, false, false, false, "signal"}},
 			sqlStep{query: "SELECT epoch,disabled FROM accounts WHERE discord_id=$1", args: 1, row: []driver.Value{int64(2), false}},
-			sqlStep{query: "DELETE FROM support_decisions", args: 5},
+			sqlStep{query: "UPDATE support_decisions SET consumed_at", args: 5},
 		)
 		script := &sqlScript{steps: steps}
 		db := sql.OpenDB(script)
@@ -235,6 +235,7 @@ func TestPostgresRetentionUsesBoundedBatchesAndSeparateAuditOperation(t *testing
 		{query: "DELETE FROM device_challenges WHERE id IN (SELECT id FROM device_challenges WHERE expires_at<=$1 ORDER BY expires_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)", args: 2, check: checkBatch},
 		{query: "DELETE FROM access_sessions WHERE token_digest IN (SELECT token_digest FROM access_sessions WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)", args: 2, check: checkBatch},
 		{query: "DELETE FROM refresh_tokens WHERE token_digest IN (SELECT token_digest FROM refresh_tokens WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)", args: 2, check: checkBatch},
+		{query: "DELETE FROM support_decisions WHERE reference IN (SELECT reference FROM support_decisions WHERE consumed_at IS NULL AND expires_at <= $1 - interval '90 days' ORDER BY expires_at,reference LIMIT $2 FOR UPDATE SKIP LOCKED)", args: 2, check: checkBatch},
 		{query: "SELECT public.motchi_prune_audit($1)", args: 1, row: []driver.Value{int64(3)}},
 	}}
 	db := sql.OpenDB(script)
@@ -276,6 +277,16 @@ func TestPostgresV2AuditAndSupportDecisionMigrationsRunAfterLegacySchema(t *test
 		{query: "INSERT INTO motchi_schema_migrations", args: 1, check: func(a []driver.NamedValue) error {
 			if a[0].Value != int64(4) {
 				return errors.New("unexpected support decision migration version")
+			}
+			return nil
+		}},
+		{query: "ALTER TABLE public.support_decisions ALTER COLUMN consumed_at DROP DEFAULT, ALTER COLUMN consumed_at DROP NOT NULL"},
+		{query: "UPDATE public.support_decisions SET consumed_at=NULL"},
+		{query: "DROP INDEX public.support_decisions_expiry"},
+		{query: "CREATE INDEX support_decisions_expiry ON public.support_decisions(expires_at, reference) WHERE consumed_at IS NULL"},
+		{query: "INSERT INTO motchi_schema_migrations", args: 1, check: func(a []driver.NamedValue) error {
+			if a[0].Value != int64(5) {
+				return errors.New("unexpected support decision state migration version")
 			}
 			return nil
 		}},

@@ -35,8 +35,9 @@ func (c *clock) Advance(d time.Duration) { c.mu.Lock(); defer c.mu.Unlock(); c.n
 // continues to use the plain Lock/Unlock.
 type repoLock struct{ mu sync.Mutex }
 
-func (l *repoLock) Lock()   { l.mu.Lock() }
-func (l *repoLock) Unlock() { l.mu.Unlock() }
+func (l *repoLock) Lock()         { l.mu.Lock() }
+func (l *repoLock) Unlock()       { l.mu.Unlock() }
+func (l *repoLock) TryLock() bool { return l.mu.TryLock() }
 
 func (l *repoLock) LockCtx(ctx context.Context) bool {
 	for {

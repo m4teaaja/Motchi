@@ -28,36 +28,30 @@ type AuditWriter interface {
 type DenialJournal interface {
 	Append(AuditEvent) error
 	Entries() ([]AuditEvent, error)
-	// Retire resets only the exact reconciled journal after an external checkpoint.
-	Retire([]AuditEvent) error
-}
-
-// ContextDenialJournal gives restore and retirement cancellable admission to
-// potentially contended journal operations. Legacy in-memory adapters may
-// implement only DenialJournal because their operations are bounded by design.
-type ContextDenialJournal interface {
+	// Reads and retirement must honor cancellation even after acquiring ownership.
 	EntriesContext(context.Context) ([]AuditEvent, error)
+	// RetireContext resets only the exact reconciled journal after an external
+	// checkpoint. Pending I/O must retain exclusive ownership after cancellation.
 	RetireContext(context.Context, []AuditEvent) error
 }
 
-func journalEntries(ctx context.Context, journal DenialJournal) ([]AuditEvent, error) {
-	if contextual, ok := journal.(ContextDenialJournal); ok {
-		return contextual.EntriesContext(ctx)
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return journal.Entries()
+func newJournalGate() chan struct{} {
+	gate := make(chan struct{}, 1)
+	gate <- struct{}{}
+	return gate
 }
 
-func journalRetire(ctx context.Context, journal DenialJournal, entries []AuditEvent) error {
-	if contextual, ok := journal.(ContextDenialJournal); ok {
-		return contextual.RetireContext(ctx, entries)
+func takeJournalGate(ctx context.Context, gate chan struct{}) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-gate:
+		if ctx.Err() != nil {
+			gate <- struct{}{}
+			return false
+		}
+		return true
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return journal.Retire(entries)
 }
 
 type AuditRelease struct {
@@ -138,7 +132,9 @@ func NewMemoryAudit(limit int, journal DenialJournal) *MemoryAudit {
 		a.denials = make(chan denialAppend, denialQueueCap)
 		a.flush = make(chan chan struct{}, 1)
 		go a.runWriter()
-		events, err := journal.Entries()
+		ctx, cancel := context.WithTimeout(context.Background(), journalOperationTimeout)
+		events, err := journal.EntriesContext(ctx)
+		cancel()
 		a.pending = err != nil || len(events) != 0
 		if err != nil {
 			a.closed.Store(true)
@@ -547,7 +543,7 @@ func (a *MemoryAudit) PruneContext(ctx context.Context, now time.Time, retention
 	observed := a.image.Checkpoint()
 	lastEventID := a.image.LastEventID
 	a.mu.Unlock()
-	if entries, err := journalEntries(ctx, a.journal); err != nil || len(entries) != 0 {
+	if entries, err := a.journal.EntriesContext(ctx); err != nil || len(entries) != 0 {
 		return ErrUnavailable
 	}
 	a.mu.Lock()
@@ -618,7 +614,7 @@ func (a *MemoryAudit) RestoreContext(ctx context.Context, image AuditImage, trus
 		}
 		lastReserved := a.image.LastEventID
 		a.mu.Unlock()
-		entries, err := journalEntries(ctx, a.journal)
+		entries, err := a.journal.EntriesContext(ctx)
 		if err != nil {
 			return ErrUnavailable
 		}
@@ -710,7 +706,7 @@ func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
 	}
 	image := a.image
 	a.mu.Unlock()
-	entries, err := journalEntries(ctx, a.journal)
+	entries, err := a.journal.EntriesContext(ctx)
 	if err != nil {
 		return err
 	}
@@ -723,7 +719,7 @@ func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
 			return ErrUnavailable
 		}
 	}
-	if err := journalRetire(ctx, a.journal, entries); err != nil {
+	if err := a.journal.RetireContext(ctx, entries); err != nil {
 		a.closed.Store(true)
 		a.journalFailures.Add(1)
 		return err
@@ -742,18 +738,18 @@ func (a *MemoryAudit) RetireJournal(trusted AuditCheckpoint) error {
 
 // MemoryDenialJournal provides deterministic bounded outage coverage in QA.
 type MemoryDenialJournal struct {
-	mu      sync.Mutex
+	gate    chan struct{}
 	limit   int
 	entries []AuditEvent
 }
 
 func NewMemoryDenialJournal(limit int) *MemoryDenialJournal {
-	return &MemoryDenialJournal{limit: limit}
+	return &MemoryDenialJournal{limit: limit, gate: newJournalGate()}
 }
 
 func (j *MemoryDenialJournal) Append(e AuditEvent) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	<-j.gate
+	defer func() { j.gate <- struct{}{} }()
 	for _, prior := range j.entries {
 		if prior.ID == e.ID {
 			if prior != e {
@@ -770,14 +766,26 @@ func (j *MemoryDenialJournal) Append(e AuditEvent) error {
 }
 
 func (j *MemoryDenialJournal) Entries() ([]AuditEvent, error) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	return j.EntriesContext(context.Background())
+}
+
+func (j *MemoryDenialJournal) EntriesContext(ctx context.Context) ([]AuditEvent, error) {
+	if !takeJournalGate(ctx, j.gate) {
+		return nil, ErrUnavailable
+	}
+	defer func() { j.gate <- struct{}{} }()
 	return slices.Clone(j.entries), nil
 }
 
 func (j *MemoryDenialJournal) Retire(expected []AuditEvent) error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	return j.RetireContext(context.Background(), expected)
+}
+
+func (j *MemoryDenialJournal) RetireContext(ctx context.Context, expected []AuditEvent) error {
+	if !takeJournalGate(ctx, j.gate) {
+		return ErrUnavailable
+	}
+	defer func() { j.gate <- struct{}{} }()
 	if !slices.Equal(j.entries, expected) {
 		return ErrUnavailable
 	}

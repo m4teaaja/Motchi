@@ -24,6 +24,9 @@ var v2AuditMigration string
 //go:embed migrations/004_support_decisions.sql
 var supportDecisionMigration string
 
+//go:embed migrations/005_support_decision_state.sql
+var supportDecisionStateMigration string
+
 type PostgresStore struct {
 	DB    *sql.DB
 	Clock Clock
@@ -55,7 +58,7 @@ func (p *PostgresStore) Migrate(ctx context.Context) error {
 	if e = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM motchi_schema_migrations`).Scan(&v); e != nil {
 		return e
 	}
-	migrations := []string{identityMigration, retentionMigration, v2AuditMigration, supportDecisionMigration}
+	migrations := []string{identityMigration, retentionMigration, v2AuditMigration, supportDecisionMigration, supportDecisionStateMigration}
 	if v > len(migrations) {
 		return ErrUnavailable
 	}
@@ -75,7 +78,19 @@ func splitSQL(sqlText string) []string {
 	var out []string
 	start := 0
 	quoted := false
+	lineComment := false
 	for i := 0; i < len(sqlText); i++ {
+		if lineComment {
+			if sqlText[i] == '\n' {
+				lineComment = false
+			}
+			continue
+		}
+		if !quoted && i+1 < len(sqlText) && sqlText[i:i+2] == "--" {
+			lineComment = true
+			i++
+			continue
+		}
 		if i+1 < len(sqlText) && sqlText[i:i+2] == "$$" {
 			quoted = !quoted
 			i++
@@ -352,7 +367,9 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 		return ErrForbidden
 	}
 	var consumed string
-	e = tx.QueryRowContext(ctx, `DELETE FROM support_decisions WHERE reference=$1 AND account_id=$2 AND generation=$3 AND expires_at=$4 AND expires_at>$5 RETURNING reference`, decision.Reference, account, expectedEpoch, decision.ExpiresAt, now).Scan(&consumed)
+	e = tx.QueryRowContext(ctx, `UPDATE support_decisions SET consumed_at=$5
+		WHERE reference=$1 AND account_id=$2 AND generation=$3 AND expires_at=$4 AND expires_at>$5
+		AND consumed_at IS NULL RETURNING reference`, decision.Reference, account, expectedEpoch, decision.ExpiresAt, now).Scan(&consumed)
 	if e != nil {
 		return ErrForbidden
 	}
@@ -375,6 +392,15 @@ func (p *PostgresStore) ResetHWID(ctx context.Context, account, actor, reason st
 	if e = appendAudit(ctx, tx, actor, "device.hwid_reset", "success", "account="+account+";device="+device+";reason="+reason+";decision="+decision.Reference); e != nil {
 		return e
 	}
+	// Audit acquisition can wait behind another transaction even after all
+	// identity rows are locked. Recheck both expiries at the commit boundary.
+	now = p.now()
+	if !actorExpiry.After(now) {
+		return ErrUnauth
+	}
+	if !decision.ExpiresAt.After(now) {
+		return ErrConflict
+	}
 	return tx.Commit()
 }
 
@@ -386,8 +412,15 @@ func (p *PostgresStore) preauthorizeSupportDecision(ctx context.Context, account
 	if err != nil || len(ref) != 16 || hex.EncodeToString(ref) != decision.Reference || decision.Generation == 0 || !decision.ExpiresAt.After(p.now()) {
 		return ErrForbidden
 	}
-	_, err = p.DB.ExecContext(ctx, `INSERT INTO support_decisions(reference,account_id,generation,expires_at) VALUES($1,$2,$3,$4)`, decision.Reference, account, decision.Generation, decision.ExpiresAt)
+	res, err := p.DB.ExecContext(ctx, `INSERT INTO support_decisions(reference,account_id,generation,expires_at) VALUES($1,$2,$3,$4)
+		ON CONFLICT (reference) DO UPDATE SET reference=EXCLUDED.reference
+		WHERE support_decisions.consumed_at IS NULL AND support_decisions.account_id=EXCLUDED.account_id
+		AND support_decisions.generation=EXCLUDED.generation AND support_decisions.expires_at=EXCLUDED.expires_at`,
+		decision.Reference, account, decision.Generation, decision.ExpiresAt)
 	if err != nil {
+		return ErrForbidden
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
 		return ErrForbidden
 	}
 	return nil
@@ -506,7 +539,7 @@ func (p *PostgresStore) PruneExpired(ctx context.Context, batch int) error {
 		`DELETE FROM device_challenges WHERE id IN (SELECT id FROM device_challenges WHERE expires_at<=$1 ORDER BY expires_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		`DELETE FROM access_sessions WHERE token_digest IN (SELECT token_digest FROM access_sessions WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 		`DELETE FROM refresh_tokens WHERE token_digest IN (SELECT token_digest FROM refresh_tokens WHERE expires_at<=$1 ORDER BY expires_at,token_digest LIMIT $2 FOR UPDATE SKIP LOCKED)`,
-		`DELETE FROM support_decisions WHERE reference IN (SELECT reference FROM support_decisions WHERE expires_at <= $1 - interval '90 days' ORDER BY expires_at,reference LIMIT $2 FOR UPDATE SKIP LOCKED)`,
+		`DELETE FROM support_decisions WHERE reference IN (SELECT reference FROM support_decisions WHERE consumed_at IS NULL AND expires_at <= $1 - interval '90 days' ORDER BY expires_at,reference LIMIT $2 FOR UPDATE SKIP LOCKED)`,
 	} {
 		if _, err := p.DB.ExecContext(ctx, query, cutoff, batch); err != nil {
 			return err

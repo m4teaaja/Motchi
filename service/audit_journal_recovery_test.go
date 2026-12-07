@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -12,9 +13,17 @@ import (
 
 type journalRecoveryCheckpoint struct{ value JournalCheckpoint }
 
-func (c *journalRecoveryCheckpoint) Load() (JournalCheckpoint, error) { return c.value, nil }
+func (c *journalRecoveryCheckpoint) Load(ctx context.Context) (JournalCheckpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return JournalCheckpoint{}, err
+	}
+	return c.value, nil
+}
 
-func (c *journalRecoveryCheckpoint) Advance(expected, next JournalCheckpoint) error {
+func (c *journalRecoveryCheckpoint) Advance(ctx context.Context, expected, next JournalCheckpoint) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.value != expected {
 		return ErrConflict
 	}
@@ -87,7 +96,7 @@ func TestDenialJournalRecoverySyncsFramesBeforeAdvancingHead(t *testing.T) {
 	}
 	observed := &syncBeforeHeadFile{File: f, headPath: path + denialJournalHeadSuffix, prior: priorHead}
 	recovery := &FileDenialJournal{file: observed, headPath: path + denialJournalHeadSuffix,
-		memory: NewMemoryDenialJournal(8), checkpoint: checkpoint}
+		memory: NewMemoryDenialJournal(8), checkpoint: checkpoint, operations: newJournalGate(), replaceHead: replaceJournalHead}
 	if !recovery.load() {
 		_ = recovery.Close()
 		t.Fatal("recovery rejected a durable journal with a lagging local head")

@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
+	"time"
 )
 
 // FileDenialJournal uses one pre-provisioned private local file outside the
@@ -22,16 +22,16 @@ import (
 // journal pending recovery. The local head mirrors the external checkpoint but
 // never authorizes or replaces it.
 type FileDenialJournal struct {
-	mu         sync.Mutex
-	operations chan struct{}
-	file       denialJournalFile
-	headPath   string
-	memory     *MemoryDenialJournal
-	generation uint64      // monotonic, advances only on retirement
-	head       AuditAnchor // latest anchor within the current generation
-	retired    AuditAnchor // last old-generation anchor from protected storage
-	broken     bool
-	checkpoint JournalCheckpointStore
+	operations  chan struct{}
+	file        denialJournalFile
+	headPath    string
+	memory      *MemoryDenialJournal
+	generation  uint64      // monotonic, advances only on retirement
+	head        AuditAnchor // latest anchor within the current generation
+	retired     AuditAnchor // last old-generation anchor from protected storage
+	broken      bool
+	checkpoint  JournalCheckpointStore
+	replaceHead func(source, destination, directory string) error
 }
 
 // denialJournalFile is the small owned file surface used by recovery and
@@ -59,10 +59,15 @@ type JournalCheckpoint struct {
 	Retired AuditAnchor
 }
 
+// Implementations must honor cancellation and deadlines for both operations.
+// Advance is an atomic compare-and-swap. An error may leave its outcome
+// uncertain, in which case the file owner fences and reopen reconciles it.
 type JournalCheckpointStore interface {
-	Load() (JournalCheckpoint, error)
-	Advance(expected, next JournalCheckpoint) error
+	Load(context.Context) (JournalCheckpoint, error)
+	Advance(ctx context.Context, expected, next JournalCheckpoint) error
 }
+
+const journalOperationTimeout = 5 * time.Second
 
 // denialJournalHeadSuffix names the independently retained head record.
 const denialJournalHeadSuffix = ".head"
@@ -87,6 +92,10 @@ type journalHead struct {
 }
 
 func OpenDenialJournal(path string, limit int, checkpoint JournalCheckpointStore) (*FileDenialJournal, error) {
+	return openDenialJournal(path, limit, checkpoint, replaceJournalHead)
+}
+
+func openDenialJournal(path string, limit int, checkpoint JournalCheckpointStore, replaceHead func(string, string, string) error) (*FileDenialJournal, error) {
 	if limit < 1 || limit > 65536 {
 		return nil, ErrUnavailable
 	}
@@ -107,8 +116,7 @@ func OpenDenialJournal(path string, limit int, checkpoint JournalCheckpointStore
 		_ = f.Close()
 		return nil, ErrUnavailable
 	}
-	j := &FileDenialJournal{file: f, headPath: headPath, memory: NewMemoryDenialJournal(limit), checkpoint: checkpoint, operations: make(chan struct{}, 1)}
-	j.operations <- struct{}{}
+	j := &FileDenialJournal{file: f, headPath: headPath, memory: NewMemoryDenialJournal(limit), checkpoint: checkpoint, replaceHead: replaceHead, operations: newJournalGate()}
 	opened, statErr := f.Stat()
 	if statErr != nil || !os.SameFile(info, opened) || !j.load() {
 		_ = f.Close()
@@ -160,7 +168,9 @@ func parseFrame(body []byte) (generation, sequence uint64, record AuditRecord, l
 // is authenticated at its exact sequence position, so a forged or rolled-back
 // head that does not match the recomputed chain fences reopen.
 func (j *FileDenialJournal) load() bool {
-	protected, err := j.checkpoint.Load()
+	ctx, cancel := context.WithTimeout(context.Background(), journalOperationTimeout)
+	defer cancel()
+	protected, err := j.checkpoint.Load(ctx)
 	if err != nil {
 		return false
 	}
@@ -180,18 +190,10 @@ func (j *FileDenialJournal) load() bool {
 		if protected.Generation != generation+1 || protected.Head != (AuditAnchor{}) || !valid || candidate != protected.Retired || candidate != localHead {
 			return false
 		}
-		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
-			return false
-		}
-		if _, err := j.file.Seek(0, io.SeekStart); err != nil {
-			return false
-		}
-		if j.writeHead(protected.Generation, AuditAnchor{}) != nil {
+		if j.writeHead(protected.Generation, protected.Head) != nil || j.resetFile() != nil {
 			return false
 		}
 		j.generation = protected.Generation
-		j.head = AuditAnchor{}
-		j.memory = NewMemoryDenialJournal(j.memory.limit)
 		return true
 	}
 	if localHead.Sequence > protected.Head.Sequence ||
@@ -199,6 +201,9 @@ func (j *FileDenialJournal) load() bool {
 		return false
 	}
 	checkpoint := protected.Head
+	if localHead.Sequence == 0 && localHead != (AuditAnchor{}) {
+		return false
+	}
 	j.generation = generation
 	j.head = AuditAnchor{}
 	checkpointVerified := checkpoint.Sequence == 0
@@ -246,6 +251,9 @@ func (j *FileDenialJournal) load() bool {
 			return false
 		}
 		j.head = AuditAnchor{j.head.Sequence + 1, record.ID, record.Hash}
+		if j.head.Sequence == localHead.Sequence && j.head != localHead {
+			return false
+		}
 		if j.head.Sequence == checkpoint.Sequence {
 			if j.head.EventID != checkpoint.EventID || j.head.Digest != checkpoint.Digest {
 				return false
@@ -264,15 +272,7 @@ func (j *FileDenialJournal) load() bool {
 		if !valid || candidate != protected.Retired {
 			return false
 		}
-		if j.file.Truncate(0) != nil || j.file.Sync() != nil {
-			return false
-		}
-		if _, err := j.file.Seek(0, io.SeekStart); err != nil {
-			return false
-		}
-		j.head = AuditAnchor{}
-		j.memory = NewMemoryDenialJournal(j.memory.limit)
-		return true
+		return j.resetFile() == nil
 	}
 	if !checkpointVerified {
 		// The journal ended before the retained checkpoint position: the head
@@ -424,7 +424,7 @@ func (j *FileDenialJournal) writeHead(generation uint64, head AuditAnchor) error
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := replaceJournalHead(tmpName, j.headPath, dir); err != nil {
+	if err := j.replaceHead(tmpName, j.headPath, dir); err != nil {
 		return err
 	}
 	keep = true
@@ -434,8 +434,6 @@ func (j *FileDenialJournal) writeHead(generation uint64, head AuditAnchor) error
 func (j *FileDenialJournal) Append(e AuditEvent) error {
 	<-j.operations
 	defer func() { j.operations <- struct{}{} }()
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.broken || e.ID == 0 || !validAuditEvent(e.DiscordAudit) || e.Outcome != "deny" {
 		return ErrUnavailable
 	}
@@ -464,7 +462,9 @@ func (j *FileDenialJournal) Append(e AuditEvent) error {
 	}
 	next := AuditAnchor{j.head.Sequence + 1, record.ID, record.Hash}
 	currentCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head, Retired: j.retired}
-	if j.checkpoint.Advance(currentCheckpoint, JournalCheckpoint{Generation: j.generation, Head: next, Retired: j.retired}) != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), journalOperationTimeout)
+	defer cancel()
+	if j.checkpoint.Advance(ctx, currentCheckpoint, JournalCheckpoint{Generation: j.generation, Head: next, Retired: j.retired}) != nil {
 		j.broken = true
 		return ErrUnavailable
 	}
@@ -482,14 +482,10 @@ func (j *FileDenialJournal) Entries() ([]AuditEvent, error) {
 }
 
 func (j *FileDenialJournal) EntriesContext(ctx context.Context) ([]AuditEvent, error) {
-	select {
-	case <-j.operations:
-		defer func() { j.operations <- struct{}{} }()
-	case <-ctx.Done():
+	if !takeJournalGate(ctx, j.operations) {
 		return nil, ErrUnavailable
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
+	defer func() { j.operations <- struct{}{} }()
 	if j.broken {
 		return nil, ErrUnavailable
 	}
@@ -499,8 +495,6 @@ func (j *FileDenialJournal) EntriesContext(ctx context.Context) ([]AuditEvent, e
 func (j *FileDenialJournal) Close() error {
 	<-j.operations
 	defer func() { j.operations <- struct{}{} }()
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.broken = true
 	return j.file.Close()
 }
@@ -510,18 +504,32 @@ func (j *FileDenialJournal) Retire(expected []AuditEvent) error {
 }
 
 func (j *FileDenialJournal) RetireContext(ctx context.Context, expected []AuditEvent) error {
-	select {
-	case <-j.operations:
+	ctx, cancel := context.WithTimeout(ctx, journalOperationTimeout)
+	defer cancel()
+	if !takeJournalGate(ctx, j.operations) {
+		return ErrUnavailable
+	}
+	if j.broken || !slices.Equal(j.memory.entries, expected) {
+		j.operations <- struct{}{}
+		return ErrUnavailable
+	}
+	// Local file operations may remain in the kernel after the caller's
+	// deadline. The worker keeps exclusive ownership until they finish.
+	done := make(chan error, 1)
+	go func() {
 		defer func() { j.operations <- struct{}{} }()
+		done <- j.retireOwned(ctx)
+	}()
+	select {
+	case err := <-done:
+		return err
 	case <-ctx.Done():
 		return ErrUnavailable
 	}
+}
+
+func (j *FileDenialJournal) retireOwned(ctx context.Context) error {
 	if ctx.Err() != nil {
-		return ErrUnavailable
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.broken || !slices.Equal(j.memory.entries, expected) {
 		return ErrUnavailable
 	}
 	// Advance the monotonic generation before truncating so an interrupted
@@ -529,15 +537,8 @@ func (j *FileDenialJournal) RetireContext(ctx context.Context, expected []AuditE
 	// generation and are discarded.
 	oldCheckpoint := JournalCheckpoint{Generation: j.generation, Head: j.head, Retired: j.retired}
 	newCheckpoint := JournalCheckpoint{Generation: j.generation + 1, Head: AuditAnchor{}, Retired: j.head}
-	if j.checkpoint.Advance(oldCheckpoint, newCheckpoint) != nil || j.writeHead(newCheckpoint.Generation, newCheckpoint.Head) != nil {
-		j.broken = true
-		return ErrUnavailable
-	}
-	if j.file.Truncate(0) != nil || j.file.Sync() != nil {
-		j.broken = true
-		return ErrUnavailable
-	}
-	if _, err := j.file.Seek(0, io.SeekStart); err != nil {
+	if j.checkpoint.Advance(ctx, oldCheckpoint, newCheckpoint) != nil ||
+		j.writeHead(newCheckpoint.Generation, newCheckpoint.Head) != nil || j.resetFile() != nil {
 		j.broken = true
 		return ErrUnavailable
 	}
@@ -546,4 +547,15 @@ func (j *FileDenialJournal) RetireContext(ctx context.Context, expected []AuditE
 	j.retired = newCheckpoint.Retired
 	j.memory.entries = nil
 	return nil
+}
+
+func (j *FileDenialJournal) resetFile() error {
+	if err := j.file.Truncate(0); err != nil {
+		return err
+	}
+	if err := j.file.Sync(); err != nil {
+		return err
+	}
+	_, err := j.file.Seek(0, io.SeekStart)
+	return err
 }

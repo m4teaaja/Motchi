@@ -151,10 +151,17 @@ type restoreJournal struct {
 }
 
 func (j restoreJournal) Entries() ([]svc.AuditEvent, error) {
+	return j.EntriesContext(context.Background())
+}
+
+func (j restoreJournal) EntriesContext(ctx context.Context) ([]svc.AuditEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, svc.ErrUnavailable
+	}
 	if j.override != nil {
 		return j.override, nil
 	}
-	return j.MemoryDenialJournal.Entries()
+	return j.MemoryDenialJournal.EntriesContext(ctx)
 }
 
 func auditFixture(at time.Time, outcome string) svc.DiscordAudit {
@@ -466,11 +473,19 @@ type postFlushEntriesGate struct {
 }
 
 func (j *postFlushEntriesGate) Entries() ([]svc.AuditEvent, error) {
+	return j.EntriesContext(context.Background())
+}
+
+func (j *postFlushEntriesGate) EntriesContext(ctx context.Context) ([]svc.AuditEvent, error) {
 	if j.armed.CompareAndSwap(true, false) {
 		close(j.entered)
-		<-j.release
+		select {
+		case <-j.release:
+		case <-ctx.Done():
+			return nil, svc.ErrUnavailable
+		}
 	}
-	return j.DenialJournal.Entries()
+	return j.DenialJournal.EntriesContext(ctx)
 }
 
 func TestRestoreIncludesDenialReservedAfterFlushBeforeJournalRead(t *testing.T) {
@@ -642,7 +657,18 @@ type failingDenialJournal struct{}
 
 func (failingDenialJournal) Append(svc.AuditEvent) error        { return svc.ErrUnavailable }
 func (failingDenialJournal) Entries() ([]svc.AuditEvent, error) { return nil, nil }
-func (failingDenialJournal) Retire([]svc.AuditEvent) error      { return svc.ErrUnavailable }
+func (failingDenialJournal) EntriesContext(ctx context.Context) ([]svc.AuditEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, svc.ErrUnavailable
+	}
+	return nil, nil
+}
+func (failingDenialJournal) RetireContext(ctx context.Context, _ []svc.AuditEvent) error {
+	if err := ctx.Err(); err != nil {
+		return svc.ErrUnavailable
+	}
+	return svc.ErrUnavailable
+}
 
 func TestDenialAppendFailurePropagatesToCaller(t *testing.T) {
 	audit := svc.NewMemoryAudit(8, failingDenialJournal{})
@@ -869,9 +895,17 @@ type stalledRetireJournal struct {
 }
 
 func (j *stalledRetireJournal) Retire(events []svc.AuditEvent) error {
+	return j.RetireContext(context.Background(), events)
+}
+
+func (j *stalledRetireJournal) RetireContext(ctx context.Context, events []svc.AuditEvent) error {
 	close(j.entered)
-	<-j.release
-	return j.DenialJournal.Retire(events)
+	select {
+	case <-j.release:
+	case <-ctx.Done():
+		return svc.ErrUnavailable
+	}
+	return j.DenialJournal.RetireContext(ctx, events)
 }
 
 func TestRetireCheckpointIODoesNotHoldAuditMutex(t *testing.T) {
@@ -914,11 +948,19 @@ type stalledEntriesJournal struct {
 }
 
 func (j *stalledEntriesJournal) Entries() ([]svc.AuditEvent, error) {
+	return j.EntriesContext(context.Background())
+}
+
+func (j *stalledEntriesJournal) EntriesContext(ctx context.Context) ([]svc.AuditEvent, error) {
 	if j.stall {
 		close(j.entered)
-		<-j.release
+		select {
+		case <-j.release:
+		case <-ctx.Done():
+			return nil, svc.ErrUnavailable
+		}
 	}
-	return j.DenialJournal.Entries()
+	return j.DenialJournal.EntriesContext(ctx)
 }
 
 func TestRestoreJournalReadDoesNotHoldAuditMutex(t *testing.T) {
@@ -963,7 +1005,12 @@ func (j *strictOrderJournal) Append(e svc.AuditEvent) error {
 	j.last = e.ID
 	return j.journal.Append(e)
 }
-func (j *strictOrderJournal) Entries() ([]svc.AuditEvent, error) { return j.journal.Entries() }
-func (j *strictOrderJournal) Retire(entries []svc.AuditEvent) error {
-	return j.journal.Retire(entries)
+func (j *strictOrderJournal) Entries() ([]svc.AuditEvent, error) {
+	return j.journal.Entries()
+}
+func (j *strictOrderJournal) EntriesContext(ctx context.Context) ([]svc.AuditEvent, error) {
+	return j.journal.EntriesContext(ctx)
+}
+func (j *strictOrderJournal) RetireContext(ctx context.Context, entries []svc.AuditEvent) error {
+	return j.journal.RetireContext(ctx, entries)
 }

@@ -86,18 +86,18 @@ func (a *AdminService) ResetDeviceHWID(ctx context.Context, token, discordID, re
 	if _, err = a.Identity.localSession(ctx, token); err != nil {
 		return err
 	}
-	// Durable SQL resets accept only a decision row issued by the configured
-	// verifier. The mutation transaction consumes that row exactly once.
-	if preauth, ok := a.Repo.(supportDecisionPreauthorizer); ok {
-		if err = preauth.preauthorizeSupportDecision(ctx, account.ID, decision); err != nil {
-			return err
-		}
-	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(token)
 	if err != nil || len(raw) != 32 {
 		return ErrUnauth
 	}
 	actorDigest := sha256.Sum256(raw)
+	// Stage the verified decision outside the mutation transaction. An
+	// identical pending row permits retry after a confirmed rollback.
+	if preauth, ok := a.Repo.(supportDecisionPreauthorizer); ok {
+		if err = preauth.preauthorizeSupportDecision(ctx, account.ID, decision); err != nil {
+			return err
+		}
+	}
 	return a.Repo.ResetHWID(ctx, account.ID, actor.DiscordID, reason, generation, decision, actorDigest[:])
 }
 func (a *AdminService) RevokeAccountDevice(ctx context.Context, token, discordID, reason string) error {
