@@ -1,6 +1,0 @@
-# One repository-relative directory per first-party Go module ('.' means repository root).
-.
-service
-tests/integration/service
-tests/integration/slice
-tests/security/service

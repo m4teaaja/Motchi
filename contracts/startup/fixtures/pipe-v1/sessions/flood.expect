@@ -1,5 +1,0 @@
-recv 1: accept HELLO_ACK gen=0
-recv 2: accept STATE gen=2
-recv_quiet 1023: accepted=1023 dropped=0
-recv 1026: error flood
-stop

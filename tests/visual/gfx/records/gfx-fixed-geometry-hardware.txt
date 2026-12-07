@@ -1,1 +1,0 @@
-adapter=hardware instances=110 drawCallsPerFrame=1 frames=120 gpuMsMin=0.0041 gpuMsMax=0.0205 blockingWaits=0 allocations=0 atlasUploads=0

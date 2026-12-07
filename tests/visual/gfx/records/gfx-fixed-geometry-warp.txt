@@ -1,1 +1,0 @@
-adapter=warp instances=110 drawCallsPerFrame=1 frames=120 gpuMsMin=0.2546 gpuMsMax=0.3352 blockingWaits=0 allocations=0 atlasUploads=0
