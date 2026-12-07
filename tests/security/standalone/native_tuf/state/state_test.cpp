@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace motchi::native_tuf::state;
@@ -92,7 +93,9 @@ int main(int argc, char** argv) {
         const auto expiryClock = *ClockFromGoJson(expiryVector.at("input").at("clock"));
         const auto expiryVerified = *VerifiedFromGoJson(expiryVector.at("authenticated"));
         const auto expiryEnvironment = expiryVector.at("input").at("host").at("Environment").get<std::string>();
-        const auto expired = checkApplicable(expiryState, expiryClock, expiryVerified.expiresUnixNano,
+        const auto expiryNano = GoTimeToUnixNano(expiryVector.at("authenticated").at("expires").get<std::string>());
+        require(expiryNano.has_value(), "fixture expiry did not fit the Go Unix-nanosecond range");
+        const auto expired = checkApplicable(expiryState, expiryClock, *expiryNano,
                                              expiryEnvironment, expiryVerified);
         require(!expired.accepted && expired.error == "expired" && expired.state == expiryState,
                 "expiry equality was not rejected without state change");
@@ -108,6 +111,26 @@ int main(int argc, char** argv) {
             expiryEnvironment, AuthenticatedRootRotation{expiryState.at("root"), skippedRoot});
         require(!rejectedRotation.accepted && rejectedRotation.error == "rollback" && rejectedRotation.state == expiryState,
                 "non-consecutive root result reset or partially changed trust state");
+
+        const auto beforeUnixNanoRange = GoTimeToInstant("1450-01-01T00:00:00Z");
+        const auto afterUnixNanoRange = GoTimeToInstant("2500-01-01T00:00:00Z");
+        require(beforeUnixNanoRange && afterUnixNanoRange && beforeUnixNanoRange->unixSeconds < 0 &&
+                    afterUnixNanoRange->unixSeconds > std::numeric_limits<std::int64_t>::max() / 1'000'000'000LL,
+                "wide expiry adapter did not preserve RFC3339 dates outside Unix nanoseconds");
+
+        const auto maxNano = std::numeric_limits<std::int64_t>::max();
+        const Json boundaryClock{{"Earliest", "1970-01-01T00:00:00.000000001Z"},
+            {"Latest", "2262-04-11T23:47:16.854775807Z"}, {"MaxRegression", maxNano - 2}};
+        require(ClockFromGoJson(boundaryClock).has_value(), "valid maximum Unix-nanosecond clock was rejected");
+        Json equalRegression = boundaryClock;
+        equalRegression["MaxRegression"] = maxNano - 1;
+        require(!ClockFromGoJson(equalRegression), "clock allowed regression equal to its range");
+        Json zeroEarliest = boundaryClock;
+        zeroEarliest["Earliest"] = "1970-01-01T00:00:00Z";
+        require(!ClockFromGoJson(zeroEarliest), "clock allowed an earliest bound below one nanosecond");
+        Json overflowLatest = boundaryClock;
+        overflowLatest["Latest"] = "2262-04-11T23:47:16.854775808Z";
+        require(!ClockFromGoJson(overflowLatest), "clock accepted a latest bound above INT64_MAX Unix nanoseconds");
         std::cout << "PASS native in-memory trust-state cases=" << count << "\n";
         return 0;
     } catch (const std::exception& error) {

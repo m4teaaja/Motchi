@@ -165,7 +165,7 @@ bool stateValid(const Json& state, const ClockPolicy& clock) {
             !integer(assignment, "length", assignmentLength) || assignmentLength < 1 || assignmentLength > kMaxAssignmentBytes ||
             !assignmentValid(assignment, it.key(), floor["target"]) ||
             !string(floor, "applicabilityExpiresAt", expiry) || expiry.size() != 20 || expiry.back() != 'Z' ||
-            !GoTimeToUnixNano(expiry)) return false;
+            !GoTimeToInstant(expiry)) return false;
         std::int64_t ordinal{}, acceptedOrdinal{};
         if (!integer(floor, "promotionOrdinal", ordinal) || !integer(accepted[it.key()], "promotionOrdinal", acceptedOrdinal) ||
             ordinal < 1 || ordinal > acceptedOrdinal || !identityAdvances(accepted[it.key()]["roles"]["channel"], floor["channelRole"])) return false;
@@ -192,7 +192,9 @@ std::string candidateError(const Json& state, const ClockPolicy& clock, std::int
         !string(v.custom, "channel", channel) || !validChannel(channel) ||
         !integer(v.custom, "promotionOrdinal", promotion) || promotion < 1 || promotion > kMaxRoleValue ||
         !validIdentity(v.roles.value("root", Json{}), 512000)) return "invalid";
-    if (*effective >= v.expiresUnixNano) return "expired";
+    const Instant effectiveTime{*effective / 1'000'000'000LL,
+        static_cast<std::int32_t>(*effective % 1'000'000'000LL)};
+    if (effectiveTime >= v.expires) return "expired";
     std::string appEnvironment, appChannel, source, appSource, evidence;
     std::int64_t appPromotion{};
     if (!string(v.applicability, "Environment", appEnvironment) || appEnvironment != environment ||
@@ -203,9 +205,8 @@ std::string candidateError(const Json& state, const ClockPolicy& clock, std::int
         v.applicability.value("Target", Json{}) != v.identity ||
         v.applicability.value("ChannelRole", Json{}) != v.roles["channel"] ||
         !assignmentValid(v.applicability.value("AssignmentTarget", Json{}), channel, v.identity)) return "invalid";
-    if (*effective >= v.expiresUnixNano || v.applicabilityExpiresAt.empty()) return "expired";
-    const auto expires = GoTimeToUnixNano(v.applicabilityExpiresAt);
-    if (!expires || v.expiresUnixNano > *expires) return "invalid";
+    if (effectiveTime >= v.expires || v.applicabilityExpiresAt.empty()) return "expired";
+    if (v.expires > v.applicabilityExpires) return "invalid";
     return "";
 }
 
@@ -250,7 +251,10 @@ Outcome transaction(const Json& state, const ClockPolicy& clock, std::int64_t no
     std::int64_t last{};
     (void)integer(state, "lastTrustedUnixNano", last);
     const auto effective = effectiveTrustedNano(clock, now, last);
-    if (!effective || *effective >= v.expiresUnixNano) return fail(state, effective ? "expired" : "clock");
+    if (!effective) return fail(state, "clock");
+    const Instant effectiveTime{*effective / 1'000'000'000LL,
+        static_cast<std::int32_t>(*effective % 1'000'000'000LL)};
+    if (effectiveTime >= v.expires) return fail(state, "expired");
     Json next = state;
     const std::string channel = v.custom["channel"].get<std::string>();
     const std::int64_t ordinal = v.custom["promotionOrdinal"].get<std::int64_t>();
@@ -265,7 +269,7 @@ Outcome transaction(const Json& state, const ClockPolicy& clock, std::int64_t no
 
 } // namespace
 
-std::optional<std::int64_t> GoTimeToUnixNano(std::string_view value) {
+std::optional<Instant> GoTimeToInstant(std::string_view value) {
     if (value.size() < 20 || value[4] != '-' || value[7] != '-' || value[10] != 'T' ||
         value[13] != ':' || value[16] != ':') return std::nullopt;
     auto part = [&](std::size_t start, std::size_t count, int& result) {
@@ -304,12 +308,19 @@ std::optional<std::int64_t> GoTimeToUnixNano(std::string_view value) {
     if (!date.ok()) return std::nullopt;
     const auto days = std::chrono::sys_days{date}.time_since_epoch().count();
     const std::int64_t seconds = days * 86400LL + hh * 3600LL + mm * 60LL + ss - offsetSeconds;
-    constexpr std::int64_t maxSeconds = std::numeric_limits<std::int64_t>::max() / 1'000'000'000LL;
-    constexpr std::int64_t minSeconds = std::numeric_limits<std::int64_t>::min() / 1'000'000'000LL;
-    if (seconds > maxSeconds || seconds < minSeconds) return std::nullopt;
-    const std::int64_t result = seconds * 1'000'000'000LL;
-    if (nanos != 0 && result > std::numeric_limits<std::int64_t>::max() - nanos) return std::nullopt;
-    return result + nanos;
+    return Instant{seconds, nanos};
+}
+
+std::optional<std::int64_t> GoTimeToUnixNano(std::string_view value) {
+    const auto instant = GoTimeToInstant(value);
+    if (!instant) return std::nullopt;
+    constexpr std::int64_t kBillion = 1'000'000'000LL;
+    constexpr std::int64_t maxSeconds = std::numeric_limits<std::int64_t>::max() / kBillion;
+    constexpr std::int64_t minSeconds = std::numeric_limits<std::int64_t>::min() / kBillion;
+    if (instant->unixSeconds > maxSeconds || instant->unixSeconds < minSeconds) return std::nullopt;
+    const std::int64_t base = instant->unixSeconds * kBillion;
+    if (instant->nanoseconds > 0 && base > std::numeric_limits<std::int64_t>::max() - instant->nanoseconds) return std::nullopt;
+    return base + instant->nanoseconds;
 }
 
 std::optional<Json> StateFromGoJson(const Json& value) { return value.is_object() ? std::optional<Json>(value) : std::nullopt; }
@@ -336,18 +347,21 @@ std::optional<Verified> VerifiedFromGoJson(const Json& value) {
         !value.contains("roles") || !roleValid(value["roles"])) return std::nullopt;
     std::string expires;
     if (!string(value, "expires", expires)) return std::nullopt;
-    const auto expiresNano = GoTimeToUnixNano(expires);
+    const auto expiresInstant = GoTimeToInstant(expires);
     std::string appExpires;
     if (!string(value["applicability"], "Expires", appExpires)) return std::nullopt;
-    const auto appExpiresNano = GoTimeToUnixNano(appExpires);
-    if (!expiresNano || !appExpiresNano) return std::nullopt;
+    const auto appExpiresInstant = GoTimeToInstant(appExpires);
+    if (!expiresInstant || !appExpiresInstant) return std::nullopt;
     v.root = std::move(root); v.identity = value["identity"]; v.custom = value["custom"];
     v.applicability = value["applicability"]; v.roles = value["roles"];
-    v.expiresUnixNano = *expiresNano;
+    v.expires = *expiresInstant;
+    v.applicabilityExpires = *appExpiresInstant;
     // The Go state schema stores applicability expiry at whole-second precision.
-    const std::int64_t seconds = *appExpiresNano / 1'000'000'000LL;
-    const std::int64_t days = seconds / 86400LL;
-    const auto date = std::chrono::year_month_day{std::chrono::sys_days{std::chrono::days{days}}};
+    const std::int64_t seconds = appExpiresInstant->unixSeconds;
+    const auto dayPoint = std::chrono::floor<std::chrono::days>(std::chrono::sys_seconds{
+        std::chrono::seconds{seconds}});
+    const std::int64_t days = dayPoint.time_since_epoch().count();
+    const auto date = std::chrono::year_month_day{dayPoint};
     const std::int64_t daytime = seconds - days * 86400LL;
     char buffer[21]{};
     std::snprintf(buffer, sizeof(buffer), "%04d-%02u-%02uT%02lld:%02lld:%02lldZ", int(date.year()),

@@ -784,6 +784,11 @@ std::string_view rawTargetCustom(const Document& document, std::string_view targ
     return *custom;
 }
 
+void requireAssignmentCustom(const Json& assignmentEntry) {
+    const auto custom = assignmentEntry.find("custom");
+    if (custom == assignmentEntry.end() || custom->is_null()) reject("assignment-custom", "invalid");
+}
+
 struct KeyMaterial {
     std::string type;
     std::string scheme;
@@ -1390,6 +1395,7 @@ VerifiedTarget verifyMetadataCore(const Json& input, const MetadataIdentity& enr
         reject("assignment", "invalid");
     }
     Json assignmentJson = typedIdentity(assignmentPath, assignmentDigest, assignmentLength);
+    requireAssignmentCustom(*assignmentEntry);
     const Applicability applicability = validateAssignmentCustom(*assignmentEntry,
         rawTargetCustom(channel, assignmentPath, "assignment"), assignmentJson,
         targetJson, custom, channelIdentity, host, now);
@@ -1520,6 +1526,14 @@ void verifyParserBounds() {
         || !rejectsMetadata(tooDeep, kMaxTimestampBytes)
         || !rejectsMetadata(tooLarge, kMaxTimestampBytes)) {
         throw std::runtime_error("bounded metadata parser self-check failed");
+    }
+    try {
+        requireAssignmentCustom(Json::object());
+        throw std::runtime_error("missing assignment custom unexpectedly passed");
+    } catch (const VerificationError& error) {
+        if (error.phase() != "assignment-custom" || error.category() != "invalid") {
+            throw std::runtime_error("missing assignment custom did not map to invalid metadata");
+        }
     }
 }
 

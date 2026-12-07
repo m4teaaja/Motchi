@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <compare>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,6 +18,12 @@ struct ClockPolicy final {
     std::int64_t maxRegressionNano{};
 };
 
+struct Instant final {
+    std::int64_t unixSeconds{};
+    std::int32_t nanoseconds{};
+    friend auto operator<=>(const Instant&, const Instant&) = default;
+};
+
 struct MetadataIdentity final {
     std::int64_t version{};
     std::string sha256;
@@ -29,7 +36,8 @@ struct Verified final {
     Json custom;
     Json applicability;
     Json roles;
-    std::int64_t expiresUnixNano{};
+    Instant expires;
+    Instant applicabilityExpires;
     std::string applicabilityExpiresAt;
 };
 
@@ -52,6 +60,7 @@ struct Outcome final {
 std::optional<Json> StateFromGoJson(const Json& value);
 std::optional<ClockPolicy> ClockFromGoJson(const Json& value);
 std::optional<Verified> VerifiedFromGoJson(const Json& value);
+std::optional<Instant> GoTimeToInstant(std::string_view value);
 std::optional<std::int64_t> GoTimeToUnixNano(std::string_view value);
 
 std::optional<std::int64_t> effectiveTrustedNano(const ClockPolicy& clock,
