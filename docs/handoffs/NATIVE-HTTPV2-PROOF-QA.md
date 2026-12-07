@@ -1,6 +1,6 @@
 # Native HTTP V2 proof QA parity
 
-**Disposition:** focused native QA package complete; no S06 product gate advanced. **Assigned branch:** `codex/native-httpv2-proof-qa`. **Original source base:** `4d6752e722b7f7d757a0fc527868fd92f754b644`. This review correction is based on package commit `fb27a3ffdeeae41a3cd1626f9f14c633382302a7`. Changes remain isolated to the native QA subtree and this handoff. No shared contract, fixture, service, network client, OAuth flow, helper target, or shipping target was changed.
+**Disposition:** focused native QA package complete; no S06 product gate advanced. **Assigned branch:** `codex/native-httpv2-proof-qa`. **Original source base:** `4d6752e722b7f7d757a0fc527868fd92f754b644`. Final reviewed source commit: `90e520abba3baeae0cae938a56597c1de7b03fe7`; integrated at candidate merge `e76df1dcb6010f4b49dea2cb87b6409528c48477`. Changes remain isolated to the native QA subtree and this handoff. No shared contract, fixture, service, network client, OAuth flow, helper target, or shipping target was changed.
 
 ## Implementation and provenance
 
@@ -63,8 +63,12 @@ Changed source SHA-256 values:
 | `client/provisioner/native-qa/http_v2_proof_qa.cpp` | `B1F25596173823505F90FEB2625BE3DF08D76F71719542AA47E0B773B4335230` |
 | `client/provisioner/native-qa/http_v2_proof_qa_test.cpp` | `F955AFB6DCE42C75F56841DA8061163EACA4FF14CB5B5DED1C89996C167C2709` |
 
+## Candidate integration evidence
+
+At exact candidate `e76df1dcb6010f4b49dea2cb87b6409528c48477`, the isolated target rebuilt and CTest passed 1/1 with zero failed assertions and `disposable root cleanup=removed`. Candidate executable SHA-256: `8B3C5BCD405203C602998580D834DE2C37D6C9BFDD1BAB9FA2A19EB05686E974`; CTest `LastTest.log` SHA-256: `50DFDC56D25CF2FF22811D86793AA4026E7435D6C07CF42E698242B531AA38BB`.
+
 ## Limits and next step
 
 This evidence is one local Windows host and a test-only signer/store composition. It does not establish HTTP behavior, provider parity or acceptance, enrollment, server acceptance, production authentication, native provider qualification, cutover, S06 acceptance, or runtime CFG/CET enforcement. Full native QA CTest was not run. Existing Go golden generation was not executed in this run; the checked-in shared golden transcript and signature vectors were consumed directly. The existing session gate and PLAN status remain unchanged.
 
-Rollback: revert the package commits; remove the ignored `out/httpv2-proof-qa/` outputs through an approved cleanup path. Next step: independent review of the exact follow-up commit and its refreshed evidence. No push or merge is part of this package.
+Rollback: revert the package commits; remove ignored QA outputs only through a permitted cleanup path. Independent review of `90e520abba3baeae0cae938a56597c1de7b03fe7`: **REVIEWED_PASS**. The scoped changes are integrated into candidate `e76df1dcb6010f4b49dea2cb87b6409528c48477`; no push, main merge, provider cutover or release action occurred. One exact older disposable test root remains documented above and is not touched by the current test.
