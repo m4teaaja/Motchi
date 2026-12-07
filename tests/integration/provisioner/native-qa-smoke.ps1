@@ -226,12 +226,13 @@ $legacyDownloadPath = Join-Path $downloadLinkBuild 'verified-nlohmann-json.tar.x
 New-Item -ItemType Junction -Path $legacyDownloadPath -Target $downloadLinkTarget | Out-Null
 $downloadLinkOutput = (Invoke-PreflightCMake -S "$root/client/provisioner/native-qa" -B $downloadLinkBuild -G Ninja `
     "-DCMAKE_MAKE_PROGRAM=$ninja" "-DCMAKE_CXX_COMPILER=$cl" "-DCMAKE_LINKER=$link" `
-    "-DMOTCHI_SODIUM_ARCHIVE=$archive" 2>&1 | Out-String)
+    "-DMOTCHI_SODIUM_ARCHIVE=$archive" @nlohmannArgument 2>&1 | Out-String)
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $legacyDownloadPath) -or
     (Get-Content -LiteralPath $downloadLinkSentinel -Raw) -cne "download junction sentinel`r`n") {
     throw "CMake download configure did not safely avoid the planted legacy archive symlink: $downloadLinkOutput"
 }
-'PASS random download staging ignored legacy junction; external target sentinel unchanged' |
+$legacyProbeMode = if ($NlohmannArchiveSource) { 'local pinned archive' } else { 'random download staging' }
+"PASS $legacyProbeMode ignored legacy junction; external target sentinel unchanged" |
     Add-Content -LiteralPath $evidencePath -Encoding utf8
 $lockedProbeDir = Join-Path $out 'locked-cleanup-probe'
 $lockedBuild = Join-Path $lockedProbeDir 'build'
@@ -293,8 +294,16 @@ try {
     }
     Invoke-PreflightCMake --build "$out/native-helper" --config Release --parallel 2
     if ($LASTEXITCODE) { throw 'Native QA helper and verifier test build failed' }
+    $qaPeOutput = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root/build/ci/foundation/check-pe-hardening.ps1" -Directory "$out/native-helper" 2>&1 | Out-String)
+    if ($LASTEXITCODE) { throw "Native QA test image PE check failed: $qaPeOutput" }
+    $qaPeOutput | Add-Content -LiteralPath $evidencePath -Encoding utf8
+    $credentialImage = Join-Path $out 'native-helper/native_credential_store_test.exe'
+    $credentialHash = (Get-FileHash -LiteralPath $credentialImage).Hash
     & $ctest --test-dir "$out/native-helper" --no-tests=error --output-on-failure --verbose
     if ($LASTEXITCODE) { throw 'Native verifier positive/rejection tests failed' }
+    if ((Get-FileHash -LiteralPath $credentialImage).Hash -cne $credentialHash) { throw 'Credential QA image changed during CTest' }
+    "PASS native credential QA CTest; exact test image SHA256 $credentialHash" |
+        Add-Content -LiteralPath $evidencePath -Encoding utf8
     'PASS CTest native verifier positive/rejection cases' | Add-Content -LiteralPath $evidencePath -Encoding utf8
     $cfgProbePath = Join-Path $out 'native-helper/native_cfg_runtime_probe.exe'
     foreach ($image in @(

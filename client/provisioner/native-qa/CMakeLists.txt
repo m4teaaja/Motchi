@@ -213,6 +213,13 @@ target_link_libraries(motchi_provisioner PRIVATE motchi_hardening nlohmann_json:
 
 # The scoped test executable is never part of the helper image or shipping graph.
 enable_testing()
+add_executable(native_credential_store_test credential_store.cpp credential_store_test.cpp)
+target_compile_definitions(native_credential_store_test PRIVATE SODIUM_STATIC)
+target_include_directories(native_credential_store_test SYSTEM PRIVATE "${MOTCHI_SODIUM_INCLUDE}")
+target_link_libraries(native_credential_store_test PRIVATE motchi_hardening "${MOTCHI_SODIUM_LIBRARY}" advapi32 crypt32)
+add_test(NAME native_credential_store_test COMMAND native_credential_store_test "${CMAKE_BINARY_DIR}")
+set_tests_properties(native_credential_store_test PROPERTIES TIMEOUT 30)
+
 add_executable(native_handoff_verifier_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/security/handoff/native_verifier_test.cpp"
     synthetic_verifier.cpp)
